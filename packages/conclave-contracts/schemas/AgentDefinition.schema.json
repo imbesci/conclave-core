@@ -1,0 +1,44 @@
+{
+  "description": "Agents as code: each role declares the tools its job needs. Versioned so a running task keeps its definition.",
+  "properties": {
+    "description": {
+      "default": "",
+      "title": "Description",
+      "type": "string"
+    },
+    "model": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Model"
+    },
+    "role": {
+      "title": "Role",
+      "type": "string"
+    },
+    "tools": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Tools",
+      "type": "array"
+    },
+    "version": {
+      "title": "Version",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "role",
+    "version",
+    "tools"
+  ],
+  "title": "AgentDefinition",
+  "type": "object"
+}

@@ -1,0 +1,61 @@
+{
+  "description": "Attached to every MCP result under ``_meta.conclave``; the harness adds ``label_ids`` to the context's label set.",
+  "properties": {
+    "approval_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Approval Id"
+    },
+    "artifact_ids": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Artifact Ids",
+      "type": "array"
+    },
+    "epoch": {
+      "title": "Epoch",
+      "type": "integer"
+    },
+    "label_ids": {
+      "items": {
+        "type": "integer"
+      },
+      "title": "Label Ids",
+      "type": "array"
+    },
+    "server": {
+      "title": "Server",
+      "type": "string"
+    },
+    "status": {
+      "default": "ok",
+      "description": "approval_required: the harness waits for the approval signal, then repeats the same call",
+      "enum": [
+        "ok",
+        "approval_required",
+        "declined"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "task_id": {
+      "title": "Task Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "server",
+    "epoch",
+    "task_id"
+  ],
+  "title": "ToolResultMeta",
+  "type": "object"
+}

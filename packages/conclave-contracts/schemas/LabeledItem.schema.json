@@ -1,0 +1,36 @@
+{
+  "description": "One record a data server returns. ``label_id`` is the record's catalog label.",
+  "properties": {
+    "data": {
+      "additionalProperties": true,
+      "title": "Data",
+      "type": "object"
+    },
+    "id": {
+      "title": "Id",
+      "type": "string"
+    },
+    "label_id": {
+      "title": "Label Id",
+      "type": "integer"
+    },
+    "title": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Title"
+    }
+  },
+  "required": [
+    "id",
+    "label_id"
+  ],
+  "title": "LabeledItem",
+  "type": "object"
+}

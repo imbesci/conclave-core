@@ -1,0 +1,6 @@
+apiVersion: v2
+name: conclave-core
+description: Conclave core services (session, policy, broker) for the core namespace
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

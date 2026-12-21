@@ -1,0 +1,83 @@
+from __future__ import annotations
+
+import atexit
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
+
+
+def connect_url() -> str:
+    """Database URL from the environment.
+
+    Locally: ``CONCLAVE_APP_DB_URL=postgresql://postgres@localhost:5432/conclave_app``.
+    On AWS: set ``CONCLAVE_APP_DB_IAM=1`` plus host/user/db and the pool asks RDS for a 15-minute IAM auth token
+    for every new connection, so no password is stored anywhere.
+    """
+    url = os.environ.get("CONCLAVE_APP_DB_URL")
+    if url:
+        return url
+    return "postgresql://postgres@localhost:5432/conclave_app"
+
+
+def _iam_password() -> str:
+    import boto3
+
+    host = os.environ["CONCLAVE_APP_DB_HOST"]
+    port = int(os.environ.get("CONCLAVE_APP_DB_PORT", "5432"))
+    user = os.environ["CONCLAVE_APP_DB_USER"]
+    region = os.environ.get("AWS_REGION", "us-east-1")
+    return boto3.client("rds", region_name=region).generate_db_auth_token(host, port, user, region)
+
+
+class IamConnection(psycopg.Connection):
+    """Asks RDS for a fresh IAM auth token for every new connection (tokens only gate login)."""
+
+    @classmethod
+    def connect(cls, conninfo: str = "", **kwargs: Any):  # type: ignore[override]
+        kwargs["password"] = _iam_password()
+        kwargs.setdefault("sslmode", "require")
+        return super().connect(conninfo, **kwargs)
+
+
+class Database:
+    """A small pool wrapper. Every connection returns rows as dicts."""
+
+    def __init__(self, url: str | None = None, min_size: int = 1, max_size: int = 10) -> None:
+        self.url = url or connect_url()
+        kwargs: dict[str, Any] = {"row_factory": dict_row, "autocommit": False}
+        connection_class = IamConnection if os.environ.get("CONCLAVE_APP_DB_IAM") == "1" else psycopg.Connection
+        self.pool = ConnectionPool(
+            self.url,
+            min_size=min_size,
+            max_size=max_size,
+            kwargs=kwargs,
+            connection_class=connection_class,
+            open=True,
+        )
+        atexit.register(self.close)
+
+    @contextmanager
+    def tx(self) -> Iterator[psycopg.Connection]:
+        with self.pool.connection() as conn, conn.transaction():
+            yield conn
+
+    def one(self, sql: str, *params: Any) -> dict | None:
+        with self.tx() as conn:
+            return conn.execute(sql, params).fetchone()
+
+    def all(self, sql: str, *params: Any) -> list[dict]:
+        with self.tx() as conn:
+            return conn.execute(sql, params).fetchall()
+
+    def execute(self, sql: str, *params: Any) -> None:
+        with self.tx() as conn:
+            conn.execute(sql, params)
+
+    def close(self) -> None:
+        if not self.pool.closed:
+            self.pool.close(timeout=1)

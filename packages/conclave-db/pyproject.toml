@@ -1,0 +1,16 @@
+[project]
+name = "conclave-db"
+version = "0.1.0"
+description = "App database access, migrations and service-to-service auth for Conclave core services"
+requires-python = ">=3.12"
+dependencies = ["psycopg[binary,pool]>=3.2", "httpx>=0.28", "boto3>=1.35"]
+
+[project.scripts]
+conclave-db = "conclave_db.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/conclave_db"]

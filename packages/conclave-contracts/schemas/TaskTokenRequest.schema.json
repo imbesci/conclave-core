@@ -1,0 +1,19 @@
+{
+  "properties": {
+    "task_id": {
+      "title": "Task Id",
+      "type": "string"
+    },
+    "tool": {
+      "description": "Namespaced tool, e.g. store1.search",
+      "title": "Tool",
+      "type": "string"
+    }
+  },
+  "required": [
+    "task_id",
+    "tool"
+  ],
+  "title": "TaskTokenRequest",
+  "type": "object"
+}

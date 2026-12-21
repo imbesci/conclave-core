@@ -1,0 +1,856 @@
+"""Compliance workflows: time-bounded wall-crossings, controlled declassification releases, and data lineage DAG."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from conclave_db import Database
+from conclave_labels import label_set_readable
+from conclave_policy import authorize_join, groups_of, meets_admission, viewer_permitted
+from conclave_service import EdgeOrCoreCaller, ServiceCaller, new_id
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+
+from .epochs import epoch_info, members, start_new_epoch
+
+log = logging.getLogger("conclave.compliance")
+
+
+def _event(conn, space_id: str, epoch: int, text: str, **extra: Any) -> None:
+    conn.execute(
+        "insert into message (message_id, space_id, epoch, author, kind, body) values (%s, %s, %s, 'system', 'event', %s)",
+        (new_id("msg"), space_id, epoch, json.dumps({"text": text, **extra})),
+    )
+
+
+def _require_compliance(conn, principal_id: str) -> dict:
+    row = conn.execute("select * from principal where principal_id = %s", (principal_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "unknown principal")
+    if not row.get("active", True):
+        raise HTTPException(403, "account is inactive")
+    if not row.get("is_compliance"):
+        raise HTTPException(403, "compliance officer authority required")
+    return row
+
+
+def has_active_wall_crossing(conn, principal_id: str, space_id: str) -> bool:
+    """True when an approved, unexpired wall-crossing covers (principal_id, space_id)."""
+    row = conn.execute(
+        """
+        select 1 from wall_crossing
+        where principal_id = %s and space_id = %s and status = 'approved' and expires_at > now()
+        limit 1
+        """,
+        (principal_id, space_id),
+    ).fetchone()
+    return row is not None
+
+
+def _remove_wall_crossed_member(conn, space_id: str, principal_id: str, notice: str) -> dict:
+    space = conn.execute("select * from space where space_id = %s for update", (space_id,)).fetchone()
+    if not space:
+        return {"space_id": space_id, "removed": False}
+    deleted = conn.execute(
+        "delete from space_member where space_id = %s and principal_id = %s returning principal_id",
+        (space_id, principal_id),
+    ).fetchone()
+    cancelled = conn.execute(
+        """update task set status = 'cancelled', ended_at = now()
+           where space_id = %s and requested_by = %s and status = 'running'
+           returning task_id""",
+        (space_id, principal_id),
+    ).fetchall()
+    if cancelled:
+        conn.execute(
+            "update approval set status = 'cancelled', decided_at = now() where task_id = any(%s) and status = 'pending'",
+            ([r["task_id"] for r in cancelled],),
+        )
+    if not deleted:
+        return {"space_id": space_id, "removed": False}
+    if space["kind"] == "division":
+        return {"space_id": space_id, "removed": True, "epoch": space["current_epoch"]}
+    info = start_new_epoch(conn, space, "revocation")
+    _event(conn, space_id, info["epoch"], notice, kind_detail="wall_crossing_ended")
+    return {"space_id": space_id, "removed": True, "epoch": info["epoch"]}
+
+
+def expire_wall_crossings(
+    conn, *, space_id: str | None = None, principal_id: str | None = None
+) -> list[dict]:
+    """Expire overdue wall-crossings in deterministic space_id order, removing access & cancelling tasks."""
+    if space_id and principal_id:
+        overdue = conn.execute(
+            """
+            update wall_crossing
+            set status = 'expired', revoked_at = now()
+            where status = 'approved' and expires_at <= now() and space_id = %s and principal_id = %s
+            returning crossing_id, principal_id, space_id
+            """,
+            (space_id, principal_id),
+        ).fetchall()
+    elif space_id:
+        overdue = conn.execute(
+            """
+            update wall_crossing
+            set status = 'expired', revoked_at = now()
+            where status = 'approved' and expires_at <= now() and space_id = %s
+            returning crossing_id, principal_id, space_id
+            """,
+            (space_id,),
+        ).fetchall()
+    else:
+        overdue = conn.execute(
+            """
+            update wall_crossing
+            set status = 'expired', revoked_at = now()
+            where status = 'approved' and expires_at <= now()
+            returning crossing_id, principal_id, space_id
+            """
+        ).fetchall()
+    out: list[dict] = []
+    for row in sorted(overdue, key=lambda r: (r["space_id"], r["principal_id"])):
+        if has_active_wall_crossing(conn, row["principal_id"], row["space_id"]):
+            out.append({"crossing_id": row["crossing_id"], "principal_id": row["principal_id"], "space_id": row["space_id"], "removed": False})
+            continue
+        effect = _remove_wall_crossed_member(
+            conn,
+            row["space_id"],
+            row["principal_id"],
+            "A wall-crossing window expired · running tasks stopped and agents restarted",
+        )
+        out.append({"crossing_id": row["crossing_id"], "principal_id": row["principal_id"], **effect})
+    return out
+
+
+class WallCrossingIn(BaseModel):
+    principal_id: str
+    space_id: str
+    requested_by: str
+    purpose: str = Field(min_length=3, max_length=1000)
+    duration_hours: int = Field(default=72, ge=1, le=720)
+
+
+class WallCrossingDecision(BaseModel):
+    approver: str
+    allow: bool
+    duration_hours: int | None = Field(default=None, ge=1, le=720)
+    auto_join: bool = True
+
+
+class RevokeIn(BaseModel):
+    revoked_by: str
+
+
+class ReleaseIn(BaseModel):
+    source_message_id: str
+    target_space_id: str
+    requested_by: str
+    redacted_text: str = Field(min_length=1, max_length=16000)
+    justification: str = Field(min_length=3, max_length=2000)
+
+
+class ReleaseDecision(BaseModel):
+    approver: str
+    allow: bool
+
+
+def build_compliance_router(db: Database) -> APIRouter:
+    router = APIRouter()
+
+    # ------------------------------------------------------------ wall-crossings
+
+    @router.post("/v1/wall-crossings")
+    def request_wall_crossing(body: WallCrossingIn, _=EdgeOrCoreCaller) -> dict:
+        with db.tx() as conn:
+            space = conn.execute("select * from space where space_id = %s", (body.space_id,)).fetchone()
+            if not space or space["kind"] == "personal":
+                raise HTTPException(404, "unknown space")
+            for pid in (body.principal_id, body.requested_by):
+                p_row = conn.execute(
+                    "select principal_id, is_service, active from principal where principal_id = %s", (pid,)
+                ).fetchone()
+                if not p_row:
+                    raise HTTPException(404, f"unknown principal {pid}")
+                if p_row.get("is_service") or pid.startswith("svc:"):
+                    raise HTTPException(403, "service principals cannot participate in wall-crossings")
+                if not p_row.get("active", True):
+                    raise HTTPException(403, f"principal {pid} is inactive")
+            cid = new_id("wc")
+            row = conn.execute(
+                """
+                insert into wall_crossing (crossing_id, principal_id, space_id, requested_by, purpose, duration_hours)
+                values (%s, %s, %s, %s, %s, %s)
+                returning *
+                """,
+                (cid, body.principal_id, body.space_id, body.requested_by, body.purpose, body.duration_hours),
+            ).fetchone()
+        return row
+
+    @router.get("/v1/wall-crossings")
+    def list_wall_crossings(viewer: str, status: str | None = None, _=EdgeOrCoreCaller) -> list[dict]:
+        with db.tx() as conn:
+            expire_wall_crossings(conn)
+            person = conn.execute(
+                "select is_compliance, active from principal where principal_id = %s", (viewer,)
+            ).fetchone()
+            if not person:
+                raise HTTPException(404, "unknown principal")
+            if not person.get("active", True):
+                raise HTTPException(403, "account is inactive")
+            if person["is_compliance"]:
+                rows = conn.execute(
+                    """
+                    select wc.*, s.name as space_name, p.display_name as principal_name, r.display_name as requester_name
+                    from wall_crossing wc
+                    join space s using (space_id)
+                    join principal p on p.principal_id = wc.principal_id
+                    join principal r on r.principal_id = wc.requested_by
+                    where (%s::text is null or wc.status = %s)
+                    order by wc.created_at desc limit 100
+                    """,
+                    (status, status),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    select wc.*, s.name as space_name, p.display_name as principal_name, r.display_name as requester_name
+                    from wall_crossing wc
+                    join space s using (space_id)
+                    join principal p on p.principal_id = wc.principal_id
+                    join principal r on r.principal_id = wc.requested_by
+                    where (wc.principal_id = %s or wc.requested_by = %s)
+                      and (%s::text is null or wc.status = %s)
+                    order by wc.created_at desc limit 100
+                    """,
+                    (viewer, viewer, status, status),
+                ).fetchall()
+        return rows
+
+    @router.post("/v1/wall-crossings/{crossing_id}/decide")
+    def decide_wall_crossing(crossing_id: str, body: WallCrossingDecision, _=EdgeOrCoreCaller) -> dict:
+        with db.tx() as conn:
+            _require_compliance(conn, body.approver)
+            wc = conn.execute(
+                "select * from wall_crossing where crossing_id = %s for update", (crossing_id,)
+            ).fetchone()
+            if not wc:
+                raise HTTPException(404, "unknown wall-crossing")
+            # Separation of duties: compliance approver cannot be the requester or the wall-crossed subject.
+            if body.approver in (wc["requested_by"], wc["principal_id"]):
+                raise HTTPException(
+                    403, "separation of duties: compliance approver cannot be the requester or subject"
+                )
+            if wc["status"] != "pending":
+                return wc
+            if not body.allow:
+                return conn.execute(
+                    """update wall_crossing set status = 'declined', approver = %s, decided_at = now()
+                       where crossing_id = %s returning *""",
+                    (body.approver, crossing_id),
+                ).fetchone()
+            hours = body.duration_hours or wc["duration_hours"]
+            expires_at = datetime.now(UTC) + timedelta(hours=hours)
+            updated = conn.execute(
+                """update wall_crossing
+                   set status = 'approved', approver = %s, duration_hours = %s, expires_at = %s, decided_at = now()
+                   where crossing_id = %s returning *""",
+                (body.approver, hours, expires_at, crossing_id),
+            ).fetchone()
+            if body.auto_join:
+                space = conn.execute(
+                    "select * from space where space_id = %s for update", (wc["space_id"],)
+                ).fetchone()
+                already = conn.execute(
+                    "select 1 from space_member where space_id = %s and principal_id = %s",
+                    (wc["space_id"], wc["principal_id"]),
+                ).fetchone()
+                if space and not already:
+                    person = conn.execute(
+                        "select * from principal where principal_id = %s", (wc["principal_id"],)
+                    ).fetchone()
+                    if not person or person.get("is_service") or not person.get("active", True):
+                        return updated
+                    barriers = [
+                        r["barrier"]
+                        for r in conn.execute(
+                            "select p.barrier from space_member m join principal p using (principal_id) where m.space_id = %s",
+                            (space["space_id"],),
+                        ).fetchall()
+                        if r["barrier"]
+                    ]
+                    qualifies = (
+                        meets_admission(groups_of(conn, wc["principal_id"]), space["admission"])
+                        if space["kind"] == "division"
+                        else True
+                    )
+                    if authorize_join(person, space, barriers, qualifies, has_wall_crossing=True).allowed:
+                        if space["kind"] == "division":
+                            conn.execute(
+                                "insert into space_member values (%s, %s, %s)",
+                                (space["space_id"], wc["principal_id"], space["current_epoch"]),
+                            )
+                        else:
+                            conn.execute(
+                                "insert into space_member values (%s, %s, %s)",
+                                (space["space_id"], wc["principal_id"], space["current_epoch"] + 1),
+                            )
+                            info = start_new_epoch(conn, space, "member_joined")
+                            _event(
+                                conn,
+                                space["space_id"],
+                                info["epoch"],
+                                f"{person['display_name']} joined under an approved wall-crossing · agents restarted",
+                                kind_detail="wall_crossing_joined",
+                                crossing_id=crossing_id,
+                            )
+        return updated
+
+    @router.post("/v1/wall-crossings/{crossing_id}/revoke")
+    def revoke_wall_crossing(crossing_id: str, body: RevokeIn, _=EdgeOrCoreCaller) -> dict:
+        with db.tx() as conn:
+            _require_compliance(conn, body.revoked_by)
+            wc = conn.execute(
+                "select * from wall_crossing where crossing_id = %s for update", (crossing_id,)
+            ).fetchone()
+            if not wc:
+                raise HTTPException(404, "unknown wall-crossing")
+            if wc["status"] != "approved":
+                raise HTTPException(409, f"cannot revoke wall-crossing in status {wc['status']!r}")
+            updated = conn.execute(
+                """update wall_crossing set status = 'revoked', revoked_at = now()
+                   where crossing_id = %s returning *""",
+                (crossing_id,),
+            ).fetchone()
+            effect = _remove_wall_crossed_member(
+                conn,
+                wc["space_id"],
+                wc["principal_id"],
+                "Compliance revoked a wall-crossing · running tasks stopped and agents restarted",
+            )
+        return {**updated, "effect": effect}
+
+    @router.post("/v1/wall-crossings/expire")
+    def run_wall_crossing_expiry(_=ServiceCaller) -> dict:
+        with db.tx() as conn:
+            expired = expire_wall_crossings(conn)
+        return {"expired": expired}
+
+    # ------------------------------------------------------------ controlled releases / redaction
+
+    def _forbidden_release_groups(conn, label_ids: list[int]) -> list[str]:
+        if not label_ids:
+            return []
+        rows = conn.execute(
+            """
+            select distinct g.group_id
+            from label l
+            cross join lateral unnest(l.all_of || l.any_of) as gid
+            join acg_group g on g.group_id = gid
+            where l.label_id = any(%s) and g.allow_release = false
+            order by g.group_id
+            """,
+            (label_ids,),
+        ).fetchall()
+        return [r["group_id"] for r in rows]
+
+    @router.post("/v1/releases")
+    def request_release(body: ReleaseIn, _=EdgeOrCoreCaller) -> dict:
+        """Request compliance-approved release of a redacted/aggregated draft into a wider space.
+
+        Restricted to agent messages (never approvals/events/already-released items) and refuses immediately
+        if any source label references a non-declassifiable (allow_release=false) group.
+        """
+        with db.tx() as conn:
+            src = conn.execute(
+                "select * from message where message_id = %s", (body.source_message_id,)
+            ).fetchone()
+            if not src or src["kind"] != "agent" or src["body"].get("released"):
+                raise HTTPException(404, "unknown message")
+            src_space = conn.execute("select * from space where space_id = %s", (src["space_id"],)).fetchone()
+            src_mem = conn.execute(
+                "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+                (src["space_id"], body.requested_by),
+            ).fetchone()
+            if not src_mem or (src_space["kind"] == "private" and src["epoch"] < src_mem["joined_epoch"]):
+                raise HTTPException(404, "unknown message")
+            if not label_set_readable(src["label_ids"], viewer_permitted(conn, body.requested_by)):
+                raise HTTPException(404, "unknown message")
+            if body.requested_by not in members(conn, body.target_space_id):
+                raise HTTPException(404, "unknown space")
+            if _forbidden_release_groups(conn, src["label_ids"]):
+                raise HTTPException(
+                    403,
+                    {
+                        "error": "non_declassifiable",
+                        "reason": "Content carrying restricted barrier or deal-wall labels cannot be released.",
+                    },
+                )
+            rid = new_id("rel")
+            row = conn.execute(
+                """
+                insert into release_request (
+                  release_id, source_message_id, source_space_id, target_space_id, requested_by,
+                  original_label_ids, redacted_text, justification
+                )
+                values (%s, %s, %s, %s, %s, %s, %s, %s)
+                returning *
+                """,
+                (
+                    rid,
+                    body.source_message_id,
+                    src["space_id"],
+                    body.target_space_id,
+                    body.requested_by,
+                    src["label_ids"],
+                    body.redacted_text,
+                    body.justification,
+                ),
+            ).fetchone()
+        return row
+
+    @router.get("/v1/releases")
+    def list_releases(viewer: str, status: str | None = None, _=EdgeOrCoreCaller) -> list[dict]:
+        with db.tx() as conn:
+            person = conn.execute(
+                "select is_compliance, active from principal where principal_id = %s", (viewer,)
+            ).fetchone()
+            if not person:
+                raise HTTPException(404, "unknown principal")
+            if not person.get("active", True):
+                raise HTTPException(403, "account is inactive")
+            if person["is_compliance"]:
+                rows = conn.execute(
+                    """
+                    select rr.*, m.body->>'text' as original_text, m.body->'sources' as original_sources,
+                           ss.name as source_space_name, ts.name as target_space_name, p.display_name as requester_name
+                    from release_request rr
+                    join message m on m.message_id = rr.source_message_id
+                    join space ss on ss.space_id = rr.source_space_id
+                    join space ts on ts.space_id = rr.target_space_id
+                    join principal p on p.principal_id = rr.requested_by
+                    where (%s::text is null or rr.status = %s)
+                    order by rr.created_at desc limit 100
+                    """,
+                    (status, status),
+                ).fetchall()
+                for r in rows:
+                    if r["original_label_ids"]:
+                        r["label_details"] = conn.execute(
+                            "select label_id, all_of, any_of from label where label_id = any(%s) order by label_id",
+                            (r["original_label_ids"],),
+                        ).fetchall()
+                    else:
+                        r["label_details"] = []
+            else:
+                rows = conn.execute(
+                    """
+                    select rr.release_id, rr.source_message_id, rr.source_space_id, rr.target_space_id,
+                           rr.requested_by, rr.redacted_text, rr.justification, rr.status, rr.approver,
+                           rr.decided_at, rr.released_message_id, rr.created_at,
+                           ss.name as source_space_name, ts.name as target_space_name
+                    from release_request rr
+                    join space ss on ss.space_id = rr.source_space_id
+                    join space ts on ts.space_id = rr.target_space_id
+                    where rr.requested_by = %s and (%s::text is null or rr.status = %s)
+                    order by rr.created_at desc limit 100
+                    """,
+                    (viewer, status, status),
+                ).fetchall()
+        return rows
+
+    @router.post("/v1/releases/{release_id}/decide")
+    def decide_release(release_id: str, body: ReleaseDecision, _=EdgeOrCoreCaller) -> dict:
+        with db.tx() as conn:
+            approver = _require_compliance(conn, body.approver)
+            rr = conn.execute(
+                "select * from release_request where release_id = %s for update", (release_id,)
+            ).fetchone()
+            if not rr:
+                raise HTTPException(404, "unknown release request")
+            if body.approver == rr["requested_by"]:
+                raise HTTPException(
+                    403, "separation of duties: compliance approver cannot approve own release"
+                )
+            if rr["status"] != "pending":
+                return rr
+            if not body.allow:
+                return conn.execute(
+                    """update release_request set status = 'declined', approver = %s, decided_at = now()
+                       where release_id = %s returning *""",
+                    (body.approver, release_id),
+                ).fetchone()
+            # Re-verify requester still has access to source labels & target membership, and groups remain releasable.
+            if _forbidden_release_groups(conn, rr["original_label_ids"]):
+                raise HTTPException(
+                    403,
+                    {
+                        "error": "non_declassifiable",
+                        "reason": "Content carrying restricted barrier or deal-wall labels cannot be released.",
+                    },
+                )
+            if rr["requested_by"] not in members(conn, rr["target_space_id"]):
+                raise HTTPException(409, "requester is no longer a member of the target space")
+            if not label_set_readable(rr["original_label_ids"], viewer_permitted(conn, rr["requested_by"])):
+                raise HTTPException(409, "requester can no longer read the original source content")
+            target = conn.execute(
+                "select * from space where space_id = %s for update", (rr["target_space_id"],)
+            ).fetchone()
+            requester = conn.execute(
+                "select display_name from principal where principal_id = %s", (rr["requested_by"],)
+            ).fetchone()
+            msg_id = new_id("msg")
+            digest = "sha256:" + hashlib.sha256(rr["redacted_text"].encode()).hexdigest()
+            msg_body = {
+                "text": rr["redacted_text"],
+                "released": True,
+                "no_reshare": True,  # approved ONLY for this target room; cannot be re-shared wider without new review
+                "release_id": release_id,
+                "approved_by": body.approver,
+                "approved_by_name": approver["display_name"],
+                "shared_by": rr["requested_by"],
+                "shared_by_name": requester["display_name"] if requester else rr["requested_by"],
+                "shared_from": "a compliance-approved release",
+                "source_message_id": rr["source_message_id"],
+                "redacted_sha256": digest,
+            }
+            conn.execute(
+                """insert into message (message_id, space_id, epoch, author, kind, body, label_ids)
+                   values (%s, %s, %s, 'agent:release', 'agent', %s, '{}')""",
+                (msg_id, target["space_id"], target["current_epoch"], json.dumps(msg_body)),
+            )
+            updated = conn.execute(
+                """update release_request
+                   set status = 'approved', approver = %s, decided_at = now(), released_message_id = %s
+                   where release_id = %s returning *""",
+                (body.approver, msg_id, release_id),
+            ).fetchone()
+        return updated
+
+    # ------------------------------------------------------------ provenance & lineage DAG
+
+    @router.get("/v1/lineage")
+    def lineage(
+        viewer: str,
+        message_id: str | None = None,
+        artifact_id: str | None = None,
+        task_id: str | None = None,
+        approval_id: str | None = None,
+        _=EdgeOrCoreCaller,
+    ) -> dict:
+        """Trace the immutable provenance DAG.
+
+        * Compliance officers (`is_compliance=True`) see full cross-space provenance and labels (and every
+          compliance lineage lookup is recorded in `audit_event`).
+        * Regular room members ONLY see nodes within their current space (respecting `joined_epoch` and
+          `viewer_permitted`); cross-space source task trees, approvals, and release justifications are never leaked.
+        """
+        with db.tx() as conn:
+            person = conn.execute("select * from principal where principal_id = %s", (viewer,)).fetchone()
+            if not person:
+                raise HTTPException(404, "unknown principal")
+            if not person.get("active", True):
+                raise HTTPException(403, "account is inactive")
+            is_comp = bool(person["is_compliance"])
+            mine = viewer_permitted(conn, viewer)
+
+            msg = None
+            art = None
+            root_task_id = None
+            space_id = None
+            target_epoch = None
+            target_labels: list[int] = []
+
+            if message_id:
+                msg = conn.execute("select * from message where message_id = %s", (message_id,)).fetchone()
+                if not msg:
+                    raise HTTPException(404, "unknown message")
+                space_id, target_epoch, target_labels = msg["space_id"], msg["epoch"], list(msg["label_ids"])
+                if msg["task_id"]:
+                    t = conn.execute(
+                        "select root_task_id, space_id from task where task_id = %s", (msg["task_id"],)
+                    ).fetchone()
+                    if t and (is_comp or t["space_id"] == space_id):
+                        root_task_id = t["root_task_id"]
+                # Only Compliance may traverse cross-space source_message_id / shared_from_message_id back to another space.
+                if is_comp and not root_task_id:
+                    orig_id = msg["body"].get("source_message_id") or msg["body"].get(
+                        "shared_from_message_id"
+                    )
+                    if orig_id:
+                        orig = conn.execute(
+                            "select task_id from message where message_id = %s", (orig_id,)
+                        ).fetchone()
+                        if orig and orig["task_id"]:
+                            t = conn.execute(
+                                "select root_task_id from task where task_id = %s", (orig["task_id"],)
+                            ).fetchone()
+                            root_task_id = t["root_task_id"] if t else None
+            elif artifact_id:
+                art = conn.execute("select * from artifact where artifact_id = %s", (artifact_id,)).fetchone()
+                if not art:
+                    raise HTTPException(404, "unknown artifact")
+                space_id, target_epoch, target_labels = art["space_id"], art["epoch"], list(art["label_ids"])
+                if art["task_id"]:
+                    t = conn.execute(
+                        "select root_task_id, space_id from task where task_id = %s", (art["task_id"],)
+                    ).fetchone()
+                    if t and (is_comp or t["space_id"] == space_id):
+                        root_task_id = t["root_task_id"]
+            elif approval_id:
+                apr = conn.execute("select * from approval where approval_id = %s", (approval_id,)).fetchone()
+                if not apr:
+                    raise HTTPException(404, "unknown approval")
+                t = conn.execute("select * from task where task_id = %s", (apr["task_id"],)).fetchone()
+                root_task_id, space_id, target_epoch = t["root_task_id"], t["space_id"], t["epoch"]
+                target_labels = [
+                    r["label_id"]
+                    for r in conn.execute(
+                        "select distinct label_id from read_log where root_task_id = %s", (root_task_id,)
+                    ).fetchall()
+                ]
+            elif task_id:
+                t = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
+                if not t:
+                    raise HTTPException(404, "unknown task")
+                root_task_id, space_id, target_epoch = t["root_task_id"], t["space_id"], t["epoch"]
+                target_labels = [
+                    r["label_id"]
+                    for r in conn.execute(
+                        "select distinct label_id from read_log where root_task_id = %s", (root_task_id,)
+                    ).fetchall()
+                ]
+            else:
+                raise HTTPException(400, "provide message_id, artifact_id, task_id or approval_id")
+
+            space = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
+            if not is_comp:
+                mem = conn.execute(
+                    "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+                    (space_id, viewer),
+                ).fetchone()
+                if not mem or (space["kind"] == "private" and target_epoch < mem["joined_epoch"]):
+                    raise HTTPException(404, "not found")
+                if not label_set_readable(target_labels, mine):
+                    raise HTTPException(404, "not found")
+            else:
+                # Audit every Compliance lineage inspection in the WORM audit_event stream.
+                conn.execute(
+                    "insert into audit_event (stream, record_id, op, record) values ('lineage_access', %s, 'read', %s)",
+                    (
+                        message_id or artifact_id or task_id or approval_id or "",
+                        json.dumps(
+                            {
+                                "viewer": viewer,
+                                "message_id": message_id,
+                                "artifact_id": artifact_id,
+                                "task_id": task_id,
+                                "approval_id": approval_id,
+                            }
+                        ),
+                    ),
+                )
+
+            nodes: list[dict[str, Any]] = []
+            edges: list[dict[str, str]] = []
+            seen_nodes: set[str] = set()
+
+            def add_node(nid: str, kind: str, title: str, **meta: Any) -> None:
+                if nid not in seen_nodes:
+                    seen_nodes.add(nid)
+                    nodes.append({"id": nid, "kind": kind, "title": title, **meta})
+
+            ep = epoch_info(conn, space_id, target_epoch)
+            space_node = f"space:{space_id}:e{target_epoch}"
+            add_node(
+                space_node,
+                "space",
+                f"{space['name']} (epoch {target_epoch})",
+                space_id=space_id,
+                space_kind=space["kind"],
+                epoch=target_epoch,
+                participants=ep["participants"] if ep else [],
+            )
+
+            label_map: dict[int, dict] = {}
+            if is_comp and target_labels:
+                for lr in conn.execute(
+                    "select label_id, all_of, any_of from label where label_id = any(%s)", (target_labels,)
+                ).fetchall():
+                    label_map[lr["label_id"]] = {"all_of": lr["all_of"], "any_of": lr["any_of"]}
+
+            if root_task_id:
+                tasks = conn.execute(
+                    "select * from task where root_task_id = %s order by created_at", (root_task_id,)
+                ).fetchall()
+                for t in tasks:
+                    tid = f"task:{t['task_id']}"
+                    add_node(
+                        tid,
+                        "task",
+                        f"{t['agent_role']} agent ({t['status']})",
+                        task_id=t["task_id"],
+                        role=t["agent_role"],
+                        requested_by=t["requested_by"],
+                        status=t["status"],
+                        epoch=t["epoch"],
+                        scope=t["scope"],
+                    )
+                    if t["parent_task_id"]:
+                        edges.append(
+                            {"from": f"task:{t['parent_task_id']}", "to": tid, "relation": "delegated"}
+                        )
+                    else:
+                        edges.append({"from": space_node, "to": tid, "relation": "scoped_by"})
+
+                reads = conn.execute(
+                    """
+                    select distinct task_id, server, object_ref, label_id
+                    from read_log where root_task_id = %s
+                    order by server, object_ref
+                    """,
+                    (root_task_id,),
+                ).fetchall()
+                if is_comp:
+                    all_lids = sorted({r["label_id"] for r in reads})
+                    if all_lids:
+                        for lr in conn.execute(
+                            "select label_id, all_of, any_of from label where label_id = any(%s)", (all_lids,)
+                        ).fetchall():
+                            label_map[lr["label_id"]] = {"all_of": lr["all_of"], "any_of": lr["any_of"]}
+                for r in reads:
+                    if not is_comp and r["label_id"] not in mine:
+                        continue
+                    ref = r["object_ref"] or "derived"
+                    sid = f"source:{r['server']}:{ref}"
+                    meta: dict[str, Any] = {"server": r["server"], "object_ref": ref}
+                    if is_comp:
+                        meta["label_id"] = r["label_id"]
+                        meta["label"] = label_map.get(r["label_id"])
+                    add_node(sid, "source", f"{ref} ({r['server']})", **meta)
+                    edges.append({"from": sid, "to": f"task:{r['task_id']}", "relation": "read_by"})
+
+                tids = [t["task_id"] for t in tasks]
+                arts = conn.execute(
+                    "select * from artifact where task_id = any(%s) order by created_at", (tids,)
+                ).fetchall()
+                for a in arts:
+                    if not is_comp and (
+                        a["space_id"] != space_id or not label_set_readable(a["label_ids"], mine)
+                    ):
+                        continue
+                    aid = f"artifact:{a['artifact_id']}"
+                    add_node(
+                        aid,
+                        "artifact",
+                        a["name"],
+                        artifact_id=a["artifact_id"],
+                        artifact_kind=a["kind"],
+                        size_bytes=a["size_bytes"],
+                    )
+                    edges.append({"from": f"task:{a['task_id']}", "to": aid, "relation": "exported"})
+
+                aprs = conn.execute(
+                    "select * from approval where task_id = any(%s) order by created_at", (tids,)
+                ).fetchall()
+                for ap in aprs:
+                    if not is_comp and ap["approver"] != viewer:
+                        continue
+                    apid = f"approval:{ap['approval_id']}"
+                    add_node(
+                        apid,
+                        "approval",
+                        f"{ap['tool']} ({ap['status']})",
+                        approval_id=ap["approval_id"],
+                        approver=ap["approver"],
+                        status=ap["status"],
+                        to=ap["summary"].get("to"),
+                        decided_at=ap["decided_at"],
+                    )
+                    edges.append(
+                        {"from": f"task:{ap['task_id']}", "to": apid, "relation": "requested_action"}
+                    )
+
+                msgs = conn.execute(
+                    "select message_id, space_id, epoch, author, body, label_ids, created_at from message where task_id = any(%s) and kind = 'agent'",
+                    (tids,),
+                ).fetchall()
+                for dm in msgs:
+                    if not is_comp and (
+                        dm["space_id"] != space_id or not label_set_readable(dm["label_ids"], mine)
+                    ):
+                        continue
+                    mid = f"message:{dm['message_id']}"
+                    add_node(
+                        mid,
+                        "message",
+                        f"Answer in {dm['space_id']}",
+                        message_id=dm["message_id"],
+                        space_id=dm["space_id"],
+                        epoch=dm["epoch"],
+                    )
+                    edges.append({"from": f"task:{root_task_id}", "to": mid, "relation": "delivered"})
+
+            if msg:
+                mid = f"message:{msg['message_id']}"
+                add_node(
+                    mid,
+                    "message",
+                    f"Message in {space['name']}",
+                    message_id=msg["message_id"],
+                    space_id=space_id,
+                    epoch=target_epoch,
+                )
+                if msg["body"].get("release_id"):
+                    rel_id = msg["body"]["release_id"]
+                    rr = conn.execute(
+                        "select * from release_request where release_id = %s", (rel_id,)
+                    ).fetchone()
+                    if rr:
+                        rnid = f"release:{rel_id}"
+                        rel_meta: dict[str, Any] = {
+                            "release_id": rel_id,
+                            "approver": rr["approver"],
+                            "decided_at": rr["decided_at"],
+                        }
+                        if is_comp:
+                            rel_meta["justification"] = rr["justification"]
+                            edges.append(
+                                {
+                                    "from": f"message:{rr['source_message_id']}",
+                                    "to": rnid,
+                                    "relation": "redacted_from",
+                                }
+                            )
+                        add_node(rnid, "release", f"Compliance release by {rr['approver']}", **rel_meta)
+                        edges.append({"from": rnid, "to": mid, "relation": "released_as"})
+                elif is_comp and msg["body"].get("shared_from_message_id"):
+                    edges.append(
+                        {
+                            "from": f"message:{msg['body']['shared_from_message_id']}",
+                            "to": mid,
+                            "relation": "shared_as",
+                        }
+                    )
+
+            if art and not root_task_id:
+                aid = f"artifact:{art['artifact_id']}"
+                add_node(
+                    aid, "artifact", art["name"], artifact_id=art["artifact_id"], artifact_kind=art["kind"]
+                )
+                edges.append({"from": space_node, "to": aid, "relation": "belongs_to"})
+
+        return {
+            "compliance_view": is_comp,
+            "space_id": space_id,
+            "epoch": target_epoch,
+            "nodes": nodes,
+            "edges": edges,
+            "labels": list(label_map.values()) if is_comp else None,
+        }
+
+    return router

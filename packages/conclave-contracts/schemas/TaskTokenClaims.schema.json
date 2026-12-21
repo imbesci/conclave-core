@@ -1,0 +1,75 @@
+{
+  "properties": {
+    "agent": {
+      "title": "Agent",
+      "type": "string"
+    },
+    "aud": {
+      "title": "Aud",
+      "type": "string"
+    },
+    "epoch": {
+      "title": "Epoch",
+      "type": "integer"
+    },
+    "exp": {
+      "title": "Exp",
+      "type": "integer"
+    },
+    "iat": {
+      "title": "Iat",
+      "type": "integer"
+    },
+    "iss": {
+      "title": "Iss",
+      "type": "string"
+    },
+    "jti": {
+      "title": "Jti",
+      "type": "string"
+    },
+    "plabels_hash": {
+      "title": "Plabels Hash",
+      "type": "string"
+    },
+    "requested_by": {
+      "title": "Requested By",
+      "type": "string"
+    },
+    "root_task": {
+      "title": "Root Task",
+      "type": "string"
+    },
+    "scope": {
+      "description": "Space-separated tool names this token allows",
+      "title": "Scope",
+      "type": "string"
+    },
+    "space": {
+      "title": "Space",
+      "type": "string"
+    },
+    "sub": {
+      "description": "task:<task_id>",
+      "title": "Sub",
+      "type": "string"
+    }
+  },
+  "required": [
+    "iss",
+    "aud",
+    "sub",
+    "jti",
+    "iat",
+    "exp",
+    "space",
+    "epoch",
+    "requested_by",
+    "agent",
+    "scope",
+    "plabels_hash",
+    "root_task"
+  ],
+  "title": "TaskTokenClaims",
+  "type": "object"
+}

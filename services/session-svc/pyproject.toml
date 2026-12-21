@@ -1,0 +1,16 @@
+[project]
+name = "session-svc"
+version = "0.1.0"
+description = "Spaces, membership, epochs, tasks, messages, artifacts, approvals and delivery"
+requires-python = ">=3.12"
+dependencies = ["conclave-service", "conclave-policy", "conclave-contracts", "httpx>=0.28"]
+
+[project.scripts]
+conclave-audit-export = "session_svc.audit:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/session_svc"]

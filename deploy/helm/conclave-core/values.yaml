@@ -1,0 +1,74 @@
+image:
+  repository: 000000000000.dkr.ecr.us-east-1.amazonaws.com/conclave-core
+  tag: latest
+  pullPolicy: IfNotPresent
+
+# App database: RDS PostgreSQL with IAM auth. The pod's Pod Identity role allows rds-db:connect for this user only.
+database:
+  host: conclave-app.cluster-xxxx.us-east-1.rds.amazonaws.com
+  port: 5432
+  name: conclave_app
+  user: conclave_core
+  iamAuth: true
+  # Set to a K8s Secret name (key "url") to run pre-upgrade migrations as conclave_admin instead of IAM auth.
+  adminSecret: ""
+
+broker:
+  issuer: https://broker.conclave.internal
+  mcpAudienceBase: https://mcp.conclave.internal/
+  tokenTtlSeconds: 300
+  kmsKeyId: alias/conclave-broker-signing # empty = local key file (dev only)
+
+labelMode: per_person # or strict
+
+audit:
+  base: s3://conclave-audit-000000000000/worm
+  surveillanceWebhookUrl: ""
+
+scim:
+  # Optional K8s Secret (key "token") holding the bearer token Okta/Entra presents to /scim/v2/*.
+  tokenSecret: ""
+  ingress:
+    enabled: false
+    host: scim.conclave.internal
+    certificateArn: ""
+    # Private ALB subnets only (10.0.0.0/19, 10.0.32.0/19) — excludes Fargate sandbox subnets (10.0.128.0/18).
+    albSubnetCidr: 10.0.0.0/18
+
+otel:
+  endpoint: http://otel-collector.observability:4318
+
+serviceAuth:
+  mode: k8s
+  # namespace:serviceaccount pairs allowed to call core
+  allowedCallers: "edge:conclave-edge-api,agents:conclave-agents-worker,agents:conclave-agents-api,data:conclave-data,sandbox:conclave-sandbox-mcp,core:conclave-core"
+
+services:
+  session:
+    app: session_svc.app:app
+    replicas: 2
+    resources:
+      { requests: { cpu: 250m, memory: 256Mi }, limits: { memory: 512Mi } }
+  policy:
+    app: policy_svc.app:app
+    replicas: 2
+    resources:
+      { requests: { cpu: 100m, memory: 192Mi }, limits: { memory: 384Mi } }
+  broker:
+    app: broker_svc.app:app
+    replicas: 2
+    resources:
+      { requests: { cpu: 100m, memory: 192Mi }, limits: { memory: 384Mi } }
+
+migrations:
+  enabled: true
+
+# Opt-in POC demo seed Job (`conclave-seed --only core`). Disabled by default so production clusters never seed demo data.
+seed:
+  enabled: false
+  image:
+    repository: 000000000000.dkr.ecr.us-east-1.amazonaws.com/conclave-data
+    tag: latest
+    pullPolicy: IfNotPresent
+  # Optional ConfigMap name containing custom world.json (mounted at /seed-override as CONCLAVE_SEED_DIR).
+  configMapName: ""

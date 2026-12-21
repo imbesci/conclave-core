@@ -1,0 +1,36 @@
+{{- if .Values.scim.ingress.enabled }}
+# Optional internal ALB Ingress exposing /scim/v2/* on conclave-session for Okta / Microsoft Entra push provisioning.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: conclave-scim
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internal
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS": 443}]'
+    alb.ingress.kubernetes.io/certificate-arn: {{ .Values.scim.ingress.certificateArn | quote }}
+    alb.ingress.kubernetes.io/ssl-policy: ELBSecurityPolicy-TLS13-1-2-2021-06
+    alb.ingress.kubernetes.io/healthcheck-path: /healthz
+spec:
+  ingressClassName: alb
+  rules:
+    - host: {{ .Values.scim.ingress.host }}
+      http:
+        paths:
+          - path: /scim/v2
+            pathType: Prefix
+            backend: { service: { name: conclave-session, port: { number: 80 } } }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: core-scim-ingress
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: conclave-session }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - ipBlock: { cidr: {{ .Values.scim.ingress.albSubnetCidr }} }
+      ports: [{ port: 8080 }]
+{{- end }}

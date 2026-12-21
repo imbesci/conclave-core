@@ -1,0 +1,49 @@
+# Default-deny for the core namespace, then allow only the callers and destinations core needs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: core-default-deny
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: core-allow
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/part-of: conclave }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchExpressions:
+              - {
+                  key: kubernetes.io/metadata.name,
+                  operator: In,
+                  values: [edge, agents, data, sandbox, core],
+                }
+      ports: [{ port: 8080 }]
+  egress:
+    - to:
+        [
+          {
+            namespaceSelector:
+              { matchLabels: { kubernetes.io/metadata.name: core } },
+          },
+        ]
+      ports: [{ port: 80 }, { port: 8080 }]
+    - ports: [{ port: 5432 }] # RDS (security group narrows to the app cluster)
+    - ports: [{ port: 443 }] # KMS, STS, S3 audit, Kubernetes API (TokenReview) through VPC endpoints
+    - to: [{ ipBlock: { cidr: 169.254.170.23/32 } }]
+      ports: [{ port: 80 }] # EKS Pod Identity Agent
+    - ports: [{ port: 4318 }] # OTel collector
+    - to:
+        [
+          {
+            namespaceSelector: {},
+            podSelector: { matchLabels: { k8s-app: kube-dns } },
+          },
+        ]
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]

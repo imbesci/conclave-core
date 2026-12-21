@@ -1,0 +1,57 @@
+{{- if .Values.seed.enabled }}
+# Opt-in POC seed Job for core entities (groups, principals, divisions, roles, spaces, connectors, policies, playbooks).
+# Runs under serviceAccountName: conclave-core so EdgeOrCoreCaller RBAC stays strict without widening data-plane permissions.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: conclave-core-seed-{{ .Release.Revision }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: conclave-core-seed, app.kubernetes.io/part-of: conclave }
+    spec:
+      serviceAccountName: conclave-core
+      restartPolicy: Never
+      securityContext: { runAsNonRoot: true, runAsUser: 10001, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: seed
+          image: "{{ .Values.seed.image.repository }}:{{ .Values.seed.image.tag }}"
+          imagePullPolicy: {{ .Values.seed.image.pullPolicy }}
+          command: ["conclave-seed", "--only", "core"]
+          env:
+            - name: CONCLAVE_SESSION_URL
+              value: http://conclave-session
+            - name: CONCLAVE_POLICY_URL
+              value: http://conclave-policy
+            - name: CONCLAVE_SERVICE_AUTH
+              value: {{ .Values.serviceAuth.mode | quote }}
+            - name: CONCLAVE_PROJECTED_TOKEN
+              value: /var/run/secrets/conclave/token
+            {{- if .Values.seed.configMapName }}
+            - name: CONCLAVE_SEED_DIR
+              value: /seed-override
+            {{- end }}
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts:
+            - { name: conclave-token, mountPath: /var/run/secrets/conclave, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+            {{- if .Values.seed.configMapName }}
+            - { name: seed-override, mountPath: /seed-override, readOnly: true }
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: conclave-token
+          projected:
+            sources:
+              - serviceAccountToken: { audience: conclave-internal, expirationSeconds: 3600, path: token }
+        {{- if .Values.seed.configMapName }}
+        - name: seed-override
+          configMap:
+            name: {{ .Values.seed.configMapName }}
+        {{- end }}
+{{- end }}

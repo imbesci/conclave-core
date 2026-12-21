@@ -1,0 +1,81 @@
+{
+  "properties": {
+    "agent_role": {
+      "title": "Agent Role",
+      "type": "string"
+    },
+    "agent_version": {
+      "title": "Agent Version",
+      "type": "integer"
+    },
+    "created_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Created At"
+    },
+    "epoch": {
+      "title": "Epoch",
+      "type": "integer"
+    },
+    "parent_task_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Parent Task Id"
+    },
+    "requested_by": {
+      "title": "Requested By",
+      "type": "string"
+    },
+    "root_task_id": {
+      "title": "Root Task Id",
+      "type": "string"
+    },
+    "scope": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Scope",
+      "type": "array"
+    },
+    "space_id": {
+      "title": "Space Id",
+      "type": "string"
+    },
+    "status": {
+      "title": "Status",
+      "type": "string"
+    },
+    "task_id": {
+      "title": "Task Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "task_id",
+    "space_id",
+    "epoch",
+    "requested_by",
+    "agent_role",
+    "agent_version",
+    "root_task_id",
+    "scope",
+    "status"
+  ],
+  "title": "TaskRecord",
+  "type": "object"
+}

@@ -1,0 +1,83 @@
+{
+  "$defs": {
+    "SpaceKind": {
+      "enum": [
+        "personal",
+        "private",
+        "division"
+      ],
+      "title": "SpaceKind",
+      "type": "string"
+    }
+  },
+  "properties": {
+    "division_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Division Id"
+    },
+    "end_reason": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "End Reason"
+    },
+    "ended": {
+      "default": false,
+      "title": "Ended",
+      "type": "boolean"
+    },
+    "epoch": {
+      "title": "Epoch",
+      "type": "integer"
+    },
+    "kind": {
+      "$ref": "#/$defs/SpaceKind"
+    },
+    "participants": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Participants",
+      "type": "array"
+    },
+    "permitted_label_ids": {
+      "items": {
+        "type": "integer"
+      },
+      "title": "Permitted Label Ids",
+      "type": "array"
+    },
+    "plabels_hash": {
+      "title": "Plabels Hash",
+      "type": "string"
+    },
+    "space_id": {
+      "title": "Space Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "space_id",
+    "epoch",
+    "kind",
+    "participants",
+    "permitted_label_ids",
+    "plabels_hash"
+  ],
+  "title": "EpochInfo",
+  "type": "object"
+}

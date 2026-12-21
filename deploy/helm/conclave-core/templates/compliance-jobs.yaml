@@ -1,0 +1,34 @@
+# Tamper-evident WORM audit export (every 5 minutes) + wall-crossing expiry enforcement.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: conclave-audit-exporter
+  labels: { app.kubernetes.io/part-of: conclave }
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels: { app.kubernetes.io/name: conclave-audit-exporter, app.kubernetes.io/part-of: conclave }
+        spec:
+          serviceAccountName: conclave-core
+          restartPolicy: Never
+          securityContext: { runAsNonRoot: true, runAsUser: 10001, seccompProfile: { type: RuntimeDefault } }
+          containers:
+            - name: export
+              image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command: ["conclave-audit-export", "--expire-wall-crossings"]
+              env:
+                {{- include "conclave-core.env" . | nindent 16 }}
+                - name: OTEL_SERVICE_NAME
+                  value: conclave-audit-exporter
+              securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+              volumeMounts:
+                - { name: tmp, mountPath: /tmp }
+          volumes:
+            - name: tmp
+              emptyDir: {}

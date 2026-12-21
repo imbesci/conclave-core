@@ -1,0 +1,369 @@
+"""Tamper-evident WORM Audit Exporter (SEC 17a-4 / FINRA 4511) & Comms Surveillance forwarder.
+
+Lossless & fork-free design:
+  - DB triggers append every insert/update across all 8 compliance streams into ``audit_event`` inside the same
+    transaction, stamped with Postgres ``pg_current_xact_id()``.
+  - ``export_audit_batch`` acquires a transaction-scoped Postgres advisory lock (serializing concurrent exports
+    even on an empty table) and only exports rows with ``txid < pg_snapshot_xmin(pg_current_snapshot())`` so
+    in-flight long transactions or pod clock skew can NEVER drop a record.
+  - Each exported batch updates an external WORM chain-head anchor (``head.json`` in S3 / file storage) so
+    truncation of ``audit_export`` rows in RDS is detected immediately by ``verify_audit_chain``.
+  - Surveillance webhook forwarding is tracked durably on ``audit_export.surveillance_sent`` and retried.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import logging
+import os
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+from conclave_db import Database
+from conclave_service import EdgeOrCoreCaller, new_id
+from fastapi import APIRouter
+
+log = logging.getLogger("conclave.audit")
+GENESIS_HASH = "sha256:" + ("0" * 64)
+AUDIT_LOCK_KEY = 88421077
+
+
+def _audit_base() -> str:
+    return os.environ.get("CONCLAVE_AUDIT_BASE", "file:///tmp/conclave-audit").rstrip("/")
+
+
+def _head_uri() -> str:
+    return f"{_audit_base()}/head.json"
+
+
+def _write_blob(uri: str, data: bytes, content_type: str) -> None:
+    parsed = urlparse(uri)
+    if parsed.scheme == "file":
+        path = Path(parsed.path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    elif parsed.scheme == "s3":
+        import boto3
+
+        boto3.client("s3").put_object(
+            Bucket=parsed.netloc,
+            Key=parsed.path.lstrip("/"),
+            Body=data,
+            ContentType=content_type,
+            ServerSideEncryption="aws:kms",
+        )
+    else:
+        raise ValueError(f"unsupported audit base {uri}")
+
+
+def _read_blob(uri: str) -> bytes:
+    parsed = urlparse(uri)
+    if parsed.scheme == "file":
+        return Path(parsed.path).read_bytes()
+    if parsed.scheme == "s3":
+        import boto3
+
+        obj = boto3.client("s3").get_object(Bucket=parsed.netloc, Key=parsed.path.lstrip("/"))
+        return obj["Body"].read()
+    raise ValueError(f"unsupported audit uri {uri}")
+
+
+def _read_head_anchor() -> dict[str, Any] | None:
+    try:
+        return json.loads(_read_blob(_head_uri()).decode("utf-8"))
+    except FileNotFoundError:
+        return None
+    except Exception as exc:
+        # Distinguish S3 NoSuchKey (no anchor written yet) from genuine S3/network/permission failures (M8).
+        code = getattr(exc, "response", {}).get("Error", {}).get("Code")
+        if code in ("NoSuchKey", "404"):
+            return None
+        raise
+
+
+def _chain_hash(prev_hash: str, payload_bytes: bytes) -> str:
+    h = hashlib.sha256()
+    h.update(prev_hash.encode())
+    h.update(b"\n")
+    h.update(payload_bytes)
+    return "sha256:" + h.hexdigest()
+
+
+def _deliver_surveillance(
+    export_id: str, bundle_hash: str, jsonl_bytes: bytes, space_kinds: dict[str, str]
+) -> bool:
+    webhook = os.environ.get("CONCLAVE_SURVEILLANCE_WEBHOOK_URL", "").strip()
+    if not webhook:
+        return False  # leave surveillance_sent=false so configuring a webhook later forwards queued batches
+    comms = []
+    for line in jsonl_bytes.decode("utf-8").splitlines():
+        if not line.strip():
+            continue
+        item = json.loads(line)
+        if item.get("stream") in ("message", "channel_delivery"):
+            rec = item["record"]
+            if space_kinds.get(rec.get("space_id", "")) in ("private", "division"):
+                comms.append({"stream": item["stream"], **rec})
+    if not comms:
+        return True
+    headers = {"Content-Type": "application/json"}
+    secret = os.environ.get("CONCLAVE_SURVEILLANCE_TOKEN", "").strip()
+    if secret:
+        headers["Authorization"] = f"Bearer {secret}"
+    httpx.post(
+        webhook,
+        headers=headers,
+        json={"export_id": export_id, "bundle_hash": bundle_hash, "records": comms},
+        timeout=15,
+    ).raise_for_status()
+    return True
+
+
+def _retry_unsent_surveillance(db: Database) -> int:
+    webhook = os.environ.get("CONCLAVE_SURVEILLANCE_WEBHOOK_URL", "").strip()
+    if not webhook:
+        return 0
+    pending = db.all(
+        "select export_id, bundle_hash, s3_uri from audit_export where not surveillance_sent order by batch_seq asc limit 20"
+    )
+    if not pending:
+        return 0
+    space_kinds = {r["space_id"]: r["kind"] for r in db.all("select space_id, kind from space")}
+    retried = 0
+    for row in pending:
+        try:
+            blob = _read_blob(row["s3_uri"])
+            if _deliver_surveillance(row["export_id"], row["bundle_hash"], blob, space_kinds):
+                db.execute(
+                    "update audit_export set surveillance_sent = true where export_id = %s", row["export_id"]
+                )
+                retried += 1
+        except Exception as exc:  # noqa: BLE001
+            log.warning("surveillance retry failed for %s: %s", row["export_id"], exc)
+    return retried
+
+
+def export_audit_batch(db: Database) -> dict[str, Any]:
+    """Export all committed, unexported ``audit_event`` rows as one serialized, hash-chained WORM bundle."""
+    now = datetime.now(UTC)
+    exported_row: dict[str, Any] | None = None
+    anchor_to_write: dict[str, Any] | None = None
+    jsonl_bytes = b""
+    space_kinds: dict[str, str] = {}
+
+    with db.tx() as conn:
+        # Serialize all concurrent exporters (including on an empty table) so prev_hash can never fork.
+        conn.execute("select pg_advisory_xact_lock(%s)", (AUDIT_LOCK_KEY,))
+        last_export = conn.execute(
+            "select batch_seq, bundle_hash, to_ts from audit_export order by batch_seq desc limit 1"
+        ).fetchone()
+        prev_hash = last_export["bundle_hash"] if last_export else GENESIS_HASH
+        from_ts = last_export["to_ts"] if last_export else None
+
+        # Verify external WORM head anchor BEFORE extending the chain so RDS truncation cannot be masked by a new export (M8).
+        prior_anchor = _read_head_anchor()
+        if prior_anchor is not None and (
+            not last_export
+            or prior_anchor.get("bundle_hash") != prev_hash
+            or prior_anchor.get("batch_seq") != last_export["batch_seq"]
+        ):
+            raise RuntimeError(
+                f"refusing audit export: DB head {prev_hash} disagrees with external WORM anchor {prior_anchor.get('bundle_hash')}"
+            )
+
+        # Only export rows whose creating transaction has committed strictly before the oldest active snapshot.
+        events = conn.execute(
+            """
+            select seq, stream, record_id, op, record, recorded_at
+            from audit_event
+            where not exported and txid < pg_snapshot_xmin(pg_current_snapshot())
+            order by seq asc
+            limit 10000
+            """
+        ).fetchall()
+
+        if not events:
+            result = {"exported": False, "record_count": 0, "prev_hash": prev_hash}
+        else:
+            counts: dict[str, int] = {}
+            lines: list[str] = []
+            for e in events:
+                counts[e["stream"]] = counts.get(e["stream"], 0) + 1
+                lines.append(
+                    json.dumps(
+                        {
+                            "seq": e["seq"],
+                            "stream": e["stream"],
+                            "record_id": e["record_id"],
+                            "op": e["op"],
+                            "recorded_at": e["recorded_at"],
+                            "record": e["record"],
+                        },
+                        sort_keys=True,
+                        default=str,
+                        separators=(",", ":"),
+                    )
+                )
+            jsonl_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+            bundle_hash = _chain_hash(prev_hash, jsonl_bytes)
+            export_id = new_id("aud")
+            stamp = now.strftime("%Y/%m/%d/%H%M%S")
+            base = _audit_base()
+            jsonl_uri = f"{base}/{stamp}-{export_id}.jsonl"
+            manifest_uri = f"{base}/{stamp}-{export_id}.manifest.json"
+
+            _write_blob(jsonl_uri, jsonl_bytes, "application/x-ndjson")
+            manifest = {
+                "export_id": export_id,
+                "prev_hash": prev_hash,
+                "bundle_hash": bundle_hash,
+                "record_count": len(events),
+                "counts": counts,
+                "seq_range": [events[0]["seq"], events[-1]["seq"]],
+                "from_ts": from_ts.isoformat() if from_ts else None,
+                "to_ts": now.isoformat(),
+                "jsonl_uri": jsonl_uri,
+            }
+            _write_blob(
+                manifest_uri,
+                json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8"),
+                "application/json",
+            )
+
+            exported_row = conn.execute(
+                """
+                insert into audit_export (export_id, prev_hash, bundle_hash, record_count, counts, s3_uri, from_ts, to_ts)
+                values (%s, %s, %s, %s, %s, %s, %s, %s)
+                returning *
+                """,
+                (export_id, prev_hash, bundle_hash, len(events), json.dumps(counts), jsonl_uri, from_ts, now),
+            ).fetchone()
+            assert exported_row is not None
+            conn.execute(
+                "update audit_event set exported = true where seq = any(%s)", ([e["seq"] for e in events],)
+            )
+            space_kinds = {
+                r["space_id"]: r["kind"] for r in conn.execute("select space_id, kind from space").fetchall()
+            }
+
+            anchor_to_write = {
+                "batch_seq": exported_row["batch_seq"],
+                "export_id": export_id,
+                "bundle_hash": bundle_hash,
+                "updated_at": now.isoformat(),
+            }
+            result = {"exported": True, **exported_row}
+
+    # Write the external head anchor ONLY AFTER the DB transaction commits (N5).
+    if anchor_to_write is not None:
+        _write_blob(
+            _head_uri(),
+            json.dumps(anchor_to_write, indent=2, sort_keys=True).encode("utf-8"),
+            "application/json",
+        )
+
+    # Attempt surveillance delivery for the new batch + retry any prior unsent batches.
+    if exported_row is not None:
+        sent = False
+        try:
+            sent = _deliver_surveillance(
+                exported_row["export_id"], exported_row["bundle_hash"], jsonl_bytes, space_kinds
+            )
+            if sent:
+                db.execute(
+                    "update audit_export set surveillance_sent = true where export_id = %s",
+                    exported_row["export_id"],
+                )
+        except Exception as exc:  # noqa: BLE001 - kept surveillance_sent=false for next retry
+            log.warning("surveillance webhook failed for %s (will retry): %s", exported_row["export_id"], exc)
+        result["surveillance_sent"] = sent
+    _retry_unsent_surveillance(db)
+    return result
+
+
+def verify_audit_chain(db: Database, *, verify_blobs: bool = True) -> dict[str, Any]:
+    """Verify hash-chain continuity, WORM blob integrity, and external head anchor against RDS truncation."""
+    rows = db.all("select * from audit_export order by batch_seq asc")
+    expected_prev = GENESIS_HASH
+    checked = 0
+    for r in rows:
+        if r["prev_hash"] != expected_prev:
+            return {"valid": False, "checked": checked, "error": f"broken chain at batch {r['batch_seq']}"}
+        if verify_blobs:
+            try:
+                blob = _read_blob(r["s3_uri"])
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "valid": False,
+                    "checked": checked,
+                    "error": f"missing WORM blob {r['s3_uri']}: {exc}",
+                }
+            recomputed = _chain_hash(r["prev_hash"], blob)
+            if recomputed != r["bundle_hash"]:
+                return {
+                    "valid": False,
+                    "checked": checked,
+                    "error": f"tampered WORM blob at batch {r['batch_seq']}",
+                }
+        expected_prev = r["bundle_hash"]
+        checked += 1
+
+    if verify_blobs:
+        anchor = _read_head_anchor()
+        if anchor is not None:
+            if (
+                not rows
+                or anchor.get("bundle_hash") != expected_prev
+                or anchor.get("batch_seq") != rows[-1]["batch_seq"]
+            ):
+                return {
+                    "valid": False,
+                    "checked": checked,
+                    "error": f"audit_export head {expected_prev} does not match external WORM anchor {anchor.get('bundle_hash')}",
+                }
+        elif rows:
+            return {"valid": False, "checked": checked, "error": "missing external WORM head anchor"}
+
+    return {"valid": True, "checked": checked, "head_hash": expected_prev}
+
+
+def build_audit_router(db: Database) -> APIRouter:
+    router = APIRouter()
+
+    @router.post("/v1/audit/export")
+    def trigger_export(_=EdgeOrCoreCaller) -> dict:
+        return export_audit_batch(db)
+
+    @router.get("/v1/audit/exports")
+    def list_exports(limit: int = 50, _=EdgeOrCoreCaller) -> list[dict]:
+        return db.all("select * from audit_export order by batch_seq desc limit %s", max(1, min(limit, 200)))
+
+    @router.get("/v1/audit/verify")
+    def verify_exports(verify_blobs: bool = True, _=EdgeOrCoreCaller) -> dict:
+        return verify_audit_chain(db, verify_blobs=verify_blobs)
+
+    return router
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Export tamper-evident WORM audit bundles and expire wall-crossings"
+    )
+    parser.add_argument(
+        "--expire-wall-crossings", action="store_true", help="also expire overdue wall-crossings"
+    )
+    args = parser.parse_args()
+    db = Database()
+    out: dict[str, Any] = {}
+    if args.expire_wall_crossings:
+        from .compliance import expire_wall_crossings
+
+        with db.tx() as conn:
+            out["expired_wall_crossings"] = expire_wall_crossings(conn)
+    out["audit"] = export_audit_batch(db)
+    print(json.dumps(out, default=str))

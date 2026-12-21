@@ -1,0 +1,23 @@
+{
+  "properties": {
+    "audience": {
+      "title": "Audience",
+      "type": "string"
+    },
+    "expires_at": {
+      "title": "Expires At",
+      "type": "integer"
+    },
+    "token": {
+      "title": "Token",
+      "type": "string"
+    }
+  },
+  "required": [
+    "token",
+    "expires_at",
+    "audience"
+  ],
+  "title": "TaskTokenResponse",
+  "type": "object"
+}
