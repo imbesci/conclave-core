@@ -12,7 +12,11 @@ spec:
     metadata:
       labels: { app.kubernetes.io/name: conclave-core-migrate, app.kubernetes.io/part-of: conclave }
     spec:
+      {{- if .Values.database.adminSecret }}
+      automountServiceAccountToken: false
+      {{- else }}
       serviceAccountName: conclave-core
+      {{- end }}
       restartPolicy: Never
       securityContext: { runAsNonRoot: true, runAsUser: 10001, seccompProfile: { type: RuntimeDefault } }
       containers:

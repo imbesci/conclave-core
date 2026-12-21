@@ -18,14 +18,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - run: uv sync --all-packages
+      - run: uv sync --locked --all-packages
       - run: uv run ruff check .
       - run: uv run pytest
         env:
           CONCLAVE_TEST_PG: postgresql://postgres@localhost:5432
 
+  chart:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - run: |
+          helm lint deploy/helm/conclave-core
+          helm template deploy/helm/conclave-core --set database.adminSecret=conclave-app-admin --set seed.enabled=true > /tmp/rendered.yaml
+          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz | tar xz
+          ./kubeconform -strict -summary -ignore-missing-schemas /tmp/rendered.yaml
+
   image:
-    needs: test
+    needs: [test, chart]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
