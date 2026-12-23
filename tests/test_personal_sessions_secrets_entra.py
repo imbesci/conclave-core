@@ -813,3 +813,103 @@ def test_entra_acg_group_sync_revocation_oid_and_fail_closed(ext_world):
         },
     )
     assert u_col.status_code == 409
+
+
+def test_task_conversation_history_taint_and_epoch_isolation(ext_world):
+    """Multi-turn conversation history returns same-epoch turns chronologically, propagates IFC labels & FIDES
+    untrusted taint into read_log without creating fake history source citations, and isolates pre-join epochs."""
+    s, p = ext_world
+    agents_hdrs = {**dict(s.headers), "x-conclave-service": "agents"}
+
+    # 1. Create a personal session for ps_ana (who has acg-deals)
+    sp = s.post(
+        "/v1/spaces",
+        json={"kind": "personal", "name": "Chat history test", "created_by": "ps_ana", "members": ["ps_ana"]},
+    ).json()
+    sid = sp["space_id"]
+
+    # Turn 1: Plain conversational turn ("Hi") — no tool reads -> empty labels, trusted
+    t1 = s.post("/v1/tasks", json={"space_id": sid, "requested_by": "ps_ana", "agent_role": "ps_lead"}).json()
+    s.post(
+        f"/v1/spaces/{sid}/messages",
+        json={"author": "ps_ana", "kind": "task", "body": {"prompt": "Hi"}, "task_id": t1["task_id"]},
+    ).raise_for_status()
+    d1 = s.post(
+        f"/v1/tasks/{t1['task_id']}/deliver",
+        json={"body": {"text": "Hey Ana! How can I help?"}},
+    ).json()
+    assert d1["label_ids"] == []
+
+    # Turn 2: Follows Turn 1 (trusted history -> does NOT set untrusted_data_read or spurious labels!)
+    t2 = s.post("/v1/tasks", json={"space_id": sid, "requested_by": "ps_ana", "agent_role": "ps_lead"}).json()
+    s.post(
+        f"/v1/spaces/{sid}/messages",
+        json={"author": "ps_ana", "kind": "task", "body": {"prompt": "Summarize Falcon"}, "task_id": t2["task_id"]},
+    ).raise_for_status()
+    h2 = s.get(f"/v1/tasks/{t2['task_id']}/history", headers=agents_hdrs)
+    assert h2.status_code == 200
+    turns2 = h2.json()["turns"]
+    assert [x["role"] for x in turns2] == ["user", "assistant"]
+    assert turns2[0]["text"] == "Hi"
+    assert turns2[1]["text"] == "Hey Ana! How can I help?"
+    ls2_before = s.get(f"/v1/tasks/{t2['task_id']}/label-set").json()
+    assert ls2_before["label_ids"] == []
+    assert ls2_before["untrusted_data_read"] is False
+
+    # Now Turn 2 reads a restricted acg-deals source (tainting label_ids AND untrusted_data_read)
+    lbl = p.post("/v1/labels:intern", json={"all_of": ["acg-deals"], "any_of": []}).json()["label_id"]
+    s.post(
+        f"/v1/tasks/{t2['task_id']}/reads",
+        json={"server": "docs", "items": [{"label_id": lbl, "object_ref": "doc-falcon-1", "evidence": {"kind": "passage"}}]},
+    ).raise_for_status()
+    d2 = s.post(
+        f"/v1/tasks/{t2['task_id']}/deliver",
+        json={"body": {"text": "Falcon bid is $42/sh (doc-falcon-1)."}},
+    ).json()
+    assert lbl in d2["label_ids"]
+
+    # Turn 3: Follow-up WITHOUT calling any tools — MUST inherit acg-deals label & untrusted taint from Turn 2!
+    t3 = s.post("/v1/tasks", json={"space_id": sid, "requested_by": "ps_ana", "agent_role": "ps_lead"}).json()
+    s.post(
+        f"/v1/spaces/{sid}/messages",
+        json={"author": "ps_ana", "kind": "task", "body": {"prompt": "Turn that into 2 bullets"}, "task_id": t3["task_id"]},
+    ).raise_for_status()
+    h3 = s.get(f"/v1/tasks/{t3['task_id']}/history", headers=agents_hdrs)
+    assert h3.status_code == 200
+    turns3 = h3.json()["turns"]
+    assert len(turns3) == 4
+    assert turns3[-1]["text"] == "Falcon bid is $42/sh (doc-falcon-1)."
+
+    ls3 = s.get(f"/v1/tasks/{t3['task_id']}/label-set").json()
+    assert lbl in ls3["label_ids"], "Turn 3 MUST inherit acg-deals label from history to prevent label laundering!"
+    assert ls3["untrusted_data_read"] is True, "Turn 3 MUST inherit untrusted taint from Turn 2's external read!"
+
+    # Delivering Turn 3 carries acg-deals label, AND produces ZERO fake 'history' citation chips!
+    d3 = s.post(
+        f"/v1/tasks/{t3['task_id']}/deliver",
+        json={"body": {"text": "- Falcon bid: $42/sh"}},
+    ).json()
+    assert lbl in d3["label_ids"]
+    msgs = s.get(f"/v1/spaces/{sid}/messages?viewer=ps_ana").json()
+    m3 = next(m for m in msgs if m["message_id"] == d3["message_id"])
+    assert all(src["server"] != "history" for src in m3["body"].get("sources", []))
+
+    # 2. Epoch isolation in a private room: after ps_ben joins (rotating epoch 1 -> 2), epoch 2 task sees ZERO epoch-1 history!
+    rm = s.post(
+        "/v1/spaces",
+        json={"kind": "private", "name": "Hist Iso Room", "created_by": "ps_ana", "members": ["ps_ana"]},
+    ).json()
+    rid = rm["space_id"]
+    s.post(
+        f"/v1/spaces/{rid}/messages",
+        json={"author": "ps_ana", "kind": "chat", "body": {"text": "Pre-join private note"}},
+    ).raise_for_status()
+    s.post(f"/v1/spaces/{rid}/members", json={"principal_id": "ps_ben", "added_by": "ps_ana"}).raise_for_status()
+    s.post(
+        f"/v1/spaces/{rid}/messages",
+        json={"author": "ps_ben", "kind": "chat", "body": {"text": "Post-join team note"}},
+    ).raise_for_status()
+    t_ep2 = s.post("/v1/tasks", json={"space_id": rid, "requested_by": "ps_ana", "agent_role": "ps_lead"}).json()
+    h_ep2 = s.get(f"/v1/tasks/{t_ep2['task_id']}/history", headers=agents_hdrs)
+    assert h_ep2.status_code == 200
+    assert [t["text"] for t in h_ep2.json()["turns"]] == ["Post-join team note"]

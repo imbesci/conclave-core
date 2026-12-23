@@ -1458,7 +1458,7 @@ def _task_sources(conn, root_task_id: str) -> list[dict]:
             and object_ref is not null
             and object_ref <> ''
             and object_ref <> 'derived'
-            and server <> 'skills'
+            and server not in ('skills', 'history')
           order by server, object_ref, (evidence <> '{}'::jsonb) desc, id desc
         ) dedup
         order by (server = 'memory') asc, server asc, object_ref asc
@@ -1885,7 +1885,7 @@ def label_set(task_id: str, _=ServiceCaller) -> dict:
             """select exists (
                  select 1 from read_log
                  where root_task_id = %s
-                   and (server <> 'memory' or coalesce((evidence->>'untrusted')::boolean, false) = true)
+                   and (server not in ('memory', 'history') or coalesce((evidence->>'untrusted')::boolean, false) = true)
                ) as tainted""",
             (task["root_task_id"],),
         ).fetchone()
@@ -2639,7 +2639,7 @@ def create_memory(space_id: str, body: MemoryIn, _=_MemoryWriteCaller) -> dict:
                         """select exists (
                              select 1 from read_log
                              where root_task_id = %s
-                               and (server <> 'memory' or coalesce((evidence->>'untrusted')::boolean, false) = true)
+                               and (server not in ('memory', 'history') or coalesce((evidence->>'untrusted')::boolean, false) = true)
                            ) as u""",
                         (st["root_task_id"],),
                     ).fetchone()
@@ -2656,7 +2656,7 @@ def create_memory(space_id: str, body: MemoryIn, _=_MemoryWriteCaller) -> dict:
                 """select exists (
                      select 1 from read_log
                      where root_task_id = %s
-                       and (server <> 'memory' or coalesce((evidence->>'untrusted')::boolean, false) = true)
+                       and (server not in ('memory', 'history') or coalesce((evidence->>'untrusted')::boolean, false) = true)
                    ) as u""",
                 (task["root_task_id"],),
             ).fetchone()
@@ -2936,6 +2936,174 @@ def read_task_memory(task_id: str, memory_id: str, _=_AgentsOrCoreCaller) -> dic
             "created_at": row["created_at"],
             "truncated": bool(row.get("truncated", False)),
         }
+
+
+def _record_history_taint(conn, task: dict, msg_row: dict, *, untrusted: bool) -> None:
+    """Stamp every label (and untrusted integrity flag) from a prior chat turn into read_log for IFC soundness."""
+    lids = sorted({int(x) for x in (msg_row.get("label_ids") or [])})
+    if not lids and not untrusted:
+        return
+    if not lids:
+        lids = [int(intern_label(conn, Label.of([], [])))]
+    ev = {
+        "kind": "history",
+        "message_id": msg_row["message_id"],
+        "untrusted": bool(untrusted),
+    }
+    for idx, lid in enumerate(lids):
+        exists = conn.execute(
+            """
+            select 1 from read_log
+            where task_id = %s and label_id = %s and server = 'history' and object_ref = %s
+            limit 1
+            """,
+            (task["task_id"], lid, msg_row["message_id"]),
+        ).fetchone()
+        if not exists:
+            conn.execute(
+                """
+                insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
+                values (%s, %s, %s, 'history', %s, %s)
+                """,
+                (
+                    task["task_id"],
+                    task["root_task_id"],
+                    lid,
+                    msg_row["message_id"],
+                    json.dumps(ev) if idx == 0 else "{}",
+                ),
+            )
+
+
+@app.get("/v1/tasks/{task_id}/history")
+def list_task_history(task_id: str, limit: int = 16, _=_AgentsOrCoreCaller) -> dict:
+    """Return recent same-epoch conversation turns for multi-turn chat, propagating IFC labels and FIDES taint."""
+    cap = max(1, min(limit, 24))
+    max_turn_chars = 2_400
+    max_total_chars = 12_000
+    with db.tx() as conn:
+        task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
+        if not task:
+            raise HTTPException(404, "unknown task")
+        space = _space(conn, task["space_id"], for_update=False)
+        info = epoch_info(conn, space["space_id"], task["epoch"])
+        if (
+            task["status"] != "running"
+            or task["epoch"] != space["current_epoch"]
+            or (info and info["end_reason"] == "revocation")
+        ):
+            raise HTTPException(409, "task is no longer active in the current epoch")
+        permitted = set(info["permitted_label_ids"]) if info else set()
+        thread_root = task.get("thread_root_id")
+        if thread_root:
+            rows = conn.execute(
+                """
+                select m.message_id, m.kind, m.author, m.body, m.label_ids, m.task_id, m.created_at,
+                       coalesce(p.display_name, m.author) as author_name
+                from message m
+                left join principal p on p.principal_id = m.author
+                where m.space_id = %s
+                  and m.epoch = %s
+                  and m.kind in ('chat', 'task', 'agent')
+                  and (m.message_id = %s or m.thread_root_id = %s)
+                  and coalesce(m.task_id, '') not in (%s, %s)
+                  and m.created_at <= %s
+                order by m.created_at desc
+                limit 48
+                """,
+                (
+                    space["space_id"],
+                    task["epoch"],
+                    thread_root,
+                    thread_root,
+                    task["task_id"],
+                    task["root_task_id"],
+                    task["created_at"],
+                ),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                select m.message_id, m.kind, m.author, m.body, m.label_ids, m.task_id, m.created_at,
+                       coalesce(p.display_name, m.author) as author_name
+                from message m
+                left join principal p on p.principal_id = m.author
+                where m.space_id = %s
+                  and m.epoch = %s
+                  and m.kind in ('chat', 'task', 'agent')
+                  and m.thread_root_id is null
+                  and coalesce(m.task_id, '') not in (%s, %s)
+                  and m.created_at <= %s
+                order by m.created_at desc
+                limit 48
+                """,
+                (
+                    space["space_id"],
+                    task["epoch"],
+                    task["task_id"],
+                    task["root_task_id"],
+                    task["created_at"],
+                ),
+            ).fetchall()
+
+        # Select the most recent permitted turns within the turn and character budget (newest first, then reverse).
+        chosen: list[tuple[dict, str]] = []
+        total_chars = 0
+        truncated = False
+        for r in rows:
+            if not label_set_readable(r["label_ids"], permitted):
+                continue
+            body = r["body"] if isinstance(r["body"], dict) else {}
+            if r["kind"] == "task":
+                raw_text = str(body.get("prompt") or "").strip()
+            else:
+                raw_text = str(body.get("text") or "").strip()
+            if not raw_text:
+                continue
+            if len(chosen) >= cap:
+                truncated = True
+                break
+            clipped = raw_text[:max_turn_chars] + ("…" if len(raw_text) > max_turn_chars else "")
+            if total_chars + len(clipped) > max_total_chars and chosen:
+                truncated = True
+                break
+            chosen.append((r, clipped))
+            total_chars += len(clipped)
+
+        chosen.reverse()
+        turns: list[dict[str, Any]] = []
+        for r, clipped in chosen:
+            body = r["body"] if isinstance(r["body"], dict) else {}
+            is_untrusted = False
+            if r["kind"] == "agent":
+                if body.get("untrusted") or body.get("shared_from"):
+                    is_untrusted = True
+                elif r.get("task_id"):
+                    ut = conn.execute(
+                        """
+                        select exists (
+                          select 1
+                          from task ht
+                          join read_log rl on rl.root_task_id = ht.root_task_id
+                          where ht.task_id = %s
+                            and (rl.server not in ('memory', 'history') or coalesce((rl.evidence->>'untrusted')::boolean, false) = true)
+                        ) as u
+                        """,
+                        (r["task_id"],),
+                    ).fetchone()
+                    is_untrusted = bool(ut and ut["u"])
+            _record_history_taint(conn, task, r, untrusted=is_untrusted)
+            turns.append(
+                {
+                    "message_id": r["message_id"],
+                    "role": "assistant" if r["kind"] == "agent" else "user",
+                    "author": r["author"],
+                    "author_name": r["author_name"],
+                    "text": clipped,
+                    "created_at": r["created_at"],
+                }
+            )
+        return {"turns": turns, "truncated": truncated}
 
 
 # ---------------------------------------------------------------- approvals and inbox

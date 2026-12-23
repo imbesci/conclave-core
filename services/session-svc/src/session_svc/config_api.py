@@ -1700,7 +1700,7 @@ def build_config_router(db: Database) -> APIRouter:
                 """select exists (
                      select 1 from read_log
                      where root_task_id = %s
-                       and (server <> 'memory' or coalesce((evidence->>'untrusted')::boolean, false) = true)
+                       and (server not in ('memory', 'history') or coalesce((evidence->>'untrusted')::boolean, false) = true)
                    ) as u""",
                 (task["root_task_id"],),
             ).fetchone()
