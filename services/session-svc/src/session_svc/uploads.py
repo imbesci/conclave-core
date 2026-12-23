@@ -156,13 +156,21 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
                 mine = viewer_permitted(conn, body.uploaded_by)
                 if not label_set_readable(label_ids, mine):
                     raise HTTPException(403, "uploader lacks space label entitlements")
+            from .artifacts_api import infer_mime_type, infer_render_mode
+
             artifact_id = new_id("art")
             epoch = int(space["current_epoch"])
+            rmode = infer_render_mode(body.kind, clean_name)
+            mime = infer_mime_type(rmode, clean_name)
+            sha = str(body.meta.get("raw_sha256") or "")
+            conn.execute("select set_config('conclave.actor', %s, true)", (body.uploaded_by,))
             conn.execute(
                 """
-                insert into artifact
-                  (artifact_id, space_id, epoch, task_id, label_ids, uri, kind, name, size_bytes, uploaded_by, page_count, meta)
-                values (%s, %s, %s, null, %s, %s, %s, %s, %s, %s, %s, %s)
+                insert into artifact (
+                    artifact_id, space_id, epoch, task_id, label_ids, uri, kind, name, size_bytes,
+                    uploaded_by, page_count, meta, series_id, version, title, mime_type, content_sha256, render_mode
+                )
+                values (%s, %s, %s, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s)
                 """,
                 (
                     artifact_id,
@@ -176,6 +184,11 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
                     body.uploaded_by,
                     body.page_count,
                     json.dumps(body.meta),
+                    artifact_id,
+                    clean_name,
+                    mime,
+                    sha,
+                    rmode,
                 ),
             )
             for idx, ch in enumerate(body.chunks[:MAX_CHUNKS_PER_UPLOAD]):
@@ -200,8 +213,13 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
                 message_id = new_id("msg")
                 att = {
                     "artifact_id": artifact_id,
+                    "series_id": artifact_id,
+                    "version": 1,
                     "name": clean_name,
+                    "title": clean_name,
                     "kind": body.kind,
+                    "render_mode": rmode,
+                    "mime_type": mime,
                     "size_bytes": body.size_bytes,
                     "page_count": body.page_count,
                     "chunk_count": len(body.chunks),
@@ -221,10 +239,16 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
             hub.publish_space_event(space_id, "upload", epoch=epoch, conn=conn)
             return {
                 "artifact_id": artifact_id,
+                "series_id": artifact_id,
+                "version": 1,
                 "space_id": space_id,
                 "epoch": epoch,
                 "name": clean_name,
+                "title": clean_name,
                 "kind": body.kind,
+                "render_mode": rmode,
+                "mime_type": mime,
+                "content_sha256": sha,
                 "size_bytes": body.size_bytes,
                 "page_count": body.page_count,
                 "chunk_count": len(body.chunks),
@@ -498,6 +522,31 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
                 ).fetchall()
             for ch in chunks:
                 _log_room_file_read(conn, task, art, ch)
+            # HIGH 6: Always record read_log taint for the artifact itself even when chunks == []
+            # (e.g. inline chart/markdown/html artifacts whose title/meta are returned here), preventing label laundering!
+            if not chunks:
+                lids = list(art["label_ids"] or [])
+                if not lids:
+                    from conclave_labels import Label
+                    from conclave_policy import intern_label
+
+                    lids = [int(intern_label(conn, Label.of([], [])))]
+                for idx, lid in enumerate(lids):
+                    conn.execute(
+                        """
+                        insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
+                        values (%s, %s, %s, 'room_files', %s, %s)
+                        """,
+                        (
+                            task["task_id"],
+                            task["root_task_id"],
+                            int(lid),
+                            art["artifact_id"],
+                            json.dumps({"kind": "artifact", "title": art.get("title") or art["name"]})
+                            if idx == 0
+                            else "{}",
+                        ),
+                    )
             return {
                 "artifact_id": art["artifact_id"],
                 "name": art["name"],

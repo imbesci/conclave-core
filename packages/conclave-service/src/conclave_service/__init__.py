@@ -6,12 +6,19 @@ results in span attributes; the OTel Collector also strips them as a second line
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 import os
 import uuid
+from typing import Any
+from urllib.parse import unquote
 
 from conclave_db.service_auth import ServiceAuth, ServiceAuthError, ServiceIdentity
 from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
 log = logging.getLogger("conclave")
 _auth = ServiceAuth()
@@ -70,11 +77,142 @@ def _setup_tracing(app: FastAPI, name: str) -> None:
     FastAPIInstrumentor.instrument_app(app, excluded_urls="healthz,readyz")
 
 
+MAX_JSON_DEPTH = 32
+MAX_JSON_BODY_BYTES = 8 * 1024 * 1024
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant not permitted: {token}")
+
+
+def _validate_json_tree(value: Any) -> str | None:
+    """Reject NUL bytes, lone UTF-16 surrogates, non-finite floats, extreme depth (>32), and huge trees (B3/M4/M13)."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    steps = 0
+    while stack:
+        cur, depth = stack.pop()
+        if depth > MAX_JSON_DEPTH:
+            return f"JSON payload exceeds maximum nesting depth ({MAX_JSON_DEPTH})"
+        steps += 1
+        if steps > 100_000:
+            return "JSON payload exceeds maximum complexity"
+        if isinstance(cur, str):
+            if "\x00" in cur:
+                return "NUL bytes are not permitted in text fields"
+            try:
+                cur.encode("utf-8")
+            except UnicodeEncodeError:
+                return "invalid Unicode surrogate in text field"
+        elif isinstance(cur, float):
+            if not math.isfinite(cur):
+                return "non-finite float (NaN/Infinity) is not permitted in JSON"
+        elif isinstance(cur, dict):
+            nd = depth + 1
+            for k, v in cur.items():
+                stack.append((k, nd))
+                stack.append((v, nd))
+        elif isinstance(cur, list):
+            nd = depth + 1
+            for item in cur:
+                stack.append((item, nd))
+    return None
+
+
+class _JsonSafetyMiddleware:
+    """Reject NUL bytes in path/query and NaN/Infinity, NUL, lone surrogates, or deep nesting (>32) in JSON bodies."""
+
+    def __init__(self, asgi_app) -> None:
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        raw_path = unquote(scope.get("path", ""))
+        raw_qs = unquote(scope.get("query_string", b"").decode("latin-1"))
+        if "\x00" in raw_path or "\x00" in raw_qs:
+            resp = JSONResponse({"detail": "NUL bytes are not permitted in request path or query"}, status_code=400)
+            await resp(scope, receive, send)
+            return
+        if scope.get("method") not in ("POST", "PUT", "PATCH"):
+            await self.app(scope, receive, send)
+            return
+        headers = {k.lower(): v for k, v in scope.get("headers", [])}
+        ct = headers.get(b"content-type", b"").decode("latin-1").split(";", 1)[0].strip().lower()
+        if ct != "application/json" and not ct.endswith("+json"):
+            await self.app(scope, receive, send)
+            return
+        chunks: list[bytes] = []
+        total = 0
+        more = True
+        while more:
+            msg = await receive()
+            if msg.get("type") != "http.request":
+                break
+            part = msg.get("body", b"")
+            if part:
+                total += len(part)
+                if total > MAX_JSON_BODY_BYTES:
+                    resp = JSONResponse({"detail": "JSON request body exceeds 8 MB limit"}, status_code=413)
+                    await resp(scope, receive, send)
+                    return
+                chunks.append(part)
+            more = bool(msg.get("more_body", False))
+        raw = b"".join(chunks)
+        if raw:
+            try:
+                parsed = json.loads(raw, parse_constant=_reject_json_constant)
+            except (ValueError, RecursionError) as exc:
+                if isinstance(exc, json.JSONDecodeError):
+                    pass  # Let FastAPI return standard 422 json_invalid
+                else:
+                    resp = JSONResponse({"detail": str(exc) or "invalid JSON payload"}, status_code=400)
+                    await resp(scope, receive, send)
+                    return
+            else:
+                err = _validate_json_tree(parsed)
+                if err:
+                    resp = JSONResponse({"detail": err}, status_code=400)
+                    await resp(scope, receive, send)
+                    return
+
+        sent = False
+
+        async def _replay_receive():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": raw, "more_body": False}
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        await self.app(scope, _replay_receive, send)
+
+
+def _scrub_surrogates(val: Any) -> Any:
+    if isinstance(val, str):
+        return val.encode("utf-8", errors="backslashreplace").decode("utf-8")
+    if isinstance(val, dict):
+        return {_scrub_surrogates(k): _scrub_surrogates(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_scrub_surrogates(x) for x in val]
+    if isinstance(val, tuple):
+        return tuple(_scrub_surrogates(x) for x in val)
+    return val
+
+
 def create_app(name: str, **kwargs) -> FastAPI:
     logging.basicConfig(
         level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(name)s %(levelname)s %(message)s"
     )
     app = FastAPI(title=name, **kwargs)
+    app.add_middleware(_JsonSafetyMiddleware)
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error(_request, exc: RequestValidationError):
+        errs = _scrub_surrogates(jsonable_encoder(_scrub_surrogates(exc.errors())))
+        if any(isinstance(e, dict) and e.get("type") == "string_unicode" for e in errs):
+            return JSONResponse({"detail": "invalid unicode surrogate in request body"}, status_code=400)
+        return JSONResponse({"detail": errs}, status_code=422)
 
     @app.get("/healthz", include_in_schema=False)
     def healthz() -> dict:

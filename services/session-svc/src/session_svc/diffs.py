@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import json
 from typing import Any
 
 from conclave_labels import label_set_readable
@@ -236,6 +237,7 @@ def build_diffs_router(db, _space_fn) -> APIRouter:
     router = APIRouter()
 
     @router.get("/v1/spaces/{space_id}/diff/files")
+    @router.get("/v1/spaces/{space_id}/diff/artifacts")
     def diff_space_files(
         space_id: str, left_id: str, right_id: str, viewer: str, _=EdgeOrCoreCaller
     ) -> dict:
@@ -274,6 +276,22 @@ def build_diffs_router(db, _space_fn) -> APIRouter:
                     """,
                     (aid,),
                 ).fetchall()
+                if not chunks and art.get("inline_content"):
+                    raw_inline = str(art["inline_content"])
+                    if art.get("render_mode") == "chart":
+                        try:
+                            raw_inline = json.dumps(json.loads(raw_inline), indent=2, sort_keys=True)
+                        except (json.JSONDecodeError, ValueError):
+                            pass
+                    chunks = [
+                        {
+                            "chunk_id": f"{aid}#inline",
+                            "page": None,
+                            "ord": 0,
+                            "heading": art.get("title") or art["name"],
+                            "text": raw_inline,
+                        }
+                    ]
                 return art, chunks
 
             left_art, left_chunks = _load_art(left_id)
@@ -285,8 +303,8 @@ def build_diffs_router(db, _space_fn) -> APIRouter:
             right_full = _full_chunk_text(right_chunks)
             left_sha = _sha256_text(left_full)
             right_sha = _sha256_text(right_full)
-            left_raw_sha = left_meta.get("raw_sha256")
-            right_raw_sha = right_meta.get("raw_sha256")
+            left_raw_sha = left_meta.get("raw_sha256") or left_art.get("content_sha256")
+            right_raw_sha = right_meta.get("raw_sha256") or right_art.get("content_sha256")
             left_no_text = not left_full.strip()
             right_no_text = not right_full.strip()
             no_text = left_no_text or right_no_text

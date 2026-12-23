@@ -19,13 +19,19 @@ import psycopg
 from conclave_contracts import AgentDefinition, EpochInfo, TaskRecord
 from conclave_db import Database
 from conclave_db.db import IamConnection
-from conclave_labels import label_set_readable
+from conclave_labels import Label, label_set_readable
 from conclave_policy import authorize_join, groups_of, intern_label, meets_admission, viewer_permitted
 from conclave_service import EdgeOrCoreCaller, ServiceCaller, create_app, new_id, require_caller_roles
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from .artifacts_api import (
+    build_artifacts_router,
+    effective_render_mode,
+    infer_mime_type,
+    infer_render_mode,
+)
 from .audit import build_audit_router
 from .bridge import (
     build_bridge_router,
@@ -667,6 +673,7 @@ class TaskIn(BaseModel):
     parent_task_id: str | None = None
     thread_root_id: str | None = None
     allowed_tools: list[str] | None = None
+    source_artifact_ids: list[str] = Field(default_factory=list, max_length=10)
 
 
 def _task(conn, task_id: str) -> dict:
@@ -685,6 +692,7 @@ def _create_task_in_tx(
     parent_task_id: str | None = None,
     thread_root_id: str | None = None,
     allowed_tools: list[str] | None = None,
+    source_artifact_ids: list[str] | None = None,
     allow_service_requester: bool = False,
 ) -> dict:
     definition = conn.execute(
@@ -769,6 +777,73 @@ def _create_task_in_tx(
             thread_root_id,
         ),
     )
+    # C1 & C2: Atomically validate and record read_log taint for any attached/referenced source artifacts
+    # (and their visible open comments) INSIDE the task-creation transaction so there is zero race window
+    # and zero label laundering!
+    if source_artifact_ids and not parent_task_id:
+        from .uploads import _room_file_min_epoch
+
+        sp_row = _space(conn, space_id, for_update=False)
+        ep_row = epoch_info(conn, space_id, int(epoch))
+        if not ep_row:
+            raise HTTPException(409, "space epoch unavailable")
+        permitted = set(ep_row["permitted_label_ids"])
+        min_ep = _room_file_min_epoch(conn, sp_row)
+        seen_aids: set[str] = set()
+        for aid in source_artifact_ids[:10]:
+            if not aid or aid in seen_aids:
+                continue
+            seen_aids.add(aid)
+            art = conn.execute(
+                "select * from artifact where artifact_id = %s and space_id = %s",
+                (aid, space_id),
+            ).fetchone()
+            if not art:
+                raise HTTPException(404, "unknown source artifact")
+            if sp_row["kind"] == "private" and art["epoch"] < min_ep:
+                raise HTTPException(
+                    403,
+                    "cannot reference an artifact created before newer room members joined",
+                )
+            if not label_set_readable(art["label_ids"], permitted):
+                raise HTTPException(403, "source artifact labels exceed current room epoch")
+            taint_lids = set(art["label_ids"] or [])
+            # L20: Stamp ALL visible comments in the series (open or recently resolved) so a race between
+            # revise-check and task creation can never leave a comment's labels unstamped!
+            cmt_rows = conn.execute(
+                """
+                select c.label_ids, pa.label_ids as parent_label_ids
+                from artifact_comment c
+                join artifact pa on pa.artifact_id = c.artifact_id
+                where c.space_id = %s and c.series_id = %s
+                  and c.epoch >= %s and pa.epoch >= %s
+                """,
+                (space_id, art["series_id"], min_ep, min_ep),
+            ).fetchall()
+            for cr in cmt_rows:
+                if label_set_readable(cr["label_ids"], permitted) and label_set_readable(
+                    cr["parent_label_ids"], permitted
+                ):
+                    taint_lids |= set(cr["label_ids"] or [])
+                    taint_lids |= set(cr["parent_label_ids"] or [])
+            if not taint_lids:
+                taint_lids.add(int(intern_label(conn, Label.of([], []))))
+            for idx, lid in enumerate(sorted(taint_lids)):
+                conn.execute(
+                    """
+                    insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
+                    values (%s, %s, %s, 'artifacts', %s, %s)
+                    """,
+                    (
+                        task_id,
+                        root or task_id,
+                        int(lid),
+                        aid,
+                        json.dumps({"kind": "artifact", "title": art.get("title") or art["name"]})
+                        if idx == 0
+                        else "{}",
+                    ),
+                )
     return _task(conn, task_id)
 
 
@@ -793,6 +868,7 @@ def create_task(body: TaskIn, _=ServiceCaller) -> Any:
             parent_task_id=body.parent_task_id,
             thread_root_id=body.thread_root_id,
             allowed_tools=body.allowed_tools,
+            source_artifact_ids=body.source_artifact_ids,
         )
 
 
@@ -856,7 +932,7 @@ def get_task_sources(task_id: str, _=ServiceCaller) -> list[dict]:
         return _task_sources(conn, task["root_task_id"])
 
 
-_ALLOWED_CITATION_SERVERS = frozenset({"store1", "docs", "room_files", "memory", "crm", "sandbox"})
+_ALLOWED_CITATION_SERVERS = frozenset({"store1", "docs", "room_files", "memory", "crm", "sandbox", "artifacts"})
 
 
 def _validate_citation_params(server: str, object_ref: str) -> tuple[str, str]:
@@ -1695,25 +1771,93 @@ class ArtifactIn(BaseModel):
     kind: str
     name: str
     size_bytes: int | None = None
+    series_id: str | None = None
+    parent_artifact_id: str | None = None
+    title: str | None = None
+    mime_type: str | None = None
+    content_sha256: str | None = None
+    render_mode: str | None = None
+    meta: dict[str, Any] = Field(default_factory=dict)
 
 
 @app.post("/v1/artifacts")
 def create_artifact(body: ArtifactIn, _=ServiceCaller) -> dict:
+    from .uploads import _room_file_min_epoch
+
     artifact_id = new_id("art")
-    db.execute(
-        """insert into artifact (artifact_id, space_id, epoch, task_id, label_ids, uri, kind, name, size_bytes)
-           values (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-        artifact_id,
-        body.space_id,
-        body.epoch,
-        body.task_id,
-        body.label_ids,
-        body.uri,
-        body.kind,
-        body.name,
-        body.size_bytes,
-    )
-    return {"artifact_id": artifact_id}
+    rmode = body.render_mode or infer_render_mode(body.kind, body.name)
+    mime = body.mime_type or infer_mime_type(rmode, body.name)
+    title = (body.title or body.name).strip()[:160]
+    with db.tx() as conn:
+        space = _space(conn, body.space_id, for_update=False)
+        min_ep = _room_file_min_epoch(conn, space)
+        series_id = artifact_id
+        version = 1
+        parent_id: str | None = None
+        lids = list(body.label_ids)
+        parent: dict | None = None
+        if body.parent_artifact_id:
+            parent = conn.execute(
+                "select artifact_id, series_id, epoch, label_ids from artifact where artifact_id = %s and space_id = %s",
+                (body.parent_artifact_id, body.space_id),
+            ).fetchone()
+            if not parent:
+                raise HTTPException(404, "unknown parent artifact")
+            if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > body.epoch):
+                raise HTTPException(404, "unknown parent artifact")
+        elif body.series_id:
+            parent = conn.execute(
+                """
+                select artifact_id, series_id, epoch, label_ids
+                from artifact
+                where series_id = %s and space_id = %s
+                order by version desc, created_at desc
+                limit 1
+                """,
+                (body.series_id, body.space_id),
+            ).fetchone()
+            if not parent:
+                raise HTTPException(404, "unknown artifact series")
+            if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > body.epoch):
+                raise HTTPException(404, "unknown artifact series")
+        if parent is not None:
+            series_id = parent["series_id"]
+            conn.execute("select artifact_id from artifact where series_id = %s for update", (series_id,))
+            max_row = conn.execute(
+                "select max(version) as mv from artifact where series_id = %s", (series_id,)
+            ).fetchone()
+            version = int(max_row["mv"] or 1) + 1
+            parent_id = parent["artifact_id"]
+            lids = sorted(set(lids) | set(parent["label_ids"] or []))
+        sha = body.content_sha256 or str(body.meta.get("raw_sha256") or "")
+        conn.execute(
+            """insert into artifact (
+                   artifact_id, space_id, epoch, task_id, label_ids, uri, kind, name, size_bytes,
+                   series_id, version, parent_artifact_id, title, mime_type, content_sha256, render_mode, meta
+               )
+               values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+            (
+                artifact_id,
+                body.space_id,
+                body.epoch,
+                body.task_id,
+                lids,
+                body.uri,
+                body.kind,
+                body.name,
+                body.size_bytes,
+                series_id,
+                version,
+                parent_id,
+                title,
+                mime,
+                sha,
+                rmode,
+                json.dumps(body.meta or {}),
+            ),
+        )
+        hub.publish_space_event(body.space_id, "artifact", epoch=int(body.epoch), conn=conn)
+    return {"artifact_id": artifact_id, "series_id": series_id, "version": version, "render_mode": rmode}
 
 
 @app.get("/v1/artifacts/{artifact_id}")
@@ -1735,8 +1879,24 @@ def get_artifact(
             ).fetchone()
             if not mem or (space["kind"] == "private" and row["epoch"] < mem["joined_epoch"]):
                 raise HTTPException(404, "unknown artifact")
-            if not label_set_readable(row["label_ids"], viewer_permitted(conn, viewer)):
+            mine = viewer_permitted(conn, viewer)
+            if not label_set_readable(row["label_ids"], mine):
                 raise HTTPException(404, "unknown artifact")
+            # L14: Null out parent_artifact_id if parent is pre-join or unreadable to viewer.
+            item = dict(row)
+            item["render_mode"] = effective_render_mode(item.get("render_mode"), item["kind"], item["name"])
+            if item.get("parent_artifact_id"):
+                par = conn.execute(
+                    "select epoch, label_ids from artifact where artifact_id = %s and space_id = %s",
+                    (item["parent_artifact_id"], row["space_id"]),
+                ).fetchone()
+                if (
+                    not par
+                    or (space["kind"] == "private" and par["epoch"] < mem["joined_epoch"])
+                    or not label_set_readable(par["label_ids"], mine)
+                ):
+                    item["parent_artifact_id"] = None
+            row = item
         if task_id:
             task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
             if not task or task["space_id"] != row["space_id"] or task["status"] != "running":
@@ -1782,7 +1942,24 @@ def list_artifacts(space_id: str, viewer: str, _=ServiceCaller) -> list[dict]:
             (space_id, min_epoch),
         ).fetchall()
         mine = viewer_permitted(conn, viewer)
-        return [r for r in rows if label_set_readable(r["label_ids"], mine)]
+        visible_rows = [r for r in rows if label_set_readable(r["label_ids"], mine)]
+        visible_ids = {r["artifact_id"] for r in visible_rows}
+        out: list[dict] = []
+        for r in visible_rows:
+            item = dict(r)
+            rmode = effective_render_mode(item.get("render_mode"), item["kind"], item["name"])
+            item["render_mode"] = rmode
+            item["mime_type"] = item.get("mime_type") or infer_mime_type(rmode, item["name"])
+            item["title"] = item.get("title") or item["name"]
+            # L14: Never leak an inaccessible pre-join/unpermitted parent_artifact_id in list output.
+            if item.get("parent_artifact_id") not in visible_ids:
+                item["parent_artifact_id"] = None
+            # Keep compact chart JSON inline so feed cards render immediately; strip heavy HTML/SVG from list payload.
+            ic = item.get("inline_content")
+            if not (rmode == "chart" and isinstance(ic, str) and len(ic) <= 24_000):
+                item.pop("inline_content", None)
+            out.append(item)
+        return out
 
 
 # ---------------------------------------------------------------- labeled space memory (Pinned Room Context)
@@ -2583,6 +2760,7 @@ app.include_router(build_config_router(db))
 app.include_router(build_scheduler_router(db, _create_task_in_tx, _post_task_message_in_tx))
 app.include_router(build_bridge_router(db, _decide_approval_in_tx))
 app.include_router(build_uploads_router(db, _space))
+app.include_router(build_artifacts_router(db, _space))
 app.include_router(build_skills_router(db, _space))
 app.include_router(build_diffs_router(db, _space))
 

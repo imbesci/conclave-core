@@ -53,6 +53,8 @@ _NEVER_REPLAY_SAFE = {
     "sandbox.release",
     "sandbox.load_data",
     "sandbox.acquire",
+    "artifacts.create",
+    "artifacts.revise",
 }
 
 
