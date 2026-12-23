@@ -47,6 +47,8 @@ _NEVER_REPLAY_SAFE = {
     "sandbox.write_file",
     "sandbox.export",
     "sandbox.snapshot",
+    "sandbox.office_create",
+    "sandbox.office_mutate",
     "sandbox.render_deliverable",
     "sandbox.release",
     "sandbox.load_data",
@@ -191,8 +193,29 @@ def can_view_playbook(conn, pb: dict, viewer: str) -> bool:
     return True  # firmwide playbook (no division or space restriction)
 
 
+def _effective_policy_tools(tool: str, args: dict[str, Any]) -> list[str]:
+    """Expand capability-equivalent sandbox tools so policies on `sandbox.export` or `sandbox.load_data`
+    cannot be bypassed via Office creation/mutation/inspection tools (H2)."""
+    tools = [tool]
+    if tool in ("sandbox.office_create", "sandbox.office_mutate", "sandbox.render_deliverable") and args.get(
+        "export_artifact", True
+    ):
+        tools.append("sandbox.export")
+    if tool in ("sandbox.office_inspect", "sandbox.office_export_html", "sandbox.office_mutate") and args.get(
+        "artifact_id"
+    ):
+        tools.append("sandbox.load_data")
+    return tools
+
+
 def check_tool_policy_allowed(
-    conn, task: dict, space: dict | None, tool: str, *, check_scope: bool = True
+    conn,
+    task: dict,
+    space: dict | None,
+    tool: str,
+    *,
+    check_scope: bool = True,
+    args: dict[str, Any] | None = None,
 ) -> str | None:
     """Enforce live platform/division/connector kill-switches, requester active status, epoch, scope, and Cedar.
 
@@ -204,7 +227,12 @@ def check_tool_policy_allowed(
         return "outbound actions are frozen by platform policy"
     if server in (pc.get("disabled_servers") or []):
         return f"server {server} is disabled by platform policy"
-    if any(tool_matches(p, tool) for p in (pc.get("disabled_tools") or [])):
+    eff_tools = _effective_policy_tools(tool, args or {})
+    if any(
+        tool_matches(p, t_name)
+        for p in (pc.get("disabled_tools") or [])
+        for t_name in eff_tools
+    ):
         return f"{tool} is disabled by platform policy"
 
     requester = conn.execute(
@@ -234,7 +262,9 @@ def check_tool_policy_allowed(
             return f"connector {server} is not enabled for this space"
     if check_scope and div_id:
         div = conn.execute("select enabled_tools from division where division_id = %s", (div_id,)).fetchone()
-        if div and div["enabled_tools"] and not any(tool_matches(p, tool) for p in div["enabled_tools"]):
+        if div and div["enabled_tools"] and not all(
+            any(tool_matches(p, t_name) for p in div["enabled_tools"]) for t_name in eff_tools
+        ):
             return f"{tool} is disabled for division {div_id}"
     return None
 
@@ -414,12 +444,13 @@ def evaluate_approval_policies(
         """
     ).fetchall()
     touched_groups = _groups_touched_by_labels(conn, label_ids)
+    effective_tools = _effective_policy_tools(tool, args)
     matched: list[dict[str, Any]] = []
     combined_stages: list[dict[str, Any]] = []
     seen_stage_keys: set[tuple[str, str]] = set()
 
     for pol in policies:
-        if not tool_matches(pol["tool_pattern"], tool):
+        if not any(tool_matches(pol["tool_pattern"], t_name) for t_name in effective_tools):
             continue
         if pol["space_kind"] and pol["space_kind"] != space["kind"]:
             continue
@@ -1375,7 +1406,8 @@ def build_config_router(db: Database) -> APIRouter:
             if task["status"] != "running":
                 raise HTTPException(409, f"task is {task['status']}")
             space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
-            blocked_reason = check_tool_policy_allowed(conn, task, space, body.tool)
+            canon = canonical_tool_args(body.tool, body.args)
+            blocked_reason = check_tool_policy_allowed(conn, task, space, body.tool, args=canon)
             if blocked_reason:
                 return {"status": "blocked", "reason": blocked_reason}
             requester = conn.execute(
@@ -1396,7 +1428,6 @@ def build_config_router(db: Database) -> APIRouter:
                 (task["root_task_id"],),
             ).fetchone()
             untrusted = bool(untrusted_row and untrusted_row["u"])
-            canon = canonical_tool_args(body.tool, body.args)
 
             # For outbound actions with recipients, run recipient existence + flow check BEFORE creating any approval!
             if server == "actions" and isinstance(canon.get("to"), list):
@@ -1469,6 +1500,14 @@ def build_config_router(db: Database) -> APIRouter:
                 compact_summary["subject"] = str(canon["subject"])[:200]
             if canon.get("path"):
                 compact_summary["path"] = str(canon["path"])[:200]
+            if canon.get("source"):
+                compact_summary["source"] = str(canon["source"])[:200]
+            if canon.get("output_path"):
+                compact_summary["output_path"] = str(canon["output_path"])[:200]
+            if canon.get("artifact_id"):
+                compact_summary["artifact_id"] = str(canon["artifact_id"])[:120]
+            if "export_artifact" in canon:
+                compact_summary["export_artifact"] = bool(canon["export_artifact"])
             if canon.get("bytes") is not None:
                 compact_summary["bytes"] = canon["bytes"]
             if canon.get("content_sha256"):

@@ -793,3 +793,109 @@ def test_audit_regressions_rbac_escalation_stale_approval_oracle_and_validation(
             "/v1/config/platform",
             json={"actor": "cfg_comp", "reason": "restore per_person", "default_label_mode": "per_person"},
         ).raise_for_status()
+
+
+def test_h2_office_tools_inherit_export_and_load_data_policies_and_card_fields(apps, cfg_world):
+    """H2: sandbox.export and sandbox.load_data policies & disabled_tools cannot be bypassed via office_* tools."""
+    s = apps["session"]
+    pol_exp = s.post(
+        "/v1/approval-policies",
+        json={
+            "actor": "cfg_comp",
+            "name": "H2 Office export parity",
+            "owner_tier": "compliance",
+            "division_id": "div_credit",
+            "tool_pattern": "sandbox.export",
+            "stages": [{"role": "requester"}, {"role": "compliance"}],
+        },
+    ).json()
+    pol_load = s.post(
+        "/v1/approval-policies",
+        json={
+            "actor": "cfg_comp",
+            "name": "H2 Office load parity",
+            "owner_tier": "compliance",
+            "division_id": "div_credit",
+            "tool_pattern": "sandbox.load_data",
+            "stages": [{"role": "requester"}],
+        },
+    ).json()
+    t = s.post(
+        "/v1/tasks", json={"space_id": "div_credit-gen", "requested_by": "cfg_user", "agent_role": "cfg_lead"}
+    ).json()
+    try:
+        # office_create with export_artifact=True inherits sandbox.export dual-approval!
+        g_exp = s.post(
+            "/v1/tasks/check-tool-approval",
+            json={
+                "task_id": t["task_id"],
+                "tool": "sandbox.office_create",
+                "args": {"path": "m.xlsx", "export_artifact": True},
+            },
+        ).json()
+        assert g_exp["status"] == "approval_required" and len(g_exp["stages"]) == 2
+
+        # office_create with export_artifact=False does NOT trigger sandbox.export!
+        g_local = s.post(
+            "/v1/tasks/check-tool-approval",
+            json={
+                "task_id": t["task_id"],
+                "tool": "sandbox.office_create",
+                "args": {"path": "m.xlsx", "export_artifact": False},
+            },
+        ).json()
+        assert g_local["status"] == "ok"
+
+        # office_mutate with source/output_path/export_artifact=True populates card fields and triggers sandbox.export!
+        g_mut = s.post(
+            "/v1/tasks/check-tool-approval",
+            json={
+                "task_id": t["task_id"],
+                "tool": "sandbox.office_mutate",
+                "args": {"source": "a.docx", "output_path": "b.docx", "export_artifact": True},
+            },
+        ).json()
+        assert g_mut["status"] == "approval_required"
+        card = next(
+            a for a in s.get("/v1/approvals", params={"principal_id": "cfg_user"}).json() if a["approval_id"] == g_mut["approval_id"]
+        )
+        assert card["summary"]["source"] == "a.docx" and card["summary"]["output_path"] == "b.docx"
+        assert card["summary"]["export_artifact"] is True
+
+        # office_inspect with artifact_id triggers sandbox.load_data policy; without artifact_id it does not!
+        g_insp_art = s.post(
+            "/v1/tasks/check-tool-approval",
+            json={"task_id": t["task_id"], "tool": "sandbox.office_inspect", "args": {"artifact_id": "art_123"}},
+        ).json()
+        assert g_insp_art["status"] == "approval_required"
+        g_insp_path = s.post(
+            "/v1/tasks/check-tool-approval",
+            json={"task_id": t["task_id"], "tool": "sandbox.office_inspect", "args": {"path": "a.docx"}},
+        ).json()
+        assert g_insp_path["status"] == "ok"
+
+        # disabled_tools=['sandbox.export'] blocks office_create(export_artifact=True) but allows export_artifact=False!
+        s.post(
+            "/v1/config/platform",
+            json={"actor": "cfg_comp", "reason": "test disabled export parity", "disabled_tools": ["sandbox.export"]},
+        ).raise_for_status()
+        try:
+            g_blk = s.post(
+                "/v1/tasks/check-tool-approval",
+                json={"task_id": t["task_id"], "tool": "sandbox.office_create", "args": {"path": "x.docx", "export_artifact": True}},
+            ).json()
+            assert g_blk["status"] == "blocked"
+            g_ok = s.post(
+                "/v1/tasks/check-tool-approval",
+                json={"task_id": t["task_id"], "tool": "sandbox.office_create", "args": {"path": "x.docx", "export_artifact": False}},
+            ).json()
+            assert g_ok["status"] == "ok"
+        finally:
+            s.post(
+                "/v1/config/platform",
+                json={"actor": "cfg_comp", "reason": "restore disabled tools", "disabled_tools": []},
+            ).raise_for_status()
+    finally:
+        s.patch(f"/v1/approval-policies/{pol_exp['policy_id']}", json={"actor": "cfg_comp", "enabled": False}).raise_for_status()
+        s.patch(f"/v1/approval-policies/{pol_load['policy_id']}", json={"actor": "cfg_comp", "enabled": False}).raise_for_status()
+        s.post(f"/v1/tasks/{t['task_id']}/status", json={"status": "done"}).raise_for_status()
