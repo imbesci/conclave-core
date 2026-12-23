@@ -1,5 +1,5 @@
-from .db import Database, connect_url
+from .db import Database, after_commit, connect_url
 from .migrate import apply_migrations
 from .service_auth import ServiceAuth, ServiceIdentity
 
-__all__ = ["Database", "ServiceAuth", "ServiceIdentity", "apply_migrations", "connect_url"]
+__all__ = ["Database", "ServiceAuth", "ServiceIdentity", "after_commit", "apply_migrations", "connect_url"]

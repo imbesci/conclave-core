@@ -6,16 +6,23 @@ services. Edge passes the acting person explicitly and is trusted to have authen
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import os
+import time
+from contextlib import asynccontextmanager
 from typing import Any, Literal
 
+import psycopg
 from conclave_contracts import AgentDefinition, EpochInfo, TaskRecord
 from conclave_db import Database
+from conclave_db.db import IamConnection
 from conclave_labels import label_set_readable
 from conclave_policy import authorize_join, groups_of, meets_admission, viewer_permitted
 from conclave_service import EdgeOrCoreCaller, ServiceCaller, create_app, new_id
 from fastapi import HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from .audit import build_audit_router
@@ -36,12 +43,26 @@ from .config_api import (
     principal_roles,
 )
 from .epochs import epoch_info, members, start_new_epoch
+from .live import hub
 from .scheduler import build_scheduler_router, finalize_playbook_run, service_principal_id
 from .scim import build_scim_router
+from .uploads import build_uploads_router
 
 log = logging.getLogger("conclave.session")
-app = create_app("session-svc")
 db = Database()
+
+
+@asynccontextmanager
+async def _lifespan(_app):
+    conn_cls = IamConnection if os.environ.get("CONCLAVE_APP_DB_IAM") == "1" else psycopg.Connection
+    hub.start_pg_listener(lambda: conn_cls.connect(db.url, autocommit=True))
+    try:
+        yield
+    finally:
+        hub.stop()
+
+
+app = create_app("session-svc", lifespan=_lifespan)
 
 
 # ---------------------------------------------------------------- people and groups (seed and IdP sync)
@@ -811,7 +832,7 @@ def get_task_sources(task_id: str, _=ServiceCaller) -> list[dict]:
         return _task_sources(conn, task["root_task_id"])
 
 
-_ALLOWED_CITATION_SERVERS = frozenset({"store1", "docs", "crm", "sandbox"})
+_ALLOWED_CITATION_SERVERS = frozenset({"store1", "docs", "room_files", "crm", "sandbox"})
 
 
 def _validate_citation_params(server: str, object_ref: str) -> tuple[str, str]:
@@ -931,17 +952,31 @@ def _load_citation_evidence(
                 break
 
         related_artifacts: list[dict[str, Any]] = []
+        seen_art_ids: set[str] = set()
         if srv == "sandbox" or evidence.get("artifact_id"):
             tids = [
                 r["task_id"]
                 for r in conn.execute("select task_id from task where root_task_id = %s", (root_task_id,)).fetchall()
             ]
             arts = conn.execute(
-                "select artifact_id, name, kind, size_bytes, label_ids, created_at from artifact where task_id = any(%s) order by created_at desc",
+                "select artifact_id, name, kind, size_bytes, label_ids, epoch, space_id, created_at from artifact where task_id = any(%s) order by created_at desc",
                 (tids,),
             ).fetchall()
+            ev_art_id = evidence.get("artifact_id")
+            if isinstance(ev_art_id, str) and ev_art_id:
+                extra_art = conn.execute(
+                    "select artifact_id, name, kind, size_bytes, label_ids, epoch, space_id, created_at from artifact where artifact_id = %s and space_id = %s",
+                    (ev_art_id, space_id),
+                ).fetchone()
+                if extra_art:
+                    arts = [extra_art, *arts]
             for a in arts:
+                if a["artifact_id"] in seen_art_ids:
+                    continue
+                if space["kind"] == "private" and mem and a["epoch"] < mem["joined_epoch"]:
+                    continue
                 if allow_comp_override or label_set_readable(a["label_ids"], mine):
+                    seen_art_ids.add(a["artifact_id"])
                     related_artifacts.append(
                         {
                             "artifact_id": a["artifact_id"],
@@ -1098,10 +1133,10 @@ def set_status(task_id: str, body: StatusIn, _=ServiceCaller) -> dict:
         tree_rows = conn.execute(
             """
             with recursive tree as (
-              select task_id from task where task_id = %s
-              union all select t.task_id from task t join tree on t.parent_task_id = tree.task_id
+              select task_id, root_task_id, space_id, epoch from task where task_id = %s
+              union all select t.task_id, t.root_task_id, t.space_id, t.epoch from task t join tree on t.parent_task_id = tree.task_id
             )
-            select task_id from tree order by task_id
+            select task_id, root_task_id, space_id, epoch from tree order by task_id
             """,
             (task_id,),
         ).fetchall()
@@ -1111,6 +1146,21 @@ def set_status(task_id: str, body: StatusIn, _=ServiceCaller) -> dict:
             conn.execute(
                 "update task set status = %s, ended_at = now() where task_id = any(%s) and status = 'running'",
                 (body.status, tree_ids),
+            )
+            root_row = tree_rows[0]
+            hub.clear_task(
+                root_row["space_id"],
+                root_row["root_task_id"],
+                int(root_row["epoch"]),
+                terminal=True,
+                conn=conn,
+            )
+            hub.publish_space_event(
+                root_row["space_id"],
+                "status",
+                epoch=int(root_row["epoch"]),
+                task_id=root_row["root_task_id"],
+                conn=conn,
             )
             if body.status in ("cancelled", "failed"):
                 conn.execute(
@@ -1395,6 +1445,16 @@ def deliver(task_id: str, payload: DeliverIn, _=ServiceCaller) -> dict:
                 "update task set status = %s, ended_at = now() where task_id = %s and status = 'running'",
                 (final_task_status, task_id),
             )
+            hub.clear_task(space["space_id"], task_id, task["epoch"], terminal=True, conn=conn)
+            if result and result.get("space_id"):
+                hub.publish_space_event(result["space_id"], "message", epoch=task["epoch"], task_id=task_id, conn=conn)
+            if result and result.get("space_id") != space["space_id"]:
+                # Never include pre-join task_id in the current-epoch room event (L6).
+                hub.publish_space_event(space["space_id"], "message", epoch=space["current_epoch"], conn=conn)
+        else:
+            # Always clear active streaming drafts even when delivery is blocked (M9).
+            hub.clear_task(space["space_id"], task_id, task["epoch"], terminal=True, conn=conn)
+            hub.publish_space_event(space["space_id"], "status", epoch=task["epoch"], conn=conn)
     if blocked_exc is not None:
         raise blocked_exc
     if outbox:
@@ -1447,6 +1507,7 @@ def post_message(space_id: str, body: MessageIn, _=ServiceCaller) -> dict:
                 body.thread_root_id,
             ),
         )
+        hub.publish_space_event(space_id, "message", epoch=space["current_epoch"], task_id=body.task_id, conn=conn)
     return {"message_id": message_id, "epoch": space["current_epoch"]}
 
 
@@ -1611,7 +1672,12 @@ def create_artifact(body: ArtifactIn, _=ServiceCaller) -> dict:
 
 
 @app.get("/v1/artifacts/{artifact_id}")
-def get_artifact(artifact_id: str, viewer: str | None = None, _=ServiceCaller) -> dict:
+def get_artifact(
+    artifact_id: str,
+    viewer: str | None = None,
+    task_id: str | None = None,
+    _=ServiceCaller,
+) -> dict:
     with db.tx() as conn:
         row = conn.execute("select * from artifact where artifact_id = %s", (artifact_id,)).fetchone()
         if not row:
@@ -1625,6 +1691,25 @@ def get_artifact(artifact_id: str, viewer: str | None = None, _=ServiceCaller) -
             if not mem or (space["kind"] == "private" and row["epoch"] < mem["joined_epoch"]):
                 raise HTTPException(404, "unknown artifact")
             if not label_set_readable(row["label_ids"], viewer_permitted(conn, viewer)):
+                raise HTTPException(404, "unknown artifact")
+        if task_id:
+            task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
+            if not task or task["space_id"] != row["space_id"] or task["status"] != "running":
+                raise HTTPException(404, "unknown artifact")
+            space = _space(conn, row["space_id"], for_update=False)
+            ep = epoch_info(conn, space["space_id"], task["epoch"])
+            if not ep or (ep["end_reason"] == "revocation"):
+                raise HTTPException(404, "unknown artifact")
+            # Enforce private-room min epoch across all current members so sandbox cannot load pre-join uploads (M3).
+            if space["kind"] == "private":
+                min_row = conn.execute(
+                    "select coalesce(max(joined_epoch), 0) as m from space_member where space_id = %s",
+                    (space["space_id"],),
+                ).fetchone()
+                min_epoch = int(min_row["m"]) if min_row else 0
+                if row["epoch"] < min_epoch or row["epoch"] > task["epoch"]:
+                    raise HTTPException(404, "unknown artifact")
+            if not label_set_readable(row["label_ids"], set(ep["permitted_label_ids"])):
                 raise HTTPException(404, "unknown artifact")
         return row
 
@@ -2074,3 +2159,144 @@ app.include_router(build_scim_router(db, _ensure_personal_space, _rescope_princi
 app.include_router(build_config_router(db))
 app.include_router(build_scheduler_router(db, _create_task_in_tx, _post_task_message_in_tx))
 app.include_router(build_bridge_router(db, _decide_approval_in_tx))
+app.include_router(build_uploads_router(db, _space))
+
+
+# ---------------------------------------------------------------- live streaming (tokens, tool activity, space events)
+
+
+class StreamEventIn(BaseModel):
+    kind: Literal["token", "thinking", "activity", "clear"]
+    seq: int = Field(default=0, ge=0)
+    role: str = Field(default="lead", max_length=40)
+    text: str | None = Field(default=None, max_length=131_072)
+    delta: str | None = Field(default=None, max_length=16_384)
+    thinking: str | None = Field(default=None, max_length=131_072)
+    reset: bool = False
+    step_id: str | None = Field(default=None, max_length=120)
+    tool: str | None = Field(default=None, max_length=120)
+    label: str | None = Field(default=None, max_length=240)
+    status: str | None = Field(default=None, max_length=32)
+
+
+@app.post("/v1/tasks/{task_id}/stream")
+def push_task_stream(task_id: str, body: StreamEventIn, _=ServiceCaller) -> dict:
+    """Ephemeral live streaming update from an active agent task (never written to WORM audit)."""
+    with db.tx() as conn:
+        # FOR SHARE serializes cleanly against deliver()/set_status() exclusive task UPDATEs (M9).
+        t = conn.execute(
+            "select task_id, root_task_id, space_id, epoch, status from task where task_id = %s for share",
+            (task_id,),
+        ).fetchone()
+        if not t:
+            raise HTTPException(404, "unknown task")
+        if body.kind != "clear":
+            if t["status"] != "running":
+                return {"ignored": True, "status": t["status"]}
+            if t["root_task_id"] != task_id:
+                rt = conn.execute(
+                    "select status from task where task_id = %s for share", (t["root_task_id"],)
+                ).fetchone()
+                if not rt or rt["status"] != "running":
+                    return {"ignored": True, "status": rt["status"] if rt else "missing"}
+        space = _space(conn, t["space_id"], for_update=False)
+        if body.kind != "clear" and t["epoch"] != space["current_epoch"]:
+            return {"ignored": True, "status": "stale_epoch"}
+        hub.publish_stream(
+            space_id=t["space_id"],
+            task_id=t["root_task_id"],
+            epoch=int(t["epoch"]),
+            kind=body.kind,
+            seq=body.seq,
+            role=body.role,
+            text=body.text,
+            delta=body.delta,
+            thinking=body.thinking,
+            reset=body.reset,
+            step_id=body.step_id,
+            tool=body.tool,
+            label=body.label,
+            status=body.status,
+            conn=conn,
+        )
+    return {"ok": True}
+
+
+@app.get("/v1/spaces/{space_id}/live-stream")
+async def space_live_stream(space_id: str, viewer: str, _=EdgeOrCoreCaller):
+    """Per-viewer SSE stream of active task token/activity drafts and space refresh events."""
+    with db.tx() as conn:
+        space = _space(conn, space_id, for_update=False)
+        mem = conn.execute(
+            "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+            (space_id, viewer),
+        ).fetchone()
+        if not mem:
+            raise HTTPException(404, "unknown space")
+        min_epoch = int(mem["joined_epoch"]) if space["kind"] == "private" else 0
+        initial = hub.active_snapshots(space_id, min_epoch=min_epoch)
+
+    def _still_member() -> tuple[bool, int]:
+        with db.tx() as conn:
+            sp = conn.execute("select kind from space where space_id = %s", (space_id,)).fetchone()
+            m = conn.execute(
+                "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+                (space_id, viewer),
+            ).fetchone()
+            if not sp or not m:
+                return False, 0
+            return True, (int(m["joined_epoch"]) if sp["kind"] == "private" else 0)
+
+    q, unsub = hub.subscribe(space_id)
+
+    async def _gen():
+        cur_min_epoch = min_epoch
+        last_check = time.monotonic()
+        last_keepalive = last_check
+        check_interval = 2.0
+        keepalive_interval = 10.0
+        try:
+            for snap in initial:
+                yield f"data: {json.dumps(snap, separators=(',', ':'))}\n\n"
+            while True:
+                now = time.monotonic()
+                # Recheck membership on a 2s wall-clock cadence even while tokens stream continuously (M7).
+                if now - last_check >= check_interval:
+                    ok, cur_min_epoch = await asyncio.to_thread(_still_member)
+                    last_check = time.monotonic()
+                    if not ok:
+                        yield f"data: {json.dumps({'type': 'revoked', 'space_id': space_id})}\n\n"
+                        return
+                wait_for_s = max(0.05, check_interval - (time.monotonic() - last_check))
+                try:
+                    ev = await asyncio.wait_for(q.get(), timeout=wait_for_s)
+                except TimeoutError:
+                    now = time.monotonic()
+                    ok, cur_min_epoch = await asyncio.to_thread(_still_member)
+                    last_check = now
+                    if not ok:
+                        yield f"data: {json.dumps({'type': 'revoked', 'space_id': space_id})}\n\n"
+                        return
+                    if now - last_keepalive >= keepalive_interval:
+                        last_keepalive = now
+                        yield ": keepalive\n\n"
+                    continue
+                if ev.get("type") == "space_event" and ev.get("kind") == "epoch":
+                    ok, cur_min_epoch = await asyncio.to_thread(_still_member)
+                    last_check = time.monotonic()
+                    if not ok:
+                        yield f"data: {json.dumps({'type': 'revoked', 'space_id': space_id})}\n\n"
+                        return
+                ev_epoch = ev.get("epoch")
+                if space["kind"] == "private" and isinstance(ev_epoch, int) and ev_epoch < cur_min_epoch:
+                    continue
+                last_keepalive = time.monotonic()
+                yield f"data: {json.dumps(ev, separators=(',', ':'))}\n\n"
+        finally:
+            unsub()
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

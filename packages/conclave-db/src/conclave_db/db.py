@@ -1,14 +1,38 @@
 from __future__ import annotations
 
 import atexit
+import logging
 import os
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
+
+log = logging.getLogger("conclave.db")
+
+_COMMIT_HOOKS_LOCK = threading.Lock()
+_COMMIT_HOOKS: dict[int, list[Callable[[], None]]] = {}
+
+
+def after_commit(conn: psycopg.Connection | None, fn: Callable[[], None]) -> None:
+    """Schedule ``fn`` to run immediately after ``conn``'s enclosing ``Database.tx()`` commits.
+
+    If ``conn`` is None or not inside an active ``Database.tx()`` block, ``fn`` runs immediately.
+    If the transaction rolls back, scheduled callbacks are discarded without running.
+    """
+    if conn is None:
+        fn()
+        return
+    with _COMMIT_HOOKS_LOCK:
+        hooks = _COMMIT_HOOKS.get(id(conn))
+        if hooks is not None:
+            hooks.append(fn)
+            return
+    fn()
 
 
 def connect_url() -> str:
@@ -63,8 +87,24 @@ class Database:
 
     @contextmanager
     def tx(self) -> Iterator[psycopg.Connection]:
-        with self.pool.connection() as conn, conn.transaction():
-            yield conn
+        with self.pool.connection() as conn:
+            key = id(conn)
+            with _COMMIT_HOOKS_LOCK:
+                _COMMIT_HOOKS[key] = []
+            committed = False
+            try:
+                with conn.transaction():
+                    yield conn
+                committed = True
+            finally:
+                with _COMMIT_HOOKS_LOCK:
+                    hooks = _COMMIT_HOOKS.pop(key, [])
+            if committed:
+                for fn in hooks:
+                    try:
+                        fn()
+                    except Exception as exc:  # noqa: BLE001 - post-commit listeners must not break committed writes
+                        log.debug("after_commit hook error: %s", exc)
 
     def one(self, sql: str, *params: Any) -> dict | None:
         with self.tx() as conn:

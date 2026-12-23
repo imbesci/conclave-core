@@ -79,7 +79,9 @@ class CoreClient:
     async def create_artifact(self, **record: Any) -> str:
         return (await self._post(f"{self.session_url}/v1/artifacts", record))["artifact_id"]
 
-    async def artifact(self, artifact_id: str) -> dict:
+    async def artifact(self, artifact_id: str, *, task_id: str | None = None) -> dict:
+        if task_id:
+            return await self._get(f"{self.session_url}/v1/artifacts/{artifact_id}", task_id=task_id)
         return await self._get(f"{self.session_url}/v1/artifacts/{artifact_id}")
 
     async def request_approval(self, task_id: str, tool: str, args_digest: str, summary: dict) -> dict:

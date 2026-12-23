@@ -1,0 +1,392 @@
+"""Sub-50ms live streaming hub for session-svc: token deltas, tool activity, and space refresh signals.
+
+Ephemeral in-memory drafts live ONLY while a task is actively running and are cleared immediately upon delivery,
+cancellation, failure, or TTL expiry (never written to WORM audit). A background PostgreSQL ``LISTEN conclave_live``
+loop relays notifications across replicas on EKS so multi-pod deployments stream identically to local single-process runs.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import threading
+import time
+import uuid
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+import psycopg
+from conclave_db import after_commit
+
+log = logging.getLogger("conclave.session.live")
+
+MAX_DRAFT_CHARS = 131_072
+MAX_ACTIVITIES = 40
+DRAFT_TTL_SECONDS = 300.0
+CLOSED_TOMBSTONE_TTL_SECONDS = 120.0
+SWEEP_INTERVAL_SECONDS = 30.0
+NOTIFY_CHANNEL = "conclave_live"
+
+
+@dataclass
+class TaskStreamDraft:
+    task_id: str
+    space_id: str
+    epoch: int
+    role: str = "lead"
+    text: str = ""
+    thinking: str = ""
+    activities: list[dict[str, Any]] = field(default_factory=list)
+    seq: int = 0
+    updated_at: float = field(default_factory=time.monotonic)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "type": "stream",
+            "kind": "snapshot",
+            "task_id": self.task_id,
+            "space_id": self.space_id,
+            "epoch": self.epoch,
+            "role": self.role,
+            "text": self.text,
+            "thinking": self.thinking,
+            "activities": list(self.activities),
+            "seq": self.seq,
+        }
+
+
+class LiveHub:
+    """Thread-safe pub/sub broker bridging sync FastAPI routes and async SSE subscribers."""
+
+    def __init__(self) -> None:
+        self.origin_id = uuid.uuid4().hex[:12]
+        self._lock = threading.Lock()
+        self._drafts: dict[str, dict[str, TaskStreamDraft]] = defaultdict(dict)
+        # Tombstones for terminally cleared tasks (done/cancelled/failed) so late in-flight frames never resurrect drafts.
+        self._closed_tasks: dict[str, float] = {}
+        self._last_sweep = time.monotonic()
+        # space_id -> set of (loop, asyncio.Queue)
+        self._subs: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]]] = defaultdict(set)
+        self._pg_stop = threading.Event()
+        self._pg_thread: threading.Thread | None = None
+
+    def start_pg_listener(self, conn_factory) -> None:
+        """Start a persistent background PG LISTEN thread for cross-replica fan-out on EKS."""
+        if self._pg_thread and self._pg_thread.is_alive():
+            return
+        self._pg_stop.clear()
+
+        def _run() -> None:
+            backoff = 0.5
+            while not self._pg_stop.is_set():
+                try:
+                    with conn_factory() as conn:
+                        conn.autocommit = True
+                        conn.execute(f"listen {NOTIFY_CHANNEL}")
+                        backoff = 0.5
+                        # Keep ONE connection open across notifies(timeout=2.0) windows (H3).
+                        while not self._pg_stop.is_set():
+                            for note in conn.notifies(timeout=2.0):
+                                if self._pg_stop.is_set():
+                                    break
+                                try:
+                                    payload = json.loads(note.payload)
+                                except (json.JSONDecodeError, TypeError) as exc:
+                                    log.debug("ignoring malformed pg notify payload: %s", exc)
+                                    continue
+                                # Skip notifications emitted by this same pod to prevent double delivery (H2).
+                                if payload.get("origin") == self.origin_id:
+                                    continue
+                                payload.pop("origin", None)
+                                sid = payload.get("space_id")
+                                if sid:
+                                    self._dispatch_local(sid, payload, from_pg=True)
+                            self._sweep_stale()
+                except (psycopg.Error, OSError) as exc:
+                    if not self._pg_stop.is_set():
+                        log.debug("live pg listener reconnecting in %.1fs: %s", backoff, exc)
+                        self._pg_stop.wait(backoff)
+                        backoff = min(backoff * 2.0, 5.0)
+
+        self._pg_thread = threading.Thread(target=_run, name="conclave-live-pg", daemon=True)
+        self._pg_thread.start()
+
+    def stop(self) -> None:
+        self._pg_stop.set()
+
+    def _sweep_all_locked(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last_sweep < SWEEP_INTERVAL_SECONDS:
+            return
+        self._last_sweep = now
+        empty_spaces: list[str] = []
+        for sid, space_map in self._drafts.items():
+            stale = [tid for tid, d in space_map.items() if now - d.updated_at > DRAFT_TTL_SECONDS]
+            for tid in stale:
+                space_map.pop(tid, None)
+            if not space_map:
+                empty_spaces.append(sid)
+        for sid in empty_spaces:
+            self._drafts.pop(sid, None)
+        expired_closed = [
+            tid for tid, ts in self._closed_tasks.items() if now - ts > CLOSED_TOMBSTONE_TTL_SECONDS
+        ]
+        for tid in expired_closed:
+            self._closed_tasks.pop(tid, None)
+
+    def _sweep_stale(self) -> None:
+        with self._lock:
+            self._sweep_all_locked(force=False)
+
+    def _prune_locked(self, space_id: str) -> None:
+        now = time.monotonic()
+        space_map = self._drafts.get(space_id)
+        if not space_map:
+            return
+        stale = [tid for tid, d in space_map.items() if now - d.updated_at > DRAFT_TTL_SECONDS]
+        for tid in stale:
+            space_map.pop(tid, None)
+        if not space_map:
+            self._drafts.pop(space_id, None)
+
+    def _apply_to_draft_locked(self, event: dict[str, Any]) -> bool:
+        """Apply stream event to in-memory draft. Returns False if duplicate/stale/tombstoned and should be dropped."""
+        space_id = event.get("space_id")
+        task_id = event.get("task_id")
+        if not space_id or not task_id:
+            return False
+        self._sweep_all_locked(force=False)
+        self._prune_locked(space_id)
+        kind = event.get("kind")
+        if kind == "clear":
+            space_map = self._drafts.get(space_id)
+            if space_map:
+                space_map.pop(task_id, None)
+                if not space_map:
+                    self._drafts.pop(space_id, None)
+            if event.get("terminal"):
+                self._closed_tasks[task_id] = time.monotonic()
+            return True
+
+        # Reject late/in-flight frames for terminally completed/cancelled/failed tasks (M9).
+        closed_at = self._closed_tasks.get(task_id)
+        if closed_at is not None:
+            if time.monotonic() - closed_at <= CLOSED_TOMBSTONE_TTL_SECONDS:
+                return False
+            self._closed_tasks.pop(task_id, None)
+
+        draft = self._drafts[space_id].get(task_id)
+        if not draft:
+            draft = TaskStreamDraft(
+                task_id=task_id,
+                space_id=space_id,
+                epoch=int(event.get("epoch") or 0),
+                role=str(event.get("role") or "lead"),
+            )
+            self._drafts[space_id][task_id] = draft
+
+        seq = int(event.get("seq") or 0)
+        # Reject duplicate or out-of-order token/thinking frames (seq <= draft.seq) so deltas are strictly idempotent (H2).
+        if kind in ("token", "thinking") and seq and seq <= draft.seq:
+            return False
+        if seq and seq > draft.seq:
+            draft.seq = seq
+        draft.updated_at = time.monotonic()
+        if event.get("role"):
+            draft.role = str(event["role"])
+
+        reset = bool(event.get("reset"))
+        if kind == "token":
+            if isinstance(event.get("text"), str):
+                draft.text = event["text"][:MAX_DRAFT_CHARS]
+            elif isinstance(event.get("delta"), str):
+                draft.text = (event["delta"] if reset else draft.text + event["delta"])[:MAX_DRAFT_CHARS]
+        elif kind == "thinking":
+            if isinstance(event.get("thinking"), str):
+                draft.thinking = event["thinking"][:MAX_DRAFT_CHARS]
+            elif isinstance(event.get("delta"), str):
+                draft.thinking = (event["delta"] if reset else draft.thinking + event["delta"])[:MAX_DRAFT_CHARS]
+        elif kind == "activity":
+            step_id = str(event.get("step_id") or event.get("tool") or len(draft.activities))
+            entry = {
+                "step_id": step_id,
+                "tool": str(event.get("tool") or ""),
+                "label": str(event.get("label") or ""),
+                "role": str(event.get("role") or draft.role),
+                "status": str(event.get("status") or "running"),
+            }
+            updated = False
+            for idx, existing in enumerate(draft.activities):
+                if existing.get("step_id") == step_id:
+                    draft.activities[idx] = entry
+                    updated = True
+                    break
+            if not updated:
+                draft.activities.append(entry)
+                if len(draft.activities) > MAX_ACTIVITIES:
+                    draft.activities = draft.activities[-MAX_ACTIVITIES:]
+        return True
+
+    def _dispatch_local(self, space_id: str, event: dict[str, Any], *, from_pg: bool = False) -> None:
+        with self._lock:
+            if event.get("type") == "stream" and not self._apply_to_draft_locked(event):
+                return
+            targets = list(self._subs.get(space_id, ()))
+        for loop, q in targets:
+            if loop.is_closed():
+                continue
+
+            def _put(queue=q, item=event) -> None:
+                if queue.full():
+                    try:
+                        queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                try:
+                    queue.put_nowait(item)
+                except asyncio.QueueFull:
+                    pass
+
+            try:
+                loop.call_soon_threadsafe(_put)
+            except RuntimeError:
+                pass
+
+    def _pg_notify(self, conn, event: dict[str, Any]) -> None:
+        if conn is None:
+            return
+        try:
+            tagged = {**event, "origin": self.origin_id}
+            raw = json.dumps(tagged, separators=(",", ":"))
+            if len(raw.encode("utf-8")) <= 7000:
+                conn.execute("select pg_notify(%s, %s)", (NOTIFY_CHANNEL, raw))
+        except (psycopg.Error, TypeError, ValueError) as exc:
+            log.debug("pg_notify skipped: %s", exc)
+
+    def publish_stream(
+        self,
+        *,
+        space_id: str,
+        task_id: str,
+        epoch: int,
+        kind: str,
+        seq: int = 0,
+        role: str = "lead",
+        text: str | None = None,
+        delta: str | None = None,
+        thinking: str | None = None,
+        reset: bool = False,
+        terminal: bool = False,
+        step_id: str | None = None,
+        tool: str | None = None,
+        label: str | None = None,
+        status: str | None = None,
+        conn=None,
+    ) -> dict[str, Any]:
+        event: dict[str, Any] = {
+            "type": "stream",
+            "kind": kind,
+            "space_id": space_id,
+            "task_id": task_id,
+            "epoch": epoch,
+            "seq": seq,
+            "role": role,
+        }
+        if text is not None:
+            event["text"] = text[:MAX_DRAFT_CHARS]
+        if delta is not None:
+            event["delta"] = delta[:16_384]
+        if thinking is not None:
+            event["thinking"] = thinking[:MAX_DRAFT_CHARS]
+        if reset:
+            event["reset"] = True
+        if terminal:
+            event["terminal"] = True
+        if step_id is not None:
+            event["step_id"] = step_id
+        if tool is not None:
+            event["tool"] = tool
+        if label is not None:
+            event["label"] = label
+        if status is not None:
+            event["status"] = status
+
+        # Notify peers via PG inside the transaction (delivered on commit, discarded on rollback),
+        # stripping full text/thinking blobs so large frames stay well under PG's 8KB payload limit (M8).
+        pg_event = dict(event)
+        if kind == "token" and "delta" in pg_event:
+            pg_event.pop("text", None)
+        if kind == "thinking" and "delta" in pg_event:
+            pg_event.pop("thinking", None)
+        self._pg_notify(conn, pg_event)
+        # Defer local dispatch until after DB commit so subscribers never observe uncommitted state (M7).
+        after_commit(conn, lambda sid=space_id, ev=event: self._dispatch_local(sid, ev))
+        return event
+
+    def clear_task(
+        self,
+        space_id: str,
+        task_id: str,
+        epoch: int = 0,
+        *,
+        terminal: bool = False,
+        conn=None,
+    ) -> None:
+        self.publish_stream(
+            space_id=space_id,
+            task_id=task_id,
+            epoch=epoch,
+            kind="clear",
+            terminal=terminal,
+            conn=conn,
+        )
+
+    def publish_space_event(
+        self,
+        space_id: str,
+        kind: str,
+        *,
+        epoch: int | None = None,
+        task_id: str | None = None,
+        conn=None,
+    ) -> None:
+        event: dict[str, Any] = {"type": "space_event", "kind": kind, "space_id": space_id}
+        if epoch is not None:
+            event["epoch"] = epoch
+        if task_id is not None:
+            event["task_id"] = task_id
+        self._pg_notify(conn, event)
+        after_commit(conn, lambda sid=space_id, ev=event: self._dispatch_local(sid, ev))
+
+    def active_snapshots(self, space_id: str, *, min_epoch: int = 0) -> list[dict[str, Any]]:
+        with self._lock:
+            self._sweep_all_locked(force=False)
+            self._prune_locked(space_id)
+            return [
+                d.snapshot()
+                for d in self._drafts.get(space_id, {}).values()
+                if d.epoch >= min_epoch
+            ]
+
+    def subscribe(self, space_id: str) -> tuple[asyncio.Queue[dict[str, Any]], Callable[[], None]]:
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
+        entry = (loop, q)
+        with self._lock:
+            self._subs[space_id].add(entry)
+
+        def _unsub() -> None:
+            with self._lock:
+                s = self._subs.get(space_id)
+                if s:
+                    s.discard(entry)
+                    if not s:
+                        self._subs.pop(space_id, None)
+
+        return q, _unsub
+
+
+hub = LiveHub()
