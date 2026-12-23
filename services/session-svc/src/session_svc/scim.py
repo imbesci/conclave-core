@@ -7,17 +7,82 @@ division spaces, and rotate epochs immediately (<1s).
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import os
+import re
 from collections.abc import Callable
 from typing import Any
 
+import psycopg
 from conclave_db import Database
 from conclave_service import EdgeOrCoreCaller, require_caller_roles
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from .epochs import start_new_epoch
+
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def _scim_lock_key(tag: str) -> int:
+    return int.from_bytes(hashlib.sha256(tag.encode("utf-8")).digest()[:8], "big", signed=True)
+
+
+def _valid_scim_oid(raw: Any) -> str | None:
+    """Only accept RFC 4122 UUIDs (Entra objectId) for external_oid binding; ignore default mailNickname strings (B4)."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    return s.lower() if _UUID_RE.fullmatch(s) else None
+
+
+def _single_email_domain() -> str | None:
+    raw = os.environ.get("CONCLAVE_EMAIL_DOMAIN", "").strip().lower()
+    domains = [d.strip() for d in raw.split(",") if d.strip()]
+    return domains[0] if len(domains) == 1 else None
+
+
+def _normalize_scim_new_pid(raw_id: str) -> tuple[str, str | None]:
+    """Return (principal_id, normalized_upn) for a new SCIM user.
+
+    Only strips `@domain` when CONCLAVE_EMAIL_DOMAIN specifies a single matching domain (B3);
+    preserves full `local@domain` on `upn` so Entra sign-in correlates even when core has no domain set (B5).
+    """
+    raw = raw_id.strip()
+    if "@" not in raw:
+        return raw, None
+    local, _, domain = raw.partition("@")
+    norm_local = local.strip().lower()
+    norm_domain = domain.strip().lower()
+    norm_upn = f"{norm_local}@{norm_domain}" if (norm_local and norm_domain) else None
+    single_dom = _single_email_domain()
+    if single_dom and norm_domain == single_dom and norm_local:
+        return norm_local, norm_upn
+    return (norm_upn or raw), norm_upn
+
+
+def _assert_oid_available(conn, pid: str, ext_oid: str) -> None:
+    """Return 409 (never 500) if another principal already owns this Entra object ID (B4, LOW-1, LOW-3)."""
+    other = conn.execute(
+        "select principal_id from principal where external_oid = %s and principal_id <> %s",
+        (ext_oid, pid),
+    ).fetchone()
+    if other:
+        raise HTTPException(409, "externalId is already bound to a different principal")
+
+
+def _assert_can_rebind_oid(prior: dict | None, ext_oid: str) -> None:
+    """N1: Never overwrite external_oid of a principal that has already signed in via Entra ID (409)."""
+    if (
+        prior is not None
+        and prior.get("external_oid")
+        and prior["external_oid"] != ext_oid
+        and int(prior.get("last_entra_iat") or 0) > 0
+    ):
+        raise HTTPException(
+            409, "cannot reassign externalId of a principal that has already signed in via Entra ID"
+        )
 
 SCIM_USER_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:User"
 SCIM_GROUP_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:Group"
@@ -52,7 +117,7 @@ ScimCaller = Depends(require_scim_or_core)
 
 
 def _scim_user_resource(p: dict, groups: list[str]) -> dict:
-    return {
+    res: dict[str, Any] = {
         "schemas": [SCIM_USER_SCHEMA, CONCLAVE_EXT_SCHEMA],
         "id": p["principal_id"],
         "userName": p["principal_id"],
@@ -65,6 +130,9 @@ def _scim_user_resource(p: dict, groups: list[str]) -> dict:
             "isCompliance": bool(p.get("is_compliance", False)),
         },
     }
+    if p.get("external_oid"):
+        res["externalId"] = p["external_oid"]
+    return res
 
 
 def _scim_group_resource(g: dict, member_ids: list[str]) -> dict:
@@ -99,10 +167,15 @@ def _sync_compliance_role(conn, pid: str, is_compliance: bool) -> None:
             (pid,),
         )
     else:
-        conn.execute(
-            "delete from principal_role where principal_id = %s and role = 'compliance_admin'",
+        deleted = conn.execute(
+            "delete from principal_role where principal_id = %s and role = 'compliance_admin' returning role",
             (pid,),
-        )
+        ).fetchall()
+        if deleted:
+            conn.execute(
+                "update principal set entitlements_updated_at = now() where principal_id = %s",
+                (pid,),
+            )
 
 
 def _parse_scim_bool(val: Any, field_name: str = "value") -> bool:
@@ -118,9 +191,76 @@ def _parse_scim_bool(val: Any, field_name: str = "value") -> bool:
     raise HTTPException(400, f"invalid boolean for SCIM field '{field_name}'")
 
 
+def _prelock_spaces_for(conn, pids: list[str]) -> None:
+    """Lock every space touched by a batch of principals in a single global sorted order to prevent deadlocks (M11)."""
+    clean = sorted({p for p in pids if p})
+    if not clean:
+        return
+    conn.execute(
+        """select s.space_id from space s
+           where exists (select 1 from space_member m where m.space_id = s.space_id and m.principal_id = any(%s))
+           order by s.space_id for update""",
+        (clean,),
+    ).fetchall()
+
+
+def _resolve_existing_scim_pid(
+    conn, raw_id: str, *, external_id: str | None = None, allow_oid_lookup: bool = False
+) -> str | None:
+    """Resolve an incoming SCIM user id / UPN to an existing principal_id WITHOUT blind local-part stripping.
+
+    - Exact `principal_id` match (case-preserving, then lowercased).
+    - Exact `lower(upn)` match (correlates `kim@firm.example` <-> Entra `kim` safely across single- and multi-domain!).
+    - Single-domain normalization ONLY when `CONCLAVE_EMAIL_DOMAIN` names one exact matching domain (B3).
+    - `externalId` lookup ONLY on `POST /Users` when a valid UUID is provided (never on `PUT`/`PATCH /{id}`, LOW-1).
+    """
+    raw = raw_id.strip()
+    if allow_oid_lookup:
+        valid_oid = _valid_scim_oid(external_id)
+        if valid_oid:
+            by_oid = conn.execute(
+                "select principal_id from principal where external_oid = %s", (valid_oid,)
+            ).fetchone()
+            if by_oid:
+                return by_oid["principal_id"]
+    if not raw:
+        return None
+    for cand in (raw, raw.lower()):
+        hit = conn.execute(
+            "select principal_id from principal where principal_id = %s", (cand,)
+        ).fetchone()
+        if hit:
+            return hit["principal_id"]
+    if "@" in raw:
+        norm_upn = raw.lower()
+        by_upn = conn.execute(
+            "select principal_id from principal where lower(upn) = %s", (norm_upn,)
+        ).fetchone()
+        if by_upn:
+            return by_upn["principal_id"]
+        # B3: Strip domain ONLY when CONCLAVE_EMAIL_DOMAIN explicitly pins ONE matching corporate domain!
+        local, _, domain = norm_upn.partition("@")
+        single_dom = _single_email_domain()
+        if single_dom and domain.strip() == single_dom and local.strip():
+            hit = conn.execute(
+                "select principal_id from principal where principal_id = %s", (local.strip(),)
+            ).fetchone()
+            if hit:
+                return hit["principal_id"]
+    return None
+
+
 def _deactivate_user(conn, pid: str) -> list[dict]:
     """Deactivating a user in Okta/Entra strips all groups, admin roles & compliance authority, removes them from every
     shared space, cancels all tasks & pending approvals, and rotates affected private room epochs with revocation."""
+    # Global lock order: lock spaces FIRST (sorted space_id), then lock/update principal!
+    spaces = conn.execute(
+        """select s.* from space s join space_member m using (space_id)
+           where m.principal_id = %s
+           order by s.space_id for update of s""",
+        (pid,),
+    ).fetchall()
+    conn.execute("select 1 from principal where principal_id = %s for no key update", (pid,)).fetchone()
     removed = conn.execute(
         "delete from principal_group where principal_id = %s returning group_id", (pid,)
     ).fetchall()
@@ -131,7 +271,7 @@ def _deactivate_user(conn, pid: str) -> list[dict]:
         )
     conn.execute("delete from principal_role where principal_id = %s", (pid,))
     conn.execute(
-        "update principal set active = false, can_act = false, is_compliance = false where principal_id = %s",
+        "update principal set active = false, can_act = false, is_compliance = false, entitlements_updated_at = now() where principal_id = %s",
         (pid,),
     )
     cancelled = conn.execute(
@@ -143,14 +283,10 @@ def _deactivate_user(conn, pid: str) -> list[dict]:
             "update approval set status = 'cancelled', decided_at = now() where task_id = any(%s) and status = 'pending'",
             ([r["task_id"] for r in cancelled],),
         )
-    spaces = conn.execute(
-        """select s.* from space s join space_member m using (space_id)
-           where m.principal_id = %s and s.kind <> 'personal'
-           order by s.space_id for update of s""",
-        (pid,),
-    ).fetchall()
     changed: list[dict] = []
     for sp in spaces:
+        if sp["kind"] == "personal":
+            continue
         conn.execute(
             "delete from space_member where space_id = %s and principal_id = %s", (sp["space_id"], pid)
         )
@@ -209,74 +345,112 @@ def build_scim_router(
                 resources.append(_scim_user_resource(p, gs))
         return {"schemas": [SCIM_LIST_SCHEMA], "totalResults": len(resources), "Resources": resources}
 
-    @router.post("/scim/v2/Users", status_code=201)
-    def create_user(body: dict, _=ScimCaller) -> dict:
-        pid = str(body.get("id") or body.get("userName") or "").strip()
-        if not pid:
+    def _upsert_scim_user(body: dict, *, path_principal_id: str | None = None) -> dict:
+        raw_lookup = (path_principal_id or str(body.get("id") or body.get("userName") or "")).strip()
+        if not raw_lookup:
             raise HTTPException(400, "userName is required")
-        display_name = str(body.get("displayName") or pid)
+        # B4: Only bind UUID-shaped externalId (Entra objectId); ignore default mailNickname strings!
+        ext_oid = _valid_scim_oid(body.get("externalId"))
+        raw_upn_src = str(body.get("userName") or raw_lookup).strip()
+        default_pid, norm_upn = _normalize_scim_new_pid(raw_upn_src)
+        if path_principal_id:
+            # For PUT /Users/{id}, derive new pid from path id if creating.
+            default_pid, path_upn = _normalize_scim_new_pid(path_principal_id)
+            norm_upn = norm_upn or path_upn
+        display_name = str(body.get("displayName") or raw_lookup)
         active = _parse_scim_bool(body["active"], "active") if "active" in body else True
         raw_ext = body.get(CONCLAVE_EXT_SCHEMA)
         ext: dict[str, Any] = raw_ext if isinstance(raw_ext, dict) else {}
-        with db.tx() as conn:
-            _reject_service_principal(conn, pid)
-            prior = conn.execute(
-                "select barrier, can_act, is_compliance, active from principal where principal_id = %s",
-                (pid,),
-            ).fetchone()
-            # Preserve existing barrier/can_act/is_compliance when SCIM PUT omits the Conclave extension (never lift a wall).
-            barrier = ext["barrier"] if "barrier" in ext else (prior["barrier"] if prior else None)
-            can_act = (
-                _parse_scim_bool(ext["canAct"], "canAct")
-                if "canAct" in ext
-                else (bool(prior["can_act"]) if prior else True)
-            )
-            is_compliance = (
-                _parse_scim_bool(ext["isCompliance"], "isCompliance")
-                if "isCompliance" in ext
-                else (bool(prior["is_compliance"]) if prior else False)
-            )
-            conn.execute(
-                """insert into principal (principal_id, display_name, barrier, can_act, is_compliance, active)
-                   values (%s, %s, %s, %s, %s, %s)
-                   on conflict (principal_id) do update
-                     set display_name = excluded.display_name, barrier = excluded.barrier,
-                         can_act = excluded.can_act, is_compliance = excluded.is_compliance, active = excluded.active""",
-                (pid, display_name, barrier, can_act, is_compliance, active),
-            )
-            ensure_personal_space(conn, pid)
-            if not active:
-                _deactivate_user(conn, pid)
-            else:
-                _sync_compliance_role(conn, pid, is_compliance)
-                if prior is not None and prior["barrier"] != barrier:
-                    rescope_principal(conn, pid, "revocation", barrier_changed=True)
-            p = conn.execute("select * from principal where principal_id = %s", (pid,)).fetchone()
-            gs = [
-                r["group_id"]
-                for r in conn.execute(
-                    "select group_id from principal_group where principal_id = %s order by group_id", (pid,)
-                ).fetchall()
-            ]
+        # Serialize first-sign-in races with `entra_sync` using the exact same sorted advisory tags!
+        adv_tags = {f"entra_pid:{default_pid}"}
+        if ext_oid:
+            adv_tags.add(f"entra_oid:{ext_oid}")
+        if norm_upn:
+            adv_tags.add(f"entra_upn:{norm_upn}")
+        try:
+            with db.tx() as conn:
+                for tag in sorted(adv_tags):
+                    conn.execute("select pg_advisory_xact_lock(%s)", (_scim_lock_key(tag),))
+                # LOW-1: Never allow PUT /Users/{id} body.externalId to redirect mutation to another principal!
+                resolved = _resolve_existing_scim_pid(
+                    conn,
+                    raw_lookup,
+                    external_id=ext_oid if path_principal_id is None else None,
+                    allow_oid_lookup=(path_principal_id is None),
+                )
+                pid = resolved or default_pid
+                _reject_service_principal(conn, pid)
+                # Global lock order (M3): pre-lock spaces FIRST, then lock principal FOR NO KEY UPDATE!
+                _prelock_spaces_for(conn, [pid])
+                prior = conn.execute(
+                    "select barrier, can_act, is_compliance, active, external_oid, upn, last_entra_iat from principal where principal_id = %s for no key update",
+                    (pid,),
+                ).fetchone()
+                if ext_oid:
+                    _assert_can_rebind_oid(prior, ext_oid)
+                    _assert_oid_available(conn, pid, ext_oid)
+                if norm_upn:
+                    other_upn = conn.execute(
+                        "select principal_id from principal where lower(upn) = %s and principal_id <> %s",
+                        (norm_upn, pid),
+                    ).fetchone()
+                    if other_upn:
+                        raise HTTPException(409, "userName is already bound to a different principal")
+                # Preserve existing barrier/can_act/is_compliance when SCIM PUT omits the Conclave extension (never lift a wall).
+                barrier = ext["barrier"] if "barrier" in ext else (prior["barrier"] if prior else None)
+                can_act = (
+                    _parse_scim_bool(ext["canAct"], "canAct")
+                    if "canAct" in ext
+                    else (bool(prior["can_act"]) if prior else True)
+                )
+                is_compliance = (
+                    _parse_scim_bool(ext["isCompliance"], "isCompliance")
+                    if "isCompliance" in ext
+                    else (bool(prior["is_compliance"]) if prior else False)
+                )
+                # B4 + N1: Allow authoritative SCIM PUT/POST to bind or correct external_oid only before first Entra sign-in.
+                effective_oid = ext_oid if ext_oid is not None else (prior["external_oid"] if prior else None)
+                effective_upn = norm_upn or (prior.get("upn") if prior else None)
+                conn.execute(
+                    """insert into principal (principal_id, display_name, barrier, can_act, is_compliance, active, external_oid, upn)
+                       values (%s, %s, %s, %s, %s, %s, %s, %s)
+                       on conflict (principal_id) do update
+                         set display_name = excluded.display_name, barrier = excluded.barrier,
+                             can_act = excluded.can_act, is_compliance = excluded.is_compliance,
+                             active = excluded.active,
+                             external_oid = excluded.external_oid,
+                             upn = coalesce(excluded.upn, principal.upn)""",
+                    (pid, display_name, barrier, can_act, is_compliance, active, effective_oid, effective_upn),
+                )
+                ensure_personal_space(conn, pid)
+                if not active:
+                    _deactivate_user(conn, pid)
+                else:
+                    _sync_compliance_role(conn, pid, is_compliance)
+                    if prior is not None and prior["barrier"] != barrier:
+                        rescope_principal(conn, pid, "revocation", barrier_changed=True)
+                p = conn.execute("select * from principal where principal_id = %s", (pid,)).fetchone()
+                gs = [
+                    r["group_id"]
+                    for r in conn.execute(
+                        "select group_id from principal_group where principal_id = %s order by group_id", (pid,)
+                    ).fetchall()
+                ]
+        except psycopg.errors.UniqueViolation as exc:
+            raise HTTPException(409, "principal identity conflicts with an existing account") from exc
         return _scim_user_resource(p, gs)
 
-    def _prelock_spaces_for(conn, pids: list[str]) -> None:
-        """Lock every space touched by a batch of principals in a single global sorted order to prevent deadlocks (M11)."""
-        if not pids:
-            return
-        conn.execute(
-            """select s.space_id from space s
-               where exists (select 1 from space_member m where m.space_id = s.space_id and m.principal_id = any(%s))
-               order by s.space_id for update""",
-            (sorted(set(pids)),),
-        ).fetchall()
+    @router.post("/scim/v2/Users", status_code=201)
+    def create_user(body: dict, _=ScimCaller) -> dict:
+        return _upsert_scim_user(body)
 
     @router.get("/scim/v2/Users/{principal_id}")
     def get_user(principal_id: str, _=ScimCaller) -> dict:
         with db.tx() as conn:
-            _reject_service_principal(conn, principal_id)
+            pid = _resolve_existing_scim_pid(conn, principal_id) or principal_id
+            _reject_service_principal(conn, pid)
             p = conn.execute(
-                "select * from principal where principal_id = %s and not is_service", (principal_id,)
+                "select * from principal where principal_id = %s and not is_service", (pid,)
             ).fetchone()
             if not p:
                 raise HTTPException(404, "unknown user")
@@ -284,7 +458,7 @@ def build_scim_router(
                 r["group_id"]
                 for r in conn.execute(
                     "select group_id from principal_group where principal_id = %s order by group_id",
-                    (principal_id,),
+                    (pid,),
                 ).fetchall()
             ]
         return _scim_user_resource(p, gs)
@@ -292,27 +466,32 @@ def build_scim_router(
     @router.delete("/scim/v2/Users/{principal_id}", status_code=204)
     def delete_user(principal_id: str, _=ScimCaller) -> None:
         with db.tx() as conn:
-            _reject_service_principal(conn, principal_id)
+            pid = _resolve_existing_scim_pid(conn, principal_id) or principal_id
+            _reject_service_principal(conn, pid)
             p = conn.execute(
                 "select principal_id from principal where principal_id = %s and not is_service",
-                (principal_id,),
+                (pid,),
             ).fetchone()
             if not p:
                 raise HTTPException(404, "unknown user")
-            _deactivate_user(conn, principal_id)
+            _deactivate_user(conn, pid)
 
     @router.put("/scim/v2/Users/{principal_id}")
     def put_user(principal_id: str, body: dict, _=ScimCaller) -> dict:
-        """Full user replacement (used by Okta for profile/barrier updates — H1)."""
-        merged = {**body, "id": principal_id, "userName": body.get("userName") or principal_id}
-        return create_user(merged)
+        """Full user replacement (used by Okta/Entra for profile/barrier/externalId updates — H1, B4, LOW-1)."""
+        return _upsert_scim_user(body, path_principal_id=principal_id)
 
     @router.patch("/scim/v2/Users/{principal_id}")
     def patch_user(principal_id: str, body: dict, _=ScimCaller) -> dict:
         ops = body.get("Operations") or []
         with db.tx() as conn:
-            _reject_service_principal(conn, principal_id)
-            p = conn.execute("select * from principal where principal_id = %s", (principal_id,)).fetchone()
+            pid = _resolve_existing_scim_pid(conn, principal_id) or principal_id
+            _reject_service_principal(conn, pid)
+            # Global lock order: lock spaces FIRST, then lock principal FOR NO KEY UPDATE!
+            _prelock_spaces_for(conn, [pid])
+            p = conn.execute(
+                "select * from principal where principal_id = %s for no key update", (pid,)
+            ).fetchone()
             if not p:
                 raise HTTPException(404, "unknown user")
             prior_barrier = p["barrier"]
@@ -323,22 +502,22 @@ def build_scim_router(
                 if "barrier" in ext:
                     conn.execute(
                         "update principal set barrier = %s where principal_id = %s",
-                        (ext["barrier"], principal_id),
+                        (ext["barrier"], pid),
                     )
                     barrier_changed = barrier_changed or (ext["barrier"] != prior_barrier)
                 if "canAct" in ext:
                     can_act_v = _parse_scim_bool(ext["canAct"], "canAct")
                     conn.execute(
                         "update principal set can_act = %s where principal_id = %s",
-                        (can_act_v, principal_id),
+                        (can_act_v, pid),
                     )
                 if "isCompliance" in ext:
                     is_comp_v = _parse_scim_bool(ext["isCompliance"], "isCompliance")
                     conn.execute(
                         "update principal set is_compliance = %s where principal_id = %s",
-                        (is_comp_v, principal_id),
+                        (is_comp_v, pid),
                     )
-                    _sync_compliance_role(conn, principal_id, is_comp_v)
+                    _sync_compliance_role(conn, pid, is_comp_v)
 
             for op in ops:
                 path = str(op.get("path") or "")
@@ -347,68 +526,112 @@ def build_scim_router(
                 if low == "active":
                     act_val = _parse_scim_bool(val, "active")
                     if not act_val:
-                        _deactivate_user(conn, principal_id)
+                        _deactivate_user(conn, pid)
                     else:
                         # HIGH #6: Do NOT silently restore a previously revoked can_act on reactivation!
                         conn.execute(
                             "update principal set active = true where principal_id = %s",
-                            (principal_id,),
+                            (pid,),
+                        )
+                elif low == "externalid":
+                    valid_oid = _valid_scim_oid(val)
+                    if valid_oid:
+                        _assert_can_rebind_oid(p, valid_oid)
+                        _assert_oid_available(conn, pid, valid_oid)
+                        conn.execute(
+                            "update principal set external_oid = %s where principal_id = %s",
+                            (valid_oid, pid),
+                        )
+                elif low == "username" and isinstance(val, str) and val.strip():
+                    _, next_upn = _normalize_scim_new_pid(val)
+                    if next_upn:
+                        other_u = conn.execute(
+                            "select principal_id from principal where lower(upn) = %s and principal_id <> %s",
+                            (next_upn, pid),
+                        ).fetchone()
+                        if other_u:
+                            raise HTTPException(409, "userName is already bound to a different principal")
+                        conn.execute(
+                            "update principal set upn = %s where principal_id = %s",
+                            (next_upn, pid),
                         )
                 elif not low and isinstance(val, dict):
                     if "active" in val:
                         act_val = _parse_scim_bool(val["active"], "active")
                         if not act_val:
-                            _deactivate_user(conn, principal_id)
+                            _deactivate_user(conn, pid)
                         else:
                             conn.execute(
                                 "update principal set active = true where principal_id = %s",
-                                (principal_id,),
+                                (pid,),
+                            )
+                    if "externalId" in val:
+                        valid_oid = _valid_scim_oid(val["externalId"])
+                        if valid_oid:
+                            _assert_can_rebind_oid(p, valid_oid)
+                            _assert_oid_available(conn, pid, valid_oid)
+                            conn.execute(
+                                "update principal set external_oid = %s where principal_id = %s",
+                                (valid_oid, pid),
+                            )
+                    if "userName" in val and isinstance(val["userName"], str) and val["userName"].strip():
+                        _, next_upn = _normalize_scim_new_pid(val["userName"])
+                        if next_upn:
+                            other_u = conn.execute(
+                                "select principal_id from principal where lower(upn) = %s and principal_id <> %s",
+                                (next_upn, pid),
+                            ).fetchone()
+                            if other_u:
+                                raise HTTPException(409, "userName is already bound to a different principal")
+                            conn.execute(
+                                "update principal set upn = %s where principal_id = %s",
+                                (next_upn, pid),
                             )
                     if "displayName" in val and isinstance(val["displayName"], str):
                         conn.execute(
                             "update principal set display_name = %s where principal_id = %s",
-                            (val["displayName"], principal_id),
+                            (val["displayName"], pid),
                         )
                     if "barrier" in val:
                         conn.execute(
                             "update principal set barrier = %s where principal_id = %s",
-                            (val["barrier"], principal_id),
+                            (val["barrier"], pid),
                         )
                         barrier_changed = barrier_changed or (val["barrier"] != prior_barrier)
                     if isinstance(val.get(CONCLAVE_EXT_SCHEMA), dict):
                         _apply_ext(val[CONCLAVE_EXT_SCHEMA])
                 elif low in ("displayname", "name.formatted") and isinstance(val, str):
                     conn.execute(
-                        "update principal set display_name = %s where principal_id = %s", (val, principal_id)
+                        "update principal set display_name = %s where principal_id = %s", (val, pid)
                     )
                 elif low.endswith(":barrier") or low == "barrier":
                     conn.execute(
-                        "update principal set barrier = %s where principal_id = %s", (val, principal_id)
+                        "update principal set barrier = %s where principal_id = %s", (val, pid)
                     )
                     barrier_changed = barrier_changed or (val != prior_barrier)
                 elif low.endswith(":iscompliance"):
                     is_comp_v = _parse_scim_bool(val, "isCompliance")
                     conn.execute(
                         "update principal set is_compliance = %s where principal_id = %s",
-                        (is_comp_v, principal_id),
+                        (is_comp_v, pid),
                     )
-                    _sync_compliance_role(conn, principal_id, is_comp_v)
+                    _sync_compliance_role(conn, pid, is_comp_v)
                 elif low.endswith(":canact"):
                     can_act_v = _parse_scim_bool(val, "canAct")
                     conn.execute(
                         "update principal set can_act = %s where principal_id = %s",
-                        (can_act_v, principal_id),
+                        (can_act_v, pid),
                     )
                 elif isinstance(val, dict) and isinstance(val.get(CONCLAVE_EXT_SCHEMA), dict):
                     _apply_ext(val[CONCLAVE_EXT_SCHEMA])
             if barrier_changed:
-                rescope_principal(conn, principal_id, "revocation", barrier_changed=True)
-            p = conn.execute("select * from principal where principal_id = %s", (principal_id,)).fetchone()
+                rescope_principal(conn, pid, "revocation", barrier_changed=True)
+            p = conn.execute("select * from principal where principal_id = %s", (pid,)).fetchone()
             gs = [
                 r["group_id"]
                 for r in conn.execute(
                     "select group_id from principal_group where principal_id = %s order by group_id",
-                    (principal_id,),
+                    (pid,),
                 ).fetchall()
             ]
         return _scim_user_resource(p, gs)
@@ -443,26 +666,34 @@ def build_scim_router(
             }
         )
         with db.tx() as conn:
-            for pid in members_in:
+            # Global lock order (M3): serialize concurrent SCIM group ops via advisory lock (never FOR UPDATE
+            # on acg_group, which conflicts with principal_group FK FOR KEY SHARE!), then lock spaces ascending,
+            # then lock principals ascending FOR NO KEY UPDATE!
+            conn.execute("select pg_advisory_xact_lock(%s)", (_scim_lock_key(f"scim_group:{gid}"),))
+            resolved_members = sorted(
+                {_resolve_existing_scim_pid(conn, m) or m for m in members_in}
+            )
+            for pid in resolved_members:
                 _reject_service_principal(conn, pid)
-            if members_in:
+            _prelock_spaces_for(conn, resolved_members)
+            if resolved_members:
                 known = {
                     r["principal_id"]
                     for r in conn.execute(
-                        "select principal_id from principal where principal_id = any(%s)", (members_in,)
+                        "select principal_id from principal where principal_id = any(%s) order by principal_id for no key update",
+                        (resolved_members,),
                     ).fetchall()
                 }
-                missing = sorted(set(members_in) - known)
+                missing = sorted(set(resolved_members) - known)
                 if missing:
                     raise HTTPException(400, f"unknown group members: {', '.join(missing)}")
-            # New SCIM groups default fail-closed (allow_release = false).
             conn.execute(
                 """insert into acg_group (group_id, display_name, allow_release) values (%s, %s, false)
                    on conflict (group_id) do update set display_name = excluded.display_name""",
                 (gid, display_name),
             )
             added_pids: list[str] = []
-            for pid in members_in:
+            for pid in resolved_members:
                 ins = conn.execute(
                     "insert into principal_group values (%s, %s) on conflict do nothing returning principal_id",
                     (pid, gid),
@@ -473,7 +704,6 @@ def build_scim_router(
                         (pid, gid),
                     )
                     added_pids.append(pid)
-            _prelock_spaces_for(conn, added_pids)
             for pid in added_pids:
                 rescope_principal(conn, pid, "entitlement_added")
             g = conn.execute("select * from acg_group where group_id = %s", (gid,)).fetchone()
@@ -491,7 +721,12 @@ def build_scim_router(
         """Apply RFC 7644 Group PATCH operations (add/remove/replace members) and re-scope affected spaces immediately."""
         ops = body.get("Operations") or []
         with db.tx() as conn:
-            g = conn.execute("select * from acg_group where group_id = %s", (group_id,)).fetchone()
+            # Serialize concurrent PATCH operations on the same group via advisory lock (never FOR UPDATE on
+            # acg_group, which conflicts with principal_group FK FOR KEY SHARE — M3)!
+            conn.execute("select pg_advisory_xact_lock(%s)", (_scim_lock_key(f"scim_group:{group_id}"),))
+            g = conn.execute(
+                "select * from acg_group where group_id = %s", (group_id,)
+            ).fetchone()
             if not g:
                 raise HTTPException(404, "unknown group")
             # Pre-lock ALL spaces impacted by ANY operation in this PATCH in a single global sorted order (M11).
@@ -517,7 +752,15 @@ def build_scim_router(
                         for e in val["members"]:
                             if isinstance(e, dict) and e.get("value"):
                                 candidate_pids.add(str(e["value"]).strip())
-            _prelock_spaces_for(conn, sorted(candidate_pids))
+            resolved_candidates: set[str] = set()
+            for raw_cand in candidate_pids:
+                resolved_candidates.add(_resolve_existing_scim_pid(conn, raw_cand) or raw_cand)
+            _prelock_spaces_for(conn, sorted(resolved_candidates))
+            if resolved_candidates:
+                conn.execute(
+                    "select 1 from principal where principal_id = any(%s) order by principal_id for no key update",
+                    (sorted(resolved_candidates),),
+                ).fetchall()
             for op in ops:
                 action = str(op.get("op") or "").lower()
                 path = str(op.get("path") or "")
@@ -525,9 +768,10 @@ def build_scim_router(
                 if action == "add" and (path.lower() == "members" or not path):
                     entries = val if isinstance(val, list) else ([val] if isinstance(val, dict) else [])
                     for e in entries:
-                        pid = str(e.get("value") or "").strip()
-                        if not pid:
+                        raw_pid = str(e.get("value") or "").strip()
+                        if not raw_pid:
                             continue
+                        pid = _resolve_existing_scim_pid(conn, raw_pid) or raw_pid
                         _reject_service_principal(conn, pid)
                         if not conn.execute(
                             "select 1 from principal where principal_id = %s", (pid,)
@@ -551,7 +795,8 @@ def build_scim_router(
                         pids.extend(str(e["value"]) for e in val if isinstance(e, dict) and e.get("value"))
                     elif isinstance(val, dict) and val.get("value"):
                         pids.append(str(val["value"]))
-                    for pid in pids:
+                    for raw_pid in pids:
+                        pid = _resolve_existing_scim_pid(conn, raw_pid) or raw_pid
                         deleted = conn.execute(
                             "delete from principal_group where principal_id = %s and group_id = %s returning principal_id",
                             (pid, group_id),
@@ -567,8 +812,9 @@ def build_scim_router(
                     or (not path and isinstance(val, dict) and isinstance(val.get("members"), list))
                 ):
                     member_entries = val if isinstance(val, list) else val["members"]
+                    # LOW-2: Resolve UPN member values cleanly so group `replace` never strips UPN-referenced members!
                     desired = {
-                        str(e["value"])
+                        _resolve_existing_scim_pid(conn, str(e["value"])) or str(e["value"]).strip()
                         for e in member_entries
                         if isinstance(e, dict) and e.get("value")
                     }
@@ -577,9 +823,7 @@ def build_scim_router(
                         for r in conn.execute(
                             "select principal_id from principal_group where group_id = %s", (group_id,)
                         ).fetchall()
-                    }
-                    affected = sorted((current - desired) | (desired - current))
-                    _prelock_spaces_for(conn, affected)
+                    } & resolved_candidates
                     for pid in sorted(current - desired):
                         conn.execute(
                             "delete from principal_group where principal_id = %s and group_id = %s",
@@ -625,7 +869,13 @@ def build_scim_router(
         with db.tx() as conn:
             for item in body.principals:
                 _reject_service_principal(conn, item.principal_id)
-            _prelock_spaces_for(conn, [item.principal_id for item in body.principals])
+            rec_pids = sorted({item.principal_id for item in body.principals})
+            _prelock_spaces_for(conn, rec_pids)
+            if rec_pids:
+                conn.execute(
+                    "select 1 from principal where principal_id = any(%s) order by principal_id for no key update",
+                    (rec_pids,),
+                ).fetchall()
             for item in body.principals:
                 prior = conn.execute(
                     "select barrier, active from principal where principal_id = %s", (item.principal_id,)

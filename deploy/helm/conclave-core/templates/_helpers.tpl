@@ -35,6 +35,14 @@
 - name: CONCLAVE_SCIM_TOKEN
   valueFrom: { secretKeyRef: { name: {{ .Values.scim.tokenSecret }}, key: token } }
 {{- end }}
+{{- if .Values.scim.emailDomain }}
+- name: CONCLAVE_EMAIL_DOMAIN
+  value: {{ .Values.scim.emailDomain | quote }}
+{{- end }}
+{{- if and .Values.secrets .Values.secrets.encryptionKeySecret }}
+- name: CONCLAVE_SECRET_ENC_KEY
+  valueFrom: { secretKeyRef: { name: {{ .Values.secrets.encryptionKeySecret }}, key: key } }
+{{- end }}
 - name: OTEL_EXPORTER_OTLP_ENDPOINT
   value: {{ .Values.otel.endpoint | quote }}
 {{- end -}}

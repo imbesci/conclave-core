@@ -632,11 +632,24 @@ def build_compliance_router(db: Database) -> APIRouter:
                 raise HTTPException(400, "provide message_id, artifact_id, task_id or approval_id")
 
             space = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
-            if not is_comp:
-                mem = conn.execute(
-                    "select joined_epoch from space_member where space_id = %s and principal_id = %s",
-                    (space_id, viewer),
-                ).fetchone()
+            mem = conn.execute(
+                "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+                (space_id, viewer),
+            ).fetchone()
+            allow_comp_lineage = is_comp
+            if is_comp and space["kind"] == "personal" and not mem:
+                # Zero personal-workspace god-mode: Compliance may inspect lineage on a personal session
+                # ONLY when that item is part of a submitted Controlled Release request.
+                has_release = False
+                if message_id:
+                    has_release = bool(
+                        conn.execute(
+                            "select 1 from release_request where source_message_id = %s or released_message_id = %s limit 1",
+                            (message_id, message_id),
+                        ).fetchone()
+                    )
+                allow_comp_lineage = has_release
+            if not allow_comp_lineage:
                 if not mem or (space["kind"] == "private" and target_epoch < mem["joined_epoch"]):
                     raise HTTPException(404, "not found")
                 if not label_set_readable(target_labels, mine):

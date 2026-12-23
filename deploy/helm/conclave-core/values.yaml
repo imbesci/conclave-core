@@ -25,9 +25,15 @@ audit:
   base: s3://conclave-audit-000000000000/worm
   surveillanceWebhookUrl: ""
 
+secrets:
+  # Optional K8s Secret (key "key", recommended 32-byte base64 or 64-char hex via `openssl rand -hex 32`) for AES-256-GCM encryption of stored LLM provider secrets (e.g. OpenRouter API key).
+  encryptionKeySecret: ""
+
 scim:
   # Optional K8s Secret (key "token") holding the bearer token Okta/Entra presents to /scim/v2/*.
   tokenSecret: ""
+  # Optional corporate email domain(s) matching conclave-edge (when single domain, normalizes SCIM UPNs to short local IDs).
+  emailDomain: ""
   ingress:
     enabled: false
     host: scim.conclave.internal

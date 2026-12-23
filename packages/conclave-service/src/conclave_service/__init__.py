@@ -200,6 +200,37 @@ def _scrub_surrogates(val: Any) -> Any:
     return val
 
 
+_SENSITIVE_FIELDS = frozenset({"api_key", "secret", "password", "token", "signing_secret"})
+_SENSITIVE_PATH_PARTS = ("provider-secrets", "/auth/", "/scim/", "channel-bindings")
+
+
+def _redact_validation_errors(errs: Any, path: str = "") -> Any:
+    if not isinstance(errs, list):
+        return errs
+    sensitive_route = any(part in path for part in _SENSITIVE_PATH_PARTS)
+    out = []
+    for err in errs:
+        if isinstance(err, dict):
+            loc = err.get("loc") or ()
+            is_body_root = tuple(str(p).lower() for p in loc) == ("body",)
+            if (
+                sensitive_route
+                or is_body_root
+                or any(str(part).lower() in _SENSITIVE_FIELDS for part in loc)
+            ):
+                err = {k: ("[REDACTED]" if k == "input" else v) for k, v in err.items()}
+            elif isinstance(err.get("input"), dict):
+                err = {
+                    **err,
+                    "input": {
+                        k: ("[REDACTED]" if str(k).lower() in _SENSITIVE_FIELDS else v)
+                        for k, v in err["input"].items()
+                    },
+                }
+        out.append(err)
+    return out
+
+
 def create_app(name: str, **kwargs) -> FastAPI:
     logging.basicConfig(
         level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(name)s %(levelname)s %(message)s"
@@ -208,8 +239,11 @@ def create_app(name: str, **kwargs) -> FastAPI:
     app.add_middleware(_JsonSafetyMiddleware)
 
     @app.exception_handler(RequestValidationError)
-    async def _validation_error(_request, exc: RequestValidationError):
-        errs = _scrub_surrogates(jsonable_encoder(_scrub_surrogates(exc.errors())))
+    async def _validation_error(request, exc: RequestValidationError):
+        errs = _redact_validation_errors(
+            _scrub_surrogates(jsonable_encoder(_scrub_surrogates(exc.errors()))),
+            path=str(request.url.path),
+        )
         if any(isinstance(e, dict) and e.get("type") == "string_unicode" for e in errs):
             return JSONResponse({"detail": "invalid unicode surrogate in request body"}, status_code=400)
         return JSONResponse({"detail": errs}, status_code=422)

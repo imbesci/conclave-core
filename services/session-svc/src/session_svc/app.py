@@ -7,6 +7,7 @@ services. Edge passes the acting person explicitly and is trusted to have authen
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -99,7 +100,12 @@ class PrincipalIn(BaseModel):
 
 
 def _rescope_principal_spaces(
-    conn, principal_id: str, reason: str, *, barrier_changed: bool = False
+    conn,
+    principal_id: str,
+    reason: str,
+    *,
+    barrier_changed: bool = False,
+    stamp_entitlement_ts: bool = True,
 ) -> list[dict]:
     """Re-scope every space a person belongs to after an entitlement or barrier change.
 
@@ -179,6 +185,11 @@ def _rescope_principal_spaces(
                 "Access changed · running tasks stopped and agents restarted",
             )
         changed.append({"space_id": space["space_id"], "epoch": info["epoch"]})
+    if stamp_entitlement_ts:
+        conn.execute(
+            "update principal set entitlements_updated_at = now() where principal_id = %s",
+            (principal_id,),
+        )
     return changed
 
 
@@ -200,8 +211,15 @@ def upsert_principal(body: PrincipalIn, _=EdgeOrCoreCaller) -> dict:
     if body.principal_id.startswith("svc:"):
         raise HTTPException(403, "service principals cannot be modified via /v1/principals")
     with db.tx() as conn:
+        # Global lock order (M3): lock spaces in ascending space_id order FIRST, then principal FOR NO KEY UPDATE!
+        conn.execute(
+            """select s.space_id from space s join space_member m using (space_id)
+               where m.principal_id = %s order by s.space_id for update of s""",
+            (body.principal_id,),
+        ).fetchall()
         prior = conn.execute(
-            "select barrier, is_service from principal where principal_id = %s", (body.principal_id,)
+            "select barrier, is_service from principal where principal_id = %s for no key update",
+            (body.principal_id,),
         ).fetchone()
         if prior and prior.get("is_service"):
             raise HTTPException(403, "service principals cannot be modified via /v1/principals")
@@ -301,6 +319,406 @@ def get_principal(principal_id: str, _=ServiceCaller) -> dict:
         return row
 
 
+class EntraRoleSpec(BaseModel):
+    role: Literal["platform_admin", "compliance_admin", "division_admin"]
+    scope_id: str = "*"
+
+
+class EntraSyncIn(BaseModel):
+    principal_id: str = Field(min_length=1, max_length=120)
+    display_name: str = Field(min_length=1, max_length=160)
+    external_oid: str = Field(min_length=1, max_length=120)
+    upn: str | None = Field(default=None, max_length=240)
+    acg_groups: list[str] = Field(default_factory=list, max_length=2000)
+    barrier: str | None = None
+    sync_barrier: bool = False
+    roles: list[EntraRoleSpec] = Field(default_factory=list, max_length=50)
+    sync_roles: bool = False
+    allow_unknown_groups: bool = False
+    token_iat: int = Field(default=0, ge=0)
+
+
+def _advisory_lock_key(tag: str) -> int:
+    return int.from_bytes(hashlib.sha256(tag.encode("utf-8")).digest()[:8], "big", signed=True)
+
+
+@app.post("/v1/auth/entra-sync")
+def entra_sync(body: EntraSyncIn, _=EdgeOrCoreCaller) -> dict:
+    """Atomically synchronize an Entra ID user's ACG group claims (and optional barrier/app roles) into core.
+
+    Security & concurrency invariants:
+    - C1: Strictly binds ``external_oid``; refuses 403 if a matched ``principal_id`` belongs to a different ``oid``.
+    - H1: Refuses stale tokens (``token_iat < last_entra_iat`` or older than ``entitlements_updated_at``) from
+      widening groups, changing barriers, or granting roles after a newer JWT or SCIM revocation.
+    - H2: Never clears an existing non-null information barrier to NULL via Entra token sync.
+    - Refuses service principals (``svc:*``) and NEVER reactivates SCIM-deactivated accounts (403).
+    - Serializes per-user sync via advisory locks and locks spaces BEFORE updating principal (zero deadlocks,
+      zero first-sign-in races, and zero audit noise on unchanged syncs).
+    """
+    from datetime import UTC, datetime
+
+    pid = body.principal_id.strip()
+    ext_oid = body.external_oid.strip()
+    norm_upn = (body.upn or "").strip().lower() or None
+    if not pid or pid.startswith("svc:"):
+        raise HTTPException(403, "service principals cannot authenticate via Entra ID")
+    if not ext_oid:
+        raise HTTPException(401, "external_oid is required for Entra ID sign-in")
+    if body.sync_barrier and body.barrier not in (None, "public", "private"):
+        raise HTTPException(400, f"invalid barrier class {body.barrier!r}")
+
+    # Deterministic advisory locks prevent first-sign-in unique collisions and concurrent sync races without
+    # taking `FOR UPDATE` on `principal` (which would deadlock against `task` FK `FOR KEY SHARE` locks).
+    raw_tags = {f"entra_oid:{ext_oid}", f"entra_pid:{pid}"}
+    if norm_upn:
+        raw_tags.add(f"entra_upn:{norm_upn}")
+    lock_tags = sorted(raw_tags)
+
+    raise_stale_after_commit = False
+
+    with db.tx() as conn:
+        for tag in lock_tags:
+            conn.execute("select pg_advisory_xact_lock(%s)", (_advisory_lock_key(tag),))
+
+        # Lookup order: 1) external_oid, 2) exact lower(upn) (B5 SCIM-provision-first correlation), 3) principal_id.
+        found = conn.execute(
+            "select principal_id, external_oid, upn from principal where external_oid = %s", (ext_oid,)
+        ).fetchone()
+        if found:
+            pid = found["principal_id"]
+        else:
+            if norm_upn:
+                found = conn.execute(
+                    "select principal_id, external_oid, upn from principal where lower(upn) = %s",
+                    (norm_upn,),
+                ).fetchone()
+                if found:
+                    if found.get("external_oid") and found["external_oid"] != ext_oid:
+                        raise HTTPException(
+                            403, "principal is already bound to a different Entra ID object"
+                        )
+                    pid = found["principal_id"]
+            if found is None:
+                found = conn.execute(
+                    "select principal_id, external_oid, upn from principal where principal_id = %s", (pid,)
+                ).fetchone()
+                if found:
+                    if found.get("external_oid") and found["external_oid"] != ext_oid:
+                        raise HTTPException(
+                            403, "principal is already bound to a different Entra ID object"
+                        )
+                    if found.get("upn") and norm_upn and found["upn"].lower() != norm_upn:
+                        raise HTTPException(
+                            403, "principal is already bound to a different user principal name"
+                        )
+
+        # Global deadlock-free lock order across ALL core paths (H1 race + M3 deadlock fix):
+        # 1) Lock all spaces for this principal in ascending space_id order (FOR UPDATE).
+        # 2) Lock the principal row with FOR NO KEY UPDATE (compatible with task FK FOR KEY SHARE,
+        #    mutually exclusive with concurrent SCIM / entitlement_event / revoke_role / upsert_principal writes).
+        # 3) Re-read principal, groups, and Entra roles AFTER holding locks so concurrent SCIM revocations
+        #    can never commit in the gap and get overwritten.
+        if found is not None:
+            conn.execute(
+                """select s.space_id from space s join space_member m using (space_id)
+                   where m.principal_id = %s order by s.space_id for update of s""",
+                (pid,),
+            ).fetchall()
+            prior = conn.execute(
+                "select * from principal where principal_id = %s for no key update", (pid,)
+            ).fetchone()
+            if prior and prior.get("external_oid") and prior["external_oid"] != ext_oid:
+                raise HTTPException(
+                    403, "principal is already bound to a different Entra ID object"
+                )
+        else:
+            prior = None
+
+        if prior:
+            if prior.get("is_service"):
+                raise HTTPException(403, "service principals cannot authenticate via Entra ID")
+            if not prior.get("active", True):
+                raise HTTPException(403, "account is inactive")
+            # H2: Never allow Entra token sync to clear an existing non-null barrier to NULL.
+            if body.sync_barrier and prior.get("barrier") and body.barrier is None:
+                raise HTTPException(403, "cannot clear an existing information barrier via Entra token sync")
+            prior_groups = {
+                r["group_id"]
+                for r in conn.execute(
+                    "select group_id from principal_group where principal_id = %s", (pid,)
+                ).fetchall()
+            }
+            new_barrier = body.barrier if body.sync_barrier else prior.get("barrier")
+        else:
+            prior_groups = set()
+            new_barrier = body.barrier if body.sync_barrier else None
+
+        requested_groups = {g.strip() for g in body.acg_groups if g and g.strip()}
+        if requested_groups:
+            if body.allow_unknown_groups:
+                for g in sorted(requested_groups):
+                    conn.execute(
+                        "insert into acg_group (group_id, display_name) values (%s, %s) on conflict do nothing",
+                        (g, g),
+                    )
+                valid_groups = set(requested_groups)
+            else:
+                rows = conn.execute(
+                    "select group_id from acg_group where group_id = any(%s)", (sorted(requested_groups),)
+                ).fetchall()
+                valid_groups = {r["group_id"] for r in rows}
+        else:
+            valid_groups = set()
+
+        ignored_groups = sorted(requested_groups - valid_groups)
+        removed = sorted(prior_groups - valid_groups)
+        added = sorted(valid_groups - prior_groups)
+        barrier_changed = bool(prior is not None and body.sync_barrier and prior.get("barrier") != new_barrier)
+
+        desired_roles: set[tuple[str, str]] = set()
+        if body.sync_roles:
+            for rs in body.roles:
+                scope = "*" if rs.role in ("platform_admin", "compliance_admin") else rs.scope_id
+                if rs.role == "division_admin" and not conn.execute(
+                    "select 1 from division where division_id = %s", (scope,)
+                ).fetchone():
+                    continue
+                desired_roles.add((rs.role, scope))
+        prior_entra_roles = (
+            {
+                (r["role"], r["scope_id"])
+                for r in conn.execute(
+                    "select role, scope_id from principal_role where principal_id = %s and granted_by = 'entra'",
+                    (pid,),
+                ).fetchall()
+            }
+            if (prior is not None and body.sync_roles)
+            else set()
+        )
+        roles_changed = bool(body.sync_roles and desired_roles != prior_entra_roles)
+        roles_added = bool(body.sync_roles and (desired_roles - prior_entra_roles))
+        roles_removed = bool(body.sync_roles and (prior_entra_roles - desired_roles))
+
+        # H1 + M1 + M2: Stale-token defense vs SCIM/admin mutations:
+        # - Already-applied or older token (`token_iat <= last_entra_iat`): if predating `entitlements_updated_at`
+        #   (or strictly older than `last_entra_iat`), refuse 401 on any widening, and NEVER undo later SCIM grants (M1).
+        # - Strictly newer token (`token_iat > last_entra_iat`) predating `entitlements_updated_at`:
+        #   * If it BOTH drops AND adds (M2): commit the removals + advance `last_entra_iat` FIRST (never restoring
+        #     the widened items), then return 401 after commit so revocations are NEVER lost!
+        #   * If it ONLY widens: refuse 401.
+        #   * If it ONLY drops: apply the removals normally and advance `last_entra_iat`.
+        # - C1: Always bind `external_oid` and `upn` on unbound principals before any early return.
+        if prior is not None and body.token_iat > 0:
+            last_iat = int(prior.get("last_entra_iat") or 0)
+            ent_ts = prior.get("entitlements_updated_at")
+            token_dt = datetime.fromtimestamp(body.token_iat, tz=UTC)
+            stale_vs_token = last_iat > 0 and body.token_iat < last_iat
+            stale_vs_ent = ent_ts is not None and token_dt < ent_ts
+            already_seen_or_older = last_iat > 0 and body.token_iat <= last_iat
+            strictly_newer = last_iat == 0 or body.token_iat > last_iat
+            widening = bool(added or barrier_changed or roles_added)
+
+            if stale_vs_token or (stale_vs_ent and already_seen_or_older):
+                if widening:
+                    raise HTTPException(
+                        401,
+                        "sign-in token predates a recent entitlement change; please re-authenticate",
+                    )
+                if prior.get("external_oid") is None or (norm_upn and prior.get("upn") is None):
+                    conn.execute(
+                        "update principal set external_oid = coalesce(external_oid, %s), upn = coalesce(upn, %s) where principal_id = %s",
+                        (ext_oid, norm_upn, pid),
+                    )
+                return {
+                    "principal_id": pid,
+                    "groups": sorted(prior_groups),
+                    "ignored_groups": ignored_groups,
+                    "added_groups": [],
+                    "removed_groups": [],
+                    "rescoped": [],
+                }
+
+            if stale_vs_ent and strictly_newer:
+                if widening and not removed and not roles_removed:
+                    raise HTTPException(
+                        401,
+                        "sign-in token predates a recent entitlement change; please re-authenticate",
+                    )
+                if widening and (removed or roles_removed):
+                    # M2: Commit removals + watermark advancement cleanly BEFORE returning 401!
+                    next_iat = max(last_iat, body.token_iat)
+                    conn.execute(
+                        "update principal set external_oid = coalesce(external_oid, %s), upn = coalesce(upn, %s), last_entra_iat = %s where principal_id = %s",
+                        (ext_oid, norm_upn, next_iat, pid),
+                    )
+                    if removed:
+                        for gid in removed:
+                            conn.execute(
+                                "delete from principal_group where principal_id = %s and group_id = %s",
+                                (pid, gid),
+                            )
+                            conn.execute(
+                                "insert into entitlement_event (principal_id, group_id, op) values (%s, %s, 'remove')",
+                                (pid, gid),
+                            )
+                    if roles_removed:
+                        for role, scope in sorted(prior_entra_roles - desired_roles):
+                            conn.execute(
+                                "delete from principal_role where principal_id = %s and role = %s and scope_id = %s and granted_by = 'entra'",
+                                (pid, role, scope),
+                            )
+                        still_comp = bool(
+                            conn.execute(
+                                "select 1 from principal_role where principal_id = %s and role = 'compliance_admin' limit 1",
+                                (pid,),
+                            ).fetchone()
+                        )
+                        if bool(prior.get("is_compliance")) != still_comp:
+                            conn.execute(
+                                "update principal set is_compliance = %s where principal_id = %s",
+                                (still_comp, pid),
+                            )
+                    if removed:
+                        _rescope_principal_spaces(conn, pid, "revocation", stamp_entitlement_ts=False)
+                    raise_stale_after_commit = True
+                elif not removed and not roles_removed:
+                    next_iat = max(last_iat, body.token_iat)
+                    if (
+                        prior.get("external_oid") is None
+                        or (norm_upn and prior.get("upn") is None)
+                        or next_iat != last_iat
+                    ):
+                        conn.execute(
+                            "update principal set external_oid = coalesce(external_oid, %s), upn = coalesce(upn, %s), last_entra_iat = %s where principal_id = %s",
+                            (ext_oid, norm_upn, next_iat, pid),
+                        )
+                    return {
+                        "principal_id": pid,
+                        "groups": sorted(prior_groups),
+                        "ignored_groups": ignored_groups,
+                        "added_groups": [],
+                        "removed_groups": [],
+                        "rescoped": [],
+                    }
+
+        if not raise_stale_after_commit:
+            needs_rescope = bool(prior is not None and (removed or added or barrier_changed))
+
+            clean_name = body.display_name.strip()
+            if prior is None:
+                conn.execute(
+                    """
+                    insert into principal (principal_id, display_name, barrier, can_act, is_compliance, active, external_oid, upn, last_entra_iat)
+                    values (%s, %s, %s, true, false, true, %s, %s, %s)
+                    """,
+                    (pid, clean_name, new_barrier, ext_oid, norm_upn, body.token_iat),
+                )
+            else:
+                last_iat = int(prior.get("last_entra_iat") or 0)
+                next_iat = max(last_iat, body.token_iat)
+                next_upn = norm_upn or prior.get("upn")
+                if next_upn and next_upn != prior.get("upn"):
+                    other_upn = conn.execute(
+                        "select principal_id from principal where lower(upn) = %s and principal_id <> %s",
+                        (next_upn.lower(), pid),
+                    ).fetchone()
+                    if other_upn:
+                        raise HTTPException(
+                            409, "user principal name is already bound to a different principal"
+                        )
+                # Zero audit noise: only UPDATE principal when at least one column actually changes.
+                if (
+                    prior["display_name"] != clean_name
+                    or prior.get("barrier") != new_barrier
+                    or prior.get("external_oid") != ext_oid
+                    or prior.get("upn") != next_upn
+                    or next_iat != last_iat
+                ):
+                    conn.execute(
+                        """
+                        update principal
+                           set display_name = %s,
+                               barrier = %s,
+                               external_oid = %s,
+                               upn = %s,
+                               last_entra_iat = %s
+                         where principal_id = %s
+                        """,
+                        (clean_name, new_barrier, ext_oid, next_upn, next_iat, pid),
+                    )
+
+            if removed or added or (prior is None and valid_groups):
+                conn.execute("delete from principal_group where principal_id = %s", (pid,))
+                for g in sorted(valid_groups):
+                    conn.execute("insert into principal_group values (%s, %s)", (pid, g))
+                for gid in removed:
+                    conn.execute(
+                        "insert into entitlement_event (principal_id, group_id, op) values (%s, %s, 'remove')",
+                        (pid, gid),
+                    )
+                for gid in added:
+                    conn.execute(
+                        "insert into entitlement_event (principal_id, group_id, op) values (%s, %s, 'add')",
+                        (pid, gid),
+                    )
+
+            if roles_changed:
+                conn.execute("delete from principal_role where principal_id = %s and granted_by = 'entra'", (pid,))
+                for role, scope in sorted(desired_roles):
+                    conn.execute(
+                        """insert into principal_role (principal_id, role, scope_id, granted_by)
+                           values (%s, %s, %s, 'entra')
+                           on conflict (principal_id, role, scope_id) do nothing""",
+                        (pid, role, scope),
+                    )
+                still_comp = bool(
+                    conn.execute(
+                        "select 1 from principal_role where principal_id = %s and role = 'compliance_admin' limit 1",
+                        (pid,),
+                    ).fetchone()
+                )
+                if bool(prior.get("is_compliance") if prior else False) != still_comp:
+                    conn.execute("update principal set is_compliance = %s where principal_id = %s", (still_comp, pid))
+
+            if prior is None:
+                _ensure_personal_space(conn, pid)
+            else:
+                # Avoid unnecessary writes on existing users who already have at least one active personal space.
+                has_personal = conn.execute(
+                    """select 1 from space s join space_member m using (space_id)
+                       where m.principal_id = %s and s.kind = 'personal' and s.archived_at is null limit 1""",
+                    (pid,),
+                ).fetchone()
+                if not has_personal:
+                    _ensure_personal_space(conn, pid)
+
+            rescoped: list[dict] = []
+            if needs_rescope:
+                if removed or barrier_changed:
+                    rescoped = _rescope_principal_spaces(
+                        conn, pid, "revocation", barrier_changed=barrier_changed, stamp_entitlement_ts=False
+                    )
+                elif added:
+                    rescoped = _rescope_principal_spaces(
+                        conn, pid, "entitlement_added", stamp_entitlement_ts=False
+                    )
+
+    if raise_stale_after_commit:
+        raise HTTPException(
+            401,
+            "sign-in token predates a recent entitlement change; revocations were applied, please re-authenticate",
+        )
+
+    return {
+        "principal_id": pid,
+        "groups": sorted(valid_groups),
+        "ignored_groups": ignored_groups,
+        "added_groups": added,
+        "removed_groups": removed,
+        "rescoped": rescoped,
+    }
+
+
 def _ensure_personal_space(conn, principal_id: str) -> str:
     space_id = f"personal_{principal_id}"
     existing = conn.execute("select space_id, kind from space where space_id = %s", (space_id,)).fetchone()
@@ -322,7 +740,7 @@ def _ensure_personal_space(conn, principal_id: str) -> str:
 
 
 class SpaceIn(BaseModel):
-    kind: Literal["private", "division"]
+    kind: Literal["personal", "private", "division"]
     name: str
     created_by: str
     members: list[str] = Field(default_factory=list)
@@ -335,6 +753,12 @@ class SpaceIn(BaseModel):
     division_id: str | None = None
     label_mode: Literal["per_person", "strict"] | None = None
     space_id: str | None = None
+
+
+class SpaceUpdateIn(BaseModel):
+    actor: str
+    name: str | None = Field(default=None, max_length=120)
+    archived: bool | None = None
 
 
 class MemberIn(BaseModel):
@@ -435,6 +859,29 @@ def check_invite(body: CheckInviteIn, _=ServiceCaller) -> dict:
 def create_space(body: SpaceIn, _=EdgeOrCoreCaller) -> dict:
     if body.space_id and body.space_id.startswith("personal_"):
         raise HTTPException(400, "space_id cannot use the reserved personal_ prefix")
+    if body.kind == "personal":
+        extra_members = [m for m in body.members if m != body.created_by]
+        if extra_members:
+            raise HTTPException(400, "personal sessions cannot include other members")
+        clean_name = (body.name or "").strip()[:120] or "New session"
+        title_custom = clean_name.lower() not in ("new session", "my workspace")
+        space_id = body.space_id or new_id("ps")
+        with db.tx() as conn:
+            if body.space_id and conn.execute(
+                "select 1 from space where space_id = %s", (space_id,)
+            ).fetchone():
+                raise HTTPException(409, "space_id already exists")
+            conn.execute(
+                """insert into space (space_id, kind, name, created_by, title_customized)
+                   values (%s, 'personal', %s, %s, %s)""",
+                (space_id, clean_name, body.created_by, title_custom),
+            )
+            space = _space(conn, space_id, for_update=True)
+            _admit(conn, space, body.created_by)
+            conn.execute("insert into space_member values (%s, %s, 1)", (space_id, body.created_by))
+            info = start_new_epoch(conn, space, None)
+        return {"space_id": space_id, "epoch": info["epoch"], "kind": "personal", "name": clean_name}
+
     if body.kind == "division" and (not body.admission or any(not alt for alt in body.admission)):
         raise HTTPException(400, "division space admission alternatives cannot be empty")
     space_id = body.space_id or new_id("sp")
@@ -444,8 +891,8 @@ def create_space(body: SpaceIn, _=EdgeOrCoreCaller) -> dict:
         ).fetchone():
             raise HTTPException(409, "space_id already exists")
         conn.execute(
-            """insert into space (space_id, kind, name, created_by, admission, barriers, division_id, label_mode)
-               values (%s, %s, %s, %s, %s, %s, %s, %s)""",
+            """insert into space (space_id, kind, name, created_by, admission, barriers, division_id, label_mode, title_customized)
+               values (%s, %s, %s, %s, %s, %s, %s, %s, true)""",
             (
                 space_id,
                 body.kind,
@@ -466,23 +913,113 @@ def create_space(body: SpaceIn, _=EdgeOrCoreCaller) -> dict:
     return {"space_id": space_id, "epoch": info["epoch"]}
 
 
+@app.patch("/v1/spaces/{space_id}")
+def update_space(space_id: str, body: SpaceUpdateIn, _=EdgeOrCoreCaller) -> dict:
+    """Rename or archive/unarchive an owner's personal session (strictly sole-owner; zero admin override)."""
+    with db.tx() as conn:
+        space = _space(conn, space_id, for_update=True)
+        if space["kind"] != "personal":
+            raise HTTPException(400, "only personal sessions can be renamed or archived here")
+        if space["created_by"] != body.actor or body.actor not in members(conn, space_id):
+            raise HTTPException(404, "unknown space")
+        new_name = space["name"]
+        new_custom = bool(space.get("title_customized"))
+        if body.name is not None:
+            cleaned = body.name.strip()[:120]
+            if not cleaned:
+                raise HTTPException(400, "session name cannot be empty")
+            new_name = cleaned
+            new_custom = True
+        new_archived = space.get("archived_at")
+        if body.archived is True and new_archived is None:
+            # Serialize concurrent archive calls for the same owner so >= 1 active personal session always remains.
+            conn.execute("select pg_advisory_xact_lock(%s)", (_advisory_lock_key(f"personal_archive:{body.actor}"),))
+            others = conn.execute(
+                """
+                select count(*)::int as cnt
+                from space s join space_member m using (space_id)
+                where m.principal_id = %s and s.kind = 'personal'
+                  and s.archived_at is null and s.space_id <> %s
+                """,
+                (body.actor, space_id),
+            ).fetchone()["cnt"]
+            if others < 1:
+                raise HTTPException(400, "cannot archive your only active personal session")
+            # Cancel any active tasks and their pending approvals when archiving a session.
+            cancelled = conn.execute(
+                """update task set status = 'cancelled', ended_at = now()
+                   where space_id = %s and status = 'running' returning task_id""",
+                (space_id,),
+            ).fetchall()
+            if cancelled:
+                conn.execute(
+                    "update approval set status = 'cancelled', decided_at = now() where task_id = any(%s) and status = 'pending'",
+                    ([r["task_id"] for r in cancelled],),
+                )
+            conn.execute(
+                "update space set name = %s, title_customized = %s, archived_at = now() where space_id = %s",
+                (new_name, new_custom, space_id),
+            )
+        elif body.archived is False:
+            conn.execute(
+                "update space set name = %s, title_customized = %s, archived_at = null where space_id = %s",
+                (new_name, new_custom, space_id),
+            )
+        else:
+            conn.execute(
+                "update space set name = %s, title_customized = %s where space_id = %s",
+                (new_name, new_custom, space_id),
+            )
+        updated = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
+    return {
+        "space_id": updated["space_id"],
+        "kind": updated["kind"],
+        "name": updated["name"],
+        "archived_at": updated.get("archived_at"),
+        "current_epoch": updated["current_epoch"],
+    }
+
+
 @app.get("/v1/spaces")
-def list_spaces(principal_id: str, _=ServiceCaller) -> list[dict]:
-    """The directory: spaces you're in, plus division spaces you could join (admission + barriers). Nothing else."""
+def list_spaces(principal_id: str, include_archived: bool = False, _=ServiceCaller) -> list[dict]:
+    """The directory: spaces you're in (with live working/idle activity status), plus joinable division spaces."""
     with db.tx() as conn:
         person = _principal(conn, principal_id)
-        mine = conn.execute(
+        if not person.get("active", True):
+            raise HTTPException(403, "account is inactive")
+        mine_rows = conn.execute(
             """
-            select s.space_id, s.kind, s.name, s.current_epoch, s.division_id, true as member
-            from space s join space_member m using (space_id) where m.principal_id = %s
-            order by s.kind, s.name
+            select s.space_id, s.kind, s.name, s.current_epoch, s.division_id, s.archived_at, s.created_at,
+                   true as member,
+                   (select count(*)::int from task t
+                    where t.space_id = s.space_id and t.status = 'running' and t.parent_task_id is null) as active_tasks,
+                   (select count(*)::int from approval a join task t using (task_id)
+                    where t.space_id = s.space_id and a.status = 'pending') as pending_approvals,
+                   greatest(
+                     s.created_at,
+                     coalesce((select max(msg.created_at) from message msg where msg.space_id = s.space_id), s.created_at),
+                     coalesce((select max(t.created_at) from task t where t.space_id = s.space_id), s.created_at)
+                   ) as last_activity_at,
+                   (select max(msg.created_at) from message msg
+                    where msg.space_id = s.space_id and msg.kind = 'agent') as last_agent_at
+            from space s join space_member m using (space_id)
+            where m.principal_id = %s and (%s or s.archived_at is null)
+            order by s.kind, last_activity_at desc, s.name
             """,
-            (principal_id,),
+            (principal_id, include_archived),
         ).fetchall()
+        mine = []
+        for r in mine_rows:
+            item = dict(r)
+            active = int(item.get("active_tasks") or 0)
+            pending = int(item.get("pending_approvals") or 0)
+            # Parked approvals keep task.status='running', so pending_approvals takes precedence over working!
+            item["activity_state"] = "needs_input" if pending > 0 else ("working" if active > 0 else "idle")
+            mine.append(item)
         groups = groups_of(conn, principal_id)
         candidates = conn.execute(
             """
-            select * from space s where kind = 'division'
+            select * from space s where kind = 'division' and archived_at is null
             and not exists (select 1 from space_member m where m.space_id = s.space_id and m.principal_id = %s)
             order by s.name
             """,
@@ -505,6 +1042,9 @@ def list_spaces(principal_id: str, _=ServiceCaller) -> list[dict]:
                     "current_epoch": r["current_epoch"],
                     "division_id": r.get("division_id"),
                     "member": False,
+                    "active_tasks": 0,
+                    "pending_approvals": 0,
+                    "activity_state": "idle",
                 }
             )
     return [*mine, *joinable]
@@ -576,6 +1116,8 @@ def add_member(space_id: str, body: MemberIn, _=EdgeOrCoreCaller) -> dict:
 def remove_member(space_id: str, principal_id: str, _=EdgeOrCoreCaller) -> dict:
     with db.tx() as conn:
         space = _space(conn, space_id, for_update=True)
+        if space["kind"] == "personal":
+            raise HTTPException(400, "cannot remove the sole owner of a personal session")
         conn.execute(
             "delete from space_member where space_id = %s and principal_id = %s", (space_id, principal_id)
         )
@@ -608,7 +1150,16 @@ def entitlement_event(body: EntitlementEvent, _=EdgeOrCoreCaller) -> dict:
     if body.principal_id.startswith("svc:"):
         raise HTTPException(403, "service principals cannot hold IdP groups")
     with db.tx() as conn:
-        p = conn.execute("select is_service from principal where principal_id = %s", (body.principal_id,)).fetchone()
+        # Global lock order: lock spaces FIRST (sorted space_id), then lock principal FOR NO KEY UPDATE.
+        conn.execute(
+            """select s.space_id from space s join space_member m using (space_id)
+               where m.principal_id = %s order by s.space_id for update of s""",
+            (body.principal_id,),
+        ).fetchall()
+        p = conn.execute(
+            "select is_service from principal where principal_id = %s for no key update",
+            (body.principal_id,),
+        ).fetchone()
         if p and p.get("is_service"):
             raise HTTPException(403, "service principals cannot hold IdP groups")
         conn.execute(
@@ -716,6 +1267,8 @@ def _create_task_in_tx(
         if not requester.get("active", True):
             raise HTTPException(403, "account is inactive")
         space = _space(conn, space_id, for_update=True)
+        if space.get("archived_at") is not None:
+            raise HTTPException(409, "this session is archived; unarchive it to start new tasks")
         if requester.get("is_service"):
             if not allow_service_requester:
                 raise HTTPException(403, "service principals may only be triggered via scheduled playbooks")
@@ -1001,9 +1554,9 @@ def _load_citation_evidence(
             "select joined_epoch from space_member where space_id = %s and principal_id = %s",
             (space_id, viewer),
         ).fetchone()
-        # M5: Strict zero private-room god-mode — even compliance_admin must be an explicit member of private rooms!
-        if space["kind"] == "private":
-            if not mem or (target_epoch or 0) < mem["joined_epoch"]:
+        # M5: Strict zero private/personal god-mode — even compliance_admin must be an explicit member!
+        if space["kind"] in ("private", "personal"):
+            if not mem or (space["kind"] == "private" and (target_epoch or 0) < mem["joined_epoch"]):
                 raise HTTPException(404, "citation not found")
             allow_comp_override = False
         elif not mem:
@@ -1494,10 +2047,25 @@ def deliver(task_id: str, payload: DeliverIn, _=ServiceCaller) -> dict:
                     {"error": "task_not_deliverable", "reason": "requester can no longer read task sources"},
                 )
             else:
-                target_space = _ensure_personal_space(conn, root["requested_by"])
-                personal_epoch = conn.execute(
-                    "select current_epoch from space where space_id = %s", (target_space,)
+                active_personal = conn.execute(
+                    """
+                    select s.space_id, s.current_epoch
+                    from space s join space_member m using (space_id)
+                    where m.principal_id = %s and s.kind = 'personal' and s.archived_at is null
+                    order by (s.space_id = %s) desc, s.created_at asc
+                    limit 1
+                    """,
+                    (root["requested_by"], f"personal_{root['requested_by']}"),
                 ).fetchone()
+                if active_personal:
+                    target_space = active_personal["space_id"]
+                    personal_epoch = {"current_epoch": active_personal["current_epoch"]}
+                else:
+                    target_space = _ensure_personal_space(conn, root["requested_by"])
+                    conn.execute("update space set archived_at = null where space_id = %s", (target_space,))
+                    personal_epoch = conn.execute(
+                        "select current_epoch from space where space_id = %s", (target_space,)
+                    ).fetchone()
                 prompt_row = conn.execute(
                     "select body->>'prompt' as prompt from message where task_id = %s and kind = 'task' order by created_at limit 1",
                     (task["root_task_id"],),
@@ -1587,6 +2155,8 @@ def post_message(space_id: str, body: MessageIn, _=ServiceCaller) -> dict:
             if not author.get("active", True):
                 raise HTTPException(403, "account is inactive")
         space = _space(conn, space_id, for_update=False)
+        if space.get("archived_at") is not None and body.kind in ("chat", "task"):
+            raise HTTPException(409, "this session is archived; unarchive it to post messages")
         if body.kind == "chat" and body.author not in members(conn, space_id):
             raise HTTPException(403, "not a member")
         if body.thread_root_id:
@@ -1611,6 +2181,24 @@ def post_message(space_id: str, body: MessageIn, _=ServiceCaller) -> dict:
                 body.thread_root_id,
             ),
         )
+        # Auto-title newly created untitled personal sessions (`ps_*`) from the user's first prompt/message.
+        if (
+            space["kind"] == "personal"
+            and space_id != f"personal_{space['created_by']}"
+            and not space.get("title_customized")
+            and body.kind in ("chat", "task")
+        ):
+            raw_txt = str(body.body.get("text") or body.body.get("prompt") or "").strip()
+            first_line = raw_txt.splitlines()[0].strip() if raw_txt else ""
+            cleaned_title = re.sub(r"^(?:@[a-z0-9_-]+\s+|/[a-z0-9_-]+\s+)+", "", first_line, flags=re.IGNORECASE).strip()
+            if cleaned_title:
+                auto_title = cleaned_title[:56].rstrip(" .,;:-")
+                if len(cleaned_title) > 56:
+                    auto_title += "…"
+                conn.execute(
+                    "update space set name = %s, title_customized = true where space_id = %s and not title_customized",
+                    (auto_title, space_id),
+                )
         hub.publish_space_event(space_id, "message", epoch=space["current_epoch"], task_id=body.task_id, conn=conn)
     return {"message_id": message_id, "epoch": space["current_epoch"]}
 
@@ -1623,6 +2211,9 @@ def list_messages(
     with db.tx() as conn:
         # Expire any overdue wall-crossings in this space before checking membership (M9).
         expire_wall_crossings(conn, space_id=space_id)
+        viewer_row = _principal(conn, viewer)
+        if not viewer_row.get("active", True):
+            raise HTTPException(403, "account is inactive")
         space = _space(conn, space_id, for_update=False)
         member = conn.execute(
             "select joined_epoch, joined_at from space_member where space_id = %s and principal_id = %s",
@@ -2586,6 +3177,8 @@ def inbox(principal_id: str, _=ServiceCaller) -> dict:
     """Cross-space inbox: pending approvals (including multi-stage), recently finished tasks, and mentions."""
     with db.tx() as conn:
         person = _principal(conn, principal_id)
+        if not person.get("active", True):
+            raise HTTPException(403, "account is inactive")
         if not person.get("active", True):
             raise HTTPException(403, "account is inactive")
         expire_wall_crossings(conn, principal_id=principal_id)
