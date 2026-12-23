@@ -33,20 +33,24 @@ _ITEM_LINE_RE = re.compile(r"^\s*[-*•]\s+(.+?)\s*$")
 _LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
 _ID_REF_RE = re.compile(r"\(([a-z][a-z0-9_-]{2,40})\)", re.IGNORECASE)
 _NUM_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:"
-    r"\((?P<p_cur>\$)?(?P<p_num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?P<p_unit>bn|b|mn|mm|m|k|bp|bps|%)?\)"
+    r"(?<![A-Za-z0-9_.])(?:"
+    r"\((?P<p_cur>\$)?(?P<p_num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?P<p_unit>trillion|billion|million|thousand|bn|mn|mm|bps|bp|b|m|k|%|x)?\)"
     r"|"
-    r"(?P<sign>[+-])?(?P<cur>\$)?(?P<sign2>[+-])?(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?P<unit>bn|b|mn|mm|m|k|bp|bps|%)?"
-    r")(?![A-Za-z0-9_])",
+    r"(?P<sign>[+-])?(?P<cur>\$)?(?P<sign2>[+-])?(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?P<unit>trillion|billion|million|thousand|bn|mn|mm|bps|bp|b|m|k|%|x)?"
+    r")(?![A-Za-z0-9_]|\.\d)",
     re.IGNORECASE,
 )
 _UNIT_MULT = {
     "k": 1_000.0,
+    "thousand": 1_000.0,
     "m": 1_000_000.0,
     "mn": 1_000_000.0,
     "mm": 1_000_000.0,
+    "million": 1_000_000.0,
     "b": 1_000_000_000.0,
     "bn": 1_000_000_000.0,
+    "billion": 1_000_000_000.0,
+    "trillion": 1_000_000_000_000.0,
 }
 
 _MAX_EXTRACT_CHARS = 16_000
@@ -132,9 +136,17 @@ def _pick_primary_number(line: str) -> tuple[re.Match[str], float, str] | None:
     return best[2], best[3], best[4]
 
 
-def extract_metrics(summary_text: str, sources: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+_NON_DIFF_SOURCE_SERVERS = frozenset({"memory", "skills"})
+
+
+def extract_metrics(
+    summary_text: str,
+    sources: list[dict[str, Any]] | None = None,
+    *,
+    max_chars: int = _MAX_EXTRACT_CHARS,
+) -> dict[str, Any]:
     """Deterministically extract cited sources, structured items, labeled numeric metrics, and content hash."""
-    text = (summary_text or "")[:_MAX_EXTRACT_CHARS].strip()
+    text = (summary_text or "")[:max_chars].strip()
     norm_text = re.sub(r"\s+", " ", text).strip()
     digest = "sha256:" + hashlib.sha256(norm_text.encode("utf-8")).hexdigest()
 
@@ -142,7 +154,9 @@ def extract_metrics(summary_text: str, sources: list[dict[str, Any]] | None = No
         {
             f"{s['server']}:{s['object_ref']}"
             for s in (sources or [])
-            if s.get("server") and s.get("object_ref")
+            if s.get("server")
+            and s.get("object_ref")
+            and s.get("server") not in _NON_DIFF_SOURCE_SERVERS
         }
     )[:_MAX_ITEMS]
 
@@ -170,7 +184,7 @@ def extract_metrics(summary_text: str, sources: list[dict[str, Any]] | None = No
             suffix = clean_line[m_num.end() :].strip(" :-•*")
             key_base = _normalize_label(prefix or suffix)
             if key_base and len(key_base) >= 3:
-                key = f"{key_base} ({unit})" if unit in ("%", "bp", "bps") else key_base
+                key = f"{key_base} ({unit})" if unit in ("%", "bp", "bps", "x") else key_base
                 rounded = round(val, 4)
                 if math.isfinite(rounded) and key not in numbers:
                     numbers[key] = rounded
@@ -183,6 +197,14 @@ def extract_metrics(summary_text: str, sources: list[dict[str, Any]] | None = No
     }
 
 
+def _filter_diff_sources(src_list: list[str]) -> list[str]:
+    return [
+        s
+        for s in src_list
+        if not any(s.startswith(f"{srv}:") for srv in _NON_DIFF_SOURCE_SERVERS)
+    ]
+
+
 def compute_run_diff(
     prev_metrics: dict[str, Any] | None,
     cur_metrics: dict[str, Any],
@@ -190,7 +212,7 @@ def compute_run_diff(
 ) -> dict[str, Any]:
     """Compare current brief metrics against the prior completed run and decide if a material change occurred."""
     cur_items = list(cur_metrics.get("items") or [])
-    cur_sources = list(cur_metrics.get("sources") or [])
+    cur_sources = _filter_diff_sources(list(cur_metrics.get("sources") or []))
     if not prev_metrics:
         return {
             "baseline": True,
@@ -205,7 +227,7 @@ def compute_run_diff(
         }
 
     prev_items = list(prev_metrics.get("items") or [])
-    prev_sources = list(prev_metrics.get("sources") or [])
+    prev_sources = _filter_diff_sources(list(prev_metrics.get("sources") or []))
     prev_nums: dict[str, float] = dict(prev_metrics.get("numbers") or {})
     cur_nums: dict[str, float] = dict(cur_metrics.get("numbers") or {})
 
@@ -226,8 +248,21 @@ def compute_run_diff(
         if before == after:
             continue
         delta = after - before
-        pct = 100.0 if before == 0 else abs(delta) / abs(before) * 100.0
-        if not (math.isfinite(delta) and math.isfinite(pct)):
+        if not math.isfinite(delta):
+            continue
+        if before == 0:
+            numeric_deltas.append(
+                {
+                    "metric": k,
+                    "before": before,
+                    "after": after,
+                    "delta": round(delta, 4),
+                    "pct_change": None,
+                }
+            )
+            continue
+        pct = abs(delta) / abs(before) * 100.0
+        if not math.isfinite(pct):
             continue
         if pct >= threshold_pct:
             numeric_deltas.append(
@@ -250,8 +285,11 @@ def compute_run_diff(
     if removed_sources:
         reasons.append(f"-{len(removed_sources)} prior source{'s' if len(removed_sources) != 1 else ''} absent")
     for nd in numeric_deltas[:4]:
-        sign = "+" if nd["delta"] > 0 else "-"
-        reasons.append(f"{nd['metric']}: {sign}{nd['pct_change']}% ({nd['before']:g} → {nd['after']:g})")
+        if nd["pct_change"] is None:
+            reasons.append(f"{nd['metric']}: new ({nd['before']:g} → {nd['after']:g})")
+        else:
+            sign = "+" if nd["delta"] > 0 else "-"
+            reasons.append(f"{nd['metric']}: {sign}{nd['pct_change']}% ({nd['before']:g} → {nd['after']:g})")
 
     material = bool(added_items or removed_items or added_sources or removed_sources or numeric_deltas)
     changed = material or (prev_metrics.get("content_sha256") != cur_metrics.get("content_sha256"))
@@ -357,7 +395,10 @@ def finalize_playbook_run(
         msg = conn.execute("select body from message where message_id = %s for update", (message_id,)).fetchone()
         if msg:
             body = dict(msg["body"] or {})
+            body["playbook_id"] = run["playbook_id"]
             body["playbook_run_id"] = run["run_id"]
+            if prev:
+                body["previous_run_id"] = prev["run_id"]
             body["playbook_slug"] = run["playbook_slug"]
             body["playbook_name"] = pb["name"] if pb else run["playbook_slug"]
             body["trigger_kind"] = run["trigger_kind"]

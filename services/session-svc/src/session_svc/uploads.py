@@ -25,6 +25,7 @@ from conclave_service import EdgeOrCoreCaller, new_id, require_caller_roles
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from .config_api import check_tool_policy_allowed
 from .epochs import epoch_info
 from .live import hub
 
@@ -234,7 +235,13 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
             }
 
     @router.get("/v1/spaces/{space_id}/uploads/{artifact_id}")
-    def get_upload_preview(space_id: str, artifact_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict:
+    def get_upload_preview(
+        space_id: str,
+        artifact_id: str,
+        viewer: str,
+        page: int | None = None,
+        _=EdgeOrCoreCaller,
+    ) -> dict:
         with db.tx() as conn:
             space = _space_fn(conn, space_id, for_update=False)
             mem = conn.execute(
@@ -253,16 +260,36 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
                 raise HTTPException(404, "unknown artifact")
             if not label_set_readable(art["label_ids"], viewer_permitted(conn, viewer)):
                 raise HTTPException(404, "unknown artifact")
-            chunks = conn.execute(
-                """
-                select chunk_id, page, ord, heading, text
-                from space_file_chunk
-                where artifact_id = %s
-                order by ord
-                limit 60
-                """,
-                (artifact_id,),
-            ).fetchall()
+            if page is not None and page >= 1:
+                first_row = conn.execute(
+                    """
+                    select min(ord) as min_ord from space_file_chunk
+                    where artifact_id = %s and page >= %s
+                    """,
+                    (artifact_id, page),
+                ).fetchone()
+                start_ord = max(0, int(first_row["min_ord"]) - 2) if (first_row and first_row["min_ord"] is not None) else 0
+                chunks = conn.execute(
+                    """
+                    select chunk_id, page, ord, heading, text
+                    from space_file_chunk
+                    where artifact_id = %s and ord >= %s
+                    order by ord
+                    limit 80
+                    """,
+                    (artifact_id, start_ord),
+                ).fetchall()
+            else:
+                chunks = conn.execute(
+                    """
+                    select chunk_id, page, ord, heading, text
+                    from space_file_chunk
+                    where artifact_id = %s
+                    order by ord
+                    limit 80
+                    """,
+                    (artifact_id,),
+                ).fetchall()
             return {
                 "artifact_id": art["artifact_id"],
                 "space_id": art["space_id"],
@@ -350,8 +377,9 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
     def search_room_files(task_id: str, body: RoomFileSearchIn, _=AgentsOrCoreCaller) -> dict:
         with db.tx() as conn:
             task, space, min_epoch, permitted = _active_task_and_room(conn, task_id)
-            if not _scope_allows(task.get("scope"), "room_files.search"):
-                raise HTTPException(403, "task scope does not permit room_files.search")
+            blocked = check_tool_policy_allowed(conn, task, space, "room_files.search")
+            if blocked is not None:
+                raise HTTPException(403, blocked)
             q = body.query.strip()
             params: list[Any] = [space["space_id"], min_epoch, task["epoch"]]
             art_filter = ""
@@ -446,8 +474,9 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
     def read_room_file(task_id: str, body: RoomFileReadIn, _=AgentsOrCoreCaller) -> dict:
         with db.tx() as conn:
             task, space, min_epoch, permitted = _active_task_and_room(conn, task_id)
-            if not _scope_allows(task.get("scope"), "room_files.read"):
-                raise HTTPException(403, "task scope does not permit room_files.read")
+            blocked = check_tool_policy_allowed(conn, task, space, "room_files.read")
+            if blocked is not None:
+                raise HTTPException(403, blocked)
             art = conn.execute(
                 """
                 select * from artifact
@@ -492,6 +521,11 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
         """List uploaded files visible to this task's current epoch (metadata only, for prompt context)."""
         with db.tx() as conn:
             task, space, min_epoch, permitted = _active_task_and_room(conn, task_id)
+            if (
+                check_tool_policy_allowed(conn, task, space, "room_files.search") is not None
+                and check_tool_policy_allowed(conn, task, space, "room_files.read") is not None
+            ):
+                return []
             rows = conn.execute(
                 """
                 select artifact_id, name, kind, size_bytes, page_count, uploaded_by, meta, label_ids, created_at

@@ -1,8 +1,9 @@
-"""Sub-50ms live streaming hub for session-svc: token deltas, tool activity, and space refresh signals.
+"""Sub-50ms live streaming hub for session-svc: token deltas, tool activity, presence, typing, and space events.
 
-Ephemeral in-memory drafts live ONLY while a task is actively running and are cleared immediately upon delivery,
-cancellation, failure, or TTL expiry (never written to WORM audit). A background PostgreSQL ``LISTEN conclave_live``
-loop relays notifications across replicas on EKS so multi-pod deployments stream identically to local single-process runs.
+Ephemeral in-memory drafts, room presence, and typing indicators live ONLY while active and are cleared upon delivery,
+disconnect, cancellation, failure, or TTL expiry (never written to WORM audit). A background PostgreSQL
+``LISTEN conclave_live`` loop relays notifications across replicas on EKS so multi-pod deployments behave identically
+to local single-process runs.
 """
 
 from __future__ import annotations
@@ -27,7 +28,9 @@ MAX_DRAFT_CHARS = 131_072
 MAX_ACTIVITIES = 40
 DRAFT_TTL_SECONDS = 300.0
 CLOSED_TOMBSTONE_TTL_SECONDS = 120.0
-SWEEP_INTERVAL_SECONDS = 30.0
+PRESENCE_TTL_SECONDS = 40.0
+TYPING_TTL_SECONDS = 6.0
+SWEEP_INTERVAL_SECONDS = 5.0
 NOTIFY_CHANNEL = "conclave_live"
 
 
@@ -58,6 +61,13 @@ class TaskStreamDraft:
         }
 
 
+@dataclass
+class _PresenceEntry:
+    display_name: str
+    # Multi-tab reference map: client_id -> last_seen_monotonic
+    clients: dict[str, float] = field(default_factory=dict)
+
+
 class LiveHub:
     """Thread-safe pub/sub broker bridging sync FastAPI routes and async SSE subscribers."""
 
@@ -67,6 +77,11 @@ class LiveHub:
         self._drafts: dict[str, dict[str, TaskStreamDraft]] = defaultdict(dict)
         # Tombstones for terminally cleared tasks (done/cancelled/failed) so late in-flight frames never resurrect drafts.
         self._closed_tasks: dict[str, float] = {}
+        # Ephemeral room presence (never defaultdict, so misses/leaves never allocate empty space entries — M11):
+        # space_id -> { principal_id: _PresenceEntry }
+        self._presence: dict[str, dict[str, _PresenceEntry]] = {}
+        # Ephemeral room typing: space_id -> { principal_id: (display_name, expires_at_monotonic) }
+        self._typing: dict[str, dict[str, tuple[str, float]]] = {}
         self._last_sweep = time.monotonic()
         # space_id -> set of (loop, asyncio.Queue)
         self._subs: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]]] = defaultdict(set)
@@ -102,7 +117,25 @@ class LiveHub:
                                     continue
                                 payload.pop("origin", None)
                                 sid = payload.get("space_id")
-                                if sid:
+                                if not sid:
+                                    continue
+                                ptype = payload.get("type")
+                                if ptype == "presence_op":
+                                    self._apply_presence_local(
+                                        sid,
+                                        str(payload.get("principal_id") or ""),
+                                        str(payload.get("display_name") or ""),
+                                        online=bool(payload.get("online")),
+                                        client_id=str(payload.get("client_id") or "default"),
+                                    )
+                                elif ptype == "typing_op":
+                                    self._apply_typing_local(
+                                        sid,
+                                        str(payload.get("principal_id") or ""),
+                                        str(payload.get("display_name") or ""),
+                                        typing=bool(payload.get("typing")),
+                                    )
+                                else:
                                     self._dispatch_local(sid, payload, from_pg=True)
                             self._sweep_stale()
                 except (psycopg.Error, OSError) as exc:
@@ -117,10 +150,77 @@ class LiveHub:
     def stop(self) -> None:
         self._pg_stop.set()
 
-    def _sweep_all_locked(self, *, force: bool = False) -> None:
+    def _fanout(
+        self,
+        targets: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]],
+        event: dict[str, Any],
+    ) -> None:
+        for loop, q in targets:
+            if loop.is_closed():
+                continue
+
+            def _put(queue=q, item=event) -> None:
+                if queue.full():
+                    try:
+                        queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                try:
+                    queue.put_nowait(item)
+                except asyncio.QueueFull:
+                    pass
+
+            try:
+                loop.call_soon_threadsafe(_put)
+            except RuntimeError:
+                pass
+
+    def _presence_list_locked(self, space_id: str, now: float) -> tuple[list[dict[str, str]], bool]:
+        """Return (sorted_viewers, expired_any). Removes expired client tabs & empty space dicts."""
+        pmap = self._presence.get(space_id)
+        if not pmap:
+            return [], False
+        expired_principals: list[str] = []
+        for pid, entry in pmap.items():
+            stale_cids = [cid for cid, ts in entry.clients.items() if now - ts > PRESENCE_TTL_SECONDS]
+            for cid in stale_cids:
+                entry.clients.pop(cid, None)
+            if not entry.clients:
+                expired_principals.append(pid)
+        for pid in expired_principals:
+            pmap.pop(pid, None)
+        if not pmap:
+            self._presence.pop(space_id, None)
+            return [], bool(expired_principals)
+        viewers = [
+            {"principal_id": pid, "display_name": entry.display_name}
+            for pid, entry in sorted(pmap.items(), key=lambda kv: kv[1].display_name.lower())
+        ]
+        return viewers, bool(expired_principals)
+
+    def _typing_list_locked(self, space_id: str, now: float) -> tuple[list[dict[str, str]], bool]:
+        """Return (sorted_typers, expired_any). Removes expired typers & empty space dicts."""
+        tmap = self._typing.get(space_id)
+        if not tmap:
+            return [], False
+        expired = [pid for pid, (_, exp) in tmap.items() if now >= exp]
+        for pid in expired:
+            tmap.pop(pid, None)
+        if not tmap:
+            self._typing.pop(space_id, None)
+            return [], bool(expired)
+        typers = [
+            {"principal_id": pid, "display_name": name}
+            for pid, (name, _) in sorted(tmap.items(), key=lambda kv: kv[1][0].lower())
+        ]
+        return typers, bool(expired)
+
+    def _sweep_all_locked(
+        self, *, force: bool = False
+    ) -> list[tuple[list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]], dict[str, Any]]]:
         now = time.monotonic()
         if not force and now - self._last_sweep < SWEEP_INTERVAL_SECONDS:
-            return
+            return []
         self._last_sweep = now
         empty_spaces: list[str] = []
         for sid, space_map in self._drafts.items():
@@ -137,9 +237,28 @@ class LiveHub:
         for tid in expired_closed:
             self._closed_tasks.pop(tid, None)
 
+        notifications: list[
+            tuple[list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]], dict[str, Any]]
+        ] = []
+        for sid in list(self._presence.keys()):
+            viewers, expired_any = self._presence_list_locked(sid, now)
+            if expired_any:
+                targets = list(self._subs.get(sid, ()))
+                if targets:
+                    notifications.append((targets, {"type": "presence", "space_id": sid, "viewers": viewers}))
+        for sid in list(self._typing.keys()):
+            typers, expired_any = self._typing_list_locked(sid, now)
+            if expired_any:
+                targets = list(self._subs.get(sid, ()))
+                if targets:
+                    notifications.append((targets, {"type": "typing", "space_id": sid, "typers": typers}))
+        return notifications
+
     def _sweep_stale(self) -> None:
         with self._lock:
-            self._sweep_all_locked(force=False)
+            notes = self._sweep_all_locked(force=False)
+        for targets, ev in notes:
+            self._fanout(targets, ev)
 
     def _prune_locked(self, space_id: str) -> None:
         now = time.monotonic()
@@ -152,13 +271,162 @@ class LiveHub:
         if not space_map:
             self._drafts.pop(space_id, None)
 
+    def _apply_presence_local(
+        self,
+        space_id: str,
+        principal_id: str,
+        display_name: str,
+        *,
+        online: bool,
+        client_id: str = "default",
+    ) -> list[dict[str, str]]:
+        if not space_id or not principal_id:
+            return []
+        cid = (client_id or "default")[:64]
+        now = time.monotonic()
+        with self._lock:
+            pmap = self._presence.get(space_id)
+            was_online = bool(pmap and principal_id in pmap and pmap[principal_id].clients)
+            typing_changed = False
+            if online:
+                if pmap is None:
+                    pmap = {}
+                    self._presence[space_id] = pmap
+                entry = pmap.get(principal_id)
+                if entry is None:
+                    entry = _PresenceEntry(display_name=display_name or principal_id)
+                    pmap[principal_id] = entry
+                else:
+                    if display_name:
+                        entry.display_name = display_name
+                entry.clients[cid] = now
+            else:
+                if pmap is not None:
+                    entry = pmap.get(principal_id)
+                    if entry is not None:
+                        entry.clients.pop(cid, None)
+                        if not entry.clients:
+                            pmap.pop(principal_id, None)
+                            tmap = self._typing.get(space_id)
+                            if tmap is not None:
+                                typing_changed = tmap.pop(principal_id, None) is not None
+                                if not tmap:
+                                    self._typing.pop(space_id, None)
+                    if not pmap:
+                        self._presence.pop(space_id, None)
+
+            viewers, expired_pres = self._presence_list_locked(space_id, now)
+            now_online = any(v["principal_id"] == principal_id for v in viewers)
+            typers, expired_typ = self._typing_list_locked(space_id, now)
+            targets = list(self._subs.get(space_id, ()))
+            presence_changed = (was_online != now_online) or expired_pres
+            emit_typing = typing_changed or expired_typ
+        if presence_changed and targets:
+            self._fanout(targets, {"type": "presence", "space_id": space_id, "viewers": viewers})
+        if emit_typing and targets:
+            self._fanout(targets, {"type": "typing", "space_id": space_id, "typers": typers})
+        return viewers
+
+    def _apply_typing_local(
+        self, space_id: str, principal_id: str, display_name: str, *, typing: bool
+    ) -> list[dict[str, str]]:
+        if not space_id or not principal_id:
+            return []
+        now = time.monotonic()
+        with self._lock:
+            tmap = self._typing.get(space_id)
+            was_typing = bool(tmap and principal_id in tmap)
+            if typing:
+                if tmap is None:
+                    tmap = {}
+                    self._typing[space_id] = tmap
+                tmap[principal_id] = (display_name or principal_id, now + TYPING_TTL_SECONDS)
+            elif tmap is not None:
+                tmap.pop(principal_id, None)
+                if not tmap:
+                    self._typing.pop(space_id, None)
+            typers, expired_typ = self._typing_list_locked(space_id, now)
+            targets = list(self._subs.get(space_id, ()))
+            changed = typing or was_typing or expired_typ
+        if changed and targets:
+            self._fanout(targets, {"type": "typing", "space_id": space_id, "typers": typers})
+        return typers
+
+    def update_presence(
+        self,
+        space_id: str,
+        principal_id: str,
+        display_name: str,
+        *,
+        online: bool,
+        client_id: str = "default",
+        conn=None,
+    ) -> list[dict[str, str]]:
+        cid = (client_id or "default")[:64]
+        op = {
+            "type": "presence_op",
+            "space_id": space_id,
+            "principal_id": principal_id,
+            "display_name": display_name,
+            "online": online,
+            "client_id": cid,
+        }
+        self._pg_notify(conn, op)
+        if conn is not None:
+            after_commit(
+                conn,
+                lambda sid=space_id, pid=principal_id, dn=display_name, on=online, c=cid: self._apply_presence_local(
+                    sid, pid, dn, online=on, client_id=c
+                ),
+            )
+            return self.active_presence(space_id)
+        return self._apply_presence_local(space_id, principal_id, display_name, online=online, client_id=cid)
+
+    def update_typing(
+        self, space_id: str, principal_id: str, display_name: str, *, typing: bool, conn=None
+    ) -> list[dict[str, str]]:
+        op = {
+            "type": "typing_op",
+            "space_id": space_id,
+            "principal_id": principal_id,
+            "display_name": display_name,
+            "typing": typing,
+        }
+        self._pg_notify(conn, op)
+        if conn is not None:
+            after_commit(
+                conn,
+                lambda sid=space_id, pid=principal_id, dn=display_name, ty=typing: self._apply_typing_local(
+                    sid, pid, dn, typing=ty
+                ),
+            )
+            return self.active_typing(space_id)
+        return self._apply_typing_local(space_id, principal_id, display_name, typing=typing)
+
+    def active_presence(self, space_id: str) -> list[dict[str, str]]:
+        now = time.monotonic()
+        with self._lock:
+            viewers, expired_any = self._presence_list_locked(space_id, now)
+            targets = list(self._subs.get(space_id, ())) if expired_any else []
+        if expired_any and targets:
+            self._fanout(targets, {"type": "presence", "space_id": space_id, "viewers": viewers})
+        return viewers
+
+    def active_typing(self, space_id: str) -> list[dict[str, str]]:
+        now = time.monotonic()
+        with self._lock:
+            typers, expired_any = self._typing_list_locked(space_id, now)
+            targets = list(self._subs.get(space_id, ())) if expired_any else []
+        if expired_any and targets:
+            self._fanout(targets, {"type": "typing", "space_id": space_id, "typers": typers})
+        return typers
+
     def _apply_to_draft_locked(self, event: dict[str, Any]) -> bool:
         """Apply stream event to in-memory draft. Returns False if duplicate/stale/tombstoned and should be dropped."""
         space_id = event.get("space_id")
         task_id = event.get("task_id")
         if not space_id or not task_id:
             return False
-        self._sweep_all_locked(force=False)
         self._prune_locked(space_id)
         kind = event.get("kind")
         if kind == "clear":
@@ -232,28 +500,15 @@ class LiveHub:
 
     def _dispatch_local(self, space_id: str, event: dict[str, Any], *, from_pg: bool = False) -> None:
         with self._lock:
+            notes = self._sweep_all_locked(force=False)
             if event.get("type") == "stream" and not self._apply_to_draft_locked(event):
-                return
-            targets = list(self._subs.get(space_id, ()))
-        for loop, q in targets:
-            if loop.is_closed():
-                continue
-
-            def _put(queue=q, item=event) -> None:
-                if queue.full():
-                    try:
-                        queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        pass
-                try:
-                    queue.put_nowait(item)
-                except asyncio.QueueFull:
-                    pass
-
-            try:
-                loop.call_soon_threadsafe(_put)
-            except RuntimeError:
-                pass
+                targets = []
+            else:
+                targets = list(self._subs.get(space_id, ()))
+        for nt_targets, nt_ev in notes:
+            self._fanout(nt_targets, nt_ev)
+        if targets:
+            self._fanout(targets, event)
 
     def _pg_notify(self, conn, event: dict[str, Any]) -> None:
         if conn is None:
@@ -314,15 +569,12 @@ class LiveHub:
         if status is not None:
             event["status"] = status
 
-        # Notify peers via PG inside the transaction (delivered on commit, discarded on rollback),
-        # stripping full text/thinking blobs so large frames stay well under PG's 8KB payload limit (M8).
         pg_event = dict(event)
         if kind == "token" and "delta" in pg_event:
             pg_event.pop("text", None)
         if kind == "thinking" and "delta" in pg_event:
             pg_event.pop("thinking", None)
         self._pg_notify(conn, pg_event)
-        # Defer local dispatch until after DB commit so subscribers never observe uncommitted state (M7).
         after_commit(conn, lambda sid=space_id, ev=event: self._dispatch_local(sid, ev))
         return event
 
@@ -363,13 +615,16 @@ class LiveHub:
 
     def active_snapshots(self, space_id: str, *, min_epoch: int = 0) -> list[dict[str, Any]]:
         with self._lock:
-            self._sweep_all_locked(force=False)
+            notes = self._sweep_all_locked(force=False)
             self._prune_locked(space_id)
-            return [
+            snaps = [
                 d.snapshot()
                 for d in self._drafts.get(space_id, {}).values()
                 if d.epoch >= min_epoch
             ]
+        for nt_targets, nt_ev in notes:
+            self._fanout(nt_targets, nt_ev)
+        return snaps
 
     def subscribe(self, space_id: str) -> tuple[asyncio.Queue[dict[str, Any]], Callable[[], None]]:
         loop = asyncio.get_running_loop()

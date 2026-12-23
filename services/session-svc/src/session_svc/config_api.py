@@ -191,6 +191,54 @@ def can_view_playbook(conn, pb: dict, viewer: str) -> bool:
     return True  # firmwide playbook (no division or space restriction)
 
 
+def check_tool_policy_allowed(
+    conn, task: dict, space: dict | None, tool: str, *, check_scope: bool = True
+) -> str | None:
+    """Enforce live platform/division/connector kill-switches, requester active status, epoch, scope, and Cedar.
+
+    Returns a denial reason string if blocked, or None if the tool call is permitted by static/live policy.
+    """
+    server = server_of_tool(tool)
+    pc = latest_platform_config(conn)
+    if pc.get("actions_frozen") and server == "actions":
+        return "outbound actions are frozen by platform policy"
+    if server in (pc.get("disabled_servers") or []):
+        return f"server {server} is disabled by platform policy"
+    if any(tool_matches(p, tool) for p in (pc.get("disabled_tools") or [])):
+        return f"{tool} is disabled by platform policy"
+
+    requester = conn.execute(
+        "select * from principal where principal_id = %s", (task["requested_by"],)
+    ).fetchone()
+    ep_row = conn.execute(
+        "select end_reason from epoch where space_id = %s and epoch = %s",
+        (task["space_id"], task["epoch"]),
+    ).fetchone()
+    if not requester or not requester.get("active", True):
+        return "requester account is inactive"
+    if ep_row and ep_row.get("end_reason") == "revocation":
+        return "epoch ended by an entitlement change"
+    if check_scope and not any(tool_matches(p, tool) for p in (task.get("scope") or [])):
+        return f"{tool} is outside this agent's scope"
+    if not authorize_tool(requester, tool):
+        return f"{task['requested_by']} may not use {tool}"
+
+    div_id = space.get("division_id") if space else None
+    cc = conn.execute("select * from connector_config where server_id = %s", (server,)).fetchone()
+    if cc:
+        if not cc["enabled"]:
+            return f"connector {server} is disabled"
+        if cc["rollout_scope"] == "divisions" and div_id not in (cc["allowed_divisions"] or []):
+            return f"connector {server} is not enabled for this division"
+        if cc["rollout_scope"] == "spaces" and task["space_id"] not in (cc["allowed_spaces"] or []):
+            return f"connector {server} is not enabled for this space"
+    if check_scope and div_id:
+        div = conn.execute("select enabled_tools from division where division_id = %s", (div_id,)).fetchone()
+        if div and div["enabled_tools"] and not any(tool_matches(p, tool) for p in div["enabled_tools"]):
+            return f"{tool} is disabled for division {div_id}"
+    return None
+
+
 def _pattern_covered(candidate: str, allowed_patterns: list[str]) -> bool:
     if not allowed_patterns:
         return True
@@ -1326,50 +1374,28 @@ def build_config_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "unknown task")
             if task["status"] != "running":
                 raise HTTPException(409, f"task is {task['status']}")
-            pc = latest_platform_config(conn)
-            if pc.get("actions_frozen") and server == "actions":
-                return {"status": "blocked", "reason": "outbound actions are frozen by platform policy"}
-            if server in (pc.get("disabled_servers") or []):
-                return {"status": "blocked", "reason": f"server {server} is disabled by platform policy"}
-            if any(tool_matches(p, body.tool) for p in (pc.get("disabled_tools") or [])):
-                return {"status": "blocked", "reason": f"{body.tool} is disabled by platform policy"}
-
             space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
+            blocked_reason = check_tool_policy_allowed(conn, task, space, body.tool)
+            if blocked_reason:
+                return {"status": "blocked", "reason": blocked_reason}
             requester = conn.execute(
                 "select * from principal where principal_id = %s", (task["requested_by"],)
             ).fetchone()
-            ep_row = conn.execute(
-                "select end_reason from epoch where space_id = %s and epoch = %s",
-                (task["space_id"], task["epoch"]),
-            ).fetchone()
-            if not requester or not requester.get("active", True):
-                return {"status": "blocked", "reason": "requester account is inactive"}
-            if ep_row and ep_row.get("end_reason") == "revocation":
-                return {"status": "blocked", "reason": "epoch ended by an entitlement change"}
-            if not any(tool_matches(p, body.tool) for p in task["scope"]):
-                return {"status": "blocked", "reason": f"{body.tool} is outside this agent's scope"}
-            if not authorize_tool(requester, body.tool):
-                return {"status": "blocked", "reason": f"{task['requested_by']} may not use {body.tool}"}
-            div_id = space.get("division_id") if space else None
-            cc = conn.execute("select * from connector_config where server_id = %s", (server,)).fetchone()
-            if cc:
-                if not cc["enabled"]:
-                    return {"status": "blocked", "reason": f"connector {server} is disabled"}
-                if cc["rollout_scope"] == "divisions" and div_id not in (cc["allowed_divisions"] or []):
-                    return {"status": "blocked", "reason": f"connector {server} is not enabled for this division"}
-                if cc["rollout_scope"] == "spaces" and task["space_id"] not in (cc["allowed_spaces"] or []):
-                    return {"status": "blocked", "reason": f"connector {server} is not enabled for this space"}
-            if div_id:
-                div = conn.execute("select enabled_tools from division where division_id = %s", (div_id,)).fetchone()
-                if div and div["enabled_tools"] and not any(tool_matches(p, body.tool) for p in div["enabled_tools"]):
-                    return {"status": "blocked", "reason": f"{body.tool} is disabled for division {div_id}"}
 
             reads = conn.execute(
                 "select distinct label_id from read_log where root_task_id = %s order by label_id",
                 (task["root_task_id"],),
             ).fetchall()
             label_ids = [r["label_id"] for r in reads]
-            untrusted = bool(reads)
+            untrusted_row = conn.execute(
+                """select exists (
+                     select 1 from read_log
+                     where root_task_id = %s
+                       and (server <> 'memory' or coalesce((evidence->>'untrusted')::boolean, false) = true)
+                   ) as u""",
+                (task["root_task_id"],),
+            ).fetchone()
+            untrusted = bool(untrusted_row and untrusted_row["u"])
             canon = canonical_tool_args(body.tool, body.args)
 
             # For outbound actions with recipients, run recipient existence + flow check BEFORE creating any approval!
@@ -1749,10 +1775,14 @@ def build_config_router(db: Database) -> APIRouter:
                 pid for pid in current_members if not meets_admission(groups_of(conn, pid), body.admission)
             ]
             if removed:
+                from .bridge import disable_bindings_for_removed_member
+
                 conn.execute(
                     "delete from space_member where space_id = %s and principal_id = any(%s)",
                     (space_id, removed),
                 )
+                for rem_pid in removed:
+                    disable_bindings_for_removed_member(conn, space_id, rem_pid)
                 cancelled = conn.execute(
                     "update task set status = 'cancelled', ended_at = now() where space_id = %s and requested_by = any(%s) and status = 'running' returning task_id",
                     (space_id, removed),

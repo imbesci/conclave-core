@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from contextlib import asynccontextmanager
 from typing import Any, Literal
@@ -19,8 +20,8 @@ from conclave_contracts import AgentDefinition, EpochInfo, TaskRecord
 from conclave_db import Database
 from conclave_db.db import IamConnection
 from conclave_labels import label_set_readable
-from conclave_policy import authorize_join, groups_of, meets_admission, viewer_permitted
-from conclave_service import EdgeOrCoreCaller, ServiceCaller, create_app, new_id
+from conclave_policy import authorize_join, groups_of, intern_label, meets_admission, viewer_permitted
+from conclave_service import EdgeOrCoreCaller, ServiceCaller, create_app, new_id, require_caller_roles
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -28,6 +29,7 @@ from pydantic import BaseModel, Field
 from .audit import build_audit_router
 from .bridge import (
     build_bridge_router,
+    disable_bindings_for_removed_member,
     dispatch_pending_bridge_deliveries,
     publish_approval_to_bridges,
     publish_space_answer_to_bridges,
@@ -36,17 +38,24 @@ from .compliance import build_compliance_router, expire_wall_crossings, has_acti
 from .config_api import (
     build_config_router,
     can_decide_approval_stage,
+    check_tool_policy_allowed,
     ensure_approval_satisfies_stages,
     evaluate_approval_policies,
     has_role,
     latest_platform_config,
     principal_roles,
 )
+from .diffs import build_diffs_router
 from .epochs import epoch_info, members, start_new_epoch
 from .live import hub
 from .scheduler import build_scheduler_router, finalize_playbook_run, service_principal_id
 from .scim import build_scim_router
-from .uploads import build_uploads_router
+from .skills import build_skills_router
+from .uploads import _division_upload_labels, _room_file_min_epoch, build_uploads_router
+
+_AgentsOrCoreCaller = require_caller_roles(
+    "agents:conclave-agents-worker", "agents:conclave-agents-api", "core:conclave-core"
+)
 
 log = logging.getLogger("conclave.session")
 db = Database()
@@ -117,10 +126,13 @@ def _rescope_principal_spaces(
                     person, space, other_barriers, qualifies, has_wall_crossing=crossed
                 ).allowed
             if not qualifies or not barrier_ok:
+                from .bridge import disable_bindings_for_removed_member
+
                 conn.execute(
                     "delete from space_member where space_id = %s and principal_id = %s",
                     (space["space_id"], principal_id),
                 )
+                disable_bindings_for_removed_member(conn, space["space_id"], principal_id)
                 conn.execute(
                     """update task set status = 'cancelled', ended_at = now()
                        where space_id = %s and requested_by = %s and status = 'running'""",
@@ -131,10 +143,13 @@ def _rescope_principal_spaces(
         if space["kind"] == "private" and barrier_changed and person:
             crossed = has_active_wall_crossing(conn, principal_id, space["space_id"])
             if not authorize_join(person, space, other_barriers, True, has_wall_crossing=crossed).allowed:
+                from .bridge import disable_bindings_for_removed_member
+
                 conn.execute(
                     "delete from space_member where space_id = %s and principal_id = %s",
                     (space["space_id"], principal_id),
                 )
+                disable_bindings_for_removed_member(conn, space["space_id"], principal_id)
                 conn.execute(
                     """update task set status = 'cancelled', ended_at = now()
                        where space_id = %s and requested_by = %s and status = 'running'""",
@@ -411,7 +426,7 @@ def check_invite(body: CheckInviteIn, _=ServiceCaller) -> dict:
 
 
 @app.post("/v1/spaces")
-def create_space(body: SpaceIn, _=ServiceCaller) -> dict:
+def create_space(body: SpaceIn, _=EdgeOrCoreCaller) -> dict:
     if body.space_id and body.space_id.startswith("personal_"):
         raise HTTPException(400, "space_id cannot use the reserved personal_ prefix")
     if body.kind == "division" and (not body.admission or any(not alt for alt in body.admission)):
@@ -517,7 +532,7 @@ def get_epoch(space_id: str, epoch: int, _=ServiceCaller) -> Any:
 
 
 @app.post("/v1/spaces/{space_id}/members")
-def add_member(space_id: str, body: MemberIn, _=ServiceCaller) -> dict:
+def add_member(space_id: str, body: MemberIn, _=EdgeOrCoreCaller) -> dict:
     with db.tx() as conn:
         expire_wall_crossings(conn, space_id=space_id, principal_id=body.principal_id)
         space = _space(conn, space_id, for_update=True)
@@ -552,12 +567,13 @@ def add_member(space_id: str, body: MemberIn, _=ServiceCaller) -> dict:
 
 
 @app.delete("/v1/spaces/{space_id}/members/{principal_id}")
-def remove_member(space_id: str, principal_id: str, _=ServiceCaller) -> dict:
+def remove_member(space_id: str, principal_id: str, _=EdgeOrCoreCaller) -> dict:
     with db.tx() as conn:
         space = _space(conn, space_id, for_update=True)
         conn.execute(
             "delete from space_member where space_id = %s and principal_id = %s", (space_id, principal_id)
         )
+        disable_bindings_for_removed_member(conn, space_id, principal_id)
         if space["kind"] == "division":
             return {"space_id": space_id, "epoch": space["current_epoch"], "changed": False}
         info = start_new_epoch(conn, space, "member_left")
@@ -801,14 +817,22 @@ def get_task(task_id: str, viewer: str | None = None, _=ServiceCaller) -> Any:
 
 
 def _task_sources(conn, root_task_id: str) -> list[dict]:
-    """Deduplicated source citations read by a task tree (with optional kind/title, never label IDs or group names)."""
+    """Deduplicated source citations read by a task tree (real evidence ranked ahead of pins; never label IDs)."""
     rows = conn.execute(
         """
-        select distinct on (server, object_ref)
-               server, object_ref, evidence
-        from read_log
-        where root_task_id = %s and object_ref is not null and object_ref <> '' and object_ref <> 'derived'
-        order by server, object_ref, (evidence <> '{}'::jsonb) desc, id desc
+        select server, object_ref, evidence
+        from (
+          select distinct on (server, object_ref)
+                 server, object_ref, evidence
+          from read_log
+          where root_task_id = %s
+            and object_ref is not null
+            and object_ref <> ''
+            and object_ref <> 'derived'
+            and server <> 'skills'
+          order by server, object_ref, (evidence <> '{}'::jsonb) desc, id desc
+        ) dedup
+        order by (server = 'memory') asc, server asc, object_ref asc
         limit 30
         """,
         (root_task_id,),
@@ -832,7 +856,7 @@ def get_task_sources(task_id: str, _=ServiceCaller) -> list[dict]:
         return _task_sources(conn, task["root_task_id"])
 
 
-_ALLOWED_CITATION_SERVERS = frozenset({"store1", "docs", "room_files", "crm", "sandbox"})
+_ALLOWED_CITATION_SERVERS = frozenset({"store1", "docs", "room_files", "memory", "crm", "sandbox"})
 
 
 def _validate_citation_params(server: str, object_ref: str) -> tuple[str, str]:
@@ -1229,7 +1253,11 @@ def label_set(task_id: str, _=ServiceCaller) -> dict:
         task = _task(conn, task_id)
         ids = _context_label_set(conn, task)
         row = conn.execute(
-            "select exists (select 1 from read_log where root_task_id = %s) as tainted",
+            """select exists (
+                 select 1 from read_log
+                 where root_task_id = %s
+                   and (server <> 'memory' or coalesce((evidence->>'untrusted')::boolean, false) = true)
+               ) as tainted""",
             (task["root_task_id"],),
         ).fetchone()
         return {"label_ids": ids, "untrusted_data_read": bool(row["tainted"])}
@@ -1562,7 +1590,7 @@ class ShareIn(BaseModel):
 
 
 @app.post("/v1/messages/{message_id}/share")
-def share_message(message_id: str, body: ShareIn, _=ServiceCaller) -> dict:
+def share_message(message_id: str, body: ShareIn, _=EdgeOrCoreCaller) -> dict:
     """Share an agent answer into another space if and only if its label set fits the destination's current epoch.
 
     * Restricted to ``kind == 'agent'`` (never approval cards, events, or task messages — C1).
@@ -1570,6 +1598,7 @@ def share_message(message_id: str, body: ShareIn, _=ServiceCaller) -> dict:
     * When blocked, never names who or which source caused the block.
     """
     with db.tx() as conn:
+        expire_wall_crossings(conn, space_id=body.target_space_id, principal_id=body.shared_by)
         src = conn.execute("select * from message where message_id = %s", (message_id,)).fetchone()
         if not src or src["kind"] != "agent":
             raise HTTPException(404, "unknown message")
@@ -1599,7 +1628,8 @@ def share_message(message_id: str, body: ShareIn, _=ServiceCaller) -> dict:
             prompt = None
             if src["task_id"]:
                 prow = conn.execute(
-                    "select body->>'prompt' as prompt from message where task_id = %s and kind = 'task' order by created_at limit 1",
+                    """select coalesce(nullif(body->>'rendered_prompt', ''), body->>'prompt') as prompt
+                       from message where task_id = %s and kind = 'task' order by created_at limit 1""",
                     (src["task_id"],),
                 ).fetchone()
                 prompt = prow["prompt"] if prow else None
@@ -1613,8 +1643,22 @@ def share_message(message_id: str, body: ShareIn, _=ServiceCaller) -> dict:
             )
         sharer = _principal(conn, body.shared_by)["display_name"]
         origin = "their workspace" if src_space["kind"] == "personal" else src_space["name"]
+        copied_body = {
+            k: v
+            for k, v in (src["body"] or {}).items()
+            if k
+            not in {
+                "playbook_id",
+                "playbook_run_id",
+                "previous_run_id",
+                "playbook_slug",
+                "playbook_name",
+                "playbook_diff",
+                "material_change",
+            }
+        }
         new_body = {
-            **src["body"],
+            **copied_body,
             "shared_by": body.shared_by,
             "shared_by_name": sharer,
             "shared_from": origin,
@@ -1635,6 +1679,7 @@ def share_message(message_id: str, body: ShareIn, _=ServiceCaller) -> dict:
                 src["task_id"],
             ),
         )
+        hub.publish_space_event(target["space_id"], "message", epoch=int(target["current_epoch"]), conn=conn)
     return {"message_id": new_msg_id, "space_id": target["space_id"], "epoch": target["current_epoch"]}
 
 
@@ -1711,6 +1756,13 @@ def get_artifact(
                     raise HTTPException(404, "unknown artifact")
             if not label_set_readable(row["label_ids"], set(ep["permitted_label_ids"])):
                 raise HTTPException(404, "unknown artifact")
+            # Pass2-#13: Enforce room_files kill-switch on sandbox load_data artifact reads too!
+            if (
+                row.get("uploaded_by") is not None
+                and check_tool_policy_allowed(conn, task, space, "room_files.read", check_scope=False)
+                is not None
+            ):
+                raise HTTPException(403, "room_files is disabled by policy")
         return row
 
 
@@ -1733,50 +1785,175 @@ def list_artifacts(space_id: str, viewer: str, _=ServiceCaller) -> list[dict]:
         return [r for r in rows if label_set_readable(r["label_ids"], mine)]
 
 
-# ---------------------------------------------------------------- labeled space memory
+# ---------------------------------------------------------------- labeled space memory (Pinned Room Context)
 
 
 class MemoryIn(BaseModel):
     task_id: str | None = None
+    source_message_id: str | None = None
     label_ids: list[int] = Field(default_factory=list)
-    body: str
-    created_by: str
+    title: str = Field(default="", max_length=160)
+    body: str = Field(default="", max_length=4000)
+    created_by: str = Field(min_length=1, max_length=120)
+    pinned: bool = True
+
+
+_MemoryWriteCaller = require_caller_roles(
+    "edge:conclave-edge-api", "core:conclave-core", "agents:conclave-agents-worker", "agents:conclave-agents-api"
+)
+
+
+def _clean_memory_title(raw: str) -> str:
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", raw or "")
+    cleaned = re.sub(r"[\r\n\t]+", " ", cleaned)
+    return re.sub(r" {2,}", " ", cleaned).strip()[:160]
 
 
 @app.post("/v1/spaces/{space_id}/memories")
-def create_memory(space_id: str, body: MemoryIn, _=ServiceCaller) -> dict:
+def create_memory(space_id: str, body: MemoryIn, _=_MemoryWriteCaller) -> dict:
     with db.tx() as conn:
+        expire_wall_crossings(conn, space_id=space_id)
         space = _space(conn, space_id, for_update=False)
+        creator = _principal(conn, body.created_by)
+        if not creator.get("active", True):
+            raise HTTPException(403, "account is inactive")
+        mem = conn.execute(
+            "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+            (space_id, body.created_by),
+        ).fetchone()
+        if not mem and not creator.get("is_service"):
+            raise HTTPException(403, "not a member")
+        mine = viewer_permitted(conn, body.created_by)
         labels = list(body.label_ids)
-        if body.task_id:
-            task = _task(conn, body.task_id)
+        task_id = body.task_id
+        source_msg_id = body.source_message_id
+        text_body = body.body.strip()
+        title = _clean_memory_title(body.title)
+        pin_untrusted = False
+        pin_truncated = False
+
+        if source_msg_id:
+            src_msg = conn.execute(
+                "select * from message where message_id = %s and space_id = %s",
+                (source_msg_id, space_id),
+            ).fetchone()
+            if not src_msg:
+                raise HTTPException(404, "unknown message")
+            if mem and space["kind"] == "private" and src_msg["epoch"] < mem["joined_epoch"]:
+                raise HTTPException(404, "unknown message")
+            if not label_set_readable(src_msg["label_ids"], mine):
+                raise HTTPException(404, "unknown message")
+            src_body = src_msg.get("body") or {}
+            # M12: Do not allow pinning compliance-released no-reshare messages (their empty labels would strip the restriction).
+            if src_body.get("released") or src_body.get("no_reshare"):
+                raise HTTPException(
+                    403,
+                    "Compliance-released items marked no-reshare cannot be pinned into room context.",
+                )
+            # M13: Always copy canonical body & task_id from source message so pin authorship cannot be spoofed.
+            if task_id and src_msg.get("task_id") and task_id != src_msg["task_id"]:
+                raise HTTPException(400, "task_id does not match source_message_id")
+            labels = sorted(set(labels) | set(src_msg["label_ids"]))
+            epoch = int(src_msg["epoch"])
+            task_id = src_msg.get("task_id")
+            raw_text = str(src_body.get("text") or "").strip()
+            # Pass2-#15: Explicitly mark when a long answer was truncated at the 4,000-char memory cap.
+            pin_truncated = len(raw_text) > 4000
+            text_body = raw_text[:4000]
+            if not title:
+                first_line = (text_body.splitlines()[0] if text_body else "Pinned answer").lstrip("#*•- ").strip()
+                title = _clean_memory_title(first_line)[:90] or "Pinned insight"
+            # Pass2-#11: Preserve untrusted data taint when pinning an agent answer or tainted task output!
+            if task_id:
+                st = conn.execute("select root_task_id from task where task_id = %s", (task_id,)).fetchone()
+                if st:
+                    ut = conn.execute(
+                        """select exists (
+                             select 1 from read_log
+                             where root_task_id = %s
+                               and (server <> 'memory' or coalesce((evidence->>'untrusted')::boolean, false) = true)
+                           ) as u""",
+                        (st["root_task_id"],),
+                    ).fetchone()
+                    pin_untrusted = bool(ut and ut["u"])
+            elif src_msg["kind"] == "agent":
+                pin_untrusted = True
+        elif task_id:
+            task = _task(conn, task_id)
             if task["space_id"] != space_id:
                 raise HTTPException(403, "task does not belong to this space")
             labels = sorted(set(labels) | set(_context_label_set(conn, task)))
-            epoch = task["epoch"]
+            epoch = int(task["epoch"])
+            ut = conn.execute(
+                """select exists (
+                     select 1 from read_log
+                     where root_task_id = %s
+                       and (server <> 'memory' or coalesce((evidence->>'untrusted')::boolean, false) = true)
+                   ) as u""",
+                (task["root_task_id"],),
+            ).fetchone()
+            pin_untrusted = bool(ut and ut["u"])
         else:
-            epoch = space["current_epoch"]
+            epoch = int(space["current_epoch"])
+
+        # Pass2-#16: Always attach division admission labels on ALL pin paths in a division space!
+        if space["kind"] == "division":
+            div_labels = _division_upload_labels(conn, space)
+            labels = sorted(set(labels) | set(div_labels))
+
+        if not text_body:
+            raise HTTPException(400, "memory body cannot be empty")
+        if labels and not label_set_readable(labels, mine):
+            raise HTTPException(403, "creator lacks required label entitlements")
         ep = epoch_info(conn, space_id, epoch)
         if not ep or not label_set_readable(labels, set(ep["permitted_label_ids"])):
             raise HTTPException(403, "memory labels exceed epoch scope")
+        # Also verify the space's CURRENT epoch permits the labels if pinning a message from an earlier non-revoked epoch.
+        cur_ep = epoch_info(conn, space_id, int(space["current_epoch"]))
+        if cur_ep and not label_set_readable(labels, set(cur_ep["permitted_label_ids"])):
+            raise HTTPException(403, "memory labels exceed current room scope")
+
         memory_id = new_id("mem")
-        conn.execute(
-            "insert into memory (memory_id, space_id, epoch, task_id, label_ids, body, created_by) values (%s, %s, %s, %s, %s, %s, %s)",
-            (memory_id, space_id, epoch, body.task_id, labels, body.body, body.created_by),
-        )
-    return {"memory_id": memory_id, "label_ids": labels}
+        conn.execute("select set_config('conclave.actor', %s, true)", (body.created_by,))
+        row = conn.execute(
+            """
+            insert into memory (memory_id, space_id, epoch, task_id, source_message_id, label_ids, title, body, created_by, pinned, untrusted, truncated)
+            values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            returning *
+            """,
+            (
+                memory_id,
+                space_id,
+                epoch,
+                task_id,
+                source_msg_id,
+                labels,
+                title,
+                text_body,
+                body.created_by,
+                body.pinned,
+                pin_untrusted,
+                pin_truncated,
+            ),
+        ).fetchone()
+        hub.publish_space_event(space_id, "memory", epoch=epoch, conn=conn)
+    return {**dict(row), "created_by_name": creator["display_name"]}
 
 
 @app.get("/v1/spaces/{space_id}/memories")
 def list_memories(
     space_id: str, viewer: str | None = None, epoch: int | None = None, limit: int = 50, _=ServiceCaller
 ) -> list[dict]:
-    """Return only space memories whose label set is readable by the epoch (and viewer if provided)."""
+    """Return only space memories whose label set is readable by the epoch (and active viewer if provided)."""
     with db.tx() as conn:
+        expire_wall_crossings(conn, space_id=space_id)
         space = _space(conn, space_id, for_update=False)
         min_epoch = 0
         mine: set[int] | None = None
         if viewer:
+            vp = conn.execute("select active from principal where principal_id = %s", (viewer,)).fetchone()
+            if not vp or not vp.get("active", True):
+                raise HTTPException(403, "account is inactive")
             mem = conn.execute(
                 "select joined_epoch from space_member where space_id = %s and principal_id = %s",
                 (space_id, viewer),
@@ -1791,11 +1968,206 @@ def list_memories(
         permitted = set(ep["permitted_label_ids"])
         if mine is not None:
             permitted &= mine
+        agent_min_epoch = _room_file_min_epoch(conn, space)
         rows = conn.execute(
-            "select * from memory where space_id = %s and epoch >= %s order by created_at desc limit %s",
+            """
+            select m.*, coalesce(p.display_name, m.created_by) as created_by_name
+            from memory m
+            left join principal p on p.principal_id = m.created_by
+            where m.space_id = %s and m.epoch >= %s
+            order by m.created_at desc
+            limit %s
+            """,
             (space_id, min_epoch, max(1, min(limit, 200))),
         ).fetchall()
-        return [r for r in rows if label_set_readable(r["label_ids"], permitted)]
+        return [
+            {
+                **dict(r),
+                "agent_visible": (space["kind"] != "private" or int(r["epoch"]) >= agent_min_epoch),
+            }
+            for r in rows
+            if label_set_readable(r["label_ids"], permitted)
+        ]
+
+
+@app.delete("/v1/spaces/{space_id}/memories/{memory_id}")
+def delete_memory(space_id: str, memory_id: str, actor: str, _=EdgeOrCoreCaller) -> dict:
+    with db.tx() as conn:
+        expire_wall_crossings(conn, space_id=space_id)
+        p = conn.execute("select active from principal where principal_id = %s", (actor,)).fetchone()
+        if not p or not p.get("active", True):
+            raise HTTPException(403, "account is inactive")
+        space = _space(conn, space_id, for_update=False)
+        mem_ship = conn.execute(
+            "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+            (space_id, actor),
+        ).fetchone()
+        if not mem_ship:
+            raise HTTPException(404, "unknown memory")
+        row = conn.execute(
+            "select * from memory where memory_id = %s and space_id = %s",
+            (memory_id, space_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "unknown memory")
+        if space["kind"] == "private" and row["epoch"] < mem_ship["joined_epoch"]:
+            raise HTTPException(404, "unknown memory")
+        if not label_set_readable(row["label_ids"], viewer_permitted(conn, actor)):
+            raise HTTPException(404, "unknown memory")
+        if space["kind"] == "division":
+            div_id = space.get("division_id")
+            can_unpin = (
+                row["created_by"] == actor
+                or has_role(conn, actor, "platform_admin")
+                or (div_id is not None and has_role(conn, actor, "division_admin", div_id))
+            )
+            if not can_unpin:
+                raise HTTPException(403, "only the author or a division admin can unpin this item")
+        elif space["kind"] == "private" and row["created_by"] != actor:
+            raise HTTPException(403, "only the author of this pin can unpin it in a private room")
+        conn.execute("select set_config('conclave.actor', %s, true)", (actor,))
+        conn.execute("delete from memory where memory_id = %s", (memory_id,))
+        hub.publish_space_event(space_id, "memory", epoch=int(space["current_epoch"]), conn=conn)
+    return {"deleted": True, "memory_id": memory_id}
+
+
+def _record_memory_taint(conn, task: dict, mem_row: dict) -> None:
+    from conclave_labels import Label
+
+    lids = list(mem_row["label_ids"] or [])
+    if not lids:
+        lids = [int(intern_label(conn, Label.of([], [])))]
+    ev = {
+        "kind": "passage",
+        "title": mem_row["title"] or "Pinned room context",
+        "text": mem_row["body"][:2000],
+        "created_by": mem_row["created_by_name"],
+        "untrusted": bool(mem_row.get("untrusted", False)),
+    }
+    for idx, lid in enumerate(lids):
+        exists = conn.execute(
+            """
+            select 1 from read_log
+            where task_id = %s and label_id = %s and server = 'memory' and object_ref = %s
+            limit 1
+            """,
+            (task["task_id"], int(lid), mem_row["memory_id"]),
+        ).fetchone()
+        if not exists:
+            conn.execute(
+                """
+                insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
+                values (%s, %s, %s, 'memory', %s, %s)
+                """,
+                (
+                    task["task_id"],
+                    task["root_task_id"],
+                    int(lid),
+                    mem_row["memory_id"],
+                    json.dumps(ev) if idx == 0 else "{}",
+                ),
+            )
+
+
+@app.get("/v1/tasks/{task_id}/memories")
+def list_task_memories(task_id: str, limit: int = 10, _=_AgentsOrCoreCaller) -> dict:
+    """Return pinned room memories safe for an active task's current epoch, tainting ONLY those returned."""
+    cap = max(1, min(limit, 15))
+    with db.tx() as conn:
+        task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
+        if not task:
+            raise HTTPException(404, "unknown task")
+        space = _space(conn, task["space_id"], for_update=False)
+        info = epoch_info(conn, space["space_id"], task["epoch"])
+        if (
+            task["status"] != "running"
+            or task["epoch"] != space["current_epoch"]
+            or (info and info["end_reason"] == "revocation")
+        ):
+            raise HTTPException(409, "task is no longer active in the current epoch")
+        # Pass2-#13: Enforce platform/connector kill-switches on memory reads!
+        if check_tool_policy_allowed(conn, task, space, "memory.read", check_scope=False) is not None:
+            return {"memories": [], "total_count": 0, "truncated": False}
+        permitted = set(info["permitted_label_ids"]) if info else set()
+        min_epoch = _room_file_min_epoch(conn, space)
+        rows = conn.execute(
+            """
+            select m.memory_id, m.title, m.body, m.label_ids, m.epoch, m.created_by, m.created_at,
+                   m.untrusted, m.truncated,
+                   coalesce(p.display_name, m.created_by) as created_by_name
+            from memory m
+            left join principal p on p.principal_id = m.created_by
+            where m.space_id = %s and m.pinned = true and m.epoch >= %s and m.epoch <= %s
+            order by m.created_at desc
+            limit 50
+            """,
+            (space["space_id"], min_epoch, task["epoch"]),
+        ).fetchall()
+        visible = [r for r in rows if label_set_readable(r["label_ids"], permitted)]
+        selected = visible[:cap]
+        for r in selected:
+            _record_memory_taint(conn, task, r)
+        return {
+            "memories": [
+                {
+                    "memory_id": r["memory_id"],
+                    "title": r["title"],
+                    "body": r["body"],
+                    "created_by": r["created_by"],
+                    "created_by_name": r["created_by_name"],
+                    "created_at": r["created_at"],
+                    "truncated": bool(r.get("truncated", False)),
+                }
+                for r in selected
+            ],
+            "total_count": len(visible),
+            "truncated": len(visible) > len(selected) or any(bool(r.get("truncated")) for r in selected),
+        }
+
+
+@app.get("/v1/tasks/{task_id}/memories/{memory_id}")
+def read_task_memory(task_id: str, memory_id: str, _=_AgentsOrCoreCaller) -> dict:
+    """Read the full unclipped text of one pinned room memory visible to an active task, recording taint."""
+    with db.tx() as conn:
+        task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
+        if not task:
+            raise HTTPException(404, "unknown task")
+        space = _space(conn, task["space_id"], for_update=False)
+        info = epoch_info(conn, space["space_id"], task["epoch"])
+        if (
+            task["status"] != "running"
+            or task["epoch"] != space["current_epoch"]
+            or (info and info["end_reason"] == "revocation")
+        ):
+            raise HTTPException(409, "task is no longer active in the current epoch")
+        blocked = check_tool_policy_allowed(conn, task, space, "memory.read", check_scope=False)
+        if blocked is not None:
+            raise HTTPException(403, blocked)
+        permitted = set(info["permitted_label_ids"]) if info else set()
+        min_epoch = _room_file_min_epoch(conn, space)
+        row = conn.execute(
+            """
+            select m.memory_id, m.title, m.body, m.label_ids, m.epoch, m.created_by, m.created_at,
+                   m.untrusted, m.truncated,
+                   coalesce(p.display_name, m.created_by) as created_by_name
+            from memory m
+            left join principal p on p.principal_id = m.created_by
+            where m.memory_id = %s and m.space_id = %s and m.pinned = true and m.epoch >= %s and m.epoch <= %s
+            """,
+            (memory_id, space["space_id"], min_epoch, task["epoch"]),
+        ).fetchone()
+        if not row or not label_set_readable(row["label_ids"], permitted):
+            raise HTTPException(404, "unknown memory")
+        _record_memory_taint(conn, task, row)
+        return {
+            "memory_id": row["memory_id"],
+            "title": row["title"],
+            "body": row["body"],
+            "created_by": row["created_by"],
+            "created_by_name": row["created_by_name"],
+            "created_at": row["created_at"],
+            "truncated": bool(row.get("truncated", False)),
+        }
 
 
 # ---------------------------------------------------------------- approvals and inbox
@@ -2013,7 +2385,7 @@ def _decide_approval_in_tx(conn, approval_id: str, principal_id: str, allow: boo
 
 
 @app.post("/v1/approvals/{approval_id}/decide")
-def decide(approval_id: str, body: DecisionIn, _=ServiceCaller) -> dict:
+def decide(approval_id: str, body: DecisionIn, _=EdgeOrCoreCaller) -> dict:
     outbox: list[tuple[str, str, dict[str, Any]]] = []
     with db.tx() as conn:
         prev = conn.execute(
@@ -2041,17 +2413,67 @@ def inbox(principal_id: str, _=ServiceCaller) -> dict:
             raise HTTPException(403, "account is inactive")
         expire_wall_crossings(conn, principal_id=principal_id)
         mine = viewer_permitted(conn, principal_id)
-        all_pending = conn.execute(
-            """
-            select a.approval_id, a.task_id, a.approver, a.tool, a.summary, a.status, a.stages, a.current_stage,
-                   a.created_at, t.space_id, s.name as space_name, s.kind as space_kind
-            from approval a
-            join task t using (task_id)
-            join space s using (space_id)
-            where a.status = 'pending' and t.status = 'running'
-            order by a.created_at desc limit 50
-            """
-        ).fetchall()
+        # Pass2-#27: Filter candidate approvals BEFORE limiting so >50 firmwide approvals never hide mine!
+        is_comp_approver = bool(person.get("is_compliance")) or has_role(conn, principal_id, "compliance_admin")
+        div_admin_scopes = [
+            r["scope_id"]
+            for r in conn.execute(
+                "select scope_id from principal_role where principal_id = %s and role = 'division_admin'",
+                (principal_id,),
+            ).fetchall()
+        ]
+        if is_comp_approver or "*" in div_admin_scopes:
+            all_pending = conn.execute(
+                """
+                select a.approval_id, a.task_id, a.approver, a.tool, a.summary, a.status, a.stages, a.current_stage,
+                       a.created_at, t.space_id, s.name as space_name, s.kind as space_kind
+                from approval a
+                join task t using (task_id)
+                join space s using (space_id)
+                where a.status = 'pending' and t.status = 'running'
+                order by a.created_at desc
+                limit 500
+                """
+            ).fetchall()
+        elif div_admin_scopes:
+            all_pending = conn.execute(
+                """
+                select a.approval_id, a.task_id, a.approver, a.tool, a.summary, a.status, a.stages, a.current_stage,
+                       a.created_at, t.space_id, s.name as space_name, s.kind as space_kind
+                from approval a
+                join task t using (task_id)
+                join space s using (space_id)
+                where a.status = 'pending' and t.status = 'running'
+                  and (
+                    a.approver = %s
+                    or s.division_id = any(%s)
+                    or exists (
+                      select 1
+                      from jsonb_array_elements(coalesce(a.stages, '[]'::jsonb)) st
+                      where st->>'role' = 'division_admin'
+                        and st->>'division_id' = any(%s)
+                    )
+                  )
+                order by a.created_at desc
+                limit 200
+                """,
+                (principal_id, div_admin_scopes, div_admin_scopes),
+            ).fetchall()
+        else:
+            all_pending = conn.execute(
+                """
+                select a.approval_id, a.task_id, a.approver, a.tool, a.summary, a.status, a.stages, a.current_stage,
+                       a.created_at, t.space_id, s.name as space_name, s.kind as space_kind
+                from approval a
+                join task t using (task_id)
+                join space s using (space_id)
+                where a.status = 'pending' and t.status = 'running'
+                  and a.approver = %s
+                order by a.created_at desc
+                limit 50
+                """,
+                (principal_id,),
+            ).fetchall()
         approvals = [a for a in all_pending if can_decide_approval_stage(conn, a, principal_id)[0]][:20]
         finished_rows = conn.execute(
             """
@@ -2114,7 +2536,7 @@ def inbox(principal_id: str, _=ServiceCaller) -> dict:
         # Material-change escalations from scheduled & manual desk playbooks (strictly filtered by membership, epoch & labels).
         alert_rows = conn.execute(
             """
-            select r.run_id, r.playbook_id, r.playbook_slug, p.name as playbook_name,
+            select r.run_id, r.previous_run_id, r.playbook_id, r.playbook_slug, p.name as playbook_name,
                    r.space_id, s.name as space_name, r.task_id, r.trigger_kind,
                    r.delivered_message_id, r.diff_summary, r.completed_at,
                    m.label_ids as label_ids, m.body->>'text' as text
@@ -2135,6 +2557,7 @@ def inbox(principal_id: str, _=ServiceCaller) -> dict:
         alerts = [
             {
                 "run_id": r["run_id"],
+                "previous_run_id": r["previous_run_id"],
                 "playbook_id": r["playbook_id"],
                 "playbook_slug": r["playbook_slug"],
                 "playbook_name": r["playbook_name"],
@@ -2160,9 +2583,65 @@ app.include_router(build_config_router(db))
 app.include_router(build_scheduler_router(db, _create_task_in_tx, _post_task_message_in_tx))
 app.include_router(build_bridge_router(db, _decide_approval_in_tx))
 app.include_router(build_uploads_router(db, _space))
+app.include_router(build_skills_router(db, _space))
+app.include_router(build_diffs_router(db, _space))
 
 
-# ---------------------------------------------------------------- live streaming (tokens, tool activity, space events)
+# ---------------------------------------------------------------- live streaming, presence & typing
+
+
+class PresenceIn(BaseModel):
+    principal_id: str = Field(min_length=1, max_length=120)
+    online: bool = True
+    client_id: str = Field(default="default", min_length=1, max_length=64)
+
+
+class TypingIn(BaseModel):
+    principal_id: str = Field(min_length=1, max_length=120)
+    typing: bool = True
+
+
+@app.post("/v1/spaces/{space_id}/presence")
+def update_space_presence(space_id: str, body: PresenceIn, _=EdgeOrCoreCaller) -> dict:
+    with db.tx() as conn:
+        if body.online:
+            mem = conn.execute(
+                "select 1 from space_member where space_id = %s and principal_id = %s",
+                (space_id, body.principal_id),
+            ).fetchone()
+            if not mem:
+                raise HTTPException(404, "unknown space")
+        p = conn.execute(
+            "select display_name, active from principal where principal_id = %s", (body.principal_id,)
+        ).fetchone()
+        if body.online and (not p or not p.get("active", True)):
+            raise HTTPException(403, "account is inactive")
+        dname = p["display_name"] if p else body.principal_id
+        hub.update_presence(
+            space_id, body.principal_id, dname, online=body.online, client_id=body.client_id, conn=conn
+        )
+    return {"ok": True, "viewers": hub.active_presence(space_id)}
+
+
+@app.post("/v1/spaces/{space_id}/typing")
+def update_space_typing(space_id: str, body: TypingIn, _=EdgeOrCoreCaller) -> dict:
+    with db.tx() as conn:
+        mem = conn.execute(
+            "select 1 from space_member where space_id = %s and principal_id = %s",
+            (space_id, body.principal_id),
+        ).fetchone()
+        if not mem:
+            if body.typing:
+                raise HTTPException(404, "unknown space")
+            return {"ok": True}
+        p = conn.execute(
+            "select display_name, active from principal where principal_id = %s", (body.principal_id,)
+        ).fetchone()
+        if body.typing and (not p or not p.get("active", True)):
+            raise HTTPException(403, "account is inactive")
+        dname = p["display_name"] if p else body.principal_id
+        hub.update_typing(space_id, body.principal_id, dname, typing=body.typing, conn=conn)
+    return {"ok": True}
 
 
 class StreamEventIn(BaseModel):
@@ -2235,6 +2714,7 @@ async def space_live_stream(space_id: str, viewer: str, _=EdgeOrCoreCaller):
             raise HTTPException(404, "unknown space")
         min_epoch = int(mem["joined_epoch"]) if space["kind"] == "private" else 0
         initial = hub.active_snapshots(space_id, min_epoch=min_epoch)
+        initial_presence = hub.active_presence(space_id)
 
     def _still_member() -> tuple[bool, int]:
         with db.tx() as conn:
@@ -2258,6 +2738,8 @@ async def space_live_stream(space_id: str, viewer: str, _=EdgeOrCoreCaller):
         try:
             for snap in initial:
                 yield f"data: {json.dumps(snap, separators=(',', ':'))}\n\n"
+            if initial_presence:
+                yield f"data: {json.dumps({'type': 'presence', 'space_id': space_id, 'viewers': initial_presence}, separators=(',', ':'))}\n\n"
             while True:
                 now = time.monotonic()
                 # Recheck membership on a 2s wall-clock cadence even while tokens stream continuously (M7).

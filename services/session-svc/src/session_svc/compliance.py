@@ -59,6 +59,10 @@ def _remove_wall_crossed_member(conn, space_id: str, principal_id: str, notice: 
         "delete from space_member where space_id = %s and principal_id = %s returning principal_id",
         (space_id, principal_id),
     ).fetchone()
+    if deleted:
+        from .bridge import disable_bindings_for_removed_member
+
+        disable_bindings_for_removed_member(conn, space_id, principal_id)
     cancelled = conn.execute(
         """update task set status = 'cancelled', ended_at = now()
            where space_id = %s and requested_by = %s and status = 'running'

@@ -105,6 +105,19 @@ def _sync_compliance_role(conn, pid: str, is_compliance: bool) -> None:
         )
 
 
+def _parse_scim_bool(val: Any, field_name: str = "value") -> bool:
+    """Parse RFC 7644 / Entra ID boolean values (accepting bool or case-insensitive 'true'/'false')."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+    raise HTTPException(400, f"invalid boolean for SCIM field '{field_name}'")
+
+
 def _deactivate_user(conn, pid: str) -> list[dict]:
     """Deactivating a user in Okta/Entra strips all groups, admin roles & compliance authority, removes them from every
     shared space, cancels all tasks & pending approvals, and rotates affected private room epochs with revocation."""
@@ -141,6 +154,9 @@ def _deactivate_user(conn, pid: str) -> list[dict]:
         conn.execute(
             "delete from space_member where space_id = %s and principal_id = %s", (sp["space_id"], pid)
         )
+        from .bridge import disable_bindings_for_removed_member
+
+        disable_bindings_for_removed_member(conn, sp["space_id"], pid)
         if sp["kind"] == "private":
             info = start_new_epoch(conn, sp, "revocation")
             changed.append({"space_id": sp["space_id"], "removed": True, "epoch": info["epoch"]})
@@ -199,7 +215,7 @@ def build_scim_router(
         if not pid:
             raise HTTPException(400, "userName is required")
         display_name = str(body.get("displayName") or pid)
-        active = bool(body.get("active", True))
+        active = _parse_scim_bool(body["active"], "active") if "active" in body else True
         raw_ext = body.get(CONCLAVE_EXT_SCHEMA)
         ext: dict[str, Any] = raw_ext if isinstance(raw_ext, dict) else {}
         with db.tx() as conn:
@@ -210,9 +226,13 @@ def build_scim_router(
             ).fetchone()
             # Preserve existing barrier/can_act/is_compliance when SCIM PUT omits the Conclave extension (never lift a wall).
             barrier = ext["barrier"] if "barrier" in ext else (prior["barrier"] if prior else None)
-            can_act = bool(ext["canAct"]) if "canAct" in ext else (bool(prior["can_act"]) if prior else True)
+            can_act = (
+                _parse_scim_bool(ext["canAct"], "canAct")
+                if "canAct" in ext
+                else (bool(prior["can_act"]) if prior else True)
+            )
             is_compliance = (
-                bool(ext["isCompliance"])
+                _parse_scim_bool(ext["isCompliance"], "isCompliance")
                 if "isCompliance" in ext
                 else (bool(prior["is_compliance"]) if prior else False)
             )
@@ -251,6 +271,36 @@ def build_scim_router(
             (sorted(set(pids)),),
         ).fetchall()
 
+    @router.get("/scim/v2/Users/{principal_id}")
+    def get_user(principal_id: str, _=ScimCaller) -> dict:
+        with db.tx() as conn:
+            _reject_service_principal(conn, principal_id)
+            p = conn.execute(
+                "select * from principal where principal_id = %s and not is_service", (principal_id,)
+            ).fetchone()
+            if not p:
+                raise HTTPException(404, "unknown user")
+            gs = [
+                r["group_id"]
+                for r in conn.execute(
+                    "select group_id from principal_group where principal_id = %s order by group_id",
+                    (principal_id,),
+                ).fetchall()
+            ]
+        return _scim_user_resource(p, gs)
+
+    @router.delete("/scim/v2/Users/{principal_id}", status_code=204)
+    def delete_user(principal_id: str, _=ScimCaller) -> None:
+        with db.tx() as conn:
+            _reject_service_principal(conn, principal_id)
+            p = conn.execute(
+                "select principal_id from principal where principal_id = %s and not is_service",
+                (principal_id,),
+            ).fetchone()
+            if not p:
+                raise HTTPException(404, "unknown user")
+            _deactivate_user(conn, principal_id)
+
     @router.put("/scim/v2/Users/{principal_id}")
     def put_user(principal_id: str, body: dict, _=ScimCaller) -> dict:
         """Full user replacement (used by Okta for profile/barrier updates — H1)."""
@@ -267,20 +317,66 @@ def build_scim_router(
                 raise HTTPException(404, "unknown user")
             prior_barrier = p["barrier"]
             barrier_changed = False
+
+            def _apply_ext(ext: dict) -> None:
+                nonlocal barrier_changed
+                if "barrier" in ext:
+                    conn.execute(
+                        "update principal set barrier = %s where principal_id = %s",
+                        (ext["barrier"], principal_id),
+                    )
+                    barrier_changed = barrier_changed or (ext["barrier"] != prior_barrier)
+                if "canAct" in ext:
+                    can_act_v = _parse_scim_bool(ext["canAct"], "canAct")
+                    conn.execute(
+                        "update principal set can_act = %s where principal_id = %s",
+                        (can_act_v, principal_id),
+                    )
+                if "isCompliance" in ext:
+                    is_comp_v = _parse_scim_bool(ext["isCompliance"], "isCompliance")
+                    conn.execute(
+                        "update principal set is_compliance = %s where principal_id = %s",
+                        (is_comp_v, principal_id),
+                    )
+                    _sync_compliance_role(conn, principal_id, is_comp_v)
+
             for op in ops:
                 path = str(op.get("path") or "")
                 low = path.lower()
                 val = op.get("value")
-                is_deactivate = (low == "active" and isinstance(val, bool) and not val) or (
-                    isinstance(val, dict) and isinstance(val.get("active"), bool) and not val.get("active")
-                )
-                if is_deactivate:
-                    _deactivate_user(conn, principal_id)
-                elif low == "active" and isinstance(val, bool) and val:
-                    conn.execute(
-                        "update principal set active = true, can_act = true where principal_id = %s",
-                        (principal_id,),
-                    )
+                if low == "active":
+                    act_val = _parse_scim_bool(val, "active")
+                    if not act_val:
+                        _deactivate_user(conn, principal_id)
+                    else:
+                        # HIGH #6: Do NOT silently restore a previously revoked can_act on reactivation!
+                        conn.execute(
+                            "update principal set active = true where principal_id = %s",
+                            (principal_id,),
+                        )
+                elif not low and isinstance(val, dict):
+                    if "active" in val:
+                        act_val = _parse_scim_bool(val["active"], "active")
+                        if not act_val:
+                            _deactivate_user(conn, principal_id)
+                        else:
+                            conn.execute(
+                                "update principal set active = true where principal_id = %s",
+                                (principal_id,),
+                            )
+                    if "displayName" in val and isinstance(val["displayName"], str):
+                        conn.execute(
+                            "update principal set display_name = %s where principal_id = %s",
+                            (val["displayName"], principal_id),
+                        )
+                    if "barrier" in val:
+                        conn.execute(
+                            "update principal set barrier = %s where principal_id = %s",
+                            (val["barrier"], principal_id),
+                        )
+                        barrier_changed = barrier_changed or (val["barrier"] != prior_barrier)
+                    if isinstance(val.get(CONCLAVE_EXT_SCHEMA), dict):
+                        _apply_ext(val[CONCLAVE_EXT_SCHEMA])
                 elif low in ("displayname", "name.formatted") and isinstance(val, str):
                     conn.execute(
                         "update principal set display_name = %s where principal_id = %s", (val, principal_id)
@@ -291,35 +387,20 @@ def build_scim_router(
                     )
                     barrier_changed = barrier_changed or (val != prior_barrier)
                 elif low.endswith(":iscompliance"):
+                    is_comp_v = _parse_scim_bool(val, "isCompliance")
                     conn.execute(
                         "update principal set is_compliance = %s where principal_id = %s",
-                        (bool(val), principal_id),
+                        (is_comp_v, principal_id),
                     )
-                    _sync_compliance_role(conn, principal_id, bool(val))
+                    _sync_compliance_role(conn, principal_id, is_comp_v)
                 elif low.endswith(":canact"):
+                    can_act_v = _parse_scim_bool(val, "canAct")
                     conn.execute(
-                        "update principal set can_act = %s where principal_id = %s", (bool(val), principal_id)
+                        "update principal set can_act = %s where principal_id = %s",
+                        (can_act_v, principal_id),
                     )
-                elif isinstance(val, dict) and CONCLAVE_EXT_SCHEMA in val:
-                    ext = val[CONCLAVE_EXT_SCHEMA]
-                    if isinstance(ext, dict):
-                        if "barrier" in ext:
-                            conn.execute(
-                                "update principal set barrier = %s where principal_id = %s",
-                                (ext["barrier"], principal_id),
-                            )
-                            barrier_changed = barrier_changed or (ext["barrier"] != prior_barrier)
-                        if "canAct" in ext:
-                            conn.execute(
-                                "update principal set can_act = %s where principal_id = %s",
-                                (bool(ext["canAct"]), principal_id),
-                            )
-                        if "isCompliance" in ext:
-                            conn.execute(
-                                "update principal set is_compliance = %s where principal_id = %s",
-                                (bool(ext["isCompliance"]), principal_id),
-                            )
-                            _sync_compliance_role(conn, principal_id, bool(ext["isCompliance"]))
+                elif isinstance(val, dict) and isinstance(val.get(CONCLAVE_EXT_SCHEMA), dict):
+                    _apply_ext(val[CONCLAVE_EXT_SCHEMA])
             if barrier_changed:
                 rescope_principal(conn, principal_id, "revocation", barrier_changed=True)
             p = conn.execute("select * from principal where principal_id = %s", (principal_id,)).fetchone()
@@ -429,8 +510,13 @@ def build_scim_router(
                     for e in val:
                         if isinstance(e, dict) and e.get("value"):
                             candidate_pids.add(str(e["value"]).strip())
-                elif isinstance(val, dict) and val.get("value"):
-                    candidate_pids.add(str(val["value"]).strip())
+                elif isinstance(val, dict):
+                    if val.get("value"):
+                        candidate_pids.add(str(val["value"]).strip())
+                    if isinstance(val.get("members"), list):
+                        for e in val["members"]:
+                            if isinstance(e, dict) and e.get("value"):
+                                candidate_pids.add(str(e["value"]).strip())
             _prelock_spaces_for(conn, sorted(candidate_pids))
             for op in ops:
                 action = str(op.get("op") or "").lower()
@@ -476,8 +562,16 @@ def build_scim_router(
                                 (pid, group_id),
                             )
                             rescope_principal(conn, pid, "revocation")
-                elif action == "replace" and path.lower() == "members" and isinstance(val, list):
-                    desired = {str(e["value"]) for e in val if isinstance(e, dict) and e.get("value")}
+                elif action == "replace" and (
+                    (path.lower() == "members" and isinstance(val, list))
+                    or (not path and isinstance(val, dict) and isinstance(val.get("members"), list))
+                ):
+                    member_entries = val if isinstance(val, list) else val["members"]
+                    desired = {
+                        str(e["value"])
+                        for e in member_entries
+                        if isinstance(e, dict) and e.get("value")
+                    }
                     current = {
                         r["principal_id"]
                         for r in conn.execute(

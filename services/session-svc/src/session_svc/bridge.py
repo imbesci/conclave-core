@@ -429,6 +429,51 @@ def _mapped_principals_for_binding(conn, binding: dict) -> list[str]:
     return sorted(principals)
 
 
+def disable_bindings_for_removed_member(conn, space_id: str, principal_id: str) -> int:
+    """When a member leaves or is removed from a space, strip their bridge links and disable private bindings they own."""
+    sp = conn.execute("select kind from space where space_id = %s", (space_id,)).fetchone()
+    if not sp:
+        return 0
+    bindings = conn.execute(
+        "select * from channel_binding where space_id = %s and deleted_at is null for update",
+        (space_id,),
+    ).fetchall()
+    disabled = 0
+    for b in bindings:
+        bid = b["binding_id"]
+        conn.execute(
+            "delete from channel_user_link where binding_id = %s and principal_id = %s",
+            (bid, principal_id),
+        )
+        raw_map = dict(b.get("allowed_external_users") or {})
+        cleaned_map = {k: v for k, v in raw_map.items() if v != principal_id}
+        map_changed = cleaned_map != raw_map
+        if sp["kind"] == "private":
+            remaining = set(cleaned_map.values()) | {
+                r["principal_id"]
+                for r in conn.execute(
+                    "select principal_id from channel_user_link where binding_id = %s", (bid,)
+                ).fetchall()
+            }
+            if b["created_by"] == principal_id or not remaining:
+                conn.execute(
+                    "update channel_binding set enabled = false, allowed_external_users = %s, updated_at = now() where binding_id = %s",
+                    (json.dumps(cleaned_map), bid),
+                )
+                disabled += 1
+            elif map_changed:
+                conn.execute(
+                    "update channel_binding set allowed_external_users = %s, updated_at = now() where binding_id = %s",
+                    (json.dumps(cleaned_map), bid),
+                )
+        elif map_changed:
+            conn.execute(
+                "update channel_binding set allowed_external_users = %s, updated_at = now() where binding_id = %s",
+                (json.dumps(cleaned_map), bid),
+            )
+    return disabled
+
+
 def _check_bridge_egress(
     conn,
     *,
@@ -438,14 +483,45 @@ def _check_bridge_egress(
     permitted_label_ids: list[int] | None,
     is_approval: bool = False,
 ) -> str | None:
-    """Return a block reason if outbound bridge delivery violates kill-switch or flow-check rules, else None."""
+    """Return a block reason if outbound bridge delivery violates kill-switch, membership, or flow-check rules."""
     pc = latest_platform_config(conn)
     if pc.get("actions_frozen") or "channel_bridge" in (pc.get("disabled_servers") or []):
         return "channel bridge delivery paused by platform kill-switch"
     mapped = _mapped_principals_for_binding(conn, binding)
-    # H6: Private rooms MUST have at least one mapped user so flow_allowed is never bypassed on an empty map!
+    # H6 & Pass2-H7: Private rooms MUST have at least one mapped user, AND creator + mapped users must still be
+    # active room members; for division rooms, any non-compliance mapped user must also remain an active member!
     if space["kind"] == "private" and not mapped:
         return "private room bridge requires at least one mapped space member before outbound delivery"
+    if space["kind"] == "private" or mapped:
+        cur_members = {
+            r["principal_id"]
+            for r in conn.execute(
+                """select sm.principal_id from space_member sm
+                   join principal p using (principal_id)
+                   where sm.space_id = %s and p.active = true""",
+                (space["space_id"],),
+            ).fetchall()
+        }
+        if space["kind"] == "private":
+            creator = binding.get("created_by")
+            if creator and creator != "system" and creator not in cur_members:
+                return "channel bridge creator is no longer an active member of this private room"
+            if any(pid not in cur_members for pid in mapped):
+                return "one or more mapped channel users are no longer active members of this private room"
+        else:
+            # Division spaces allow active compliance_admin officers to be mapped without space_member
+            # (matching _validate_user_map); every other mapped user MUST remain an active space_member!
+            active_comp = {
+                r["principal_id"]
+                for r in conn.execute(
+                    """select p.principal_id from principal p
+                       join principal_role pr on pr.principal_id = p.principal_id
+                       where p.principal_id = any(%s) and p.active = true and pr.role = 'compliance_admin'""",
+                    (mapped,),
+                ).fetchall()
+            }
+            if any(pid not in cur_members and pid not in active_comp for pid in mapped):
+                return "one or more mapped channel users are no longer active members of this division space"
     if permitted_label_ids is not None and not label_set_readable(label_ids, permitted_label_ids):
         return "flow check refused external channel delivery for current epoch label set"
     # For approval cards (metadata only, zero draft body per C1), compliance_admin principals are authorized to

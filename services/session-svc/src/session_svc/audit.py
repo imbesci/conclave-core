@@ -160,21 +160,73 @@ def export_audit_batch(db: Database) -> dict[str, Any]:
         # Serialize all concurrent exporters (including on an empty table) so prev_hash can never fork.
         conn.execute("select pg_advisory_xact_lock(%s)", (AUDIT_LOCK_KEY,))
         last_export = conn.execute(
-            "select batch_seq, bundle_hash, to_ts from audit_export order by batch_seq desc limit 1"
+            "select batch_seq, export_id, prev_hash, bundle_hash, s3_uri, to_ts from audit_export order by batch_seq desc limit 1"
         ).fetchone()
         prev_hash = last_export["bundle_hash"] if last_export else GENESIS_HASH
         from_ts = last_export["to_ts"] if last_export else None
 
-        # Verify external WORM head anchor BEFORE extending the chain so RDS truncation cannot be masked by a new export (M8).
+        # Verify external WORM head anchor BEFORE extending the chain so RDS truncation cannot be masked (M8).
+        # Pass2-#21: Self-heal if head.json failed to write right after the immediately preceding commit,
+        # provided the anchor matches `last_export["prev_hash"]` AND the WORM blob re-hashes identically.
         prior_anchor = _read_head_anchor()
         if prior_anchor is not None and (
             not last_export
             or prior_anchor.get("bundle_hash") != prev_hash
             or prior_anchor.get("batch_seq") != last_export["batch_seq"]
         ):
-            raise RuntimeError(
-                f"refusing audit export: DB head {prev_hash} disagrees with external WORM anchor {prior_anchor.get('bundle_hash')}"
+            can_heal = (
+                last_export is not None
+                and isinstance(prior_anchor.get("batch_seq"), int)
+                and prior_anchor["batch_seq"] < last_export["batch_seq"]
+                and prior_anchor.get("bundle_hash") == last_export["prev_hash"]
             )
+            healed = False
+            if can_heal:
+                try:
+                    blob = _read_blob(last_export["s3_uri"])
+                    if _chain_hash(last_export["prev_hash"], blob) == last_export["bundle_hash"]:
+                        _write_blob(
+                            _head_uri(),
+                            json.dumps(
+                                {
+                                    "batch_seq": last_export["batch_seq"],
+                                    "export_id": last_export["export_id"],
+                                    "bundle_hash": last_export["bundle_hash"],
+                                    "updated_at": now.isoformat(),
+                                },
+                                indent=2,
+                                sort_keys=True,
+                            ).encode("utf-8"),
+                            "application/json",
+                        )
+                        healed = True
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("could not self-heal WORM head anchor: %s", exc)
+            if not healed:
+                raise RuntimeError(
+                    f"refusing audit export: DB head {prev_hash} disagrees with external WORM anchor {prior_anchor.get('bundle_hash')}"
+                )
+        elif prior_anchor is None and last_export is not None and last_export["prev_hash"] == GENESIS_HASH:
+            # First batch committed before initial head.json write succeeded: verify blob & heal.
+            try:
+                blob = _read_blob(last_export["s3_uri"])
+                if _chain_hash(GENESIS_HASH, blob) == last_export["bundle_hash"]:
+                    _write_blob(
+                        _head_uri(),
+                        json.dumps(
+                            {
+                                "batch_seq": last_export["batch_seq"],
+                                "export_id": last_export["export_id"],
+                                "bundle_hash": last_export["bundle_hash"],
+                                "updated_at": now.isoformat(),
+                            },
+                            indent=2,
+                            sort_keys=True,
+                        ).encode("utf-8"),
+                        "application/json",
+                    )
+            except Exception as exc:  # noqa: BLE001
+                log.warning("could not self-heal initial WORM head anchor: %s", exc)
 
         # Only export rows whose creating transaction has committed strictly before the oldest active snapshot.
         events = conn.execute(
