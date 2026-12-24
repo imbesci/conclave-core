@@ -125,6 +125,23 @@ def _record_history_taint(
             )
 
 
+def _active_task_for_context(conn, task_id: str) -> tuple[dict, dict, dict | None]:
+    task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
+    if not task:
+        raise HTTPException(404, "unknown task")
+    if expire_wall_crossings(conn, space_id=task["space_id"]):
+        task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
+    space = _space(conn, task["space_id"], for_update=False)
+    info = epoch_info(conn, space["space_id"], task["epoch"])
+    if (
+        task["status"] != "running"
+        or task["epoch"] != space["current_epoch"]
+        or (info and info["end_reason"] == "revocation")
+    ):
+        raise HTTPException(409, "task is no longer active in the current epoch")
+    return task, space, info
+
+
 def build_memory_history_router(db: Database) -> APIRouter:
     router = APIRouter()
 
@@ -337,19 +354,11 @@ def build_memory_history_router(db: Database) -> APIRouter:
         """Return pinned room memories safe for an active task's current epoch, tainting ONLY those returned."""
         cap = max(1, min(limit, 15))
         with db.tx() as conn:
-            task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
-            if not task:
-                raise HTTPException(404, "unknown task")
-            space = _space(conn, task["space_id"], for_update=False)
-            info = epoch_info(conn, space["space_id"], task["epoch"])
-            if (
-                task["status"] != "running"
-                or task["epoch"] != space["current_epoch"]
-                or (info and info["end_reason"] == "revocation")
-            ):
-                raise HTTPException(409, "task is no longer active in the current epoch")
-            # Pass2-#13: Enforce platform/connector kill-switches on memory reads!
-            if check_tool_policy_allowed(conn, task, space, "memory.read", check_scope=False) is not None:
+            task, space, info = _active_task_for_context(conn, task_id)
+            is_chat = (task.get("purpose") or "chat") == "chat"
+            # Chat tasks read pinned room context unless disabled by policy; background runs (purpose != "chat")
+            # only receive memories when `memory.read` is explicitly in their scope (H4).
+            if check_tool_policy_allowed(conn, task, space, "memory.read", check_scope=not is_chat) is not None:
                 return {"memories": [], "total_count": 0, "truncated": False}
             permitted = set(info["permitted_label_ids"]) if info else set()
             min_epoch = _room_file_min_epoch(conn, space)
@@ -392,18 +401,9 @@ def build_memory_history_router(db: Database) -> APIRouter:
     def read_task_memory(task_id: str, memory_id: str, _=_AgentsOrCoreCaller) -> dict:
         """Read the full unclipped text of one pinned room memory visible to an active task, recording taint."""
         with db.tx() as conn:
-            task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
-            if not task:
-                raise HTTPException(404, "unknown task")
-            space = _space(conn, task["space_id"], for_update=False)
-            info = epoch_info(conn, space["space_id"], task["epoch"])
-            if (
-                task["status"] != "running"
-                or task["epoch"] != space["current_epoch"]
-                or (info and info["end_reason"] == "revocation")
-            ):
-                raise HTTPException(409, "task is no longer active in the current epoch")
-            blocked = check_tool_policy_allowed(conn, task, space, "memory.read", check_scope=False)
+            task, space, info = _active_task_for_context(conn, task_id)
+            is_chat = (task.get("purpose") or "chat") == "chat"
+            blocked = check_tool_policy_allowed(conn, task, space, "memory.read", check_scope=not is_chat)
             if blocked is not None:
                 raise HTTPException(403, blocked)
             permitted = set(info["permitted_label_ids"]) if info else set()
@@ -439,18 +439,11 @@ def build_memory_history_router(db: Database) -> APIRouter:
         max_turn_chars = 2_400
         max_total_chars = 12_000
         with db.tx() as conn:
-            task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
-            if not task:
-                raise HTTPException(404, "unknown task")
-            space = _space(conn, task["space_id"], for_update=False)
-            info = epoch_info(conn, space["space_id"], task["epoch"])
-            if (
-                task["status"] != "running"
-                or task["epoch"] != space["current_epoch"]
-                or (info and info["end_reason"] == "revocation")
-            ):
-                raise HTTPException(409, "task is no longer active in the current epoch")
-            # MEDIUM-2: Scheduled briefs & playbook runs must NEVER ingest arbitrary room chat history.
+            task, space, info = _active_task_for_context(conn, task_id)
+            # Background runs (grids, monitors, verification, playbooks, scheduled briefs) get only their prompt
+            # and scoped tools, never arbitrary room chat history (H4).
+            if (task.get("purpose") or "chat") != "chat":
+                return {"turns": [], "truncated": False}
             if str(task.get("requested_by") or "").startswith("svc:"):
                 return {"turns": [], "truncated": False}
             if conn.execute(

@@ -584,6 +584,8 @@ def build_skills_router(db, _space_fn) -> APIRouter:
         task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
         if not task:
             raise HTTPException(404, "unknown task")
+        if expire_wall_crossings(conn, space_id=task["space_id"]):
+            task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
         space = _space_fn(conn, task["space_id"], for_update=False)
         info = epoch_info(conn, space["space_id"], task["epoch"])
         if (
