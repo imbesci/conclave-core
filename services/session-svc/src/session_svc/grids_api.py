@@ -340,8 +340,10 @@ def build_grids_router(db: Database) -> APIRouter:
                 reader.args(grid_id),
             ).fetchone()["h"]
             shape = conn.execute(
-                "select md5(coalesce(string_agg(column_id || updated_at::text || position, ',' order by position), '')) as h from grid_column where grid_id = %s",
-                (grid_id,),
+                """select md5(coalesce(string_agg(column_id || updated_at::text || position, ',' order by position), '')) as h
+                   from grid_column
+                   where grid_id = %(grid)s and epoch between %(floor)s and %(ceiling)s and label_ids <@ %(labels)s::int[]""",
+                reader.args(grid_id),
             ).fetchone()["h"]
             return {
                 "cursor": cursor, "rows": rows, "progress": progress(conn, grid_id, reader),

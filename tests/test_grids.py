@@ -732,3 +732,65 @@ def test_hidden_rows_and_columns_cannot_be_changed_counted_or_dropped_from_taint
     with tx() as conn:
         logged_read = {r["label_id"] for r in conn.execute("select label_id from read_log where root_task_id = %s", (tid_read,)).fetchall()}
     assert lbl_sec in logged_read
+
+
+def test_hidden_column_edits_do_not_change_columns_key_or_since_poll_and_future_answers_are_bounded(apps, world, tx):
+    import uuid
+
+    from session_svc.grid_read import Reader, read_rows
+
+    s, p = apps["session"], apps["policy"]
+    t = uuid.uuid4().hex[:6]
+    g_sec = f"l1sec_{t}"
+    s.post("/v1/groups", json={"group_id": g_sec, "display_name": g_sec, "allow_release": True}).raise_for_status()
+    lbl_sec = p.post("/v1/labels:intern", json={"all_of": [g_sec], "any_of": []}).json()["label_id"]
+
+    alice, bob = f"alice_l1_{t}", f"bob_l1_{t}"
+    s.post("/v1/principals", json={"principal_id": alice, "display_name": "Alice", "groups": [g_sec]}).raise_for_status()
+    s.post("/v1/principals", json={"principal_id": bob, "display_name": "Bob", "groups": []}).raise_for_status()
+
+    rm = new_room(s, alice, alice, bob)
+    art = upload(s, rm, alice, "pub.pdf")
+    grid = make(
+        s, rm, alice, [art],
+        [
+            {"title": "PublicQ", "question": "Public?", "answer_type": "text"},
+            {"title": "SecretQ", "question": "Secret?", "answer_type": "text"},
+        ],
+    )
+    g = s.get(f"/v1/grids/{grid}", params={"viewer": alice}).json()
+    col_pub, col_sec = g["columns"][0]["column_id"], g["columns"][1]["column_id"]
+    with tx() as conn:
+        conn.execute("update grid_column set label_ids = %s where column_id = %s", ([lbl_sec], col_sec))
+        conn.execute("update file_text set finished_at = now() - interval '1 hour' where artifact_id = %s", (art,))
+
+    before_bob = rows(s, grid, bob)
+    before_alice = rows(s, grid, alice)
+    row_id = before_bob["rows"][0]["row_id"]
+
+    # Editing hidden col_sec and changing its cell must NOT change Bob's columns_key or trigger Bob's since poll
+    s.patch(
+        f"/v1/grids/{grid}/columns/{col_sec}",
+        json={"actor": alice, "question": {"title": "SecretQ Renamed", "question": "Secret?", "answer_type": "text"}},
+    ).raise_for_status()
+    with tx() as conn:
+        conn.execute("update grid_cell set flag = 'agent', flag_reason = 'secret' where row_id = %s and column_id = %s", (row_id, col_sec))
+
+    after_bob = rows(s, grid, bob, since=before_bob["cursor"])
+    after_alice = rows(s, grid, alice, since=before_alice["cursor"])
+    assert after_bob["columns_key"] == before_bob["columns_key"]
+    assert after_bob["rows"] == []
+    assert after_alice["columns_key"] != before_alice["columns_key"]
+    assert len(after_alice["rows"]) == 1
+
+    # A reader with ceiling=1 must not read an answer stamped at epoch 2
+    s.post(
+        f"/v1/grids/{grid}/cells/{row_id}/{col_pub}",
+        json={"actor": alice, "action": "correct", "stated": True, "value": "Epoch 2 answer"},
+    ).raise_for_status()
+    with tx() as conn:
+        conn.execute("update grid_answer set epoch = 2 where row_id = %s and column_id = %s", (row_id, col_pub))
+        bounded = read_rows(conn, grid, Reader(floor=0, labels=[], ceiling=1))
+        unbounded = read_rows(conn, grid, Reader(floor=0, labels=[], ceiling=2))
+    assert "text" not in bounded[0]["cells"][col_pub]
+    assert unbounded[0]["cells"][col_pub]["text"] == "Epoch 2 answer"

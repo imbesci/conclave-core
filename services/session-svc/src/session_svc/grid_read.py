@@ -99,6 +99,7 @@ def progress(conn, grid_id: str, reader: Reader) -> dict[str, int]:
                  count(*) filter (where e.flag <> '') as flagged
           from grid_cell e join grid_column q on q.column_id = e.column_id
           where e.row_id = v.row_id and q.epoch between %(floor)s and %(ceiling)s and q.label_ids <@ %(labels)s::int[]
+            and e.label_ids <@ %(labels)s::int[]
         ) c on true
         """,
         reader.args(grid_id),
@@ -132,7 +133,9 @@ def read_rows(
         where (%(rows)s::text[] is null or v.row_id = any(%(rows)s))
           and (%(since)s::text is null or v.changed_txid >= %(since)s::text::xid8
                or f.state in ('waiting', 'reading') or f.finished_at > now() - make_interval(secs => %(recent)s)
-               or exists (select 1 from grid_cell e where e.row_id = v.row_id and e.changed_txid >= %(since)s::text::xid8))
+               or exists (select 1 from grid_cell e join grid_column q on q.column_id = e.column_id
+                          where e.row_id = v.row_id and e.changed_txid >= %(since)s::text::xid8
+                            and q.epoch between %(floor)s and %(ceiling)s and q.label_ids <@ %(labels)s::int[]))
         order by v.raw_pos, v.row_id limit %(limit)s offset %(offset)s
         """,
         reader.args(
@@ -155,6 +158,7 @@ def read_rows(
                n.kind, n.evidence, q.answer_type
         from grid_cell e join grid_column q on q.column_id = e.column_id
         left join grid_answer n on n.answer_id = coalesce(e.correction_id, e.answer_id)
+          and n.epoch between %(floor)s and %(ceiling)s and n.label_ids <@ %(labels)s::int[]
         where e.row_id = any(%(rows)s) and q.epoch between %(floor)s and %(ceiling)s and q.label_ids <@ %(labels)s::int[]
         """,
         reader.args(grid_id, rows=list(out)),
