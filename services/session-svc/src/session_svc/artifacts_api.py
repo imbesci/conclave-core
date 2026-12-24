@@ -24,17 +24,15 @@ import unicodedata
 from typing import Any, Literal
 
 from conclave_labels import Label, label_set_readable
-from conclave_policy import intern_label, viewer_permitted
+from conclave_policy import intern_label
 from conclave_service import EdgeOrCoreCaller, new_id, require_caller_roles
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .comments_api import comment_labels, for_agent, load_comments, public
-from .compliance import expire_wall_crossings
 from .config_api import check_tool_policy_allowed, latest_platform_config
 from .epochs import epoch_info
 from .file_text import MAX_FILE_BYTES, MAX_INLINE_SECTIONS, MAX_PAGES
-from .helpers import _space
 from .live import hub
 from .stored_files import StoredFile, clean_name, save_artifact
 from .uploads import _division_upload_labels, _room_file_min_epoch
@@ -514,29 +512,10 @@ def _default_filename(title: str, render_mode: str) -> str:
 
 def viewer_artifact(conn, space_id: str, artifact_id: str, viewer: str) -> tuple[dict, dict, dict, set[int]]:
     """``(space, membership, artifact, labels the person may read)``, or 404 if they can't see this version."""
-    p = conn.execute("select active from principal where principal_id = %s", (viewer,)).fetchone()
-    if not p or not p.get("active", True):
-        raise HTTPException(403, "account is inactive")
-    expire_wall_crossings(conn, space_id=space_id)
-    space = _space(conn, space_id)
-    mem = conn.execute(
-        "select joined_epoch from space_member where space_id = %s and principal_id = %s",
-        (space_id, viewer),
-    ).fetchone()
-    if not mem:
-        raise HTTPException(404, "unknown artifact")
-    art = conn.execute(
-        "select * from artifact where artifact_id = %s and space_id = %s",
-        (artifact_id, space_id),
-    ).fetchone()
-    if not art:
-        raise HTTPException(404, "unknown artifact")
-    if space["kind"] == "private" and art["epoch"] < mem["joined_epoch"]:
-        raise HTTPException(404, "unknown artifact")
-    mine = set(viewer_permitted(conn, viewer))
-    if not label_set_readable(art["label_ids"], mine):
-        raise HTTPException(404, "unknown artifact")
-    return space, mem, art, mine
+    from .viewer_access import visible_artifact_scope
+
+    art, space, min_epoch, mine = visible_artifact_scope(conn, artifact_id, viewer, space_id=space_id)
+    return space, {"joined_epoch": min_epoch}, art, mine
 
 
 def latest_version(conn, space: dict, mem: dict, series_id: str, mine: set[int]) -> dict:

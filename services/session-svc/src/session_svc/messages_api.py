@@ -9,7 +9,6 @@ from typing import Annotated, Any, Literal
 
 from conclave_db import Database
 from conclave_labels import label_set_readable
-from conclave_policy import viewer_permitted
 from conclave_service import EdgeOrCoreCaller, ServiceCaller, new_id
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -27,6 +26,7 @@ from .viewer_access import (
     live_thread_visibility,
     message_visible_in_scope,
     room_scope,
+    visible_artifact_scope,
     visible_message,
 )
 
@@ -472,20 +472,8 @@ def build_messages_router(db: Database) -> APIRouter:
         _=ServiceCaller,
     ) -> dict:
         with db.tx() as conn:
-            row = conn.execute("select * from artifact where artifact_id = %s", (artifact_id,)).fetchone()
-            if not row:
-                raise HTTPException(404, "unknown artifact")
             if viewer:
-                space = _space(conn, row["space_id"], for_update=False)
-                mem = conn.execute(
-                    "select joined_epoch from space_member where space_id = %s and principal_id = %s",
-                    (row["space_id"], viewer),
-                ).fetchone()
-                if not mem or (space["kind"] == "private" and row["epoch"] < mem["joined_epoch"]):
-                    raise HTTPException(404, "unknown artifact")
-                mine = viewer_permitted(conn, viewer)
-                if not label_set_readable(row["label_ids"], mine):
-                    raise HTTPException(404, "unknown artifact")
+                row, space, min_epoch, mine = visible_artifact_scope(conn, artifact_id, viewer)
                 # L14: Null out parent_artifact_id if parent is pre-join or unreadable to viewer.
                 item = dict(row)
                 item["render_mode"] = effective_render_mode(item.get("render_mode"), item["kind"], item["name"])
@@ -496,11 +484,15 @@ def build_messages_router(db: Database) -> APIRouter:
                     ).fetchone()
                     if (
                         not par
-                        or (space["kind"] == "private" and par["epoch"] < mem["joined_epoch"])
+                        or par["epoch"] < min_epoch
                         or not label_set_readable(par["label_ids"], mine)
                     ):
                         item["parent_artifact_id"] = None
                 row = item
+            else:
+                row = conn.execute("select * from artifact where artifact_id = %s", (artifact_id,)).fetchone()
+                if not row:
+                    raise HTTPException(404, "unknown artifact")
             if task_id:
                 task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
                 if not task or task["space_id"] != row["space_id"] or task["status"] != "running":
@@ -533,19 +525,13 @@ def build_messages_router(db: Database) -> APIRouter:
     @router.get("/v1/spaces/{space_id}/artifacts")
     def list_artifacts(space_id: str, viewer: str, _=ServiceCaller) -> list[dict]:
         with db.tx() as conn:
-            space = _space(conn, space_id, for_update=False)
-            member = conn.execute(
-                "select joined_epoch from space_member where space_id = %s and principal_id = %s",
-                (space_id, viewer),
-            ).fetchone()
-            if not member:
-                raise HTTPException(403, "not a member")
-            min_epoch = member["joined_epoch"] if space["kind"] == "private" else 0
+            _space_row, min_epoch, mine = room_scope(
+                conn, space_id, viewer, not_member_status=403, not_member_detail="not a member"
+            )
             rows = conn.execute(
                 "select * from artifact where space_id = %s and epoch >= %s order by created_at desc",
                 (space_id, min_epoch),
             ).fetchall()
-            mine = viewer_permitted(conn, viewer)
             visible_rows = [r for r in rows if label_set_readable(r["label_ids"], mine)]
             visible_ids = {r["artifact_id"] for r in visible_rows}
             out: list[dict] = []

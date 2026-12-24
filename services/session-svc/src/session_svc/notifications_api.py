@@ -50,9 +50,12 @@ _TIME = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
 def _me(conn, principal_id: str) -> dict:
+    from .compliance import expire_wall_crossings
+
     person = _principal(conn, principal_id)
     if not person.get("active", True) or person.get("is_service"):
         raise HTTPException(403, "account is inactive")
+    expire_wall_crossings(conn, principal_id=principal_id)
     return person
 
 
@@ -248,9 +251,12 @@ def build_notifications_router(db: Database) -> APIRouter:
 
         def _rooms() -> set[str] | None:
             with db.tx() as conn:
+                from .compliance import expire_wall_crossings
+
                 p = conn.execute("select active, is_service from principal where principal_id = %s", (viewer,)).fetchone()
                 if not p or not p["active"] or p["is_service"]:
                     return None
+                expire_wall_crossings(conn, principal_id=viewer)
                 rows = conn.execute("select space_id from space_member where principal_id = %s", (viewer,)).fetchall()
                 return {r["space_id"] for r in rows} | {user_channel(viewer)}
 

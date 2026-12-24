@@ -247,17 +247,19 @@ def build_approvals_router(db: Database) -> APIRouter:
             row = conn.execute("select * from approval where approval_id = %s", (approval_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "unknown approval")
-            if viewer and row["approver"] != viewer:
-                ok_stage, _ = can_decide_approval_stage(conn, row, viewer)
-                decided_stage = any(
-                    isinstance(st, dict) and st.get("decided_by") == viewer for st in (row.get("stages") or [])
-                )
-                p = conn.execute(
-                    "select is_compliance, active from principal where principal_id = %s", (viewer,)
-                ).fetchone()
-                is_comp = bool(p and p["is_compliance"] and p.get("active", True))
-                if not ok_stage and not decided_stage and not is_comp:
-                    raise HTTPException(403, "only an authorized approver may inspect this approval draft")
+            if viewer:
+                from .viewer_access import require_active_principal
+
+                p = require_active_principal(conn, viewer)
+                expire_wall_crossings(conn, principal_id=viewer)
+                if row["approver"] != viewer:
+                    ok_stage, _ = can_decide_approval_stage(conn, row, viewer)
+                    decided_stage = any(
+                        isinstance(st, dict) and st.get("decided_by") == viewer for st in (row.get("stages") or [])
+                    )
+                    is_comp = bool(p.get("is_compliance"))
+                    if not ok_stage and not decided_stage and not is_comp:
+                        raise HTTPException(403, "only an authorized approver may inspect this approval draft")
             return row
 
 
@@ -271,6 +273,10 @@ def build_approvals_router(db: Database) -> APIRouter:
     @router.get("/v1/approvals")
     def list_approvals(principal_id: str, status: str = "pending", _=ServiceCaller) -> list[dict]:
         with db.tx() as conn:
+            from .viewer_access import require_active_principal
+
+            require_active_principal(conn, principal_id)
+            expire_wall_crossings(conn, principal_id=principal_id)
             expire_pending_approvals(conn)
             rows = conn.execute(
                 """

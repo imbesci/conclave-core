@@ -325,13 +325,9 @@ def build_skills_router(db, _space_fn) -> APIRouter:
             }
 
             if space_id:
-                sp = _space_fn(conn, space_id, for_update=False)
-                mem = conn.execute(
-                    "select 1 from space_member where space_id = %s and principal_id = %s",
-                    (space_id, viewer),
-                ).fetchone()
-                if not mem:
-                    raise HTTPException(404, "unknown space")
+                from .viewer_access import room_scope
+
+                sp, _min_ep, _mine = room_scope(conn, space_id, viewer)
                 div_id = sp.get("division_id") if sp["kind"] == "division" else None
                 enabled_clause = "" if include_disabled else "and enabled = true"
                 rows = conn.execute(
@@ -389,14 +385,9 @@ def build_skills_router(db, _space_fn) -> APIRouter:
         if not slug:
             raise HTTPException(400, "slug is required")
         with db.tx() as conn:
-            _require_active(conn, body.viewer)
-            sp = _space_fn(conn, space_id, for_update=False)
-            mem = conn.execute(
-                "select 1 from space_member where space_id = %s and principal_id = %s",
-                (space_id, body.viewer),
-            ).fetchone()
-            if not mem:
-                raise HTTPException(404, "unknown space")
+            from .viewer_access import room_scope
+
+            sp, _min_ep, _mine = room_scope(conn, space_id, body.viewer)
             div_id = sp.get("division_id") if sp["kind"] == "division" else None
             row = conn.execute(
                 """
@@ -570,13 +561,9 @@ def build_skills_router(db, _space_fn) -> APIRouter:
             if not sk or not sk.get("enabled") or not _can_read_skill(conn, sk, body.viewer, vdivs):
                 raise HTTPException(404, "unknown skill")
             if body.space_id:
-                sp = _space_fn(conn, body.space_id, for_update=False)
-                mem = conn.execute(
-                    "select 1 from space_member where space_id = %s and principal_id = %s",
-                    (body.space_id, body.viewer),
-                ).fetchone()
-                if not mem:
-                    raise HTTPException(404, "unknown space")
+                from .viewer_access import room_scope
+
+                sp, _min_ep, _mine = room_scope(conn, body.space_id, body.viewer)
                 if not _skill_allowed_in_space(sk, sp, body.viewer):
                     raise HTTPException(
                         403,

@@ -43,6 +43,8 @@ def room_scope(
     *,
     not_member_status: int = 404,
     not_member_detail: str = "unknown space",
+    with_labels: bool = True,
+    expire_all_in_space: bool = False,
 ) -> tuple[dict, int, set[int]]:
     """The room, the first epoch ``viewer`` may see in it, and the labels they can read."""
     person = conn.execute(
@@ -56,7 +58,10 @@ def room_scope(
     space = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
     if not space:
         raise HTTPException(404, "unknown space")
-    expire_wall_crossings(conn, space_id=space_id, principal_id=viewer)
+    if expire_all_in_space:
+        expire_wall_crossings(conn, space_id=space_id)
+    else:
+        expire_wall_crossings(conn, space_id=space_id, principal_id=viewer)
     member = conn.execute(
         "select joined_epoch from space_member where space_id = %s and principal_id = %s",
         (space_id, viewer),
@@ -64,7 +69,8 @@ def room_scope(
     if not member:
         raise HTTPException(not_member_status, not_member_detail)
     min_epoch = int(member["joined_epoch"]) if space["kind"] == "private" else 0
-    return space, min_epoch, set(viewer_permitted(conn, viewer))
+    mine = set(viewer_permitted(conn, viewer)) if with_labels else set()
+    return space, min_epoch, mine
 
 
 def thread_root_visible(

@@ -222,6 +222,9 @@ def _prepare(conn, r: dict, firm: dict, gathered: set[str]) -> tuple[dict | None
 def visible(conn, n: dict) -> bool:
     """The same rule as ``read_state.VISIBLE_SQL``, for one row."""
     if n["space_id"]:
+        from .compliance import expire_wall_crossings
+
+        expire_wall_crossings(conn, space_id=n["space_id"], principal_id=n["principal_id"])
         m = conn.execute(
             """select m.joined_epoch, s.kind from space_member m join space s using (space_id)
                where m.space_id = %s and m.principal_id = %s""",

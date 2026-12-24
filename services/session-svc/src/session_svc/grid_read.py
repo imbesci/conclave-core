@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from conclave_labels import label_set_readable
-from conclave_policy import viewer_permitted
 from fastapi import HTTPException
 
 MAX_ROWS = 1_000
@@ -43,13 +42,15 @@ VISIBLE_ROWS = """
 
 def reader_in(conn, space: dict, principal_id: str) -> Reader | None:
     """What ``principal_id`` may read in ``space``; ``None`` if they aren't a member."""
-    mem = conn.execute(
-        "select joined_epoch from space_member where space_id = %s and principal_id = %s", (space["space_id"], principal_id)
-    ).fetchone()
-    if not mem:
-        return None
-    floor = int(mem["joined_epoch"]) if space["kind"] == "private" else 0
-    return Reader(floor, sorted(viewer_permitted(conn, principal_id)), principal_id)
+    from .viewer_access import room_scope
+
+    try:
+        _space, floor, mine = room_scope(conn, space["space_id"], principal_id)
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            return None
+        raise
+    return Reader(floor, sorted(mine), principal_id)
 
 
 def can_read(reader: Reader, thing: dict) -> bool:

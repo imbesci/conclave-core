@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field, StringConstraints
 
 from .grid_questions import STARTER_SETS, Question
 from .grid_read import MAX_COLUMNS, Reader
-from .helpers import _principal, _space
+from .helpers import _principal
 from .uploads import _division_upload_labels
 
 MAX_SETS_PER_PERSON = 200
@@ -56,14 +56,11 @@ def _where_kept(conn, body: SetIn) -> tuple[int | None, list[int]]:
         raise HTTPException(400, "Text can't contain NUL characters.")
     if body.space_id is None:
         return None, []
-    member = conn.execute(
-        "select 1 from space_member where space_id = %s and principal_id = %s", (body.space_id, body.actor)
-    ).fetchone()
-    if not member:
-        raise HTTPException(404, "You're not in that space.")
-    space = _space(conn, body.space_id)
+    from .viewer_access import room_scope
+
+    space, _min_epoch, _mine = room_scope(conn, body.space_id, body.actor, not_member_detail="You're not in that space.")
     labels = _division_upload_labels(conn, space)
-    if not label_set_readable(labels, viewer_permitted(conn, body.actor)):
+    if labels and not label_set_readable(labels, viewer_permitted(conn, body.actor)):
         raise HTTPException(403, "You don't have the access this space's files need.")
     return int(space["current_epoch"]), labels
 
@@ -84,7 +81,11 @@ def build_question_sets_router(db: Database) -> APIRouter:
     @router.get("/v1/question-sets")
     def list_sets(viewer: str, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
-            _principal(conn, viewer)
+            from .compliance import expire_wall_crossings
+            from .viewer_access import require_active_principal
+
+            require_active_principal(conn, viewer)
+            expire_wall_crossings(conn, principal_id=viewer)
             rows = conn.execute(
                 """select q.*, s.name as space_name, coalesce(p.display_name, q.owner_id) as owner_name
                    from question_set q
@@ -121,6 +122,9 @@ def build_question_sets_router(db: Database) -> APIRouter:
             return _shown(row, body.actor)
 
     def _own(conn, set_id: str, actor: str) -> dict:
+        from .viewer_access import require_active_principal
+
+        require_active_principal(conn, actor)
         row = conn.execute("select * from question_set where set_id = %s for update", (set_id,)).fetchone()
         if not row or row["owner_id"] != actor:
             raise HTTPException(404, "That question set isn't yours to change. Save a copy instead.")

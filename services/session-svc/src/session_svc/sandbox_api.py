@@ -21,7 +21,7 @@ from conclave_db import Database
 from conclave_labels import label_set_readable
 from conclave_policy import viewer_permitted
 from conclave_service import EdgeOrCoreCaller, new_id, require_caller_roles
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
 from .epochs import epoch_info
@@ -162,33 +162,37 @@ def build_sandbox_router(db: Database) -> APIRouter:
     def reset_python(space_id: str, body: ResetIn, _=EdgeOrCoreCaller) -> dict:
         """A person asks for a clean Python in this chat or thread. The sandbox wipes the old one before its next use."""
         with db.tx() as conn:
-            member = conn.execute(
-                """select m.joined_epoch, s.kind, s.current_epoch from space_member m join space s using (space_id)
-                   where m.space_id = %s and m.principal_id = %s""",
-                (space_id, body.actor),
-            ).fetchone()
-            if not member:
-                raise HTTPException(404, "unknown space")
-            thread = None if member["kind"] == "personal" else body.thread_root_id
+            from .viewer_access import room_scope, visible_thread
+
+            space, _min_epoch, _mine = room_scope(conn, space_id, body.actor)
+            thread = None if space["kind"] == "personal" else body.thread_root_id
+            vis_epoch = int(space["current_epoch"])
+            vis_labels: list[int] = []
             if thread:
-                root = conn.execute(
-                    "select epoch from message where message_id = %s and space_id = %s", (thread, space_id)
-                ).fetchone()
-                if not root or (member["kind"] == "private" and root["epoch"] < member["joined_epoch"]):
-                    raise HTTPException(404, "unknown thread")
-            emit(conn, RESET_KIND, ref_id=thread or "", space_id=space_id, epoch=member["current_epoch"], actor=body.actor)
+                root, _sp, _me, _mi = visible_thread(conn, space_id, thread, body.actor)
+                vis_epoch = min(vis_epoch, int(root["epoch"]))
+                vis_labels = list(root["label_ids"] or [])
+            emit(conn, RESET_KIND, ref_id=thread or "", space_id=space_id, epoch=space["current_epoch"], actor=body.actor)
             conn.execute(
                 """insert into message (message_id, space_id, epoch, author, kind, body, thread_root_id)
                    values (%s, %s, %s, 'system', 'event', %s, %s)""",
                 (
                     new_id("msg"),
                     space_id,
-                    member["current_epoch"],
+                    space["current_epoch"],
                     json.dumps({"text": "Python was started fresh · earlier variables and working files are gone"}),
                     thread,
                 ),
             )
-            hub.publish_space_event(space_id, "message", epoch=member["current_epoch"], conn=conn)
+            hub.publish_space_event(
+                space_id,
+                "message",
+                epoch=space["current_epoch"],
+                thread_root_id=thread,
+                vis_epoch=vis_epoch,
+                vis_labels=vis_labels,
+                conn=conn,
+            )
         return {"ok": True}
 
     return router

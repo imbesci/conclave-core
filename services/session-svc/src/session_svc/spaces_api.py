@@ -28,6 +28,7 @@ from .helpers import (
     check_cross_division_room_allowed,
 )
 from .uploads import _division_upload_labels
+from .viewer_access import require_active_principal, room_scope
 
 
 class SpaceIn(BaseModel):
@@ -77,6 +78,7 @@ def build_spaces_router(db: Database) -> APIRouter:
     def check_invite(body: CheckInviteIn, _=ServiceCaller) -> dict:
         """Check Cedar barrier rules and cross-division room policy for a specific invite (never accepts arbitrary colleague lists)."""
         with db.tx() as conn:
+            require_active_principal(conn, body.inviter)
             candidate = _principal(conn, body.candidate)
             if body.space_id:
                 expire_wall_crossings(conn, space_id=body.space_id, principal_id=body.candidate)
@@ -488,10 +490,11 @@ def build_spaces_router(db: Database) -> APIRouter:
     def update_space(space_id: str, body: SpaceUpdateIn, _=EdgeOrCoreCaller) -> dict:
         """Rename or archive/unarchive an owner's personal session (strictly sole-owner; zero admin override)."""
         with db.tx() as conn:
+            room_scope(conn, space_id, body.actor)
             space = _space(conn, space_id, for_update=True)
             if space["kind"] != "personal":
                 raise HTTPException(400, "only personal sessions can be renamed or archived here")
-            if space["created_by"] != body.actor or body.actor not in members(conn, space_id):
+            if space["created_by"] != body.actor:
                 raise HTTPException(404, "unknown space")
             new_name = space["name"]
             new_custom = bool(space.get("title_customized"))
@@ -670,9 +673,15 @@ def build_spaces_router(db: Database) -> APIRouter:
 
 
     @router.get("/v1/spaces/{space_id}")
-    def get_space(space_id: str, _=ServiceCaller) -> dict:
+    def get_space(space_id: str, viewer: str | None = None, _=ServiceCaller) -> dict:
         with db.tx() as conn:
-            space = _space(conn, space_id, for_update=False)
+            if viewer is not None:
+                space, _min_epoch, _mine = room_scope(
+                    conn, space_id, viewer, with_labels=False, expire_all_in_space=True
+                )
+            else:
+                expire_wall_crossings(conn, space_id=space_id)
+                space = _space(conn, space_id, for_update=False)
             return {
                 "space_id": space_id,
                 "kind": space["kind"],

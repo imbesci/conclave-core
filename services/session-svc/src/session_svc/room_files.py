@@ -107,9 +107,13 @@ def _passage(art: dict, chunk: dict) -> tuple[str, list[int], dict[str, Any]]:
 
 def active_task(conn, task_id: str) -> tuple[dict, dict, int, set[int]]:
     """The running task, its space, the oldest epoch it may read here, and the labels it may read. 409 if it is stale."""
+    from .compliance import expire_wall_crossings
+
     task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
     if not task:
         raise HTTPException(404, "unknown task")
+    if expire_wall_crossings(conn, space_id=task["space_id"]):
+        task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
     space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
     if not space:
         raise HTTPException(404, "unknown space")
