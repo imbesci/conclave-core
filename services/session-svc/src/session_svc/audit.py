@@ -513,6 +513,10 @@ _SAFE_FIELDS: dict[str, frozenset[str]] = {
     "grid_export": frozenset({
         "export_id", "grid_id", "space_id", "epoch", "label_ids", "exported_by", "artifact_id", "created_at",
     }),
+    "scenario_export": frozenset({
+        "export_id", "scenario_id", "series_id", "space_id", "epoch", "label_ids",
+        "exported_by", "actor", "artifact_id", "created_at",
+    }),
     "content_check": frozenset({
         "check_id", "subject_kind", "subject_id", "space_id", "epoch", "label_ids", "content_sha256",
         "root_task_id", "requested_by", "required", "status", "agent_task_id", "claims_total",

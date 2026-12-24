@@ -927,3 +927,59 @@ def test_questions_reject_excel_control_characters_while_legacy_stored_questions
         json={"actor": ann, "question": {"title": "Size", "question": "Size?", "answer_type": "number", "unit": "$m\x07"}},
     )
     assert bad_edit.status_code == 422 and "control characters" in str(bad_edit.json()["detail"]).lower()
+
+
+def test_grid_export_save_reason_audit_and_archived_rooms(apps, world, room, tx):
+    """Grid detail and export report one plain sentence before/during download when late joiners or archival
+    prevent saving in the room, and download-only exports still record a grid_export audit entry."""
+    s, ann, cat = apps["session"], world["ann"], world["cat"]
+    art = upload(s, room, ann, "Loan.pdf")
+    grid = make(s, room, ann, [art], [LAW])
+    work(s)
+
+    initial = get(s, grid, ann)
+    assert initial["archived"] is False and initial["can_save_export"] is True and initial["export_save_reason"] == ""
+
+    # Late joiner joins private room -> pre-click reason shown and download-only export is audited
+    s.post(f"/v1/spaces/{room}/members", json={"principal_id": cat, "added_by": ann}).raise_for_status()
+    after_join = get(s, grid, ann)
+    assert after_join["can_save_export"] is False
+    assert after_join["export_save_reason"] == (
+        "Someone joined this room after this grid was created, so the Excel file can't be saved in the room."
+    )
+    exp = s.post(f"/v1/grids/{grid}/export", json={"viewer": ann})
+    assert exp.status_code == 200, exp.text
+    ed = exp.json()
+    assert ed["can_save"] is False and ed["save_reason"] == after_join["export_save_reason"]
+    with tx() as conn:
+        audit_rows = conn.execute(
+            "select op, record from audit_event where stream = 'grid_export' and record_id = %s",
+            (ed["export_id"],),
+        ).fetchall()
+    assert len(audit_rows) == 1
+    assert audit_rows[0]["record"]["exported_by"] == ann
+    assert audit_rows[0]["record"]["artifact_id"] is None
+
+    # Archived personal room -> grid remains readable & downloadable with archived plain reason and audit entry
+    s.post("/v1/spaces", json={"kind": "personal", "name": "Keep Active", "created_by": ann}).raise_for_status()
+    p2 = s.post("/v1/spaces", json={"kind": "personal", "name": "Archive Grid Room", "created_by": ann}).json()["space_id"]
+    p_art = upload(s, p2, ann, "ArchivedLoan.pdf")
+    p_grid = make(s, p2, ann, [p_art], [LAW])
+    work(s)
+    s.patch(f"/v1/spaces/{p2}", json={"actor": ann, "archived": True}).raise_for_status()
+
+    arch = get(s, p_grid, ann)
+    assert arch["archived"] is True and arch["can_edit"] is False and arch["can_ask"] is False
+    assert arch["can_save_export"] is False
+    assert arch["export_save_reason"] == "This room is archived, so the Excel file can't be saved in the room."
+
+    arch_exp = s.post(f"/v1/grids/{p_grid}/export", json={"viewer": ann})
+    assert arch_exp.status_code == 200, arch_exp.text
+    aed = arch_exp.json()
+    assert aed["can_save"] is False and aed["save_reason"] == arch["export_save_reason"]
+    with tx() as conn:
+        cnt = conn.execute(
+            "select count(*)::int as n from audit_event where stream = 'grid_export' and record_id = %s",
+            (aed["export_id"],),
+        ).fetchone()["n"]
+    assert cnt == 1

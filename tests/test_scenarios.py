@@ -462,3 +462,124 @@ def test_unlabeled_scenario_reads_and_sources_record_read_log_for_untrusted_tain
     with db.tx() as conn:
         n_src = conn.execute("select count(*)::int as n from read_log where root_task_id = %s", (t_create,)).fetchone()["n"]
     assert n_src >= 1
+
+
+def test_excel_export_plan_reason_access_checks_audit_and_archived_rooms(apps, world):
+    """Download-only calculator exports enforce the same access checks and write WORM audit entries,
+    surface the plain reason before clicking, and work in both late-joiner private rooms and archived rooms."""
+    from session_svc.app import db
+
+    s = apps["session"]
+    tag = uuid.uuid4().hex[:6]
+    # 1. Private room with Ana -> create tainted scenario -> check pre-click state, audit, and late joiner.
+    priv = s.post(
+        "/v1/spaces",
+        json={"kind": "private", "name": f"Export Priv {tag}", "created_by": world["ana"], "members": [world["ana"]]},
+    ).json()["space_id"]
+    tid = s.post("/v1/tasks", json={"space_id": priv, "requested_by": world["ana"], "agent_role": "lead"}).json()["task_id"]
+    s.post(
+        f"/v1/tasks/{tid}/reads",
+        json={
+            "server": "store1",
+            "items": [{"label_id": world["lbl_secret"], "object_ref": f"exp-aud-{tag}", "evidence": {}}],
+        },
+    ).raise_for_status()
+    sc = s.post(f"/v1/tasks/{tid}/scenarios", json={"document": _simple_doc(f"SECRET_CALC_TITLE_{tag}")}).json()
+    sc_id = sc["scenario_id"]
+
+    before = s.get(f"/v1/scenarios/{sc_id}", params={"viewer": world["ana"]}).json()
+    assert before["archived"] is False and before["can_edit"] is True
+    assert before["can_save_export"] is True and before["export_save_reason"] == ""
+
+    # Late joiner joins at epoch 2
+    s.post(f"/v1/spaces/{priv}/members", json={"principal_id": world["late"], "added_by": world["ana"]}).raise_for_status()
+
+    after_join = s.get(f"/v1/scenarios/{sc_id}", params={"viewer": world["ana"]}).json()
+    assert after_join["can_save_export"] is False
+    assert after_join["export_save_reason"] == (
+        "Someone joined this room after this calculator was created, so the Excel file can't be saved in the room."
+    )
+
+    # Late joiner and outsider get 404 on workbook-plan and leave no audit record
+    for denied in (world["late"], world["cy"]):
+        assert s.post(f"/v1/scenarios/{sc_id}/workbook-plan", json={"viewer": denied}).status_code == 404
+
+    plan_r = s.post(f"/v1/scenarios/{sc_id}/workbook-plan", json={"viewer": world["ana"]})
+    assert plan_r.status_code == 200, plan_r.text
+    plan = plan_r.json()
+    assert plan["can_save"] is False
+    assert plan["save_reason"] == after_join["export_save_reason"]
+    assert plan["export_id"].startswith("scx_")
+
+    with db.tx() as conn:
+        rows = conn.execute(
+            "select op, record from audit_event where stream = 'scenario_export' and record_id = %s",
+            (plan["export_id"],),
+        ).fetchall()
+    assert len(rows) == 1
+    assert rows[0]["op"] == "insert"
+    rec = rows[0]["record"]
+    assert rec["scenario_id"] == sc_id
+    assert rec["space_id"] == priv
+    assert rec["exported_by"] == world["ana"]
+    assert rec["artifact_id"] is None
+    assert world["lbl_secret"] in rec["label_ids"]
+
+    # Compliance audit query returns redacted structural metadata only — never the private calculator title
+    ev = s.get("/v1/audit/events", params={"actor": world["admin"], "stream": "scenario_export", "record_id": plan["export_id"]}).json()
+    assert len(ev["events"]) == 1
+    assert ev["events"][0]["record"]["exported_by"] == world["ana"]
+    assert ev["events"][0]["record"]["_redacted"] is True
+    assert f"SECRET_CALC_TITLE_{tag}" not in str(ev)
+
+    # Deactivated user is refused with 403 on workbook-plan (same access check as saving)
+    with db.tx() as conn:
+        conn.execute("update principal set active = false where principal_id = %s", (world["ana"],))
+    try:
+        assert s.post(f"/v1/scenarios/{sc_id}/workbook-plan", json={"viewer": world["ana"]}).status_code == 403
+    finally:
+        with db.tx() as conn:
+            conn.execute("update principal set active = true where principal_id = %s", (world["ana"],))
+
+    # 2. Archived personal room: pre-click reason, download plan works + audited, room save refused with 409.
+    p1 = s.post(
+        "/v1/spaces",
+        json={"kind": "personal", "name": f"Active Personal {tag}", "created_by": world["ana"]},
+    ).json()["space_id"]
+    p2 = s.post(
+        "/v1/spaces",
+        json={"kind": "personal", "name": f"Archive Personal {tag}", "created_by": world["ana"]},
+    ).json()["space_id"]
+    assert p1 != p2
+    sc_arch = s.post(
+        f"/v1/spaces/{p2}/scenarios",
+        json={"created_by": world["ana"], "template_id": "rate-shock", "title": f"Archived Calc {tag}"},
+    ).json()["scenario_id"]
+    s.patch(f"/v1/spaces/{p2}", json={"actor": world["ana"], "archived": True}).raise_for_status()
+
+    got_arch = s.get(f"/v1/scenarios/{sc_arch}", params={"viewer": world["ana"]})
+    assert got_arch.status_code == 200, got_arch.text
+    arch_d = got_arch.json()
+    assert arch_d["archived"] is True and arch_d["can_edit"] is False
+    assert arch_d["can_save_export"] is False
+    assert arch_d["export_save_reason"] == "This room is archived, so the Excel file can't be saved in the room."
+
+    arch_plan = s.post(f"/v1/scenarios/{sc_arch}/workbook-plan", json={"viewer": world["ana"]})
+    assert arch_plan.status_code == 200, arch_plan.text
+    ap = arch_plan.json()
+    assert ap["can_save"] is False and ap["save_reason"] == arch_d["export_save_reason"]
+    with db.tx() as conn:
+        cnt = conn.execute(
+            "select count(*)::int as n from audit_event where stream = 'scenario_export' and record_id = %s",
+            (ap["export_id"],),
+        ).fetchone()["n"]
+    assert cnt == 1
+
+    arch_save = s.post(
+        f"/v1/scenarios/{sc_arch}/export-excel",
+        json={
+            "saved_by": world["ana"],
+            "file": {"uri": "file:///tmp/a.xlsx", "name": "a.xlsx", "kind": "xlsx", "size_bytes": 10, "chunks": []},
+        },
+    )
+    assert arch_save.status_code == 409

@@ -6,6 +6,7 @@ lays it out. The saved file can't end up with fewer labels than the answers in i
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 from conclave_db import Database
@@ -14,8 +15,17 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .grid_questions import strip_control_chars
-from .grid_read import MAX_ROWS, can_read, columns_of, open_grid, public_column, read_rows
-from .stored_files import StoredFile, can_save_to_room, require_room_save, save_artifact
+from .grid_read import (
+    MAX_ROWS,
+    VISIBLE_ROWS,
+    Reader,
+    can_read,
+    columns_of,
+    open_grid,
+    public_column,
+    read_rows,
+)
+from .stored_files import StoredFile, can_save_to_room, require_room_save, room_save_reason, save_artifact
 from .uploads import _room_file_min_epoch
 
 QUOTE_CHARS = 300
@@ -72,6 +82,15 @@ def build_grid_export_router(db: Database) -> APIRouter:
                     cell |= {"by": a["by"], "reason": a["reason"]}
             export_id = new_id("gex")
             export_epoch = min(source_epochs)
+            save_reason = grid_export_save_reason(
+                conn,
+                grid,
+                space,
+                reader,
+                columns=columns,
+                labels=labels,
+                source_epochs=source_epochs,
+            )
             conn.execute("select set_config('conclave.actor', %s, true)", (body.viewer,))
             conn.execute(
                 """insert into grid_export (export_id, grid_id, space_id, epoch, label_ids, exported_by)
@@ -84,7 +103,8 @@ def build_grid_export_router(db: Database) -> APIRouter:
                 "space_id": grid["space_id"],
                 "space_name": space["name"],
                 "epoch": space["current_epoch"],
-                "can_save": can_save_to_room(conn, space, export_epoch),
+                "can_save": not save_reason,
+                "save_reason": save_reason,
                 "columns": [_export_column(c) for c in columns],
                 "rows": rows,
             }
@@ -136,6 +156,44 @@ def _export_column(c: dict[str, Any]) -> dict[str, Any]:
             k: strip_control_chars(v) if isinstance(v, str) else v for k, v in col["flag_rule"].items()
         }
     return col
+
+
+def grid_export_save_reason(
+    conn,
+    grid: dict[str, Any],
+    space: dict[str, Any],
+    reader: Reader,
+    *,
+    columns: list[dict[str, Any]] | None = None,
+    labels: Iterable[int] | None = None,
+    source_epochs: list[int] | None = None,
+) -> str:
+    """One plain sentence if a workbook exported from ``grid`` can't be saved into ``space``, else ``""``."""
+    cols = columns if columns is not None else columns_of(conn, grid["grid_id"], reader)
+    if source_epochs is None:
+        epochs = [int(grid["epoch"]), *(int(c["epoch"]) for c in cols)]
+        bounds = conn.execute(
+            f"select min(r.epoch) as row_epoch, min(a.epoch) as file_epoch {VISIBLE_ROWS}",
+            reader.args(grid["grid_id"]),
+        ).fetchone()
+        if bounds:
+            if bounds["row_epoch"] is not None:
+                epochs.append(int(bounds["row_epoch"]))
+            if bounds["file_epoch"] is not None:
+                epochs.append(int(bounds["file_epoch"]))
+    else:
+        epochs = [int(e) for e in source_epochs]
+    min_floor = _room_file_min_epoch(conn, space)
+    item = "this grid was created" if int(grid["epoch"]) < min_floor else "some files in this grid were added"
+    lids = list(labels) if labels is not None else list(grid.get("label_ids") or [])
+    return room_save_reason(
+        conn,
+        space,
+        *epochs,
+        item=item,
+        viewer=reader.principal_id or None,
+        label_ids=lids,
+    )
 
 
 def _can_save(conn, grid: dict[str, Any], space: dict[str, Any]) -> bool:
