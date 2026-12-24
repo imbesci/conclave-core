@@ -583,3 +583,141 @@ def test_excel_export_plan_reason_access_checks_audit_and_archived_rooms(apps, w
         },
     )
     assert arch_save.status_code == 409
+
+
+def test_scenario_save_conflict_base_version_overwrite_and_concurrency(apps, world):
+    import threading
+    from contextlib import contextmanager
+    from datetime import datetime
+
+    from fastapi.testclient import TestClient
+    from session_svc import app as session_app_mod
+
+    s = apps["session"]
+    tag = uuid.uuid4().hex[:6]
+    v1 = s.post(
+        f"/v1/spaces/{world['room']}/scenarios",
+        json={"created_by": world["ana"], "template_id": "rate-shock", "title": f"Conflict Model {tag}"},
+    ).json()
+    assert v1["version"] == 1
+
+    # 1. Saving with current base_version=1 succeeds as v2.
+    r2 = s.post(
+        f"/v1/scenarios/{v1['scenario_id']}/versions",
+        json={"saved_by": world["ben"], "defaults": {"rate_shock": 100}, "base_version": 1},
+    )
+    assert r2.status_code == 201, r2.text
+    v2 = r2.json()
+    assert v2["version"] == 2
+
+    # 2. Stale base_version=1 returns 409 with exact structured contract and saves nothing.
+    r_conflict = s.post(
+        f"/v1/scenarios/{v1['scenario_id']}/versions",
+        json={"saved_by": world["ana"], "defaults": {"rate_shock": 200}, "base_version": 1},
+    )
+    assert r_conflict.status_code == 409, r_conflict.text
+    detail = r_conflict.json()["detail"]
+    assert detail["code"] == "newer_version"
+    assert detail["version"] == 2
+    assert detail["saved_by"] == "Ben"
+    assert detail["message"] == "Ben saved version 2 while you were editing."
+    datetime.fromisoformat(detail["saved_at"])
+    # Confirm nothing was saved.
+    cur = s.get(f"/v1/scenarios/{v2['scenario_id']}", params={"viewer": world["ana"]}).json()
+    assert len(cur["versions"]) == 2
+
+    # 3. overwrite_newer=True saves anyway as v3.
+    r3 = s.post(
+        f"/v1/scenarios/{v1['scenario_id']}/versions",
+        json={"saved_by": world["ana"], "defaults": {"rate_shock": 200}, "base_version": 1, "overwrite_newer": True},
+    )
+    assert r3.status_code == 201, r3.text
+    v3 = r3.json()
+    assert v3["version"] == 3
+
+    # 4. Missing base_version keeps working as before (v4).
+    r4 = s.post(
+        f"/v1/scenarios/{v1['scenario_id']}/versions",
+        json={"saved_by": world["ben"], "defaults": {"rate_shock": 250}},
+    )
+    assert r4.status_code == 201, r4.text
+    v4 = r4.json()
+    assert v4["version"] == 4
+
+    # 5. Two concurrent saves both starting from base_version=4: exactly one wins (v5), the other gets 409.
+    headers = {"Authorization": "Bearer test-token", "X-Conclave-Service": "tests"}
+    start_gate = threading.Barrier(2, timeout=5)
+    tx_gate = threading.Barrier(2, timeout=1.0)
+    orig_tx = session_app_mod.db.tx
+
+    @contextmanager
+    def _barrier_tx():
+        with orig_tx() as conn:
+            yield conn
+            try:
+                tx_gate.wait()
+            except threading.BrokenBarrierError:
+                pass
+
+    results: list[tuple[int, dict]] = []
+    lock = threading.Lock()
+    session_app_mod.db.tx = _barrier_tx
+    try:
+        def _save(who: str, shock: int):
+            with TestClient(session_app_mod.app, headers=headers) as cli:
+                start_gate.wait()
+                r = cli.post(
+                    f"/v1/scenarios/{v4['scenario_id']}/versions",
+                    json={"saved_by": who, "defaults": {"rate_shock": shock}, "base_version": 4},
+                )
+                with lock:
+                    results.append((r.status_code, r.json()))
+
+        t1 = threading.Thread(target=_save, args=(world["ana"], 300))
+        t2 = threading.Thread(target=_save, args=(world["ben"], 350))
+        t1.start()
+        t2.start()
+        t1.join(timeout=15)
+        t2.join(timeout=15)
+    finally:
+        session_app_mod.db.tx = orig_tx
+
+    codes = sorted(code for code, _ in results)
+    assert codes == [201, 409], f"Expected one 201 and one 409, got {results}"
+    win = next(body for code, body in results if code == 201)
+    lose = next(body for code, body in results if code == 409)
+    assert win["version"] == 5
+    assert lose["detail"]["code"] == "newer_version"
+    assert lose["detail"]["version"] == 5
+    latest = s.get(f"/v1/scenarios/{win['scenario_id']}", params={"viewer": world["ana"]}).json()
+    assert len(latest["versions"]) == 5
+
+    # 6. A newer version hidden from Ben by a label he lacks must not be disclosed in a 409.
+    task_id = s.post(
+        "/v1/tasks", json={"space_id": world["room"], "requested_by": world["ana"], "agent_role": "lead"}
+    ).json()["task_id"]
+    s.post(
+        f"/v1/tasks/{task_id}/reads",
+        json={"server": "store1", "items": [{"label_id": world["lbl_credit"], "object_ref": f"cred-{tag}", "evidence": {}}]},
+    ).raise_for_status()
+    v6_labeled = s.post(
+        f"/v1/tasks/{task_id}/scenarios/{win['scenario_id']}/update",
+        json={"note": "credit labeled update"},
+    )
+    assert v6_labeled.status_code == 201 and v6_labeled.json()["version"] == 6
+    s.post(
+        "/v1/entitlements/events",
+        json={"principal_id": world["ben"], "group_id": world["g_credit"], "op": "remove"},
+    ).raise_for_status()
+    try:
+        # Ben can only see up to v5 (unlabeled); saving with base_version=5 must NOT reveal v6 exists.
+        r_ben = s.post(
+            f"/v1/scenarios/{win['scenario_id']}/versions",
+            json={"saved_by": world["ben"], "defaults": {"rate_shock": 125}, "base_version": 5},
+        )
+        assert r_ben.status_code == 201 and r_ben.json()["version"] == 7
+    finally:
+        s.post(
+            "/v1/entitlements/events",
+            json={"principal_id": world["ben"], "group_id": world["g_credit"], "op": "add"},
+        ).raise_for_status()

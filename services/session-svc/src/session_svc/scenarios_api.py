@@ -181,6 +181,10 @@ def _insert_scenario_version(
     post_message: bool = False,
     message_text: str | None = None,
     thread_root_id: str | None = None,
+    base_version: int | None = None,
+    overwrite_newer: bool = False,
+    viewer_min_epoch: int | None = None,
+    viewer_labels: set[int] | None = None,
 ) -> dict[str, Any]:
     raw_json = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
     raw_bytes = raw_json.encode("utf-8")
@@ -195,6 +199,47 @@ def _insert_scenario_version(
     if parent is not None:
         series_id = parent["series_id"]
         conn.execute("select artifact_id from artifact where series_id = %s for update", (series_id,))
+        if base_version is not None and not overwrite_newer:
+            min_ep = viewer_min_epoch if (viewer_min_epoch is not None and space["kind"] == "private") else 0
+            rows = conn.execute(
+                """
+                select artifact_id, version, uploaded_by, meta, label_ids, created_at
+                from artifact
+                where space_id = %s and series_id = %s and kind = %s and epoch >= %s
+                order by version desc, created_at desc
+                """,
+                (space["space_id"], series_id, SCENARIO_KIND, min_ep),
+            ).fetchall()
+            latest = next(
+                (r for r in rows if viewer_labels is None or label_set_readable(r["label_ids"], viewer_labels)),
+                None,
+            )
+            if latest is not None and int(latest["version"]) > base_version:
+                meta = latest["meta"] if isinstance(latest["meta"], dict) else {}
+                saved_by_name = str(meta.get("saved_by_name") or "").strip()
+                if not saved_by_name:
+                    who_id = meta.get("saved_by") or latest["uploaded_by"]
+                    if who_id:
+                        p_row = conn.execute(
+                            "select display_name from principal where principal_id = %s", (who_id,)
+                        ).fetchone()
+                        saved_by_name = (p_row["display_name"] if p_row else None) or str(who_id)
+                    else:
+                        saved_by_name = str(meta.get("author_role") or "Someone")
+                latest_ver = int(latest["version"])
+                created = latest["created_at"]
+                saved_at = created.isoformat() if hasattr(created, "isoformat") else str(created)
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "newer_version",
+                        "message": f"{saved_by_name} saved version {latest_ver} while you were editing.",
+                        "version": latest_ver,
+                        "saved_by": saved_by_name,
+                        "saved_at": saved_at,
+                        "scenario_id": latest["artifact_id"],
+                    },
+                )
         top = conn.execute("select max(version) as v from artifact where series_id = %s", (series_id,)).fetchone()
         version = int(top["v"] or 1) + 1
         parent_id = parent["artifact_id"]
@@ -619,6 +664,8 @@ class HumanScenarioVersionIn(BaseModel):
     cases: list[dict[str, Any]] | None = None
     note: str = Field(default="", max_length=500)
     post_message: bool = False
+    base_version: int | None = Field(default=None, ge=1)
+    overwrite_newer: bool = False
 
 
 class WorkbookPlanIn(BaseModel):
@@ -843,6 +890,10 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 save_note=body.note,
                 template_id=parent_meta.get("template_id"),
                 post_message=body.post_message,
+                base_version=body.base_version,
+                overwrite_newer=body.overwrite_newer,
+                viewer_min_epoch=mem["joined_epoch"],
+                viewer_labels=mine,
             )
             versions = _visible_versions(conn, space, mem, art["series_id"], mine)
             return {**_serialize_scenario(conn, space, art, versions, viewer=body.saved_by), "warnings": warnings}
