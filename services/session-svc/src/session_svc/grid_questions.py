@@ -344,10 +344,10 @@ def number_claims(value: float, unit: str, source: str = "") -> list[Figure]:
         out = figures_in(f"{n * scale:f}%")
         if scale == Decimal("0.01"):
             # Tables headed "Margin (bps)" write bare "350" rather than "350 bps" or "3.5%".
-            # Marking kind="percent", has_unit=True matches bare "350" while rejecting "$350", "$350M", and "350x".
+            # Marking kind="bps", has_unit=True matches bare "350" while rejecting "$350", "$350M", "350%", and "350x".
             raw = figures_in(plain)
             if raw:
-                bps_bare = Figure(raw[0].value, raw[0].step, "percent", True, False, plain)
+                bps_bare = Figure(raw[0].value, raw[0].step, "bps", True, False, plain)
                 if not source or matching_figures(
                     bps_bare, [f for f in figures_in(source) if not f.has_unit and not f.has_currency]
                 ):

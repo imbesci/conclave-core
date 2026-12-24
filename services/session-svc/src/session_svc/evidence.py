@@ -111,7 +111,7 @@ class Figure:
 
     value: Decimal
     step: Decimal  # size of the last digit shown, i.e. how precisely it was written
-    kind: Literal["amount", "percent", "multiple"]
+    kind: Literal["amount", "percent", "multiple", "bps"]
     has_unit: bool  # a scale (M, bn), %, bps or x was written next to it
     has_currency: bool
     raw: str
@@ -244,6 +244,8 @@ def matching_figures(claim: Figure, figures: Iterable[Figure]) -> list[Figure]:
                 if "percent" in f.header_kinds and close(f.value, f.step):
                     return True
                 return abs(f.value) < 1 and f.step < 1 and close(f.value * 100, f.step * 100)
+            if claim.kind == "bps":
+                return not f.header_scales and not f.header_currencies and close(f.value, f.step)
             if claim.kind == "multiple":
                 return "multiple" in f.header_kinds and close(f.value, f.step)
             return False

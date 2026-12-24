@@ -191,20 +191,22 @@ def test_bps_table_quotes_and_fractional_year_month_conversions_confirm_while_wr
         {"page": 4, "text": "Renewal term is 1.5 years."},
         {"page": 5, "text": "Long-dated facility matures in 18 years."},
         {"page": 6, "text": "Short extension is 1.5 months."},
+        {"page": 7, "text": "Facility size ($M) | 350"},
     ])
 
     # Valid bps quotes (table row without bps suffix) are NOT flagged
     ok_bps = check_answer(doc, col(unit="bps"), ans("350", "Term Loan B | 350 | SOFR + 350", page=1), task_id="t")
     assert (ok_bps.confidence, ok_bps.check_flag) == ("high", "")
 
-    # Wrong bps answers MUST still be flagged (wrong bps, $350M facility, $350 fee, 350% rate)
-    for bad_quote in (
-        "Applicable Margin is SOFR + 250 bps",
-        "Facility size is $350M",
-        "Closing fee is $350",
-        "Default rate is 350%",
+    # Wrong bps answers MUST still be flagged (wrong bps, $350M facility, $350 fee, 350% rate, ($M) table header)
+    for bad_quote, pg in (
+        ("Applicable Margin is SOFR + 250 bps", 2),
+        ("Facility size is $350M", 2),
+        ("Closing fee is $350", 2),
+        ("Default rate is 350%", 2),
+        ("Facility size ($M) | 350", 7),
     ):
-        bad_bps = check_answer(doc, col(unit="bps"), ans("350", bad_quote, page=2), task_id="t")
+        bad_bps = check_answer(doc, col(unit="bps"), ans("350", bad_quote, page=pg), task_id="t")
         assert bad_bps.check_flag == "The number isn't in the quoted words", f"expected flag for {bad_quote!r}: {bad_bps}"
 
     # Valid fractional year <-> month conversions (1.5 years <-> 18 months) are NOT flagged
