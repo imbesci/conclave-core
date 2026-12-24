@@ -52,6 +52,7 @@ class PlatformConfigIn(BaseModel):
     disabled_tools: list[str] | None = None
     export_deny_regex: str | None = None
     verification_floor: Literal["off", "on", "required"] | None = None
+    base_version: int | None = None  # the version the form was filled from
 
 
 class ConnectorIn(BaseModel):
@@ -191,7 +192,11 @@ def build_platform_config_router(db: Database) -> APIRouter:
             is_comp = has_role(conn, body.actor, "compliance_admin")
             if not (is_plat or is_comp):
                 raise HTTPException(403, "platform_admin or compliance_admin required")
+            # One change at a time: each version starts from the one before, so two at once would undo each other.
+            conn.execute("select pg_advisory_xact_lock(hashtext('conclave.platform_config'))")
             cur = latest_platform_config(conn)
+            if body.base_version is not None and body.base_version != cur["version"]:
+                raise HTTPException(409, "Someone else changed the platform settings. Reload to see them, then save again.")
             if not is_plat and any(
                 x is not None
                 for x in (

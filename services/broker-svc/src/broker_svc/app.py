@@ -25,7 +25,7 @@ from fastapi import HTTPException
 
 from .signer import make_signer
 
-app = create_app("broker-svc")
+app = create_app("broker-svc", ready=lambda: db.check())
 db = Database()
 signer = make_signer()
 

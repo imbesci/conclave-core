@@ -12,7 +12,7 @@ from conclave_service import ServiceCaller, create_app
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
-app = create_app("policy-svc")
+app = create_app("policy-svc", ready=lambda: db.check())
 db = Database()
 
 

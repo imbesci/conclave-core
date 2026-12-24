@@ -10,7 +10,9 @@ import json
 import logging
 import math
 import os
+import threading
 import uuid
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import unquote
 
@@ -256,12 +258,15 @@ def _redact_validation_errors(errs: Any, path: str = "") -> Any:
     return out
 
 
-def create_app(name: str, **kwargs) -> FastAPI:
+def create_app(name: str, *, ready: Callable[[], object] | None = None, **kwargs) -> FastAPI:
+    """``ready`` raises while the service can't work yet. It is asked until it succeeds once: a new release that can't
+    reach its database never replaces the old pods, and a busy or restarting database doesn't take every pod out."""
     logging.basicConfig(
         level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(name)s %(levelname)s %(message)s"
     )
     app = FastAPI(title=name, **kwargs)
     app.add_middleware(_JsonSafetyMiddleware)
+    started = threading.Event()
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error(request, exc: RequestValidationError):
@@ -278,7 +283,14 @@ def create_app(name: str, **kwargs) -> FastAPI:
         return {"ok": True, "service": name}
 
     @app.get("/readyz", include_in_schema=False)
-    def readyz() -> dict:
+    def readyz():
+        if ready is not None and not started.is_set():
+            try:
+                ready()
+            except Exception as exc:  # noqa: BLE001 - any failure means not ready
+                log.warning("%s is not ready: %s", name, type(exc).__name__)
+                return JSONResponse({"ok": False}, status_code=503)
+            started.set()
         return {"ok": True}
 
     _setup_tracing(app, name)
@@ -286,11 +298,13 @@ def create_app(name: str, **kwargs) -> FastAPI:
 
 
 __all__ = [
+    "AppCaller",
     "EdgeOrCoreCaller",
     "ServiceCaller",
     "ServiceIdentity",
     "create_app",
     "new_id",
+    "require_app_caller",
     "require_caller_roles",
     "require_service",
 ]

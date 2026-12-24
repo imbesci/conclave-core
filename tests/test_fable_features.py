@@ -240,3 +240,22 @@ def test_a_calculator_input_shows_a_source_only_when_the_source_gives_that_figur
         (create(52, 300, good_e, good_d), "inputs.debt.source: 300"),
     ):
         assert bad.status_code == 422 and why in bad.text and "omit `source`" in bad.text, bad.text
+
+
+def test_a_confirmation_is_for_the_answer_on_the_screen(apps, world, room):  # noqa: F811
+    s, ann = apps["session"], world["ann"]
+    grid = make(s, room, ann, [upload(s, room, ann, "confirm.pdf")], [LEVERAGE])
+    work(s)
+    row, column = ids(s, grid, ann, "confirm.pdf", "Leverage")
+    path = f"/v1/grids/{grid}/cells/{row}/{column}"
+    shown = s.get(path, params={"viewer": ann}).json()
+    old = shown["answer"]["answer_id"]
+    s.post(path, json={"actor": ann, "action": "correct", "value": "5.5x", "answer_id": old}).raise_for_status()
+    stale = s.post(path, json={"actor": ann, "action": "withdraw", "answer_id": old})
+    assert stale.status_code == 409 and "changed" in stale.json()["detail"]
+    assert s.post(path, json={"actor": ann, "action": "confirm", "agent_answer_id": "gra_other"}).status_code == 409
+    now = s.get(path, params={"viewer": ann}).json()
+    s.post(
+        path,
+        json={"actor": ann, "action": "confirm", "answer_id": now["answer"]["answer_id"], "agent_answer_id": now["agent_answer"]["answer_id"]},
+    ).raise_for_status()

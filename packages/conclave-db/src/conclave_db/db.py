@@ -123,6 +123,11 @@ class Database:
         with self.tx() as conn:
             conn.execute(sql, params)
 
+    def check(self) -> None:
+        """Raise unless a query gets through within a few seconds."""
+        with self.pool.connection(timeout=3) as conn:
+            conn.execute("select 1")
+
     def close(self) -> None:
         if not self.pool.closed:
             self.pool.close(timeout=1)

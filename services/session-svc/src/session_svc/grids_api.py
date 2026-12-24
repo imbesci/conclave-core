@@ -107,6 +107,9 @@ class CorrectIn(BaseModel):
     stated: bool = True
     value: str | list[str] = Field(default="", max_length=4000)
     reason: str = Field(default="", max_length=500)
+    # The answers on the person's screen, so that what they confirm is what they saw.
+    answer_id: str | None = Field(default=None, max_length=120)
+    agent_answer_id: str | None = Field(default=None, max_length=120)
 
 
 def _no_nul(*values: str) -> None:
@@ -571,6 +574,9 @@ def build_grids_router(db: Database) -> APIRouter:
             grid, space, reader = open_grid(conn, grid_id, body.actor, lock=True)
             row, column, cell = _one_cell(conn, grid_id, row_id, column_id, reader)
             theirs = conn.execute("select * from grid_answer where answer_id = %s", (cell["answer_id"],)).fetchone()
+            seen = [(body.answer_id, cell["correction_id"] or cell["answer_id"]), (body.agent_answer_id, cell["answer_id"])]
+            if any(shown and shown != now for shown, now in seen):
+                raise HTTPException(409, "This answer changed while you were looking at it. Check it again.")
             if body.action != "correct" and not theirs:
                 raise HTTPException(409, "There is no answer from an agent here yet.")
             if body.action == "withdraw" and not cell["correction_id"]:

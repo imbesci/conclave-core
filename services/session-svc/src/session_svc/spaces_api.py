@@ -9,7 +9,7 @@ from conclave_contracts import EpochInfo
 from conclave_db import Database
 from conclave_labels import label_set_readable
 from conclave_policy import authorize_join, groups_of, meets_admission, viewer_permitted
-from conclave_service import EdgeOrCoreCaller, ServiceCaller, new_id
+from conclave_service import EdgeOrCoreCaller, ServiceCaller, ServiceIdentity, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
@@ -114,7 +114,10 @@ def build_spaces_router(db: Database) -> APIRouter:
 
 
     @router.post("/v1/spaces")
-    def create_space(body: SpaceIn, _=EdgeOrCoreCaller) -> dict:
+    def create_space(body: SpaceIn, caller: ServiceIdentity = EdgeOrCoreCaller) -> dict:
+        if body.kind == "division" and caller.name in ("edge", "conclave-edge-api"):
+            # Only setup jobs name the creator and the rules freely. People go through the route that checks their role.
+            raise HTTPException(403, "division spaces are created by the division's administrators")
         if body.space_id and body.space_id.startswith("personal_"):
             raise HTTPException(400, "space_id cannot use the reserved personal_ prefix")
         if body.kind == "personal":

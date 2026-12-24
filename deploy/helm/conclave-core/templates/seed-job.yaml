@@ -6,7 +6,7 @@ kind: Job
 metadata:
   name: conclave-core-seed-{{ .Release.Revision }}
   annotations:
-    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook: post-install # not on upgrades: the seed would undo what administrators changed since
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
 spec:
   backoffLimit: 3

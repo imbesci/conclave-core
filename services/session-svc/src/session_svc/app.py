@@ -64,7 +64,7 @@ async def _lifespan(_app):
         hub.stop()
 
 
-app = create_app("session-svc", lifespan=_lifespan)
+app = create_app("session-svc", ready=lambda: db.check(), lifespan=_lifespan)
 
 app.include_router(build_principals_router(db))
 app.include_router(build_spaces_router(db))

@@ -421,3 +421,38 @@ def test_only_the_app_may_name_the_person_it_reads_for(monkeypatch):
     for name, ns in (("conclave-data", "data"), ("conclave-sandbox-mcp", "sandbox"), ("conclave-edge-api", "data")):
         with pytest.raises(HTTPException):
             conclave_service.require_app_caller(ServiceIdentity(name, ns))
+
+
+def test_people_cannot_make_a_division_space_around_its_administrators(apps, w):
+    s, base = apps["session"], w.group("base")
+    div, _, _ = w.division_room(base)
+    body = {"kind": "division", "name": "Forged", "created_by": w.person("ben", base), "division_id": div, "admission": [[base]]}
+    assert s.post("/v1/spaces", json=body, headers={"X-Conclave-Service": "edge"}).status_code == 403
+
+
+def test_settings_saved_from_an_old_form_are_refused(apps, w):
+    s = apps["session"]
+    boss = w.person("boss")
+    w.role(boss, "platform_admin")
+    seen = w.ok(s.get("/v1/config/platform"))["version"]
+    now = w.ok(s.post("/v1/config/platform", json={"actor": boss, "reason": "first", "base_version": seen}))["version"]
+    assert s.post("/v1/config/platform", json={"actor": boss, "reason": "stale", "base_version": seen}).status_code == 409
+    w.ok(s.post("/v1/config/platform", json={"actor": boss, "reason": "again", "base_version": now}))
+
+
+def test_a_service_is_ready_once_it_has_reached_its_database():
+    from conclave_service import create_app
+    from fastapi.testclient import TestClient
+
+    problems = [RuntimeError("no database")]
+
+    def ready():
+        if problems:
+            raise problems[0]
+
+    c = TestClient(create_app("probe", ready=ready))
+    assert c.get("/readyz").status_code == 503 and c.get("/healthz").status_code == 200
+    problems.clear()
+    assert c.get("/readyz").status_code == 200
+    problems.append(RuntimeError("restarting"))
+    assert c.get("/readyz").status_code == 200  # a busy database doesn't take every pod out

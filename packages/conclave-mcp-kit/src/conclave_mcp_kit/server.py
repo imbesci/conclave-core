@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+import logging
 import os
+import threading
+from collections.abc import Callable
 
 import uvicorn
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from .auth import TaskTokenVerifier
+
+log = logging.getLogger("conclave.mcp")
 
 
 def audience_for(server: str) -> str:
@@ -16,8 +22,12 @@ def audience_for(server: str) -> str:
     return f"{base.rstrip('/')}/{server}"
 
 
-def build_server(name: str, instructions: str, *, jwks: dict | None = None) -> MCPServer:
-    """An MCP server that accepts only task tokens the broker minted for it."""
+def build_server(
+    name: str, instructions: str, *, jwks: dict | None = None, ready: Callable[[], object] | None = None
+) -> MCPServer:
+    """An MCP server that accepts only task tokens the broker minted for it.
+
+    ``ready`` raises while the server can't reach what it needs. ``/readyz`` asks it until it succeeds once."""
     audience = audience_for(name)
     issuer = os.environ.get("CONCLAVE_BROKER_ISSUER", "https://broker.conclave.internal")
     jwks_url = None if jwks else os.environ.get("CONCLAVE_BROKER_JWKS_URL", "http://localhost:8103/.well-known/jwks.json")
@@ -31,6 +41,19 @@ def build_server(name: str, instructions: str, *, jwks: dict | None = None) -> M
 
     @server.custom_route("/healthz", methods=["GET"])
     async def healthz(_request: Request) -> JSONResponse:
+        return JSONResponse({"ok": True, "server": name})
+
+    started = threading.Event()
+
+    @server.custom_route("/readyz", methods=["GET"])
+    async def readyz(_request: Request) -> JSONResponse:
+        if ready is not None and not started.is_set():
+            try:
+                await run_in_threadpool(ready)
+            except Exception as exc:  # noqa: BLE001 - any failure means not ready
+                log.warning("%s is not ready: %s", name, type(exc).__name__)
+                return JSONResponse({"ok": False, "server": name}, status_code=503)
+            started.set()
         return JSONResponse({"ok": True, "server": name})
 
     return server
