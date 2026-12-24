@@ -21,13 +21,15 @@ from conclave_db import Database
 from conclave_labels import label_set_readable
 from conclave_policy import viewer_permitted
 from conclave_service import EdgeOrCoreCaller, new_id, require_caller_roles
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from .compliance import expire_wall_crossings
 from .epochs import epoch_info
 from .events import emit
 from .helpers import _principal, _space, _task
 from .live import hub
+from .viewer_access import room_scope, visible_thread
 
 RESET_KIND = "sandbox.reset"
 _SandboxCaller = require_caller_roles("sandbox:conclave-sandbox-mcp")
@@ -86,6 +88,7 @@ def task_scope(conn, task: dict, label_ids: list[int]) -> dict[str, Any]:
     permitted = set(info["permitted_label_ids"]) if info else set()
     allowed = running and not revoked and bool(requester.get("active", True))
     if allowed and not service:
+        expire_wall_crossings(conn, space_id=space["space_id"], principal_id=root["requested_by"])
         allowed = bool(
             conn.execute(
                 "select 1 from space_member where space_id = %s and principal_id = %s",
@@ -161,9 +164,9 @@ def build_sandbox_router(db: Database) -> APIRouter:
     @router.post("/v1/spaces/{space_id}/python-session/reset")
     def reset_python(space_id: str, body: ResetIn, _=EdgeOrCoreCaller) -> dict:
         """A person asks for a clean Python in this chat or thread. The sandbox wipes the old one before its next use."""
+        if "\x00" in body.actor or (body.thread_root_id and "\x00" in body.thread_root_id):
+            raise HTTPException(400, "NUL bytes are not permitted in text fields")
         with db.tx() as conn:
-            from .viewer_access import room_scope, visible_thread
-
             space, _min_epoch, _mine = room_scope(conn, space_id, body.actor)
             thread = None if space["kind"] == "personal" else body.thread_root_id
             vis_epoch = int(space["current_epoch"])

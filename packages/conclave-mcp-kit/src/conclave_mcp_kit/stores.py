@@ -57,7 +57,7 @@ async def labeled_tx(
     conn = await connect(url, application_name=application_name)
     try:
         async with conn.transaction():
-            await conn.execute("set transaction read only")
+            await conn.execute("set transaction isolation level repeatable read, read only")
             ids = "{" + ",".join(str(int(i)) for i in permitted_label_ids) + "}"
             await conn.execute("select set_config('app.permitted_labels', %s, true)", (ids,))
             yield conn
