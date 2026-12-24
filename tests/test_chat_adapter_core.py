@@ -28,7 +28,7 @@ class Chat(World):
         body = {
             "event_id": f"{self.tag}-{self.n}", "type": type, "workspace_id": "W1", "user_id": user, "user_name": f"{user} name",
             "scope": "channel" if channel else "personal", "conversation_id": channel or f"D-{user}", "text": text,
-            "service_url": "https://smba.example/" if provider == "teams" else "", **kw,
+            "service_url": "https://smba.trafficmanager.net/amer/" if provider == "teams" else "", **kw,
         }
         return _ok(self.post(f"/v1/chat/{provider}/events", body))["replies"]
 
@@ -284,7 +284,7 @@ def test_an_approval_card_in_a_channel_is_updated_in_place(c):
     apr = _approval(c, c.task(c.ben, c.desk), key="two")
     card = next(i for i in c.outbox("teams") if i["kind"] == "room")
     text = json.dumps(card["card"])
-    assert card["to"]["service_url"] == "https://smba.example/" and "Approve" in text and "Send email" in text
+    assert card["to"]["service_url"] == "https://smba.trafficmanager.net/amer/" and "Approve" in text and "Send email" in text
     _ok(c.sent(card, "teams", ref="act-1"))
     [r] = c.event(f"U{c.ben}", type="decide", provider="teams", channel=c.ch("C5"), approval_id=apr, allow=True)
     assert r["text"] == f"Approved by Bix {c.tag}."
@@ -330,3 +330,84 @@ def test_a_private_rooms_answer_is_refused_once_somebody_in_the_channel_lost_acc
     with c.tx() as conn:
         rows = conn.execute("select status, error from channel_delivery where space_id = %s order by created_at", (room,)).fetchall()
     assert [r["status"] for r in rows] == ["delivered", "blocked"] and rows[1]["error"]
+
+
+def test_teams_channel_service_url_rejects_untrusted_and_unlinked_overwrites(c):
+    """Only verified Microsoft Teams connector hosts may be stored, and unlinked or repeat install events cannot overwrite an existing channel's address."""
+    conv_id = f"19:room_{c.tag}@thread.tacv2"
+    legit_url = "https://smba.trafficmanager.net/amer/"
+    alt_legit_url = "https://smba.trafficmanager.net/emea/"
+    attacker_url = "https://attacker-controlled.trafficmanager.net/"
+
+    _ok(
+        c.post(
+            "/v1/chat/teams/events",
+            {
+                "event_id": f"t-init-{c.tag}",
+                "type": "installed",
+                "workspace_id": "W1",
+                "user_id": "U_LEGIT",
+                "scope": "channel",
+                "conversation_id": conv_id,
+                "service_url": legit_url,
+            },
+        )
+    )
+    # Unlinked user with attacker URL or another region URL cannot overwrite the channel's service_url.
+    for suffix, url in (("poison", attacker_url), ("alt", alt_legit_url)):
+        _ok(
+            c.post(
+                "/v1/chat/teams/events",
+                {
+                    "event_id": f"t-{suffix}-{c.tag}",
+                    "type": "message",
+                    "workspace_id": "W1",
+                    "user_id": "U_UNLINKED_OUTSIDER",
+                    "scope": "channel",
+                    "conversation_id": conv_id,
+                    "service_url": url,
+                    "text": "hi",
+                },
+            )
+        )
+    # Explicitly unverified event also cannot overwrite even from a linked user.
+    ben_u = c.link(c.ben, "teams")
+    _ok(
+        c.post(
+            "/v1/chat/teams/events",
+            {
+                "event_id": f"t-unver-{c.tag}",
+                "type": "message",
+                "workspace_id": "W1",
+                "user_id": ben_u,
+                "scope": "channel",
+                "conversation_id": conv_id,
+                "service_url": alt_legit_url,
+                "service_url_verified": False,
+                "text": "hi",
+            },
+        )
+    )
+    with c.tx() as conn:
+        row = conn.execute(
+            "select service_url from chat_conversation where provider = 'teams' and conversation_id = %s",
+            (conv_id,),
+        ).fetchone()
+    assert row["service_url"] == legit_url
+
+    # A poisoned address already sitting in Postgres is refused at send time.
+    c.bind(c.desk, conv_id, provider="teams")
+    with c.tx() as conn:
+        conn.execute(
+            "update chat_conversation set service_url = %s where provider = 'teams' and conversation_id = %s",
+            (attacker_url, conv_id),
+        )
+    task = c.task(c.ben, c.desk)
+    _ok(c.s.post(f"/v1/tasks/{task}/deliver", json={"body": {"text": "Desk update"}}))
+    assert [i for i in c.outbox("teams") if i.get("to", {}).get("conversation_id") == conv_id] == []
+    with c.tx() as conn:
+        deliv = conn.execute(
+            "select status, error from channel_delivery where space_id = %s and provider = 'teams' order by created_at desc limit 1",
+            (c.desk,),
+        ).fetchone()
+    assert deliv["status"] == "blocked" and "Teams service address" in (deliv["error"] or "")

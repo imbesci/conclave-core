@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import secrets
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from conclave_db import Database
 from conclave_service import EdgeOrCoreCaller, new_id, require_caller_roles
@@ -52,6 +54,40 @@ NAMES = {"slack": "Slack", "teams": "Teams"}
 LINK_MINUTES = 10
 MAX_TRIES = 5
 MAX_ASK = 4000
+_TEAMS_SERVICE_HOSTS = frozenset(
+    {
+        "smba.trafficmanager.net",
+        "smba.infra.gcc.teams.microsoft.com",
+        "smba.infra.gov.teams.microsoft.us",
+        "smba.infra.dod.teams.microsoft.us",
+    }
+)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def teams_service_url_ok(url: str) -> bool:
+    """True only for Microsoft's documented Teams Bot Framework connector hosts over https on port 443."""
+    cleaned = (url or "").strip()
+    if not cleaned or any(ord(c) < 32 or c.isspace() for c in cleaned):
+        return False
+    try:
+        u = urlparse(cleaned)
+        port = u.port
+    except ValueError:
+        return False
+    if u.username or u.password or not u.hostname or u.query or u.fragment:
+        return False
+    host = u.hostname.lower().rstrip(".")
+    extra = {
+        h.strip().lower().rstrip(".")
+        for h in os.environ.get("CONCLAVE_TEAMS_ALLOWED_SERVICE_HOSTS", "").split(",")
+        if h.strip()
+    }
+    if host in extra:
+        if host in _LOOPBACK_HOSTS:
+            return u.scheme in ("http", "https")
+        return u.scheme == "https" and port in (None, 443)
+    return u.scheme == "https" and port in (None, 443) and host in _TEAMS_SERVICE_HOSTS
 
 
 def _hash(text: str) -> str:
@@ -77,6 +113,7 @@ class ChatEventIn(BaseModel):
     conversation_id: str = Field(min_length=1, max_length=400)
     thread_ref: str = Field(default="", max_length=400)
     service_url: str = Field(default="", max_length=300)
+    service_url_verified: bool | None = None
     text: str = Field(default="", max_length=12_000)
     approval_id: str = Field(default="", max_length=100)
     allow: bool | None = None
@@ -395,9 +432,12 @@ def _prepare_room(conn, r: dict) -> tuple[dict | None, str]:
     where = conn.execute(
         "select service_url from chat_conversation where provider = %s and conversation_id = %s", (d["provider"], b["external_channel_id"])
     ).fetchone()
+    service_url = where["service_url"] if where else ""
+    if d["provider"] == "teams" and service_url and not teams_service_url_ok(service_url):
+        return stop("disallowed Teams service address")
     return {
         "card": card, "title": fallback,
-        "to": {"conversation_id": b["external_channel_id"], "service_url": where["service_url"] if where else "",
+        "to": {"conversation_id": b["external_channel_id"], "service_url": service_url,
                "thread_ref": thread_ref, "update_ref": update_ref, "scope": "channel"},
     }, ""
 
@@ -413,11 +453,14 @@ def _personal_target(conn, provider: str, c: dict) -> dict | None:
              and scope = 'personal' order by updated_at desc limit 1""",
         (provider, acc["workspace_id"], acc["external_user_id"]),
     ).fetchone()
+    service_url = conv["service_url"] if conv else ""
+    if provider == "teams" and (not service_url or not teams_service_url_ok(service_url)):
+        return None
     came_from = (c["message"].get("source") or {}).get("chat") or {}
     same = conv and came_from.get("conversation_id") == conv["conversation_id"]
     return {
         "user_id": acc["external_user_id"], "conversation_id": conv["conversation_id"] if conv else "",
-        "service_url": conv["service_url"] if conv else "", "thread_ref": came_from.get("thread_ref", "") if same else "",
+        "service_url": service_url, "thread_ref": came_from.get("thread_ref", "") if same else "",
         "update_ref": "", "scope": "personal",
     }
 
@@ -459,15 +502,46 @@ def build_chat_router(db: Database) -> APIRouter:
                 (provider, e.event_id),
             ).fetchone():
                 return {"duplicate": True, "replies": []}
-            conn.execute(
-                """insert into chat_conversation (provider, conversation_id, workspace_id, scope, external_user_id, service_url)
-                   values (%s, %s, %s, %s, %s, %s)
-                   on conflict (provider, conversation_id) do update
-                     set service_url = excluded.service_url, updated_at = now(),
-                         external_user_id = excluded.external_user_id
-                   where chat_conversation.scope = excluded.scope and chat_conversation.workspace_id = excluded.workspace_id""",
-                (provider, e.conversation_id, e.workspace_id, e.scope, e.user_id if e.scope == "personal" else "", e.service_url),
+            safe_service_url = (
+                e.service_url.strip()
+                if provider == "teams" and e.service_url_verified is not False and teams_service_url_ok(e.service_url)
+                else ""
             )
+            pid = linked_person(conn, provider, e.workspace_id, e.user_id) if e.user_id else None
+            # An existing channel's address is never overwritten by an unlinked user, an untrusted URL, or a repeat
+            # install event; only a verified event from a linked user (or the first verified address) may set it.
+            can_update_channel_url = bool(
+                safe_service_url and e.type != "installed" and pid is not None and e.service_url_verified is not False
+            )
+            if e.scope == "channel":
+                conn.execute(
+                    """insert into chat_conversation (provider, conversation_id, workspace_id, scope, external_user_id, service_url)
+                       values (%s, %s, %s, 'channel', '', %s)
+                       on conflict (provider, conversation_id) do update
+                         set service_url = case
+                               when chat_conversation.service_url = '' and excluded.service_url <> '' then excluded.service_url
+                               when %s and excluded.service_url <> '' then excluded.service_url
+                               else chat_conversation.service_url
+                             end,
+                             updated_at = now()
+                       where chat_conversation.scope = 'channel' and chat_conversation.workspace_id = excluded.workspace_id""",
+                    (provider, e.conversation_id, e.workspace_id, safe_service_url, can_update_channel_url),
+                )
+            else:
+                conn.execute(
+                    """insert into chat_conversation (provider, conversation_id, workspace_id, scope, external_user_id, service_url)
+                       values (%s, %s, %s, 'personal', %s, %s)
+                       on conflict (provider, conversation_id) do update
+                         set service_url = case
+                               when excluded.service_url <> '' then excluded.service_url
+                               else chat_conversation.service_url
+                             end,
+                             updated_at = now(),
+                             external_user_id = excluded.external_user_id
+                       where chat_conversation.scope = 'personal' and chat_conversation.workspace_id = excluded.workspace_id
+                         and chat_conversation.external_user_id in ('', excluded.external_user_id)""",
+                    (provider, e.conversation_id, e.workspace_id, e.user_id, safe_service_url),
+                )
             if e.type == "installed":
                 return {"replies": []}
             if not e.user_id:
@@ -479,7 +553,6 @@ def build_chat_router(db: Database) -> APIRouter:
             done = _finish_link(conn, provider, e) if e.type == "message" else None
             if done:
                 return {"replies": [done]}
-            pid = linked_person(conn, provider, e.workspace_id, e.user_id)
             if not pid:
                 return {"replies": [_invite(conn, provider, e)]}
             if e.type == "decide":
