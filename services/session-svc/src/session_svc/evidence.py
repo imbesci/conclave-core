@@ -28,18 +28,21 @@ _HEADER_SCALES = {
 _UNIT = r"""%|percent(?:age\spoints?)?\b|per\s?cent\b|ppts?\b|pp\b|bps\b|basis\spoints?\b|x\b|times\b|turns?\b
             |(?:thousand|million|billion|trillion|mm|mn|bn|tn|[kmbt])\b"""
 _CURRENCY_CODES = r"USD|EUR|GBP|CHF|JPY|CAD|AUD|SGD|HKD|NZD|SEK|NOK|DKK"
-_CURRENCY = rf"(?:US|HK|NZ|[CAS])?\$|[€£¥]|(?<![A-Za-z])(?:{_CURRENCY_CODES})\b"
+_CURRENCY = (
+    rf"(?:(?<![A-Za-z])(?:USD|CAD|AUD|HKD|NZD|SGD|US|CA|AU|HK|NZ|SG|[CAS]))?\$"
+    rf"|[€£¥]|(?<![A-Za-z])(?:{_CURRENCY_CODES})(?![A-Za-z])"
+)
 _CURRENCY_MAP = {
-    "$": "USD", "US$": "USD", "USD": "USD",
+    "$": "USD", "US$": "USD", "USD$": "USD", "USD": "USD",
     "€": "EUR", "EUR": "EUR",
     "£": "GBP", "GBP": "GBP",
     "¥": "JPY", "JPY": "JPY",
     "CHF": "CHF",
-    "C$": "CAD", "CAD": "CAD",
-    "A$": "AUD", "AUD": "AUD",
-    "HK$": "HKD", "HKD": "HKD",
-    "NZ$": "NZD", "NZD": "NZD",
-    "S$": "SGD", "SGD": "SGD",
+    "C$": "CAD", "CA$": "CAD", "CAD$": "CAD", "CAD": "CAD",
+    "A$": "AUD", "AU$": "AUD", "AUD$": "AUD", "AUD": "AUD",
+    "HK$": "HKD", "HKD$": "HKD", "HKD": "HKD",
+    "NZ$": "NZD", "NZD$": "NZD", "NZD": "NZD",
+    "S$": "SGD", "SG$": "SGD", "SGD$": "SGD", "SGD": "SGD",
     "SEK": "SEK", "NOK": "NOK", "DKK": "DKK",
 }
 _NUMBER_RE = re.compile(
@@ -597,6 +600,10 @@ def matching_figures(claim: Figure, figures: Iterable[Figure]) -> list[Figure]:
 
     def same(f: Figure) -> bool:
         if claim.currency and f.currency and claim.currency != f.currency:
+            return False
+        if claim.currency and not f.currency and not f.has_unit and f.header_currencies and claim.currency not in f.header_currencies:
+            return False
+        if f.currency and not claim.currency and not claim.has_unit and claim.header_currencies and f.currency not in claim.header_currencies:
             return False
         if f.kind == claim.kind and close(f.value, f.step):
             return True

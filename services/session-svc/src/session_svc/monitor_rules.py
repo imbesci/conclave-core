@@ -31,8 +31,17 @@ _MOODYS = [
 _RATINGS = {r: len(_SP) - i for i, r in enumerate(_SP)} | {
     r: len(_SP) - i for i, r in enumerate(_MOODYS) if r not in _SP
 }
-_CURRENCIES = {"$": "USD", "US$": "USD", "€": "EUR", "£": "GBP", "¥": "JPY"}
-_CODES = ("USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "SEK", "NOK", "DKK", "SGD", "HKD")
+_CURRENCIES = {
+    "$": "USD", "US$": "USD", "USD$": "USD",
+    "€": "EUR", "£": "GBP", "¥": "JPY",
+    "C$": "CAD", "CA$": "CAD", "CAD$": "CAD",
+    "A$": "AUD", "AU$": "AUD", "AUD$": "AUD",
+    "HK$": "HKD", "HKD$": "HKD",
+    "NZ$": "NZD", "NZD$": "NZD",
+    "S$": "SGD", "SG$": "SGD", "SGD$": "SGD",
+}
+_CODES = ("USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "SEK", "NOK", "DKK", "SGD", "HKD", "NZD")
+_DOLLAR_PREFIXES = "|".join(re.escape(k) for k in sorted(_CURRENCIES, key=len, reverse=True) if len(k) > 1)
 _SYMBOL = {"USD": "$", "EUR": "€", "GBP": "£", "JPY": "¥"}
 _SCALE_WORDS = {
     "k": 3, "thousand": 3, "thousands": 3, "000s": 3, "m": 6, "mm": 6, "mn": 6, "million": 6, "millions": 6,
@@ -105,8 +114,9 @@ def _unit(unit: str) -> tuple[Kind | None, str | None, int]:
         return "multiple", None, 0
     currency, rest = None, u
     for sym, code in sorted(_CURRENCIES.items(), key=lambda kv: -len(kv[0])):
-        if sym in rest:
-            currency, rest = code, rest.replace(sym, " ")
+        m = re.search(rf"(?<![A-Za-z]){re.escape(sym)}" if sym[0].isalpha() else re.escape(sym), rest, re.IGNORECASE)
+        if m:
+            currency, rest = code, rest[: m.start()] + " " + rest[m.end() :]
             break
     else:
         if m := re.search(rf"\b({'|'.join(_CODES)})\b", rest, re.IGNORECASE):
@@ -130,10 +140,10 @@ def parse_value(text: Any, unit: str = "") -> Typed:
     # Only a string that is a number and nothing else is one: "stable since 2024" is text.
     core = re.sub(r"(\d)\s*(?:bp|basis point)$", r"\1 bps", raw, flags=re.IGNORECASE)
     currency = None
-    if m := re.match(rf"^(-?\(?)\s*(US\$|{'|'.join(_CODES)})\s*", core, re.IGNORECASE):
+    if m := re.match(rf"^(-?\(?)\s*({_DOLLAR_PREFIXES}|(?:{'|'.join(_CODES)})(?![A-Za-z]))\s*", core, re.IGNORECASE):
         currency = _CURRENCIES.get(m[2].upper(), m[2].upper())
         core = m[1] + core[m.end() :]
-    if m := re.search(rf"\s*({'|'.join(_CODES)})$", core, re.IGNORECASE):
+    if m := re.search(rf"(?<![A-Za-z])\s*({'|'.join(_CODES)})$", core, re.IGNORECASE):
         currency, core = m[1].upper(), core[: m.start()]
     if m := re.match(r"^-?\(?\s*([$€£¥])", core):
         currency = _CURRENCIES[m[1]]
@@ -146,6 +156,7 @@ def parse_value(text: Any, unit: str = "") -> Typed:
             raise ValueProblem(f"“{raw[:60]}” isn't a number")
         return Typed("text", text=raw[:300])
     f = found[0]
+    currency = currency or f.currency or None
     value, step, kind = f.value, f.step, f.kind
     if kind == "amount" and not f.has_unit and not f.has_currency and currency is None and unit_kind is None:
         return Typed("number", value, step, text=raw)

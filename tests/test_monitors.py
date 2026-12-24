@@ -101,9 +101,17 @@ def test_changes_ignore_rounding_and_respect_direction():
 
 
 def test_unlike_values_are_refused_not_compared():
-    for limit, value in (("10%", "$9m"), ("$10m", "€9m"), ("250", "$182m"), ("10%", "Stable")):
+    for limit, value in (
+        ("10%", "$9m"), ("$10m", "€9m"), ("$10m", "C$9m"), ("US$10m", "A$9m"), ("C$10m", "HK$9m"),
+        ("250", "$182m"), ("10%", "Stable"),
+    ):
         with pytest.raises(ValueProblem):
             evaluate(clean_condition({"type": "below", "limit": limit}), parse_value(value))
+    with pytest.raises(ValueProblem):
+        parse_value("C$250m", "$m")
+    with pytest.raises(ValueProblem):
+        parse_value("US$250m", "C$m")
+    assert parse_value("C$250m", "C$m").currency == "CAD"
     assert evaluate(clean_condition({"type": "below", "limit": "10"}), parse_value("9.1%")).fire  # the unit is obvious
     assert describe(clean_condition({"type": "change", "by": "5%", "relative": True}), "Exposure") == (
         "Exposure changes by 5% of its value or more since the last check"
