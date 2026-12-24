@@ -13,6 +13,7 @@ from conclave_service import EdgeOrCoreCaller, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from .grid_questions import strip_control_chars
 from .grid_read import MAX_ROWS, can_read, columns_of, open_grid, public_column, read_rows
 from .stored_files import StoredFile, can_save_to_room, require_room_save, save_artifact
 from .uploads import _room_file_min_epoch
@@ -84,7 +85,7 @@ def build_grid_export_router(db: Database) -> APIRouter:
                 "space_name": space["name"],
                 "epoch": space["current_epoch"],
                 "can_save": can_save_to_room(conn, space, export_epoch),
-                "columns": [public_column(c) for c in columns],
+                "columns": [_export_column(c) for c in columns],
                 "rows": rows,
             }
 
@@ -120,6 +121,21 @@ def build_grid_export_router(db: Database) -> APIRouter:
             return saved
 
     return router
+
+
+def _export_column(c: dict[str, Any]) -> dict[str, Any]:
+    """Export-safe column metadata: strip legacy control characters that Excel/XML cannot hold."""
+    col = public_column(c)
+    for k in ("title", "question", "unit", "guidance"):
+        if isinstance(col.get(k), str):
+            col[k] = strip_control_chars(col[k])
+    if col.get("options"):
+        col["options"] = [strip_control_chars(o) if isinstance(o, str) else o for o in col["options"]]
+    if isinstance(col.get("flag_rule"), dict):
+        col["flag_rule"] = {
+            k: strip_control_chars(v) if isinstance(v, str) else v for k, v in col["flag_rule"].items()
+        }
+    return col
 
 
 def _can_save(conn, grid: dict[str, Any], space: dict[str, Any]) -> bool:

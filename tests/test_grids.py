@@ -865,3 +865,65 @@ def test_feed_waiting_does_not_overwrite_newly_completed_run_and_advances_truly_
         st = conn.execute("select state from grid_run where run_id = %s", (stuck_id,)).fetchone()["state"]
         after_ts = conn.execute("select updated_at from grid where grid_id = %s", (grid,)).fetchone()["updated_at"]
     assert st == "failed" and after_ts > before_ts
+
+
+def test_questions_reject_excel_control_characters_while_legacy_stored_questions_load_and_export(apps, world, room, tx):
+    import json
+
+    s, ann = apps["session"], world["ann"]
+    # Saving a question with illegal Excel/XML control characters is refused across grid, column, and question-set endpoints.
+    for bad_q in (
+        {"title": "Margin", "question": "What is the margin?", "answer_type": "number", "unit": "$m\x07"},
+        {"title": "Margin", "question": "What is the margin?", "answer_type": "number", "unit": "\x0b$m"},
+        {"title": "Title\x01", "question": "What is the title?", "answer_type": "text"},
+        {"title": "Law", "question": "Which\x1f law?", "answer_type": "text"},
+        {"title": "Notes", "question": "Any notes?", "answer_type": "text", "guidance": "Look\x0c here"},
+    ):
+        r = s.post(f"/v1/spaces/{room}/grids", json={"created_by": ann, "title": "Bad Q", "questions": [bad_q]})
+        assert r.status_code == 422 and "control characters" in str(r.json()["detail"]).lower()
+        rs = s.post("/v1/question-sets", json={"actor": ann, "name": "Bad Set", "questions": [bad_q]})
+        assert rs.status_code == 422 and "control characters" in str(rs.json()["detail"]).lower()
+
+    # Legacy questions already stored in Postgres with control characters still load and export cleanly.
+    file_id = upload(s, room, ann, "Legacy.pdf")
+    grid = make(s, room, ann, [file_id], [{"title": "Size", "question": "Facility size?", "answer_type": "number", "unit": "$m"}])
+    col_id = s.get(f"/v1/grids/{grid}", params={"viewer": ann}).json()["columns"][0]["column_id"]
+    row_id = rows(s, grid, ann)["rows"][0]["row_id"]
+    s.post(
+        f"/v1/grids/{grid}/cells/{row_id}/{col_id}",
+        json={"actor": ann, "action": "correct", "stated": True, "value": "125"},
+    ).raise_for_status()
+    qset = s.post(
+        "/v1/question-sets",
+        json={"actor": ann, "name": "Legacy Set", "questions": [{"title": "Size", "question": "Size?", "answer_type": "number", "unit": "$m"}]},
+    ).json()["set_id"]
+
+    with tx() as conn:
+        conn.execute(
+            "update grid_column set title = %s, question = %s, unit = %s, guidance = %s where column_id = %s",
+            ("Size\x01", "Facility\x02 size?", "$m\x07", "Check\x0b table", col_id),
+        )
+        conn.execute(
+            "update question_set set questions = %s where set_id = %s",
+            (json.dumps([{"title": "Size\x01", "question": "Size\x1f?", "answer_type": "number", "unit": "$m\x0c", "options": [], "guidance": "", "flag_rule": None}]), qset),
+        )
+
+    loaded = s.get(f"/v1/grids/{grid}", params={"viewer": ann})
+    assert loaded.status_code == 200 and loaded.json()["columns"][0]["column_id"] == col_id
+    sets_loaded = s.get("/v1/question-sets", params={"viewer": ann})
+    assert sets_loaded.status_code == 200 and any(x["set_id"] == qset for x in sets_loaded.json())
+
+    # Export strips illegal control characters from stored columns so Excel workbook generation succeeds.
+    exported = s.post(f"/v1/grids/{grid}/export", json={"viewer": ann})
+    assert exported.status_code == 200
+    exp_col = exported.json()["columns"][0]
+    assert exp_col["title"] == "Size"
+    assert exp_col["question"] == "Facility size?"
+    assert exp_col["unit"] == "$m"
+    assert exp_col["guidance"] == "Check table"
+    # Editing that column with a new control char is still rejected.
+    bad_edit = s.patch(
+        f"/v1/grids/{grid}/columns/{col_id}",
+        json={"actor": ann, "question": {"title": "Size", "question": "Size?", "answer_type": "number", "unit": "$m\x07"}},
+    )
+    assert bad_edit.status_code == 422 and "control characters" in str(bad_edit.json()["detail"]).lower()

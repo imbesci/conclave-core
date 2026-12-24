@@ -27,6 +27,24 @@ RULES_FOR: dict[str, set[str]] = {
 }
 MAX_LIST_ITEMS = 40
 MAX_TEXT = 2_000
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def strip_control_chars(text: str) -> str:
+    """Remove control characters that Excel/XML files cannot hold."""
+    return _CONTROL_CHARS.sub("", text)
+
+
+def _check_no_control_chars(value: Any) -> None:
+    if isinstance(value, str):
+        if _CONTROL_CHARS.search(value):
+            raise ValueError("text can't contain control characters")
+    elif isinstance(value, dict):
+        for v in value.values():
+            _check_no_control_chars(v)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            _check_no_control_chars(v)
 
 
 class FlagRule(BaseModel):
@@ -35,6 +53,12 @@ class FlagRule(BaseModel):
     when: Literal["above", "below", "before", "after", "is", "is_not", "contains", "not_stated"]
     value: str = Field(default="", max_length=80)
     note: str = Field(default="", max_length=200)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_control_chars(cls, data: Any) -> Any:
+        _check_no_control_chars(data)
+        return data
 
 
 class Question(BaseModel):
@@ -46,10 +70,16 @@ class Question(BaseModel):
     guidance: Annotated[str, StringConstraints(strip_whitespace=True, max_length=600)] = ""
     flag_rule: FlagRule | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _no_control_chars(cls, data: Any) -> Any:
+        # Check before StringConstraints(strip_whitespace=True) strips leading/trailing \x0b, \x0c, \x1c-\x1f.
+        _check_no_control_chars(data)
+        return data
+
     @model_validator(mode="after")
     def _fits_together(self) -> Question:
-        if "\x00" in self.model_dump_json() or "\\u0000" in self.model_dump_json():
-            raise ValueError("text can't contain NUL characters")
+        _check_no_control_chars(self.model_dump())
         self.options = list(dict.fromkeys(self.options)) if self.answer_type == "choice" else []
         if self.answer_type == "choice" and len(self.options) < 2:
             raise ValueError(f"“{self.title}” needs at least two choices")

@@ -156,10 +156,22 @@ def test_questions_must_make_sense():
         {**base, "answer_type": "text", "flag_rule": {"when": "above", "value": "1"}},
         {**base, "answer_type": "number", "flag_rule": {"when": "above", "value": "lots"}},
         {**base, "title": "nul\x00"},
+        {**base, "title": "bel\x07"},
+        {**base, "title": "\x0bMargin"},
+        {**base, "question": "What\x01?"},
+        {**base, "answer_type": "number", "unit": "$m\x0c"},
+        {**base, "answer_type": "number", "unit": "bps\x1f"},
+        {**base, "guidance": "note\x08here"},
+        {**base, "answer_type": "choice", "options": ["Yes", "No\x0e"]},
+        {**base, "flag_rule": {"when": "contains", "value": "bad\x02"}},
+        {**base, "flag_rule": {"when": "not_stated", "note": "flag\x1b"}},
         {**base, "question": " "},
     ):
         with pytest.raises(ValueError):
             Question(**bad)
+    # Normal whitespace (tab, newline, carriage return) stays allowed in question text / guidance.
+    ok = Question(title="Margin", question="Line 1\nLine 2\t(bps)", answer_type="number", unit="bps", guidance="A\r\nB")
+    assert ok.unit == "bps" and "\n" in ok.question
     assert len(STARTER_SETS) == 4 and all(len({q["title"] for q in s["questions"]}) == len(s["questions"]) for s in STARTER_SETS)
 
 
