@@ -64,6 +64,11 @@ class TaskRecord(BaseModel):
     created_at: datetime | None = None
     token_budget: int | None = None
     usage: dict[str, Any] = Field(default_factory=dict)
+    purpose: str = Field(default="chat", description="chat, or the feature that started this run in the background")
+    purpose_ref: str | None = Field(default=None, description="The feature's own id for this run")
+    result_schema: dict[str, Any] | None = Field(
+        default=None, description="Set on background runs: the agent must end with a result matching this JSON schema"
+    )
 
 
 class TaskTokenRequest(BaseModel):
@@ -134,3 +139,20 @@ class ArtifactRecord(BaseModel):
     kind: str
     name: str
     size_bytes: int | None = None
+
+
+class EvidenceRef(BaseModel):
+    """Points at the exact place a figure or statement came from. Every feature that cites something uses this shape.
+
+    ``server`` and ``object_ref`` match a ``read_log`` row, so the citation drawer can open it with its usual live
+    permission check. The other fields say where to look inside that source.
+    """
+
+    server: str = Field(description="store1, docs, crm, room_files, sandbox, artifacts, memory")
+    object_ref: str = Field(max_length=300)
+    task_id: str | None = Field(default=None, description="The run whose reads include this source")
+    artifact_id: str | None = None
+    page: int | None = Field(default=None, ge=1)
+    sheet: str | None = Field(default=None, max_length=200)
+    cell: str | None = Field(default=None, max_length=40, description="A cell or range, e.g. B7 or B7:D9")
+    quote: str = Field(default="", max_length=1000, description="The words or value that support the claim, verbatim")

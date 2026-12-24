@@ -9,6 +9,7 @@ MODELS = [
     c.AgentDefinition,
     c.ArtifactRecord,
     c.EpochInfo,
+    c.EvidenceRef,
     c.LabeledItem,
     c.TaskRecord,
     c.TaskTokenClaims,

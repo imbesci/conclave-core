@@ -586,7 +586,7 @@ def build_spaces_router(db: Database) -> APIRouter:
                 select s.space_id, s.kind, s.name, s.current_epoch, s.division_id, s.archived_at, s.created_at,
                        true as member,
                        (select count(*)::int from task t
-                        where t.space_id = s.space_id and t.status = 'running' and t.parent_task_id is null) as active_tasks,
+                        where t.space_id = s.space_id and t.status = 'running' and t.parent_task_id is null and t.purpose = 'chat') as active_tasks,
                        (select count(*)::int from approval a join task t using (task_id)
                         where t.space_id = s.space_id and a.status = 'pending') as pending_approvals,
                        greatest(

@@ -37,9 +37,42 @@
       "default": null,
       "title": "Parent Task Id"
     },
+    "purpose": {
+      "default": "chat",
+      "description": "chat, or the feature that started this run in the background",
+      "title": "Purpose",
+      "type": "string"
+    },
+    "purpose_ref": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The feature's own id for this run",
+      "title": "Purpose Ref"
+    },
     "requested_by": {
       "title": "Requested By",
       "type": "string"
+    },
+    "result_schema": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Set on background runs: the agent must end with a result matching this JSON schema",
+      "title": "Result Schema"
     },
     "root_task_id": {
       "title": "Root Task Id",

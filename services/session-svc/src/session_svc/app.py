@@ -22,18 +22,28 @@ from .citations_api import build_citations_router
 from .compliance import build_compliance_router
 from .config_api import build_config_router
 from .diffs import build_diffs_router
+from .events import build_events_router
+from .grids_api import build_grids_router
 from .helpers import _ensure_personal_space, _rescope_principal_spaces, _space
+from .jobs import JobLoop
+from .launches import build_launches_router
 from .live import hub
 from .memory_history_api import build_memory_history_router
 from .messages_api import build_messages_router
+from .monitors_api import build_monitors_router
+from .notifications_api import build_notifications_router
 from .principals_api import build_principals_router
 from .realtime_api import build_realtime_router
+from .reviews_api import build_reviews_router
+from .scenarios_api import build_scenarios_router
 from .scheduler import build_scheduler_router
 from .scim import build_scim_router
+from .search_api import build_search_router
 from .skills import build_skills_router
 from .spaces_api import build_spaces_router
 from .tasks_api import _create_task_in_tx, _post_task_message_in_tx, build_tasks_router
 from .uploads import build_uploads_router
+from .verification_api import build_verification_router
 
 db = Database()
 
@@ -42,9 +52,12 @@ db = Database()
 async def _lifespan(_app):
     conn_cls = IamConnection if os.environ.get("CONCLAVE_APP_DB_IAM") == "1" else psycopg.Connection
     hub.start_pg_listener(lambda: conn_cls.connect(db.url, autocommit=True))
+    jobs = JobLoop(db)
+    jobs.start()
     try:
         yield
     finally:
+        jobs.stop()
         hub.stop()
 
 
@@ -68,3 +81,12 @@ app.include_router(build_artifacts_router(db, _space))
 app.include_router(build_skills_router(db, _space))
 app.include_router(build_diffs_router(db, _space))
 app.include_router(build_realtime_router(db))
+app.include_router(build_events_router(db))
+app.include_router(build_launches_router(db, _create_task_in_tx))
+app.include_router(build_grids_router(db))
+app.include_router(build_verification_router(db))
+app.include_router(build_search_router(db))
+app.include_router(build_monitors_router(db))
+app.include_router(build_notifications_router(db))
+app.include_router(build_reviews_router(db))
+app.include_router(build_scenarios_router(db))

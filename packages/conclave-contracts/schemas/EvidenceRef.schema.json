@@ -1,0 +1,93 @@
+{
+  "description": "Points at the exact place a figure or statement came from. Every feature that cites something uses this shape.\n\n``server`` and ``object_ref`` match a ``read_log`` row, so the citation drawer can open it with its usual live\npermission check. The other fields say where to look inside that source.",
+  "properties": {
+    "artifact_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Artifact Id"
+    },
+    "cell": {
+      "anyOf": [
+        {
+          "maxLength": 40,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "A cell or range, e.g. B7 or B7:D9",
+      "title": "Cell"
+    },
+    "object_ref": {
+      "maxLength": 300,
+      "title": "Object Ref",
+      "type": "string"
+    },
+    "page": {
+      "anyOf": [
+        {
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Page"
+    },
+    "quote": {
+      "default": "",
+      "description": "The words or value that support the claim, verbatim",
+      "maxLength": 1000,
+      "title": "Quote",
+      "type": "string"
+    },
+    "server": {
+      "description": "store1, docs, crm, room_files, sandbox, artifacts, memory",
+      "title": "Server",
+      "type": "string"
+    },
+    "sheet": {
+      "anyOf": [
+        {
+          "maxLength": 200,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Sheet"
+    },
+    "task_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The run whose reads include this source",
+      "title": "Task Id"
+    }
+  },
+  "required": [
+    "server",
+    "object_ref"
+  ],
+  "title": "EvidenceRef",
+  "type": "object"
+}

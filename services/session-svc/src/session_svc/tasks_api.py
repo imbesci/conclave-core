@@ -53,6 +53,9 @@ def _create_task_in_tx(
     allowed_tools: list[str] | None = None,
     source_artifact_ids: list[str] | None = None,
     allow_service_requester: bool = False,
+    purpose: str = "chat",
+    purpose_ref: str | None = None,
+    result_schema: dict[str, Any] | None = None,
 ) -> dict:
     definition = conn.execute(
         "select * from agent_definition where role = %s order by version desc limit 1", (agent_role,)
@@ -102,10 +105,12 @@ def _create_task_in_tx(
             if div:
                 cap = min(cap, int(div["max_concurrent_tasks_per_room"]))
         active_count = conn.execute(
-            "select count(*)::int as n from task where space_id = %s and parent_task_id is null and status = 'running'",
+            """select count(*)::int as n from task
+               where space_id = %s and parent_task_id is null and status = 'running' and purpose = 'chat'""",
             (space_id,),
         ).fetchone()["n"]
-        if active_count >= cap:
+        # Background runs have their own limits (see launches) and never use up a room's chat slots.
+        if purpose == "chat" and active_count >= cap:
             raise HTTPException(429, f"room concurrency limit ({cap} running tasks) reached")
         if thread_root_id:
             troot = conn.execute(
@@ -122,8 +127,9 @@ def _create_task_in_tx(
     task_id = new_id("t")
     conn.execute(
         """
-        insert into task (task_id, space_id, epoch, requested_by, agent_role, agent_version, parent_task_id, root_task_id, scope, thread_root_id)
-        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        insert into task (task_id, space_id, epoch, requested_by, agent_role, agent_version, parent_task_id, root_task_id,
+                          scope, thread_root_id, purpose, purpose_ref, result_schema)
+        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
         (
             task_id,
@@ -136,6 +142,9 @@ def _create_task_in_tx(
             root or task_id,
             scope,
             thread_root_id,
+            parent["purpose"] if parent_task_id else purpose,
+            parent["purpose_ref"] if parent_task_id else purpose_ref,
+            json.dumps(result_schema) if result_schema else None,
         ),
     )
     # C1 & C2: Atomically validate and record read_log taint for any attached/referenced source artifacts
@@ -411,7 +420,7 @@ def build_tasks_router(db: Database) -> APIRouter:
                 select t.task_id, t.epoch, t.requested_by, t.agent_role, t.status, t.usage, t.created_at, t.ended_at,
                        (select m.body->>'prompt' from message m where m.task_id = t.task_id and m.kind = 'task' order by m.created_at limit 1) as prompt
                 from task t
-                where t.space_id = %s and t.parent_task_id is null and t.epoch >= %s
+                where t.space_id = %s and t.parent_task_id is null and t.purpose = 'chat' and t.epoch >= %s
                 order by t.created_at desc
                 limit %s
                 """,
