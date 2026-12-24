@@ -1,0 +1,229 @@
+"""Shared domain helpers for spaces, membership, scope intersection, and principal rescoping."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from typing import Any
+
+from conclave_policy import authorize_join, groups_of, meets_admission
+from conclave_service import new_id, require_caller_roles
+from fastapi import HTTPException
+
+from .compliance import has_active_wall_crossing
+from .epochs import start_new_epoch
+
+_AgentsOrCoreCaller = require_caller_roles(
+    "agents:conclave-agents-worker", "agents:conclave-agents-api", "core:conclave-core"
+)
+
+log = logging.getLogger("conclave.session")
+
+
+def _rescope_principal_spaces(
+    conn,
+    principal_id: str,
+    reason: str,
+    *,
+    barrier_changed: bool = False,
+    stamp_entitlement_ts: bool = True,
+) -> list[dict]:
+    """Re-scope every space a person belongs to after an entitlement or barrier change.
+
+    Locks spaces in deterministic ``space_id`` order to prevent deadlocks, and re-checks Cedar barriers on BOTH
+    division AND private rooms when a person's barrier class changes (H1).
+    """
+    changed: list[dict] = []
+    person = conn.execute("select * from principal where principal_id = %s", (principal_id,)).fetchone()
+    spaces = conn.execute(
+        """select s.* from space s join space_member m using (space_id)
+           where m.principal_id = %s
+           order by s.space_id for update of s""",
+        (principal_id,),
+    ).fetchall()
+    for space in spaces:
+        other_barriers = [
+            r["barrier"]
+            for r in conn.execute(
+                "select p.barrier from space_member m join principal p using (principal_id) where m.space_id = %s and m.principal_id <> %s",
+                (space["space_id"], principal_id),
+            ).fetchall()
+            if r["barrier"]
+        ]
+        if space["kind"] == "division":
+            qualifies = meets_admission(groups_of(conn, principal_id), space["admission"])
+            barrier_ok = True
+            if barrier_changed and person:
+                crossed = has_active_wall_crossing(conn, principal_id, space["space_id"])
+                barrier_ok = authorize_join(
+                    person, space, other_barriers, qualifies, has_wall_crossing=crossed
+                ).allowed
+            if not qualifies or not barrier_ok:
+                from .bridge import disable_bindings_for_removed_member
+
+                conn.execute(
+                    "delete from space_member where space_id = %s and principal_id = %s",
+                    (space["space_id"], principal_id),
+                )
+                disable_bindings_for_removed_member(conn, space["space_id"], principal_id)
+                conn.execute(
+                    """update task set status = 'cancelled', ended_at = now()
+                       where space_id = %s and requested_by = %s and status = 'running'""",
+                    (space["space_id"], principal_id),
+                )
+                changed.append({"space_id": space["space_id"], "removed": True})
+            continue
+        if space["kind"] == "private" and barrier_changed and person:
+            crossed = has_active_wall_crossing(conn, principal_id, space["space_id"])
+            if not authorize_join(person, space, other_barriers, True, has_wall_crossing=crossed).allowed:
+                from .bridge import disable_bindings_for_removed_member
+
+                conn.execute(
+                    "delete from space_member where space_id = %s and principal_id = %s",
+                    (space["space_id"], principal_id),
+                )
+                disable_bindings_for_removed_member(conn, space["space_id"], principal_id)
+                conn.execute(
+                    """update task set status = 'cancelled', ended_at = now()
+                       where space_id = %s and requested_by = %s and status = 'running'""",
+                    (space["space_id"], principal_id),
+                )
+                info = start_new_epoch(conn, space, "revocation")
+                _event(
+                    conn,
+                    space["space_id"],
+                    info["epoch"],
+                    "Access changed · running tasks stopped and agents restarted",
+                )
+                changed.append({"space_id": space["space_id"], "removed": True, "epoch": info["epoch"]})
+                continue
+        info = start_new_epoch(conn, space, reason)
+        if reason == "revocation":
+            _event(
+                conn,
+                space["space_id"],
+                info["epoch"],
+                "Access changed · running tasks stopped and agents restarted",
+            )
+        changed.append({"space_id": space["space_id"], "epoch": info["epoch"]})
+    if stamp_entitlement_ts:
+        conn.execute(
+            "update principal set entitlements_updated_at = now() where principal_id = %s",
+            (principal_id,),
+        )
+    return changed
+
+
+def _advisory_lock_key(tag: str) -> int:
+    return int.from_bytes(hashlib.sha256(tag.encode("utf-8")).digest()[:8], "big", signed=True)
+
+
+def _ensure_personal_space(conn, principal_id: str) -> str:
+    space_id = f"personal_{principal_id}"
+    existing = conn.execute("select space_id, kind from space where space_id = %s", (space_id,)).fetchone()
+    if existing:
+        if existing["kind"] != "personal":
+            raise HTTPException(409, f"reserved personal space id {space_id!r} corrupted")
+        return space_id
+    conn.execute(
+        "insert into space (space_id, kind, name, created_by) values (%s, 'personal', 'My workspace', %s)",
+        (space_id, principal_id),
+    )
+    conn.execute("insert into space_member values (%s, %s, 1)", (space_id, principal_id))
+    space = _space(conn, space_id, for_update=True)
+    start_new_epoch(conn, space, None)
+    return space_id
+
+
+def _space(conn, space_id: str, *, for_update: bool = False) -> dict:
+    if for_update:
+        row = conn.execute("select * from space where space_id = %s for update", (space_id,)).fetchone()
+    else:
+        row = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "unknown space")
+    return row
+
+
+def _principal(conn, principal_id: str) -> dict:
+    row = conn.execute("select * from principal where principal_id = %s", (principal_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, f"unknown principal {principal_id}")
+    return row
+
+
+def _space_barriers(conn, space_id: str) -> list[str]:
+    return [
+        r["barrier"]
+        for r in conn.execute(
+            "select p.barrier from space_member m join principal p using (principal_id) where m.space_id = %s",
+            (space_id,),
+        ).fetchall()
+        if r["barrier"]
+    ]
+
+
+def _admit(conn, space: dict, principal_id: str) -> None:
+    """Admission: active user check + Cedar barrier rules (with active wall-crossings) + declared division admission."""
+    person = _principal(conn, principal_id)
+    if person.get("is_service"):
+        raise HTTPException(
+            403, {"error": "admission_denied", "principal_id": principal_id, "reason": "service principals cannot join spaces"}
+        )
+    if not person.get("active", True):
+        raise HTTPException(
+            403, {"error": "admission_denied", "principal_id": principal_id, "reason": "account is inactive"}
+        )
+    barriers = _space_barriers(conn, space["space_id"])
+    qualifies = (
+        meets_admission(groups_of(conn, principal_id), space["admission"])
+        if space["kind"] == "division"
+        else True
+    )
+    crossed = has_active_wall_crossing(conn, principal_id, space["space_id"])
+    decision = authorize_join(person, space, barriers, qualifies, has_wall_crossing=crossed)
+    if not decision.allowed:
+        raise HTTPException(
+            403, {"error": "admission_denied", "principal_id": principal_id, "reason": decision.reason}
+        )
+
+
+def _event(conn, space_id: str, epoch: int, text: str, **extra: Any) -> None:
+    conn.execute(
+        "insert into message (message_id, space_id, epoch, author, kind, body) values (%s, %s, %s, 'system', 'event', %s)",
+        (new_id("msg"), space_id, epoch, json.dumps({"text": text, **extra})),
+    )
+
+
+def _covers(a: str, b: str) -> bool:
+    """Pattern ``a`` allows everything pattern ``b`` allows."""
+    return a == b or (a.endswith(".*") and b.startswith(a[:-1]))
+
+
+def intersect_scope(child: list[str], parent: list[str]) -> list[str]:
+    """A child's scope can only narrow its parent's. A child wildcard narrows to whatever the parent allows."""
+    out: set[str] = set()
+    for c in child:
+        for p in parent:
+            if _covers(p, c):
+                out.add(c)
+            elif _covers(c, p):
+                out.add(p)
+    return sorted(out)
+
+
+def _task(conn, task_id: str) -> dict:
+    row = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "unknown task")
+    return row
+
+
+def _context_label_set(conn, task: dict) -> list[int]:
+    """Every label any task in this tree has read so far."""
+    rows = conn.execute(
+        "select distinct label_id from read_log where root_task_id = %s order by label_id",
+        (task["root_task_id"],),
+    ).fetchall()
+    return [r["label_id"] for r in rows]

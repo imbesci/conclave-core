@@ -997,6 +997,58 @@ def test_task_history_security_remediations(ext_world):
     )
     assert share_res.status_code == 403
 
+    # --- HIGH-5: Strict-mode division room with multi-alternative admission must NOT fail delivery ---
+    s.post("/v1/groups", json={"group_id": "acg-hist-alt-b", "display_name": "Hist Alt B"}).raise_for_status()
+    strict_div = s.post(
+        "/v1/spaces",
+        json={
+            "kind": "division",
+            "name": "Strict Multi-Alt Div",
+            "created_by": "hist_ana",
+            "admission": [["acg-hist-credit"], ["acg-hist-alt-b"]],
+            "label_mode": "strict",
+        },
+    ).json()["space_id"]
+    s.post(
+        f"/v1/spaces/{strict_div}/messages",
+        json={"author": "hist_ana", "kind": "chat", "body": {"text": "First message in strict room"}},
+    ).raise_for_status()
+    t_strict = s.post(
+        "/v1/tasks", json={"space_id": strict_div, "requested_by": "hist_ana", "agent_role": "lead"}
+    ).json()
+    h_strict = s.get(f"/v1/tasks/{t_strict['task_id']}/history", headers=agents_hdrs)
+    assert h_strict.status_code == 200
+    assert h_strict.json()["turns"] == []
+    d_strict = s.post(
+        f"/v1/tasks/{t_strict['task_id']}/deliver",
+        json={"body": {"text": "Delivered cleanly in strict multi-alt division room."}},
+    )
+    assert d_strict.status_code == 200, d_strict.text
+
+    # Compare per_person multi-alternative division room: history IS returned and carries the disjunctive label!
+    pp_div = s.post(
+        "/v1/spaces",
+        json={
+            "kind": "division",
+            "name": "PerPerson Multi-Alt Div",
+            "created_by": "hist_ana",
+            "admission": [["acg-hist-credit"], ["acg-hist-alt-b"]],
+            "label_mode": "per_person",
+        },
+    ).json()["space_id"]
+    s.post(
+        f"/v1/spaces/{pp_div}/messages",
+        json={"author": "hist_ana", "kind": "chat", "body": {"text": "Per-person multi-alt note"}},
+    ).raise_for_status()
+    t_pp = s.post("/v1/tasks", json={"space_id": pp_div, "requested_by": "hist_ana", "agent_role": "lead"}).json()
+    h_pp = s.get(f"/v1/tasks/{t_pp['task_id']}/history", headers=agents_hdrs)
+    assert h_pp.status_code == 200 and len(h_pp.json()["turns"]) == 1
+    d_pp = s.post(
+        f"/v1/tasks/{t_pp['task_id']}/deliver",
+        json={"body": {"text": "Per-person multi-alt reply"}},
+    )
+    assert d_pp.status_code == 200 and d_pp.json()["label_ids"]
+
     # --- MEDIUM-1: Bridged, other-person, and taskless-agent messages set untrusted_data_read=True ---
     for case_name, msg_payload in [
         (

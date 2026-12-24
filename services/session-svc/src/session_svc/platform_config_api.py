@@ -1,0 +1,350 @@
+"""Admin role grants, versioned platform configuration, runtime routing config, and MCP connector registry."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from conclave_db import Database
+from conclave_service import EdgeOrCoreCaller, ServiceCaller, ServiceIdentity
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+
+from .config_common import (
+    _NEVER_REPLAY_SAFE,
+    _OPENROUTER_MODEL_ID_RE,
+    _is_internal_system_caller,
+    _require_active,
+    _require_platform_admin,
+    _require_platform_or_compliance,
+    _validate_regex,
+    has_role,
+    latest_platform_config,
+    principal_roles,
+)
+from .epochs import start_new_epoch
+
+
+class RoleGrantIn(BaseModel):
+    principal_id: str
+    role: Literal["platform_admin", "division_admin", "compliance_admin"]
+    scope_id: str = "*"
+    granted_by: str = "system"
+
+
+class RoleRevokeIn(BaseModel):
+    principal_id: str
+    role: Literal["platform_admin", "division_admin", "compliance_admin"]
+    scope_id: str = "*"
+    revoked_by: str = "system"
+
+
+class PlatformConfigIn(BaseModel):
+    actor: str
+    reason: str = Field(min_length=3, max_length=500)
+    model_provider: Literal["", "scripted", "bedrock", "openrouter"] | None = None
+    lead_model: str | None = None
+    specialist_model: str | None = None
+    default_label_mode: Literal["per_person", "strict"] | None = None
+    max_task_runtime_seconds: int | None = Field(default=None, ge=30, le=14400)
+    max_concurrent_tasks_per_room: int | None = Field(default=None, ge=1, le=50)
+    actions_frozen: bool | None = None
+    disabled_servers: list[str] | None = None
+    disabled_tools: list[str] | None = None
+    export_deny_regex: str | None = None
+
+
+class ConnectorIn(BaseModel):
+    actor: str
+    server_id: str
+    display_name: str
+    url: str = ""
+    enabled: bool = True
+    rollout_scope: Literal["global", "divisions", "spaces"] = "global"
+    allowed_divisions: list[str] = Field(default_factory=list)
+    allowed_spaces: list[str] = Field(default_factory=list)
+    replay_safe_tools: list[str] = Field(default_factory=list)
+    timeout_seconds: int = Field(default=30, ge=1, le=900)
+
+
+def build_platform_config_router(db: Database) -> APIRouter:
+    router = APIRouter()
+
+    @router.post("/v1/roles")
+    def grant_role(body: RoleGrantIn, caller: ServiceIdentity = EdgeOrCoreCaller) -> dict:
+        with db.tx() as conn:
+            if not _is_internal_system_caller(caller, body.granted_by):
+                _require_platform_or_compliance(conn, body.granted_by)
+                if body.principal_id == body.granted_by:
+                    raise HTTPException(403, "cannot grant admin roles to yourself")
+                if body.role == "compliance_admin" and not has_role(
+                    conn, body.granted_by, "compliance_admin"
+                ):
+                    raise HTTPException(403, "only compliance_admin may grant compliance_admin")
+                if body.role == "platform_admin" and not has_role(
+                    conn, body.granted_by, "platform_admin"
+                ):
+                    raise HTTPException(403, "only platform_admin may grant platform_admin")
+            if body.role in ("platform_admin", "compliance_admin") and body.scope_id != "*":
+                raise HTTPException(400, f"{body.role} scope_id must be '*'")
+            if body.role == "division_admin":
+                if body.scope_id == "*":
+                    raise HTTPException(400, "division_admin requires an explicit division_id scope")
+                if not conn.execute(
+                    "select 1 from division where division_id = %s", (body.scope_id,)
+                ).fetchone():
+                    raise HTTPException(404, f"unknown division {body.scope_id!r}")
+            # Global lock order (M3): lock spaces in ascending space_id order FIRST, then principal FOR NO KEY UPDATE!
+            conn.execute(
+                """select s.space_id from space s join space_member m using (space_id)
+                   where m.principal_id = %s order by s.space_id for update of s""",
+                (body.principal_id,),
+            ).fetchall()
+            target_p = conn.execute(
+                "select principal_id, is_service, active from principal where principal_id = %s for no key update",
+                (body.principal_id,),
+            ).fetchone()
+            if not target_p:
+                raise HTTPException(404, "unknown principal")
+            if target_p.get("is_service"):
+                raise HTTPException(400, "service principals cannot hold admin roles")
+            if not target_p.get("active", True):
+                raise HTTPException(403, "cannot grant admin roles to an inactive principal")
+            conn.execute(
+                """insert into principal_role (principal_id, role, scope_id, granted_by) values (%s, %s, %s, %s)
+                   on conflict (principal_id, role, scope_id) do nothing""",
+                (body.principal_id, body.role, body.scope_id, body.granted_by),
+            )
+            if body.role == "compliance_admin":
+                conn.execute(
+                    "update principal set is_compliance = true where principal_id = %s", (body.principal_id,)
+                )
+        return {"ok": True}
+
+    @router.delete("/v1/roles")
+    def revoke_role(body: RoleRevokeIn, caller: ServiceIdentity = EdgeOrCoreCaller) -> dict:
+        with db.tx() as conn:
+            if not _is_internal_system_caller(caller, body.revoked_by):
+                _require_platform_or_compliance(conn, body.revoked_by)
+                if body.role == "compliance_admin" and not has_role(
+                    conn, body.revoked_by, "compliance_admin"
+                ):
+                    raise HTTPException(403, "only compliance_admin may revoke compliance_admin")
+                if body.role == "platform_admin" and not has_role(
+                    conn, body.revoked_by, "platform_admin"
+                ):
+                    raise HTTPException(403, "only platform_admin may revoke platform_admin")
+            # Global lock order (M3): lock spaces in ascending space_id order FIRST, then principal FOR NO KEY UPDATE!
+            conn.execute(
+                """select s.space_id from space s join space_member m using (space_id)
+                   where m.principal_id = %s order by s.space_id for update of s""",
+                (body.principal_id,),
+            ).fetchall()
+            conn.execute(
+                "select 1 from principal where principal_id = %s for no key update",
+                (body.principal_id,),
+            ).fetchone()
+            conn.execute(
+                "delete from principal_role where principal_id = %s and role = %s and scope_id = %s",
+                (body.principal_id, body.role, body.scope_id),
+            )
+            # MEDIUM-4: Stamp entitlements_updated_at so replaying an older Entra JWT cannot re-grant the revoked role!
+            conn.execute(
+                "update principal set entitlements_updated_at = now() where principal_id = %s",
+                (body.principal_id,),
+            )
+            if body.role == "compliance_admin":
+                still = conn.execute(
+                    "select 1 from principal_role where principal_id = %s and role = 'compliance_admin' limit 1",
+                    (body.principal_id,),
+                ).fetchone()
+                if not still:
+                    conn.execute(
+                        "update principal set is_compliance = false where principal_id = %s",
+                        (body.principal_id,),
+                    )
+        return {"ok": True}
+
+    @router.get("/v1/roles/{principal_id}")
+    def get_roles(principal_id: str, _=ServiceCaller) -> list[dict]:
+        with db.tx() as conn:
+            return principal_roles(conn, principal_id)
+
+    @router.get("/v1/config/platform")
+    def get_platform_config(_=ServiceCaller) -> dict:
+        with db.tx() as conn:
+            return latest_platform_config(conn)
+
+    @router.get("/v1/config/platform/history")
+    def platform_config_history(limit: int = 20, _=EdgeOrCoreCaller) -> list[dict]:
+        return db.all("select * from platform_config order by version desc limit %s", max(1, min(limit, 100)))
+
+    @router.post("/v1/config/platform")
+    def update_platform_config(body: PlatformConfigIn, _=EdgeOrCoreCaller) -> dict:
+        if body.export_deny_regex:
+            _validate_regex(body.export_deny_regex, "export_deny_regex", max_len=500)
+        with db.tx() as conn:
+            _require_active(conn, body.actor)
+            # Emergency kill-switches (`actions_frozen`, `disabled_servers`, `disabled_tools`, `export_deny_regex`)
+            # may be tripped by platform_admin OR compliance_admin; model/runtime settings require platform_admin.
+            is_plat = has_role(conn, body.actor, "platform_admin")
+            is_comp = has_role(conn, body.actor, "compliance_admin")
+            if not (is_plat or is_comp):
+                raise HTTPException(403, "platform_admin or compliance_admin required")
+            cur = latest_platform_config(conn)
+            if not is_plat and any(
+                x is not None
+                for x in (
+                    body.model_provider,
+                    body.lead_model,
+                    body.specialist_model,
+                    body.max_task_runtime_seconds,
+                    body.max_concurrent_tasks_per_room,
+                )
+            ):
+                raise HTTPException(403, "platform_admin role required for model and runtime limits")
+            if (
+                body.default_label_mode == "per_person"
+                and cur["default_label_mode"] == "strict"
+                and not is_comp
+            ):
+                raise HTTPException(403, "only compliance_admin may relax platform default_label_mode")
+            new_mode = (
+                body.default_label_mode if body.default_label_mode is not None else cur["default_label_mode"]
+            )
+            eff_provider = (
+                body.model_provider if body.model_provider is not None else cur.get("model_provider", "")
+            )
+            eff_lead = (body.lead_model if body.lead_model is not None else cur["lead_model"]).strip()
+            eff_spec = (body.specialist_model if body.specialist_model is not None else cur["specialist_model"]).strip()
+            # H5: Prevent silently carrying a Bedrock model ID (no '/') when switching to OpenRouter,
+            # and reject malformed OpenRouter model IDs explicitly at save time.
+            if eff_provider == "openrouter":
+                if body.lead_model is None and eff_lead and not _OPENROUTER_MODEL_ID_RE.fullmatch(eff_lead):
+                    eff_lead = ""
+                if body.specialist_model is None and eff_spec and not _OPENROUTER_MODEL_ID_RE.fullmatch(eff_spec):
+                    eff_spec = ""
+                if eff_lead and not _OPENROUTER_MODEL_ID_RE.fullmatch(eff_lead):
+                    raise HTTPException(
+                        400,
+                        f"invalid OpenRouter lead_model {eff_lead!r}: use 'provider/model' format (e.g. 'anthropic/claude-sonnet-4.5')",
+                    )
+                if eff_spec and not _OPENROUTER_MODEL_ID_RE.fullmatch(eff_spec):
+                    raise HTTPException(
+                        400,
+                        f"invalid OpenRouter specialist_model {eff_spec!r}: use 'provider/model' format",
+                    )
+            row = conn.execute(
+                """
+                insert into platform_config (
+                  model_provider, lead_model, specialist_model, default_label_mode, max_task_runtime_seconds,
+                  max_concurrent_tasks_per_room, actions_frozen, disabled_servers, disabled_tools,
+                  export_deny_regex, changed_by, reason
+                )
+                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                returning *
+                """,
+                (
+                    eff_provider,
+                    eff_lead,
+                    eff_spec,
+                    new_mode,
+                    body.max_task_runtime_seconds
+                    if body.max_task_runtime_seconds is not None
+                    else cur["max_task_runtime_seconds"],
+                    body.max_concurrent_tasks_per_room
+                    if body.max_concurrent_tasks_per_room is not None
+                    else cur["max_concurrent_tasks_per_room"],
+                    body.actions_frozen if body.actions_frozen is not None else cur["actions_frozen"],
+                    body.disabled_servers if body.disabled_servers is not None else cur["disabled_servers"],
+                    body.disabled_tools if body.disabled_tools is not None else cur["disabled_tools"],
+                    body.export_deny_regex
+                    if body.export_deny_regex is not None
+                    else cur["export_deny_regex"],
+                    body.actor,
+                    body.reason,
+                ),
+            ).fetchone()
+            # Tightening platform default_label_mode to strict immediately rotates all open epochs.
+            if new_mode == "strict" and cur["default_label_mode"] != "strict":
+                for sp in conn.execute("select * from space order by space_id for update").fetchall():
+                    start_new_epoch(conn, sp, "revocation")
+        return row
+
+    @router.get("/v1/config/runtime")
+    def runtime_config(_=ServiceCaller) -> dict:
+        """Read-only runtime config snapshot consumed by conclave-agents, conclave-data, and conclave-sandbox (no secrets)."""
+        with db.tx() as conn:
+            pc = latest_platform_config(conn)
+            connectors = conn.execute("select * from connector_config order by server_id").fetchall()
+            replay_safe = sorted(
+                {
+                    t
+                    for c in connectors
+                    for t in (c["replay_safe_tools"] or [])
+                    if not t.startswith("actions.") and t not in _NEVER_REPLAY_SAFE
+                }
+            )
+            has_openrouter = (
+                conn.execute("select 1 from provider_secret where provider = 'openrouter'").fetchone()
+                is not None
+            )
+        return {
+            "version": pc["version"],
+            "model_provider": pc.get("model_provider", ""),
+            "lead_model": pc["lead_model"],
+            "specialist_model": pc["specialist_model"],
+            "openrouter_secret_stored": has_openrouter,
+            "max_task_runtime_seconds": pc["max_task_runtime_seconds"],
+            "actions_frozen": pc["actions_frozen"],
+            "disabled_servers": pc["disabled_servers"],
+            "disabled_tools": pc["disabled_tools"],
+            "export_deny_regex": pc["export_deny_regex"],
+            "connectors": connectors,
+            "replay_safe_tools": replay_safe,
+        }
+
+    # ------------------------------------------------------------ connector registry
+
+    @router.get("/v1/connectors")
+    def list_connectors(_=ServiceCaller) -> list[dict]:
+        return db.all("select * from connector_config order by server_id")
+
+    @router.post("/v1/connectors")
+    def upsert_connector(body: ConnectorIn, caller: ServiceIdentity = EdgeOrCoreCaller) -> dict:
+        # Never allow external action or mutating sandbox tools to be marked replay-safe.
+        for t in body.replay_safe_tools:
+            if t.startswith("actions.") or t in _NEVER_REPLAY_SAFE or body.server_id == "actions":
+                raise HTTPException(400, f"tool {t!r} cannot be marked replay_safe")
+        with db.tx() as conn:
+            if not _is_internal_system_caller(caller, body.actor):
+                _require_platform_admin(conn, body.actor)
+            row = conn.execute(
+                """
+                insert into connector_config (
+                  server_id, display_name, url, enabled, rollout_scope, allowed_divisions,
+                  allowed_spaces, replay_safe_tools, timeout_seconds, updated_by
+                )
+                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                on conflict (server_id) do update
+                  set display_name = excluded.display_name, url = excluded.url, enabled = excluded.enabled,
+                      rollout_scope = excluded.rollout_scope, allowed_divisions = excluded.allowed_divisions,
+                      allowed_spaces = excluded.allowed_spaces, replay_safe_tools = excluded.replay_safe_tools,
+                      timeout_seconds = excluded.timeout_seconds, updated_by = excluded.updated_by, updated_at = now()
+                returning *
+                """,
+                (
+                    body.server_id,
+                    body.display_name,
+                    body.url,
+                    body.enabled,
+                    body.rollout_scope,
+                    body.allowed_divisions,
+                    body.allowed_spaces,
+                    body.replay_safe_tools,
+                    body.timeout_seconds,
+                    body.actor,
+                ),
+            ).fetchone()
+        return row
+
+    return router

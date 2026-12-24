@@ -1,0 +1,714 @@
+"""Agent definitions, task creation, read-log taint tracking, label-set, and flow-checked delivery."""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Literal
+
+from conclave_contracts import AgentDefinition, TaskRecord
+from conclave_db import Database
+from conclave_labels import Label, label_set_readable
+from conclave_policy import intern_label, viewer_permitted
+from conclave_service import ServiceCaller, new_id
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+
+from .bridge import dispatch_pending_bridge_deliveries, publish_space_answer_to_bridges
+from .citations_api import _task_sources
+from .compliance import expire_wall_crossings
+from .config_api import can_decide_approval_stage, latest_platform_config
+from .epochs import epoch_info, members
+from .helpers import (
+    _context_label_set,
+    _ensure_personal_space,
+    _event,
+    _principal,
+    _space,
+    _task,
+    intersect_scope,
+    log,
+)
+from .live import hub
+from .scheduler import finalize_playbook_run, service_principal_id
+
+
+class TaskIn(BaseModel):
+    space_id: str | None = None
+    requested_by: str | None = None
+    agent_role: str
+    parent_task_id: str | None = None
+    thread_root_id: str | None = None
+    allowed_tools: list[str] | None = None
+    source_artifact_ids: list[str] = Field(default_factory=list, max_length=10)
+
+
+def _create_task_in_tx(
+    conn,
+    *,
+    agent_role: str,
+    space_id: str | None = None,
+    requested_by: str | None = None,
+    parent_task_id: str | None = None,
+    thread_root_id: str | None = None,
+    allowed_tools: list[str] | None = None,
+    source_artifact_ids: list[str] | None = None,
+    allow_service_requester: bool = False,
+) -> dict:
+    definition = conn.execute(
+        "select * from agent_definition where role = %s order by version desc limit 1", (agent_role,)
+    ).fetchone()
+    if not definition:
+        raise HTTPException(400, f"no agent definition for role {agent_role}")
+    if parent_task_id:
+        parent = _task(conn, parent_task_id)
+        if parent["status"] != "running":
+            raise HTTPException(409, "parent task is not running")
+        space_id, epoch, requested_by = parent["space_id"], parent["epoch"], parent["requested_by"]
+        scope = intersect_scope(definition["tools"], parent["scope"])
+        root = parent["root_task_id"]
+        thread_root_id = parent.get("thread_root_id")
+    else:
+        if not (space_id and requested_by):
+            raise HTTPException(400, "a root task needs space_id and requested_by")
+        expire_wall_crossings(conn, space_id=space_id)
+        requester = _principal(conn, requested_by)
+        if not requester.get("active", True):
+            raise HTTPException(403, "account is inactive")
+        space = _space(conn, space_id, for_update=True)
+        if space.get("archived_at") is not None:
+            raise HTTPException(409, "this session is archived; unarchive it to start new tasks")
+        if requester.get("is_service"):
+            if not allow_service_requester:
+                raise HTTPException(403, "service principals may only be triggered via scheduled playbooks")
+            if requester.get("can_act") or requester.get("is_compliance"):
+                raise HTTPException(403, "service principal violates read-only invariants")
+            has_groups = conn.execute(
+                "select 1 from principal_group where principal_id = %s limit 1", (requested_by,)
+            ).fetchone()
+            if has_groups:
+                raise HTTPException(403, "service principal cannot hold IdP groups")
+            if space["kind"] != "division" or requested_by != service_principal_id(space_id):
+                raise HTTPException(403, "service principal does not match target division space")
+        elif requested_by not in members(conn, space_id):
+            raise HTTPException(403, "requester is not in this space")
+        # Enforce per-room concurrency ceiling (min of platform and division limits).
+        pc = latest_platform_config(conn)
+        cap = int(pc["max_concurrent_tasks_per_room"])
+        if space.get("division_id"):
+            div = conn.execute(
+                "select max_concurrent_tasks_per_room from division where division_id = %s",
+                (space["division_id"],),
+            ).fetchone()
+            if div:
+                cap = min(cap, int(div["max_concurrent_tasks_per_room"]))
+        active_count = conn.execute(
+            "select count(*)::int as n from task where space_id = %s and parent_task_id is null and status = 'running'",
+            (space_id,),
+        ).fetchone()["n"]
+        if active_count >= cap:
+            raise HTTPException(429, f"room concurrency limit ({cap} running tasks) reached")
+        if thread_root_id:
+            troot = conn.execute(
+                "select 1 from message where message_id = %s and space_id = %s",
+                (thread_root_id, space_id),
+            ).fetchone()
+            if not troot:
+                raise HTTPException(404, "unknown thread in this space")
+        epoch = space["current_epoch"]
+        scope = sorted(definition["tools"])
+        if allowed_tools:
+            scope = intersect_scope(allowed_tools, scope)
+        root = None
+    task_id = new_id("t")
+    conn.execute(
+        """
+        insert into task (task_id, space_id, epoch, requested_by, agent_role, agent_version, parent_task_id, root_task_id, scope, thread_root_id)
+        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """,
+        (
+            task_id,
+            space_id,
+            epoch,
+            requested_by,
+            agent_role,
+            definition["version"],
+            parent_task_id,
+            root or task_id,
+            scope,
+            thread_root_id,
+        ),
+    )
+    # C1 & C2: Atomically validate and record read_log taint for any attached/referenced source artifacts
+    # (and their visible open comments) INSIDE the task-creation transaction so there is zero race window
+    # and zero label laundering!
+    if source_artifact_ids and not parent_task_id:
+        from .uploads import _room_file_min_epoch
+
+        sp_row = _space(conn, space_id, for_update=False)
+        ep_row = epoch_info(conn, space_id, int(epoch))
+        if not ep_row:
+            raise HTTPException(409, "space epoch unavailable")
+        permitted = set(ep_row["permitted_label_ids"])
+        min_ep = _room_file_min_epoch(conn, sp_row)
+        seen_aids: set[str] = set()
+        for aid in source_artifact_ids[:10]:
+            if not aid or aid in seen_aids:
+                continue
+            seen_aids.add(aid)
+            art = conn.execute(
+                "select * from artifact where artifact_id = %s and space_id = %s",
+                (aid, space_id),
+            ).fetchone()
+            if not art:
+                raise HTTPException(404, "unknown source artifact")
+            if sp_row["kind"] == "private" and art["epoch"] < min_ep:
+                raise HTTPException(
+                    403,
+                    "cannot reference an artifact created before newer room members joined",
+                )
+            if not label_set_readable(art["label_ids"], permitted):
+                raise HTTPException(403, "source artifact labels exceed current room epoch")
+            taint_lids = set(art["label_ids"] or [])
+            # L20: Stamp ALL visible comments in the series (open or recently resolved) so a race between
+            # revise-check and task creation can never leave a comment's labels unstamped!
+            cmt_rows = conn.execute(
+                """
+                select c.label_ids, pa.label_ids as parent_label_ids
+                from artifact_comment c
+                join artifact pa on pa.artifact_id = c.artifact_id
+                where c.space_id = %s and c.series_id = %s
+                  and c.epoch >= %s and pa.epoch >= %s
+                """,
+                (space_id, art["series_id"], min_ep, min_ep),
+            ).fetchall()
+            for cr in cmt_rows:
+                if label_set_readable(cr["label_ids"], permitted) and label_set_readable(
+                    cr["parent_label_ids"], permitted
+                ):
+                    taint_lids |= set(cr["label_ids"] or [])
+                    taint_lids |= set(cr["parent_label_ids"] or [])
+            if not taint_lids:
+                taint_lids.add(int(intern_label(conn, Label.of([], []))))
+            for idx, lid in enumerate(sorted(taint_lids)):
+                conn.execute(
+                    """
+                    insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
+                    values (%s, %s, %s, 'artifacts', %s, %s)
+                    """,
+                    (
+                        task_id,
+                        root or task_id,
+                        int(lid),
+                        aid,
+                        json.dumps({"kind": "artifact", "title": art.get("title") or art["name"]})
+                        if idx == 0
+                        else "{}",
+                    ),
+                )
+    return _task(conn, task_id)
+
+
+def _post_task_message_in_tx(conn, *, space_id: str, epoch: int, author: str, task_id: str, body: dict) -> str:
+    message_id = new_id("msg")
+    conn.execute(
+        """insert into message (message_id, space_id, epoch, author, kind, body, task_id)
+           values (%s, %s, %s, %s, 'task', %s, %s)""",
+        (message_id, space_id, epoch, author, json.dumps(body), task_id),
+    )
+    return message_id
+
+
+class StatusIn(BaseModel):
+    status: Literal["done", "cancelled", "failed"]
+
+
+class ReadItem(BaseModel):
+    label_id: int
+    object_ref: str | None = None
+    evidence: dict[str, Any] = Field(default_factory=dict)
+
+
+class ReadsIn(BaseModel):
+    server: str
+    items: list[ReadItem]
+
+
+def _cap_evidence(ev: dict[str, Any]) -> str:
+    if not ev:
+        return "{}"
+    raw = json.dumps(ev, default=str)
+    if len(raw) <= 16_000:
+        return raw
+    slim: dict[str, Any] = {}
+    for k, v in ev.items():
+        if isinstance(v, str) and len(v) > 2000:
+            slim[k] = v[:2000] + "…"
+        else:
+            slim[k] = v
+    raw2 = json.dumps(slim, default=str)
+    return raw2 if len(raw2) <= 16_000 else json.dumps({"kind": ev.get("kind"), "title": str(ev.get("title", ""))[:200]})
+
+
+class DeliverIn(BaseModel):
+    body: dict
+    author: str = "agent:lead"
+    failed: bool = False
+
+
+def build_tasks_router(db: Database) -> APIRouter:
+    router = APIRouter()
+
+    @router.post("/v1/agent-definitions")
+    def register_agent(body: AgentDefinition, _=ServiceCaller) -> dict:
+        db.execute(
+            """
+            insert into agent_definition (role, version, tools, model, description) values (%s, %s, %s, %s, %s)
+            on conflict (role, version) do nothing
+            """,
+            body.role,
+            body.version,
+            body.tools,
+            body.model,
+            body.description,
+        )
+        return {"ok": True}
+
+    @router.post("/v1/tasks", response_model=TaskRecord)
+    def create_task(body: TaskIn, _=ServiceCaller) -> Any:
+        with db.tx() as conn:
+            return _create_task_in_tx(
+                conn,
+                agent_role=body.agent_role,
+                space_id=body.space_id,
+                requested_by=body.requested_by,
+                parent_task_id=body.parent_task_id,
+                thread_root_id=body.thread_root_id,
+                allowed_tools=body.allowed_tools,
+                source_artifact_ids=body.source_artifact_ids,
+            )
+
+
+    @router.get("/v1/tasks/{task_id}", response_model=TaskRecord)
+    def get_task(task_id: str, viewer: str | None = None, _=ServiceCaller) -> Any:
+        with db.tx() as conn:
+            t = _task(conn, task_id)
+            # Real-time wall-crossing expiry check for ANY member of this space (not only task requester — M9).
+            if t["status"] == "running":
+                expired = expire_wall_crossings(conn, space_id=t["space_id"])
+                if expired:
+                    t = _task(conn, task_id)
+            if viewer:
+                space = _space(conn, t["space_id"], for_update=False)
+                mem = conn.execute(
+                    "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+                    (t["space_id"], viewer),
+                ).fetchone()
+                if not mem or (space["kind"] == "private" and t["epoch"] < mem["joined_epoch"]):
+                    raise HTTPException(404, "unknown task")
+            return t
+
+    @router.get("/v1/tasks/{task_id}/details")
+    def get_task_details(task_id: str, viewer: str, _=ServiceCaller) -> dict:
+        """Rich view of a task for the Task Detail screen: children, sources, artifacts and approvals."""
+        with db.tx() as conn:
+            task = _task(conn, task_id)
+            space = _space(conn, task["space_id"], for_update=False)
+            member = conn.execute(
+                "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+                (task["space_id"], viewer),
+            ).fetchone()
+            if not member:
+                raise HTTPException(403, "not a member")
+            if space["kind"] == "private" and task["epoch"] < member["joined_epoch"]:
+                raise HTTPException(404, "unknown task")
+            children = conn.execute(
+                "select task_id, agent_role, status, scope, created_at, ended_at from task where root_task_id = %s order by created_at",
+                (task["root_task_id"],),
+            ).fetchall()
+            mine = viewer_permitted(conn, viewer)
+            artifacts = [
+                a
+                for a in conn.execute(
+                    "select * from artifact where task_id = any(%s) order by created_at",
+                    ([c["task_id"] for c in children],),
+                ).fetchall()
+                if label_set_readable(a["label_ids"], mine)
+            ]
+            label_ids = _context_label_set(conn, task)
+            can_read_context = label_set_readable(label_ids, mine)
+            viewer_row = conn.execute(
+                "select is_compliance, active from principal where principal_id = %s", (viewer,)
+            ).fetchone()
+            viewer_is_comp = bool(
+                viewer_row and viewer_row.get("is_compliance") and viewer_row.get("active", True)
+            )
+            raw_approvals = (
+                conn.execute(
+                    "select approval_id, task_id, approver, tool, summary, status, policy_id, stages, current_stage, created_at, decided_at from approval where task_id = any(%s) order by created_at",
+                    ([c["task_id"] for c in children],),
+                ).fetchall()
+                if (can_read_context or viewer_is_comp)
+                else []
+            )
+            # C1: strip full draft `body` from task-details approvals unless viewer is the approver,
+            # an eligible current-stage approver, or active Compliance.
+            approvals = []
+            for ap in raw_approvals:
+                summary = dict(ap["summary"]) if isinstance(ap["summary"], dict) else {}
+                ok_stage, _ = can_decide_approval_stage(conn, ap, viewer)
+                if ap["approver"] != viewer and not ok_stage and not viewer_is_comp:
+                    summary.pop("body", None)
+                approvals.append({**ap, "summary": summary})
+            prompt_msg = conn.execute(
+                "select body from message where task_id = %s and kind = 'task' order by created_at limit 1",
+                (task["root_task_id"],),
+            ).fetchone()
+            ep = epoch_info(conn, task["space_id"], task["epoch"])
+            # Only expose sources if the viewer can read the task's entire label set.
+            sources = _task_sources(conn, task["root_task_id"]) if can_read_context else []
+        return {
+            "task": task,
+            "prompt": (prompt_msg["body"].get("prompt") if prompt_msg else None),
+            "space": {"space_id": space["space_id"], "kind": space["kind"], "name": space["name"]},
+            "participants": ep["participants"] if ep else [],
+            "children": children,
+            "sources": sources,
+            "artifacts": artifacts,
+            "approvals": approvals,
+        }
+
+
+    @router.get("/v1/spaces/{space_id}/tasks")
+    def list_space_tasks(space_id: str, viewer: str, limit: int = 25, _=ServiceCaller) -> list[dict]:
+        with db.tx() as conn:
+            space = _space(conn, space_id, for_update=False)
+            member = conn.execute(
+                "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+                (space_id, viewer),
+            ).fetchone()
+            if not member:
+                raise HTTPException(403, "not a member")
+            min_epoch = member["joined_epoch"] if space["kind"] == "private" else 0
+            return conn.execute(
+                """
+                select t.task_id, t.epoch, t.requested_by, t.agent_role, t.status, t.created_at, t.ended_at,
+                       (select m.body->>'prompt' from message m where m.task_id = t.task_id and m.kind = 'task' order by m.created_at limit 1) as prompt
+                from task t
+                where t.space_id = %s and t.parent_task_id is null and t.epoch >= %s
+                order by t.created_at desc
+                limit %s
+                """,
+                (space_id, min_epoch, max(1, min(limit, 100))),
+            ).fetchall()
+
+    @router.post("/v1/tasks/{task_id}/status")
+    def set_status(task_id: str, body: StatusIn, _=ServiceCaller) -> dict:
+        with db.tx() as conn:
+            tree_rows = conn.execute(
+                """
+                with recursive tree as (
+                  select task_id, root_task_id, space_id, epoch from task where task_id = %s
+                  union all select t.task_id, t.root_task_id, t.space_id, t.epoch from task t join tree on t.parent_task_id = tree.task_id
+                )
+                select task_id, root_task_id, space_id, epoch from tree order by task_id
+                """,
+                (task_id,),
+            ).fetchall()
+            tree_ids = [r["task_id"] for r in tree_rows]
+            if tree_ids:
+                # Lock task rows before touching playbook_run (consistent lock order with deliver()).
+                conn.execute(
+                    "update task set status = %s, ended_at = now() where task_id = any(%s) and status = 'running'",
+                    (body.status, tree_ids),
+                )
+                root_row = tree_rows[0]
+                hub.clear_task(
+                    root_row["space_id"],
+                    root_row["root_task_id"],
+                    int(root_row["epoch"]),
+                    terminal=True,
+                    conn=conn,
+                )
+                hub.publish_space_event(
+                    root_row["space_id"],
+                    "status",
+                    epoch=int(root_row["epoch"]),
+                    task_id=root_row["root_task_id"],
+                    conn=conn,
+                )
+                if body.status in ("cancelled", "failed"):
+                    conn.execute(
+                        "update approval set status = 'cancelled', decided_at = now() where task_id = any(%s) and status = 'pending'",
+                        (tree_ids,),
+                    )
+                    for tid in tree_ids:
+                        finalize_playbook_run(conn, tid, status=body.status)
+        return {"ok": True}
+
+    @router.post("/v1/tasks/{task_id}/reads")
+    def record_reads(task_id: str, body: ReadsIn, _=ServiceCaller) -> dict:
+        """Data servers report what they returned; this is the context's label high-water mark + citation evidence."""
+        with db.tx() as conn:
+            task = _task(conn, task_id)
+            with conn.cursor() as cur:
+                cur.executemany(
+                    "insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence) values (%s, %s, %s, %s, %s, %s)",
+                    [
+                        (task_id, task["root_task_id"], i.label_id, body.server, i.object_ref, _cap_evidence(i.evidence))
+                        for i in body.items
+                    ],
+                )
+        return {"recorded": len(body.items)}
+
+    @router.get("/v1/tasks/{task_id}/label-set")
+    def label_set(task_id: str, _=ServiceCaller) -> dict:
+        with db.tx() as conn:
+            task = _task(conn, task_id)
+            ids = _context_label_set(conn, task)
+            row = conn.execute(
+                """select exists (
+                     select 1 from read_log
+                     where root_task_id = %s
+                       and (server not in ('memory', 'history') or coalesce((evidence->>'untrusted')::boolean, false) = true)
+                   ) as tainted""",
+                (task["root_task_id"],),
+            ).fetchone()
+            return {"label_ids": ids, "untrusted_data_read": bool(row["tainted"])}
+
+    @router.post("/v1/tasks/{task_id}/deliver")
+    def deliver(task_id: str, payload: DeliverIn, _=ServiceCaller) -> dict:
+        """Post a task's result. Same epoch: run the flow check and post to the space.
+
+        * Cancelled tasks and tasks from revoked epochs are NEVER delivered: their context is discarded.
+        * A same-epoch flow mismatch is an invariant violation: block with 403 and log a critical security alert.
+        * If the epoch changed for a non-revocation reason (join/leave), deliver privately to the requester, who
+          could read every source, and post a room notice offering a re-run.
+        * If `failed=True`, posts the error notice to the space/requester and marks task & playbook_run as `failed`
+          WITHOUT computing a diff or poisoning the run-over-run baseline (H2).
+        """
+        blocked_exc: HTTPException | None = None
+        result: dict | None = None
+        outbox: list[tuple[str, str, dict[str, Any]]] = []
+        final_task_status = "failed" if payload.failed else "done"
+        with db.tx() as conn:
+            # Lock task BEFORE playbook_run (consistent with set_status() to prevent AB-BA deadlocks — M2).
+            task = conn.execute("select * from task where task_id = %s for update", (task_id,)).fetchone()
+            if not task:
+                raise HTTPException(404, "unknown task")
+            earlier = conn.execute(
+                "select message_id, space_id, label_ids from message where task_id = %s and kind = 'agent' order by created_at limit 1",
+                (task_id,),
+            ).fetchone()
+            if earlier:
+                to = "space" if earlier["space_id"] == task["space_id"] else "requester"
+                return {
+                    "delivered_to": to,
+                    "space_id": earlier["space_id"],
+                    "message_id": earlier["message_id"],
+                    "label_ids": earlier["label_ids"],
+                    "repeat": True,
+                }
+            root = _task(conn, task["root_task_id"])
+            space = _space(conn, task["space_id"], for_update=True)
+            info = epoch_info(conn, space["space_id"], task["epoch"])
+            if task["status"] != "running" or (info and info["end_reason"] == "revocation"):
+                raise HTTPException(
+                    409, {"error": "task_not_deliverable", "reason": "task was cancelled or revoked"}
+                )
+            label_ids = _context_label_set(conn, task)
+            sources = _task_sources(conn, task["root_task_id"])
+            enriched_body = {**payload.body}
+            if sources and "sources" not in enriched_body:
+                enriched_body["sources"] = sources
+            same_epoch = space["current_epoch"] == task["epoch"]
+            permitted = set(info["permitted_label_ids"]) if info else set()
+            if same_epoch:
+                if not label_set_readable(label_ids, permitted):
+                    log.critical(
+                        "SECURITY_ALERT delivery_label_mismatch task=%s space=%s epoch=%s read_labels=%s",
+                        task_id,
+                        space["space_id"],
+                        task["epoch"],
+                        label_ids,
+                    )
+                    conn.execute(
+                        "update task set status = 'failed', ended_at = now() where task_id = %s and status = 'running'",
+                        (task_id,),
+                    )
+                    blocked_exc = HTTPException(
+                        403, {"error": "delivery_blocked", "reason": "read log exceeds epoch scope"}
+                    )
+                else:
+                    message_id = new_id("msg")
+                    conn.execute(
+                        """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id, thread_root_id)
+                           values (%s, %s, %s, %s, 'agent', %s, %s, %s, %s)""",
+                        (
+                            message_id,
+                            space["space_id"],
+                            task["epoch"],
+                            payload.author,
+                            json.dumps(enriched_body),
+                            label_ids,
+                            task_id,
+                            root.get("thread_root_id"),
+                        ),
+                    )
+                    if payload.failed:
+                        pb_run = finalize_playbook_run(
+                            conn,
+                            task_id,
+                            status="failed",
+                            epoch=task["epoch"],
+                        )
+                    else:
+                        pb_run = finalize_playbook_run(
+                            conn,
+                            task_id,
+                            status="done",
+                            message_id=message_id,
+                            summary_text=str(enriched_body.get("text") or ""),
+                            sources=sources,
+                            epoch=task["epoch"],
+                            label_ids=label_ids,
+                        )
+                        # Publish flow-checked Adaptive Card / Slack Block Kit card to any bound Teams/Slack channels.
+                        publish_space_answer_to_bridges(
+                            conn,
+                            space=space,
+                            epoch=task["epoch"],
+                            permitted_label_ids=permitted,
+                            message_id=message_id,
+                            text=str(enriched_body.get("text") or ""),
+                            label_ids=label_ids,
+                            sources=sources,
+                            diff=pb_run["diff_summary"] if pb_run else None,
+                            outbox=outbox,
+                        )
+                    result = {
+                        "delivered_to": "space",
+                        "space_id": space["space_id"],
+                        "message_id": message_id,
+                        "label_ids": label_ids,
+                        **(
+                            {"playbook_run_id": pb_run["run_id"], "material_change": pb_run["material_change"]}
+                            if pb_run
+                            else {}
+                        ),
+                    }
+            else:
+                requester_row = _principal(conn, root["requested_by"])
+                if requester_row.get("is_service"):
+                    conn.execute(
+                        "update task set status = 'cancelled', ended_at = now() where task_id = %s and status = 'running'",
+                        (task_id,),
+                    )
+                    finalize_playbook_run(conn, task_id, status="cancelled", epoch=task["epoch"])
+                    blocked_exc = HTTPException(
+                        409,
+                        {"error": "task_not_deliverable", "reason": "division policy changed during scheduled brief"},
+                    )
+                # Verify the requester can still read every source before delivering privately.
+                elif not label_set_readable(label_ids, viewer_permitted(conn, root["requested_by"])):
+                    log.critical(
+                        "SECURITY_ALERT private_delivery_label_mismatch task=%s requester=%s",
+                        task_id,
+                        root["requested_by"],
+                    )
+                    conn.execute(
+                        "update task set status = 'cancelled', ended_at = now() where task_id = %s and status = 'running'",
+                        (task_id,),
+                    )
+                    blocked_exc = HTTPException(
+                        409,
+                        {"error": "task_not_deliverable", "reason": "requester can no longer read task sources"},
+                    )
+                else:
+                    active_personal = conn.execute(
+                        """
+                        select s.space_id, s.current_epoch
+                        from space s join space_member m using (space_id)
+                        where m.principal_id = %s and s.kind = 'personal' and s.archived_at is null
+                        order by (s.space_id = %s) desc, s.created_at asc
+                        limit 1
+                        """,
+                        (root["requested_by"], f"personal_{root['requested_by']}"),
+                    ).fetchone()
+                    if active_personal:
+                        target_space = active_personal["space_id"]
+                        personal_epoch = {"current_epoch": active_personal["current_epoch"]}
+                    else:
+                        target_space = _ensure_personal_space(conn, root["requested_by"])
+                        conn.execute("update space set archived_at = null where space_id = %s", (target_space,))
+                        personal_epoch = conn.execute(
+                            "select current_epoch from space where space_id = %s", (target_space,)
+                        ).fetchone()
+                    prompt_row = conn.execute(
+                        "select body->>'prompt' as prompt from message where task_id = %s and kind = 'task' order by created_at limit 1",
+                        (task["root_task_id"],),
+                    ).fetchone()
+                    prompt_text = prompt_row["prompt"] if prompt_row else None
+                    requester_name = _principal(conn, root["requested_by"])["display_name"]
+                    body = {
+                        **enriched_body,
+                        "note": f"Started in {space['name']} before the room changed. You can run it again there.",
+                        "origin_space_id": space["space_id"],
+                        "origin_prompt": prompt_text,
+                    }
+                    message_id = new_id("msg")
+                    conn.execute(
+                        """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id)
+                           values (%s, %s, %s, %s, 'agent', %s, %s, %s)""",
+                        (
+                            message_id,
+                            target_space,
+                            personal_epoch["current_epoch"],
+                            payload.author,
+                            json.dumps(body),
+                            label_ids,
+                            task_id,
+                        ),
+                    )
+                    # Finalize playbook_run as cancelled (not delivered to target division/private room) so it never stays 'running'.
+                    finalize_playbook_run(
+                        conn, task_id, status="failed" if payload.failed else "cancelled", epoch=task["epoch"]
+                    )
+                    # Never include the pre-join prompt or task_id in the new-epoch room event (M1).
+                    _event(
+                        conn,
+                        space["space_id"],
+                        space["current_epoch"],
+                        f"Work started by {requester_name} for an earlier group went back to them. They can run it again here.",
+                        kind_detail="earlier_epoch_finished",
+                        requested_by=root["requested_by"],
+                        requested_by_name=requester_name,
+                    )
+                    result = {
+                        "delivered_to": "requester",
+                        "space_id": target_space,
+                        "message_id": message_id,
+                        "label_ids": label_ids,
+                    }
+            if blocked_exc is None:
+                conn.execute(
+                    "update task set status = %s, ended_at = now() where task_id = %s and status = 'running'",
+                    (final_task_status, task_id),
+                )
+                hub.clear_task(space["space_id"], task_id, task["epoch"], terminal=True, conn=conn)
+                if result and result.get("space_id"):
+                    hub.publish_space_event(result["space_id"], "message", epoch=task["epoch"], task_id=task_id, conn=conn)
+                if result and result.get("space_id") != space["space_id"]:
+                    # Never include pre-join task_id in the current-epoch room event (L6).
+                    hub.publish_space_event(space["space_id"], "message", epoch=space["current_epoch"], conn=conn)
+            else:
+                # Always clear active streaming drafts even when delivery is blocked (M9).
+                hub.clear_task(space["space_id"], task_id, task["epoch"], terminal=True, conn=conn)
+                hub.publish_space_event(space["space_id"], "status", epoch=task["epoch"], conn=conn)
+        if blocked_exc is not None:
+            raise blocked_exc
+        if outbox:
+            dispatch_pending_bridge_deliveries(db, outbox)
+        assert result is not None
+        return result
+
+    return router

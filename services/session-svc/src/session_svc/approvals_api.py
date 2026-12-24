@@ -1,0 +1,432 @@
+"""Multi-stage tool approval requests, decisions, and personal inbox aggregation."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from conclave_db import Database
+from conclave_labels import label_set_readable
+from conclave_policy import viewer_permitted
+from conclave_service import EdgeOrCoreCaller, ServiceCaller, new_id
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+
+from .bridge import dispatch_pending_bridge_deliveries, publish_approval_to_bridges
+from .compliance import expire_wall_crossings
+from .config_api import (
+    can_decide_approval_stage,
+    ensure_approval_satisfies_stages,
+    evaluate_approval_policies,
+    has_role,
+)
+from .helpers import _context_label_set, _principal, _space, _task
+
+
+class ApprovalIn(BaseModel):
+    task_id: str
+    tool: str
+    args_digest: str
+    summary: dict
+
+
+class DecisionIn(BaseModel):
+    principal_id: str
+    allow: bool
+
+
+def _decide_approval_in_tx(conn, approval_id: str, principal_id: str, allow: bool) -> dict:
+    from datetime import UTC, datetime
+
+    row = conn.execute(
+        "select * from approval where approval_id = %s for update", (approval_id,)
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "unknown approval")
+    if row["status"] != "pending":
+        return row
+    task = _task(conn, row["task_id"])
+    if task["status"] != "running":
+        raise HTTPException(409, f"cannot decide approval for task in status {task['status']!r}")
+    ok, reason = can_decide_approval_stage(conn, row, principal_id)
+    if not ok:
+        raise HTTPException(403, reason or "not authorized to decide this approval stage")
+    stages = list(row.get("stages") or [])
+    idx = int(row.get("current_stage") or 0)
+    if not stages:
+        status = "approved" if allow else "declined"
+        updated = conn.execute(
+            "update approval set status = %s, decided_at = now() where approval_id = %s returning *",
+            (status, approval_id),
+        ).fetchone()
+    else:
+        now_iso = datetime.now(UTC).isoformat()
+        stages[idx] = {
+            **stages[idx],
+            "status": "approved" if allow else "declined",
+            "decided_by": principal_id,
+            "decided_at": now_iso,
+        }
+        if not allow:
+            updated = conn.execute(
+                """update approval set status = 'declined', stages = %s, decided_at = now()
+                   where approval_id = %s returning *""",
+                (json.dumps(stages), approval_id),
+            ).fetchone()
+        elif idx + 1 < len(stages):
+            updated = conn.execute(
+                """update approval set stages = %s, current_stage = %s
+                   where approval_id = %s returning *""",
+                (json.dumps(stages), idx + 1, approval_id),
+            ).fetchone()
+        else:
+            updated = conn.execute(
+                """update approval set status = 'approved', stages = %s, current_stage = %s, decided_at = now()
+                   where approval_id = %s returning *""",
+                (json.dumps(stages), len(stages), approval_id),
+            ).fetchone()
+    return updated
+
+
+def build_approvals_router(db: Database) -> APIRouter:
+    router = APIRouter()
+
+    @router.post("/v1/approvals")
+    def request_approval(body: ApprovalIn, _=ServiceCaller) -> dict:
+        """The approver is always the person whose request started the work: it goes out with their authority.
+
+        Also evaluates declarative `approval_policy` rules server-side so direct MCP calls can never downgrade a
+        multi-stage policy to single-stage. Full draft body stays strictly on the approval row (C1).
+        """
+        outbox: list[tuple[str, str, dict[str, Any]]] = []
+        with db.tx() as conn:
+            task = _task(conn, body.task_id)
+            if task["status"] != "running":
+                raise HTTPException(409, f"task is {task['status']}")
+            approver = _task(conn, task["root_task_id"])["requested_by"]
+            label_ids = _context_label_set(conn, task)
+            space = _space(conn, task["space_id"], for_update=False)
+            untrusted = body.summary.get("integrity") == "untrusted_data_read" or bool(label_ids)
+            ev = evaluate_approval_policies(
+                conn,
+                space=space,
+                tool=body.tool,
+                label_ids=label_ids,
+                untrusted_data_read=untrusted,
+                args=body.summary,
+            )
+            policy_id = ev["matched_policies"][0]["policy_id"] if ev["matched_policies"] else None
+            stages_init = [
+                {
+                    "stage": i + 1,
+                    "role": st["role"],
+                    **({"division_id": st["division_id"]} if st.get("division_id") else {}),
+                    "status": "pending",
+                    "decided_by": None,
+                    "decided_at": None,
+                }
+                for i, st in enumerate(ev["stages"])
+            ]
+            summary_doc = dict(body.summary)
+            if stages_init and "stages" not in summary_doc:
+                summary_doc["stages"] = stages_init
+                summary_doc["matched_policies"] = [p["name"] for p in ev["matched_policies"]]
+            row = conn.execute(
+                """
+                insert into approval (approval_id, task_id, approver, tool, args_digest, summary, policy_id, stages, current_stage)
+                values (%s, %s, %s, %s, %s, %s, %s, %s, 0)
+                on conflict (task_id, tool, args_digest) do update set summary = approval.summary
+                returning *
+                """,
+                (
+                    new_id("apr"),
+                    body.task_id,
+                    approver,
+                    body.tool,
+                    body.args_digest,
+                    json.dumps(summary_doc),
+                    policy_id,
+                    json.dumps(stages_init),
+                ),
+            ).fetchone()
+            row = ensure_approval_satisfies_stages(
+                conn,
+                row,
+                required_stages=ev["stages"],
+                policy_id=policy_id,
+                summary_doc=summary_doc,
+            )
+            if row["status"] == "pending":
+                existing_msg = conn.execute(
+                    "select message_id from message where task_id = %s and kind = 'approval' and body->>'approval_id' = %s",
+                    (body.task_id, row["approval_id"]),
+                ).fetchone()
+                card_summary = {k: v for k, v in summary_doc.items() if k != "body"}
+                if row.get("stages"):
+                    card_summary["stages"] = row["stages"]
+                card_body = json.dumps({"approval_id": row["approval_id"], "approver": approver, **card_summary})
+                if not existing_msg:
+                    conn.execute(
+                        """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id)
+                           values (%s, %s, %s, 'system', 'approval', %s, %s, %s)""",
+                        (
+                            new_id("msg"),
+                            task["space_id"],
+                            task["epoch"],
+                            card_body,
+                            label_ids,
+                            body.task_id,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        "update message set body = %s where message_id = %s",
+                        (card_body, existing_msg["message_id"]),
+                    )
+                publish_approval_to_bridges(
+                    conn,
+                    space=space,
+                    epoch=task["epoch"],
+                    approval=row,
+                    task_label_ids=label_ids,
+                    outbox=outbox,
+                )
+        if outbox:
+            dispatch_pending_bridge_deliveries(db, outbox)
+        return row
+
+
+    @router.get("/v1/approvals/{approval_id}")
+    def get_approval(approval_id: str, viewer: str | None = None, _=ServiceCaller) -> dict:
+        with db.tx() as conn:
+            row = conn.execute("select * from approval where approval_id = %s", (approval_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "unknown approval")
+            if viewer and row["approver"] != viewer:
+                ok_stage, _ = can_decide_approval_stage(conn, row, viewer)
+                p = conn.execute(
+                    "select is_compliance, active from principal where principal_id = %s", (viewer,)
+                ).fetchone()
+                is_comp = bool(p and p["is_compliance"] and p.get("active", True))
+                if not ok_stage and not is_comp:
+                    raise HTTPException(403, "only an authorized approver may inspect this approval draft")
+            return row
+
+
+    @router.get("/v1/approvals")
+    def list_approvals(principal_id: str, status: str = "pending", _=ServiceCaller) -> list[dict]:
+        with db.tx() as conn:
+            rows = conn.execute(
+                """
+                select a.*, t.space_id, t.status as task_status, s.name as space_name
+                from approval a
+                join task t using (task_id)
+                join space s using (space_id)
+                where a.status = %s and (%s <> 'pending' or t.status = 'running')
+                order by a.created_at
+                """,
+                (status, status),
+            ).fetchall()
+            if status != "pending":
+                return [r for r in rows if r["approver"] == principal_id]
+            eligible: list[dict] = []
+            for r in rows:
+                ok, _ = can_decide_approval_stage(conn, r, principal_id)
+                if ok:
+                    eligible.append(r)
+            return eligible
+
+    @router.post("/v1/approvals/{approval_id}/decide")
+    def decide(approval_id: str, body: DecisionIn, _=EdgeOrCoreCaller) -> dict:
+        outbox: list[tuple[str, str, dict[str, Any]]] = []
+        with db.tx() as conn:
+            prev = conn.execute(
+                "select status, current_stage from approval where approval_id = %s", (approval_id,)
+            ).fetchone()
+            updated = _decide_approval_in_tx(conn, approval_id, body.principal_id, body.allow)
+            # M3: Only emit approval_update bridge cards when status/stage actually transitioned!
+            if not prev or prev["status"] != updated["status"] or prev["current_stage"] != updated.get("current_stage"):
+                task = _task(conn, updated["task_id"])
+                space = _space(conn, task["space_id"], for_update=False)
+                publish_approval_to_bridges(
+                    conn, space=space, epoch=task["epoch"], approval=updated, is_update=True, outbox=outbox
+                )
+        if outbox:
+            dispatch_pending_bridge_deliveries(db, outbox)
+        return updated
+
+
+    @router.get("/v1/inbox")
+    def inbox(principal_id: str, _=ServiceCaller) -> dict:
+        """Cross-space inbox: pending approvals (including multi-stage), recently finished tasks, and mentions."""
+        with db.tx() as conn:
+            person = _principal(conn, principal_id)
+            if not person.get("active", True):
+                raise HTTPException(403, "account is inactive")
+            if not person.get("active", True):
+                raise HTTPException(403, "account is inactive")
+            expire_wall_crossings(conn, principal_id=principal_id)
+            mine = viewer_permitted(conn, principal_id)
+            # Pass2-#27: Filter candidate approvals BEFORE limiting so >50 firmwide approvals never hide mine!
+            is_comp_approver = bool(person.get("is_compliance")) or has_role(conn, principal_id, "compliance_admin")
+            div_admin_scopes = [
+                r["scope_id"]
+                for r in conn.execute(
+                    "select scope_id from principal_role where principal_id = %s and role = 'division_admin'",
+                    (principal_id,),
+                ).fetchall()
+            ]
+            if is_comp_approver or "*" in div_admin_scopes:
+                all_pending = conn.execute(
+                    """
+                    select a.approval_id, a.task_id, a.approver, a.tool, a.summary, a.status, a.stages, a.current_stage,
+                           a.created_at, t.space_id, s.name as space_name, s.kind as space_kind
+                    from approval a
+                    join task t using (task_id)
+                    join space s using (space_id)
+                    where a.status = 'pending' and t.status = 'running'
+                    order by a.created_at desc
+                    limit 500
+                    """
+                ).fetchall()
+            elif div_admin_scopes:
+                all_pending = conn.execute(
+                    """
+                    select a.approval_id, a.task_id, a.approver, a.tool, a.summary, a.status, a.stages, a.current_stage,
+                           a.created_at, t.space_id, s.name as space_name, s.kind as space_kind
+                    from approval a
+                    join task t using (task_id)
+                    join space s using (space_id)
+                    where a.status = 'pending' and t.status = 'running'
+                      and (
+                        a.approver = %s
+                        or s.division_id = any(%s)
+                        or exists (
+                          select 1
+                          from jsonb_array_elements(coalesce(a.stages, '[]'::jsonb)) st
+                          where st->>'role' = 'division_admin'
+                            and st->>'division_id' = any(%s)
+                        )
+                      )
+                    order by a.created_at desc
+                    limit 200
+                    """,
+                    (principal_id, div_admin_scopes, div_admin_scopes),
+                ).fetchall()
+            else:
+                all_pending = conn.execute(
+                    """
+                    select a.approval_id, a.task_id, a.approver, a.tool, a.summary, a.status, a.stages, a.current_stage,
+                           a.created_at, t.space_id, s.name as space_name, s.kind as space_kind
+                    from approval a
+                    join task t using (task_id)
+                    join space s using (space_id)
+                    where a.status = 'pending' and t.status = 'running'
+                      and a.approver = %s
+                    order by a.created_at desc
+                    limit 50
+                    """,
+                    (principal_id,),
+                ).fetchall()
+            approvals = [a for a in all_pending if can_decide_approval_stage(conn, a, principal_id)[0]][:20]
+            finished_rows = conn.execute(
+                """
+                select m.message_id, m.space_id, s.name as space_name, s.kind as space_kind,
+                       m.author, m.body, m.label_ids, m.task_id, m.created_at, m.epoch, sm.joined_epoch
+                from message m
+                join space s using (space_id)
+                join space_member sm on sm.space_id = m.space_id and sm.principal_id = %s
+                where m.kind = 'agent' and (s.kind <> 'private' or m.epoch >= sm.joined_epoch)
+                order by m.created_at desc limit 25
+                """,
+                (principal_id,),
+            ).fetchall()
+            finished = [
+                {
+                    "message_id": r["message_id"],
+                    "space_id": r["space_id"],
+                    "space_name": r["space_name"],
+                    "space_kind": r["space_kind"],
+                    "author": r["author"],
+                    "task_id": r["task_id"],
+                    "text": (r["body"].get("text") or "")[:180],
+                    "note": r["body"].get("note"),
+                    "created_at": r["created_at"],
+                }
+                for r in finished_rows
+                if label_set_readable(r["label_ids"], mine)
+            ][:10]
+            name_parts = (person["display_name"] or "").split()
+            first_name = name_parts[0] if name_parts else principal_id
+            mention_rows = conn.execute(
+                """
+                select m.message_id, m.space_id, s.name as space_name, s.kind as space_kind,
+                       m.author, p.display_name as author_name, m.body, m.label_ids, m.created_at
+                from message m
+                join space s using (space_id)
+                join space_member sm on sm.space_id = m.space_id and sm.principal_id = %s
+                left join principal p on p.principal_id = m.author
+                where m.kind = 'chat' and m.author <> %s
+                  and (s.kind <> 'private' or m.epoch >= sm.joined_epoch)
+                  and (m.body->>'text' ilike %s or m.body->>'text' ilike %s)
+                order by m.created_at desc limit 15
+                """,
+                (principal_id, principal_id, f"%{first_name}%", f"%@{principal_id}%"),
+            ).fetchall()
+            mentions = [
+                {
+                    "message_id": r["message_id"],
+                    "space_id": r["space_id"],
+                    "space_name": r["space_name"],
+                    "space_kind": r["space_kind"],
+                    "author": r["author"],
+                    "author_name": r["author_name"] or r["author"],
+                    "text": (r["body"].get("text") or "")[:200],
+                    "created_at": r["created_at"],
+                }
+                for r in mention_rows
+                if label_set_readable(r["label_ids"], mine)
+            ][:10]
+            # Material-change escalations from scheduled & manual desk playbooks (strictly filtered by membership, epoch & labels).
+            alert_rows = conn.execute(
+                """
+                select r.run_id, r.previous_run_id, r.playbook_id, r.playbook_slug, p.name as playbook_name,
+                       r.space_id, s.name as space_name, r.task_id, r.trigger_kind,
+                       r.delivered_message_id, r.diff_summary, r.completed_at,
+                       m.label_ids as label_ids, m.body->>'text' as text
+                from playbook_run r
+                join playbook p on p.playbook_id = r.playbook_id
+                join space s on s.space_id = r.space_id
+                join space_member sm on sm.space_id = r.space_id and sm.principal_id = %s
+                join message m on m.message_id = r.delivered_message_id
+                where r.status = 'done'
+                  and r.material_change = true
+                  and r.completed_at >= now() - interval '72 hours'
+                  and (s.kind <> 'private' or m.epoch >= sm.joined_epoch)
+                order by r.completed_at desc
+                limit 20
+                """,
+                (principal_id,),
+            ).fetchall()
+            alerts = [
+                {
+                    "run_id": r["run_id"],
+                    "previous_run_id": r["previous_run_id"],
+                    "playbook_id": r["playbook_id"],
+                    "playbook_slug": r["playbook_slug"],
+                    "playbook_name": r["playbook_name"],
+                    "space_id": r["space_id"],
+                    "space_name": r["space_name"],
+                    "task_id": r["task_id"],
+                    "trigger_kind": r["trigger_kind"],
+                    "message_id": r["delivered_message_id"],
+                    "diff": r["diff_summary"],
+                    "text": (r["text"] or "")[:220],
+                    "completed_at": r["completed_at"],
+                }
+                for r in alert_rows
+                if label_set_readable(r["label_ids"], mine)
+            ][:10]
+        return {"approvals": approvals, "alerts": alerts, "finished": finished, "mentions": mentions}
+
+    return router

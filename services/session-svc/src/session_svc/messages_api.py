@@ -1,0 +1,436 @@
+"""Messages, thread feeds, flow-checked cross-room sharing, and core artifact registration/listing."""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, Literal
+
+from conclave_db import Database
+from conclave_labels import label_set_readable
+from conclave_policy import viewer_permitted
+from conclave_service import EdgeOrCoreCaller, ServiceCaller, new_id
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+
+from .artifacts_api import effective_render_mode, infer_mime_type, infer_render_mode
+from .compliance import expire_wall_crossings
+from .config_api import check_tool_policy_allowed
+from .epochs import epoch_info, members
+from .helpers import _principal, _space
+from .live import hub
+
+
+class MessageIn(BaseModel):
+    author: str
+    kind: Literal["chat", "agent", "event", "task", "approval"] = "chat"
+    body: dict
+    task_id: str | None = None
+    thread_root_id: str | None = None
+
+
+class ShareIn(BaseModel):
+    target_space_id: str
+    shared_by: str
+
+
+class ArtifactIn(BaseModel):
+    space_id: str
+    epoch: int
+    task_id: str | None = None
+    label_ids: list[int]
+    uri: str
+    kind: str
+    name: str
+    size_bytes: int | None = None
+    series_id: str | None = None
+    parent_artifact_id: str | None = None
+    title: str | None = None
+    mime_type: str | None = None
+    content_sha256: str | None = None
+    render_mode: str | None = None
+    meta: dict[str, Any] = Field(default_factory=dict)
+
+
+def build_messages_router(db: Database) -> APIRouter:
+    router = APIRouter()
+
+    @router.post("/v1/spaces/{space_id}/messages")
+    def post_message(space_id: str, body: MessageIn, _=ServiceCaller) -> dict:
+        with db.tx() as conn:
+            if body.kind == "chat":
+                expire_wall_crossings(conn, space_id=space_id)
+                author = _principal(conn, body.author)
+                if not author.get("active", True):
+                    raise HTTPException(403, "account is inactive")
+            space = _space(conn, space_id, for_update=False)
+            if space.get("archived_at") is not None and body.kind in ("chat", "task"):
+                raise HTTPException(409, "this session is archived; unarchive it to post messages")
+            if body.kind == "chat" and body.author not in members(conn, space_id):
+                raise HTTPException(403, "not a member")
+            if body.thread_root_id:
+                root = conn.execute(
+                    "select message_id from message where message_id = %s and space_id = %s",
+                    (body.thread_root_id, space_id),
+                ).fetchone()
+                if not root:
+                    raise HTTPException(404, "unknown thread")
+            message_id = new_id("msg")
+            conn.execute(
+                """insert into message (message_id, space_id, epoch, author, kind, body, task_id, thread_root_id)
+                   values (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                (
+                    message_id,
+                    space_id,
+                    space["current_epoch"],
+                    body.author,
+                    body.kind,
+                    json.dumps(body.body),
+                    body.task_id,
+                    body.thread_root_id,
+                ),
+            )
+            # Auto-title newly created untitled personal sessions (`ps_*`) from the user's first prompt/message.
+            if (
+                space["kind"] == "personal"
+                and space_id != f"personal_{space['created_by']}"
+                and not space.get("title_customized")
+                and body.kind in ("chat", "task")
+            ):
+                raw_txt = str(body.body.get("text") or body.body.get("prompt") or "").strip()
+                first_line = raw_txt.splitlines()[0].strip() if raw_txt else ""
+                cleaned_title = re.sub(r"^(?:@[a-z0-9_-]+\s+|/[a-z0-9_-]+\s+)+", "", first_line, flags=re.IGNORECASE).strip()
+                if cleaned_title:
+                    auto_title = cleaned_title[:56].rstrip(" .,;:-")
+                    if len(cleaned_title) > 56:
+                        auto_title += "…"
+                    conn.execute(
+                        "update space set name = %s, title_customized = true where space_id = %s and not title_customized",
+                        (auto_title, space_id),
+                    )
+            hub.publish_space_event(space_id, "message", epoch=space["current_epoch"], task_id=body.task_id, conn=conn)
+        return {"message_id": message_id, "epoch": space["current_epoch"]}
+
+
+    @router.get("/v1/spaces/{space_id}/messages")
+    def list_messages(
+        space_id: str, viewer: str, limit: int = 200, thread_root_id: str | None = None, _=ServiceCaller
+    ) -> list[dict]:
+        """Messages a viewer may see: from when they joined (private rooms), and only content they could read alone."""
+        with db.tx() as conn:
+            # Expire any overdue wall-crossings in this space before checking membership (M9).
+            expire_wall_crossings(conn, space_id=space_id)
+            viewer_row = _principal(conn, viewer)
+            if not viewer_row.get("active", True):
+                raise HTTPException(403, "account is inactive")
+            space = _space(conn, space_id, for_update=False)
+            member = conn.execute(
+                "select joined_epoch, joined_at from space_member where space_id = %s and principal_id = %s",
+                (space_id, viewer),
+            ).fetchone()
+            if not member:
+                raise HTTPException(403, "not a member")
+            min_epoch = member["joined_epoch"] if space["kind"] == "private" else 0
+            mine = viewer_permitted(conn, viewer)
+            mine_arr = sorted(mine)
+            if thread_root_id:
+                rows = conn.execute(
+                    """
+                    select message_id, epoch, author, kind, body, label_ids, task_id, thread_root_id, created_at, 0 as reply_count
+                    from message
+                    where space_id = %s and thread_root_id = %s and epoch >= %s
+                    order by created_at desc limit %s
+                    """,
+                    (space_id, thread_root_id, min_epoch, limit),
+                ).fetchall()
+            else:
+                # Count ONLY same-space replies whose label_ids are readable by viewer (N6 + no hidden-reply counts).
+                rows = conn.execute(
+                    """
+                    select m.message_id, m.epoch, m.author, m.kind, m.body, m.label_ids, m.task_id, m.thread_root_id, m.created_at,
+                           (select count(*)::int from message r
+                            where r.space_id = m.space_id and r.thread_root_id = m.message_id and r.epoch >= %s and r.label_ids <@ %s::int[]) as reply_count
+                    from message m
+                    where m.space_id = %s and m.thread_root_id is null and m.epoch >= %s
+                    order by m.created_at desc limit %s
+                    """,
+                    (min_epoch, mine_arr, space_id, min_epoch, limit),
+                ).fetchall()
+            viewable = [r for r in rows if label_set_readable(r["label_ids"], mine)]
+        return list(reversed(viewable))
+
+    @router.post("/v1/messages/{message_id}/share")
+    def share_message(message_id: str, body: ShareIn, _=EdgeOrCoreCaller) -> dict:
+        """Share an agent answer into another space if and only if its label set fits the destination's current epoch.
+
+        * Restricted to ``kind == 'agent'`` (never approval cards, events, or task messages — C1).
+        * Refuses re-sharing compliance-released copies outside their approved target room (M7).
+        * When blocked, never names who or which source caused the block.
+        """
+        with db.tx() as conn:
+            expire_wall_crossings(conn, space_id=body.target_space_id, principal_id=body.shared_by)
+            src = conn.execute("select * from message where message_id = %s", (message_id,)).fetchone()
+            if not src or src["kind"] != "agent":
+                raise HTTPException(404, "unknown message")
+            src_space = _space(conn, src["space_id"], for_update=False)
+            src_member = conn.execute(
+                "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+                (src["space_id"], body.shared_by),
+            ).fetchone()
+            if not src_member or (src_space["kind"] == "private" and src["epoch"] < src_member["joined_epoch"]):
+                raise HTTPException(404, "unknown message")
+            if not label_set_readable(src["label_ids"], viewer_permitted(conn, body.shared_by)):
+                raise HTTPException(404, "unknown message")
+            if src["body"].get("released") or src["body"].get("no_reshare"):
+                raise HTTPException(
+                    403,
+                    {
+                        "error": "share_blocked",
+                        "reason": "Compliance-released items cannot be re-shared outside their approved room.",
+                    },
+                )
+            target = _space(conn, body.target_space_id, for_update=True)
+            if body.shared_by not in members(conn, body.target_space_id):
+                raise HTTPException(404, "unknown space")
+            target_epoch = epoch_info(conn, target["space_id"], target["current_epoch"])
+            permitted = set(target_epoch["permitted_label_ids"]) if target_epoch else set()
+            if not label_set_readable(src["label_ids"], permitted):
+                prompt = None
+                if src["task_id"]:
+                    prow = conn.execute(
+                        """select coalesce(nullif(body->>'rendered_prompt', ''), body->>'prompt') as prompt
+                           from message where task_id = %s and kind = 'task' order by created_at limit 1""",
+                        (src["task_id"],),
+                    ).fetchone()
+                    prompt = prow["prompt"] if prow else None
+                raise HTTPException(
+                    403,
+                    {
+                        "error": "share_blocked",
+                        "reason": "Not everyone in this room can access everything this answer used.",
+                        "prompt": prompt,
+                    },
+                )
+            sharer = _principal(conn, body.shared_by)["display_name"]
+            origin = "their workspace" if src_space["kind"] == "personal" else src_space["name"]
+            copied_body = {
+                k: v
+                for k, v in (src["body"] or {}).items()
+                if k
+                not in {
+                    "playbook_id",
+                    "playbook_run_id",
+                    "previous_run_id",
+                    "playbook_slug",
+                    "playbook_name",
+                    "playbook_diff",
+                    "material_change",
+                }
+            }
+            new_body = {
+                **copied_body,
+                "shared_by": body.shared_by,
+                "shared_by_name": sharer,
+                "shared_from": origin,
+                "shared_from_message_id": message_id,
+            }
+            new_msg_id = new_id("msg")
+            conn.execute(
+                """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id)
+                   values (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                (
+                    new_msg_id,
+                    target["space_id"],
+                    target["current_epoch"],
+                    src["author"],
+                    src["kind"],
+                    json.dumps(new_body),
+                    src["label_ids"],
+                    src["task_id"],
+                ),
+            )
+            hub.publish_space_event(target["space_id"], "message", epoch=int(target["current_epoch"]), conn=conn)
+        return {"message_id": new_msg_id, "space_id": target["space_id"], "epoch": target["current_epoch"]}
+
+    @router.post("/v1/artifacts")
+    def create_artifact(body: ArtifactIn, _=ServiceCaller) -> dict:
+        from .uploads import _room_file_min_epoch
+
+        artifact_id = new_id("art")
+        rmode = body.render_mode or infer_render_mode(body.kind, body.name)
+        mime = body.mime_type or infer_mime_type(rmode, body.name)
+        title = (body.title or body.name).strip()[:160]
+        with db.tx() as conn:
+            space = _space(conn, body.space_id, for_update=False)
+            min_ep = _room_file_min_epoch(conn, space)
+            series_id = artifact_id
+            version = 1
+            parent_id: str | None = None
+            lids = list(body.label_ids)
+            parent: dict | None = None
+            if body.parent_artifact_id:
+                parent = conn.execute(
+                    "select artifact_id, series_id, epoch, label_ids from artifact where artifact_id = %s and space_id = %s",
+                    (body.parent_artifact_id, body.space_id),
+                ).fetchone()
+                if not parent:
+                    raise HTTPException(404, "unknown parent artifact")
+                if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > body.epoch):
+                    raise HTTPException(404, "unknown parent artifact")
+            elif body.series_id:
+                parent = conn.execute(
+                    """
+                    select artifact_id, series_id, epoch, label_ids
+                    from artifact
+                    where series_id = %s and space_id = %s
+                    order by version desc, created_at desc
+                    limit 1
+                    """,
+                    (body.series_id, body.space_id),
+                ).fetchone()
+                if not parent:
+                    raise HTTPException(404, "unknown artifact series")
+                if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > body.epoch):
+                    raise HTTPException(404, "unknown artifact series")
+            if parent is not None:
+                series_id = parent["series_id"]
+                conn.execute("select artifact_id from artifact where series_id = %s for update", (series_id,))
+                max_row = conn.execute(
+                    "select max(version) as mv from artifact where series_id = %s", (series_id,)
+                ).fetchone()
+                version = int(max_row["mv"] or 1) + 1
+                parent_id = parent["artifact_id"]
+                lids = sorted(set(lids) | set(parent["label_ids"] or []))
+            sha = body.content_sha256 or str(body.meta.get("raw_sha256") or "")
+            conn.execute(
+                """insert into artifact (
+                       artifact_id, space_id, epoch, task_id, label_ids, uri, kind, name, size_bytes,
+                       series_id, version, parent_artifact_id, title, mime_type, content_sha256, render_mode, meta
+                   )
+                   values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                (
+                    artifact_id,
+                    body.space_id,
+                    body.epoch,
+                    body.task_id,
+                    lids,
+                    body.uri,
+                    body.kind,
+                    body.name,
+                    body.size_bytes,
+                    series_id,
+                    version,
+                    parent_id,
+                    title,
+                    mime,
+                    sha,
+                    rmode,
+                    json.dumps(body.meta or {}),
+                ),
+            )
+            hub.publish_space_event(body.space_id, "artifact", epoch=int(body.epoch), conn=conn)
+        return {"artifact_id": artifact_id, "series_id": series_id, "version": version, "render_mode": rmode}
+
+
+    @router.get("/v1/artifacts/{artifact_id}")
+    def get_artifact(
+        artifact_id: str,
+        viewer: str | None = None,
+        task_id: str | None = None,
+        _=ServiceCaller,
+    ) -> dict:
+        with db.tx() as conn:
+            row = conn.execute("select * from artifact where artifact_id = %s", (artifact_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "unknown artifact")
+            if viewer:
+                space = _space(conn, row["space_id"], for_update=False)
+                mem = conn.execute(
+                    "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+                    (row["space_id"], viewer),
+                ).fetchone()
+                if not mem or (space["kind"] == "private" and row["epoch"] < mem["joined_epoch"]):
+                    raise HTTPException(404, "unknown artifact")
+                mine = viewer_permitted(conn, viewer)
+                if not label_set_readable(row["label_ids"], mine):
+                    raise HTTPException(404, "unknown artifact")
+                # L14: Null out parent_artifact_id if parent is pre-join or unreadable to viewer.
+                item = dict(row)
+                item["render_mode"] = effective_render_mode(item.get("render_mode"), item["kind"], item["name"])
+                if item.get("parent_artifact_id"):
+                    par = conn.execute(
+                        "select epoch, label_ids from artifact where artifact_id = %s and space_id = %s",
+                        (item["parent_artifact_id"], row["space_id"]),
+                    ).fetchone()
+                    if (
+                        not par
+                        or (space["kind"] == "private" and par["epoch"] < mem["joined_epoch"])
+                        or not label_set_readable(par["label_ids"], mine)
+                    ):
+                        item["parent_artifact_id"] = None
+                row = item
+            if task_id:
+                task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
+                if not task or task["space_id"] != row["space_id"] or task["status"] != "running":
+                    raise HTTPException(404, "unknown artifact")
+                space = _space(conn, row["space_id"], for_update=False)
+                ep = epoch_info(conn, space["space_id"], task["epoch"])
+                if not ep or (ep["end_reason"] == "revocation"):
+                    raise HTTPException(404, "unknown artifact")
+                # Enforce private-room min epoch across all current members so sandbox cannot load pre-join uploads (M3).
+                if space["kind"] == "private":
+                    min_row = conn.execute(
+                        "select coalesce(max(joined_epoch), 0) as m from space_member where space_id = %s",
+                        (space["space_id"],),
+                    ).fetchone()
+                    min_epoch = int(min_row["m"]) if min_row else 0
+                    if row["epoch"] < min_epoch or row["epoch"] > task["epoch"]:
+                        raise HTTPException(404, "unknown artifact")
+                if not label_set_readable(row["label_ids"], set(ep["permitted_label_ids"])):
+                    raise HTTPException(404, "unknown artifact")
+                # Pass2-#13: Enforce room_files kill-switch on sandbox load_data artifact reads too!
+                if (
+                    row.get("uploaded_by") is not None
+                    and check_tool_policy_allowed(conn, task, space, "room_files.read", check_scope=False)
+                    is not None
+                ):
+                    raise HTTPException(403, "room_files is disabled by policy")
+            return row
+
+
+    @router.get("/v1/spaces/{space_id}/artifacts")
+    def list_artifacts(space_id: str, viewer: str, _=ServiceCaller) -> list[dict]:
+        with db.tx() as conn:
+            space = _space(conn, space_id, for_update=False)
+            member = conn.execute(
+                "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+                (space_id, viewer),
+            ).fetchone()
+            if not member:
+                raise HTTPException(403, "not a member")
+            min_epoch = member["joined_epoch"] if space["kind"] == "private" else 0
+            rows = conn.execute(
+                "select * from artifact where space_id = %s and epoch >= %s order by created_at desc",
+                (space_id, min_epoch),
+            ).fetchall()
+            mine = viewer_permitted(conn, viewer)
+            visible_rows = [r for r in rows if label_set_readable(r["label_ids"], mine)]
+            visible_ids = {r["artifact_id"] for r in visible_rows}
+            out: list[dict] = []
+            for r in visible_rows:
+                item = dict(r)
+                rmode = effective_render_mode(item.get("render_mode"), item["kind"], item["name"])
+                item["render_mode"] = rmode
+                item["mime_type"] = item.get("mime_type") or infer_mime_type(rmode, item["name"])
+                item["title"] = item.get("title") or item["name"]
+                # L14: Never leak an inaccessible pre-join/unpermitted parent_artifact_id in list output.
+                if item.get("parent_artifact_id") not in visible_ids:
+                    item["parent_artifact_id"] = None
+                # Keep compact chart JSON inline so feed cards render immediately; strip heavy HTML/SVG from list payload.
+                ic = item.get("inline_content")
+                if not (rmode == "chart" and isinstance(ic, str) and len(ic) <= 24_000):
+                    item.pop("inline_content", None)
+                out.append(item)
+            return out
+
+    return router
