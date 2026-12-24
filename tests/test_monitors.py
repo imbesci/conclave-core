@@ -892,3 +892,275 @@ def test_totals_are_read_from_the_group_they_name(w):
     )
     assert r.status_code == 201, r.text
     assert r.json()["first_readings"][0]["value"] == "$215m"
+
+
+def test_restricted_prior_reading_never_leaks_into_suspicious_problems_alerts_or_brief(apps, tx):
+    import json
+
+    from session_svc import monitor_checks as mc
+    from session_svc.brief import build_brief
+
+    s, p = apps["session"], apps["policy"]
+    t = uuid.uuid4().hex[:6]
+    g_sec = f"sec_{t}"
+    s.post("/v1/groups", json={"group_id": g_sec, "display_name": g_sec, "allow_release": True}).raise_for_status()
+    lbl_sec = p.post("/v1/labels:intern", json={"all_of": [g_sec], "any_of": []}).json()["label_id"]
+
+    alice, bob = f"alice_{t}", f"bob_{t}"
+    s.post("/v1/principals", json={"principal_id": alice, "display_name": "Alice", "groups": [g_sec]}).raise_for_status()
+    s.post("/v1/principals", json={"principal_id": bob, "display_name": "Bob", "groups": []}).raise_for_status()
+
+    room = s.post(
+        "/v1/spaces",
+        json={"kind": "private", "name": f"MonRoom {t}", "created_by": alice, "members": [alice, bob]},
+    ).json()["space_id"]
+
+    mon_data = s.post(
+        f"/v1/spaces/{room}/monitors",
+        json={
+            "created_by": alice,
+            "name": f"Watch {t}",
+            "subjects": ["Acme"],
+            "figures": [{"name": "Exposure"}],
+            "conditions": [
+                {"type": "change", "since": "baseline", "by": "10%", "relative": True},
+                {"type": "change", "since": "last", "by": "10%", "relative": True},
+            ],
+            "schedule": {"every": "weekday", "time": "08:00"},
+            "tell": "everyone",
+            "post_in_room": False,
+        },
+    ).json()
+    mon_id = mon_data["monitor_id"]
+    sid = mon_data["subjects"][0]["id"]
+    fid = mon_data["figures"][0]["id"]
+
+    with tx() as conn:
+        conn.execute("update monitor set baseline_at = now() - interval '4 hours' where monitor_id = %s", (mon_id,))
+        conn.execute(
+            "update monitor_check set status = 'ok', ended_at = now() - interval '4 hours' where monitor_id = %s and status = 'running'",
+            (mon_id,),
+        )
+        m = conn.execute("select * from monitor where monitor_id = %s", (mon_id,)).fetchone()
+        c0 = f"mck0_{t}"
+        conn.execute(
+            "insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, status, trigger, created_at, ended_at) "
+            "values (%s, %s, %s, 1, '{}', 'ok', 'manual', now() - interval '3 hours', now() - interval '3 hours')",
+            (c0, mon_id, room),
+        )
+        r0 = mc.save_reading(conn, m, c0, 1, [], sid, fid, mc.Found("value", typed=parse_value("$10M")))
+        conn.execute("update monitor_reading set created_at = now() - interval '3 hours' where reading_id = %s", (r0["reading_id"],))
+
+        c1 = f"mck1_{t}"
+        conn.execute(
+            "insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, status, trigger, created_at, ended_at) "
+            "values (%s, %s, %s, 1, %s, 'ok', 'manual', now() - interval '2 hours', now() - interval '2 hours')",
+            (c1, mon_id, room, [lbl_sec]),
+        )
+        r1 = mc.save_reading(
+            conn, m, c1, 1, [lbl_sec], sid, fid,
+            mc.Found(
+                "value", typed=parse_value("$12M"),
+                as_of=datetime(2026, 2, 1, tzinfo=UTC).date(), as_of_text="2026-02-01",
+            ),
+        )
+        conn.execute("update monitor_reading set created_at = now() - interval '2 hours' where reading_id = %s", (r1["reading_id"],))
+        conn.execute(
+            "update epoch set permitted_label_ids = array_append(permitted_label_ids, %s) where space_id = %s and epoch = 1",
+            (lbl_sec, room),
+        )
+
+        # (a) 1000x suspicious check & older as_of check must neither quote restricted prior nor stay public-labeled
+        c2 = f"mck2_{t}"
+        conn.execute(
+            "insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, status, trigger, created_at, ended_at) "
+            "values (%s, %s, %s, 1, '{}', 'attention', 'manual', now() - interval '1 hour', now() - interval '1 hour')",
+            (c2, mon_id, room),
+        )
+        _alerts_a, probs_a = mc.take_readings(
+            conn, m, {(sid, fid): mc.Found("value", typed=parse_value("$12B"))}, check_id=c2, epoch=1, labels=[],
+        )
+        conn.execute("update monitor_check set problem = %s where check_id = %s", ("; ".join(probs_a), c2))
+        conn.execute("update monitor_reading set created_at = now() - interval '1 hour' where check_id = %s", (c2,))
+
+        c2b = f"mck2b_{t}"
+        conn.execute(
+            "insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, status, trigger, created_at, ended_at) "
+            "values (%s, %s, %s, 1, '{}', 'attention', 'manual', now() - interval '50 minutes', now() - interval '50 minutes')",
+            (c2b, mon_id, room),
+        )
+        _alerts_d, probs_d = mc.take_readings(
+            conn, m,
+            {(sid, fid): mc.Found("value", typed=parse_value("$15M"), as_of=datetime(2026, 1, 1, tzinfo=UTC).date(), as_of_text="2026-01-01")},
+            check_id=c2b, epoch=1, labels=[],
+        )
+        conn.execute("update monitor_check set problem = %s where check_id = %s", ("; ".join(probs_d), c2b))
+        conn.execute("update monitor_reading set created_at = now() - interval '50 minutes' where check_id = %s", (c2b,))
+
+        # (b) ValueProblem (currency mismatch against restricted prior) must neither quote "$12m" nor stay unlabeled
+        c2c = f"mck2c_{t}"
+        conn.execute(
+            "insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, status, trigger, created_at, ended_at) "
+            "values (%s, %s, %s, 1, '{}', 'attention', 'manual', now() - interval '40 minutes', now() - interval '40 minutes')",
+            (c2c, mon_id, room),
+        )
+        _alerts_c, probs_c = mc.take_readings(
+            conn, m, {(sid, fid): mc.Found("value", typed=parse_value("€15M"))}, check_id=c2c, epoch=1, labels=[],
+        )
+        conn.execute("update monitor_check set problem = %s where check_id = %s", ("; ".join(probs_c), c2c))
+        conn.execute("update monitor_reading set created_at = now() - interval '40 minutes' where check_id = %s", (c2c,))
+        # Keep r1 as the newest confirmed reading for check 3 (remove c2c's reading or make it older than r1)
+        conn.execute("update monitor_reading set created_at = now() - interval '3 hours 30 minutes' where check_id = %s", (c2c,))
+
+        # (c) Check 3 reads public $25M: c1 compares against public baseline, c2 compares against restricted $12m
+        c3 = f"mck3_{t}"
+        conn.execute(
+            "insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, status, trigger, created_at, ended_at) "
+            "values (%s, %s, %s, 1, '{}', 'ok', 'manual', now(), now())",
+            (c3, mon_id, room),
+        )
+        alerts_b, _ = mc.take_readings(
+            conn, m, {(sid, fid): mc.Found("value", typed=parse_value("$25M"))}, check_id=c3, epoch=1, labels=[],
+        )
+        space_row = conn.execute("select * from space where space_id = %s", (room,)).fetchone()
+        mc.raise_alerts(conn, m, space_row, alerts_b, epoch=1)
+
+        c2_labels = conn.execute("select label_ids from monitor_check where check_id = %s", (c2,)).fetchone()["label_ids"]
+        c2c_labels = conn.execute("select label_ids from monitor_check where check_id = %s", (c2c,)).fetchone()["label_ids"]
+        r2_labels = conn.execute("select label_ids from monitor_reading where check_id = %s", (c2,)).fetchone()["label_ids"]
+
+    assert "$12m" not in " ".join(probs_a).lower()
+    assert "2026-02-01" not in " ".join(probs_d)
+    assert "$12m" not in " ".join(probs_c).lower()
+    assert lbl_sec in c2_labels and lbl_sec in c2c_labels and lbl_sec in r2_labels
+
+    # Alert for c2 (since=last) must carry lbl_sec and must not quote $12m
+    last_cond = mon_data["conditions"][1]["id"]
+    a_last = next(a for a in alerts_b if a["condition"] == last_cond)
+    assert lbl_sec in a_last["label_ids"]
+    assert all("$12m" not in str(a.get("before", "")).lower() and "$12m" not in str(a.get("summary", "")).lower() for a in alerts_b)
+
+    # Bob (lacking lbl_sec) sees no $12m anywhere in monitor detail, notifications, or morning brief
+    detail = s.get(f"/v1/monitors/{mon_id}", params={"viewer": bob}).json()
+    assert "$12m" not in json.dumps(detail).lower()
+    assert all(a["condition"] != last_cond for a in detail["alerts"])
+    bob_notifs = s.get("/v1/notifications", params={"principal_id": bob}).json()["items"]
+    assert not any(mon_id in (n.get("link") or "") for n in bob_notifs)
+    alice_notifs = s.get("/v1/notifications", params={"principal_id": alice}).json()["items"]
+    assert any(mon_id in (n.get("link") or "") for n in alice_notifs)
+    with tx() as conn:
+        bob_brief = build_brief(conn, bob)
+        bob_alerts = next((sec for sec in bob_brief["sections"] if sec["id"] == "alerts"), None)
+        assert not any(mon_id in (ln.get("link") or "") for ln in (bob_alerts["lines"] if bob_alerts else []))
+        alice_brief_before = build_brief(conn, alice)
+        alice_alerts_before = next((sec for sec in alice_brief_before["sections"] if sec["id"] == "alerts"), None)
+        assert any(mon_id in (ln.get("link") or "") for ln in (alice_alerts_before["lines"] if alice_alerts_before else []))
+    # If Alice later loses lbl_sec, her morning brief must also stop showing the restricted alert
+    s.post("/v1/entitlements/events", json={"principal_id": alice, "group_id": g_sec, "op": "remove"}).raise_for_status()
+    with tx() as conn:
+        alice_brief_after = build_brief(conn, alice)
+        alert_sec = next((sec for sec in alice_brief_after["sections"] if sec["id"] == "alerts"), None)
+        assert not any(mon_id in (ln.get("link") or "") for ln in (alert_sec["lines"] if alert_sec else []))
+
+
+def test_multi_condition_limit_alert_does_not_leak_restricted_prior_reading(apps, tx):
+    import json
+
+    from session_svc import monitor_checks as mc
+
+    s, p = apps["session"], apps["policy"]
+    tag = uuid.uuid4().hex[:6]
+    g_open, g_deal = f"open_{tag}", f"deal_{tag}"
+    for g in (g_open, g_deal):
+        s.post("/v1/groups", json={"group_id": g, "display_name": g, "allow_release": True}).raise_for_status()
+    ada, bo = f"ada_{tag}", f"bo_{tag}"
+    s.post("/v1/principals", json={"principal_id": ada, "display_name": "Ada", "groups": [g_open, g_deal]}).raise_for_status()
+    s.post("/v1/principals", json={"principal_id": bo, "display_name": "Bo", "groups": [g_open]}).raise_for_status()
+    pub_lid = p.post("/v1/labels:intern", json={"all_of": [g_open], "any_of": []}).json()["label_id"]
+    deal_lid = p.post("/v1/labels:intern", json={"all_of": [g_deal], "any_of": []}).json()["label_id"]
+    ada_room = s.post(
+        "/v1/spaces", json={"kind": "private", "name": f"MonRoom {tag}", "created_by": ada, "members": [ada]}
+    ).json()["space_id"]
+
+    mon_id = f"mon_{tag}"
+    now = datetime.now(UTC)
+    conditions = [
+        {"id": "c_base", "type": "change", "by": "1%", "since": "baseline", "direction": "down", "relative": False},
+        {"id": "c_lim", "type": "below", "limit": "10%"},
+    ]
+    with tx() as conn:
+        conn.execute(
+            """insert into monitor (monitor_id, space_id, epoch, label_ids, created_by, run_as, name, subjects, figures,
+                                    conditions, state, tell, tell_people, tripped, baseline_at)
+               values (%s, %s, 1, %s, %s, %s, 'Covenant watch', %s, %s, %s, 'watching', 'people', %s, '{}', %s)""",
+            (
+                mon_id, ada_room, [pub_lid], ada, ada,
+                json.dumps([{"id": "s1", "name": "Northwind"}]), json.dumps([{"id": "f1", "name": "Headroom"}]),
+                json.dumps(conditions), [ada, bo], now - timedelta(hours=3),
+            ),
+        )
+        chk1, chk2, chk3 = f"mch1_{tag}", f"mch2_{tag}", f"mch3_{tag}"
+        conn.execute(
+            "insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, trigger, status) values (%s,%s,%s,1,%s,'manual','ok')",
+            (chk1, mon_id, ada_room, [pub_lid]),
+        )
+        mc.save_reading(conn, {"monitor_id": mon_id, "space_id": ada_room}, chk1, 1, [pub_lid], "s1", "f1", mc.Found("value", typed=parse_value("15.0%")))
+        conn.execute(
+            "insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, trigger, status) values (%s,%s,%s,1,%s,'manual','ok')",
+            (chk2, mon_id, ada_room, [deal_lid]),
+        )
+        mc.save_reading(conn, {"monitor_id": mon_id, "space_id": ada_room}, chk2, 1, [deal_lid], "s1", "f1", mc.Found("value", typed=parse_value("12.4%")))
+        conn.execute("update monitor_reading set created_at = %s where check_id = %s", (now - timedelta(hours=2), chk1))
+        conn.execute("update monitor_reading set created_at = %s where check_id = %s", (now - timedelta(hours=1), chk2))
+        conn.execute(
+            "insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, trigger, status) values (%s,%s,%s,1,%s,'manual','running')",
+            (chk3, mon_id, ada_room, [pub_lid]),
+        )
+        mon = conn.execute("select * from monitor where monitor_id = %s", (mon_id,)).fetchone()
+        alerts, _ = mc.take_readings(
+            conn, mon, {("s1", "f1"): mc.Found("value", typed=parse_value("8.0%"))},
+            check_id=chk3, epoch=1, labels=[pub_lid],
+        )
+
+    lim_alert = next(a for a in alerts if a["condition"] == "c_lim")
+    assert "12.4%" not in lim_alert["summary"] and lim_alert["before"] == ""
+
+
+def test_inherited_unit_from_restricted_prior_reading_taints_new_reading(apps, w, tx):
+    room = _room(w)
+    m = _create(w, room, figures=[{"name": "Exposure"}], conditions=[{"type": "above", "limit": "$500m"}])
+    mid, sid, fid = m["monitor_id"], m["subjects"][0]["id"], m["figures"][0]["id"]
+    g_sec = f"unit_sec_{uuid.uuid4().hex[:6]}"
+    w["s"].post("/v1/groups", json={"group_id": g_sec, "display_name": g_sec, "allow_release": True}).raise_for_status()
+    w["s"].post("/v1/entitlements/events", json={"principal_id": w["ada"], "group_id": g_sec, "op": "add"}).raise_for_status()
+    lbl_sec = apps["policy"].post("/v1/labels:intern", json={"all_of": [g_sec], "any_of": []}).json()["label_id"]
+    with tx() as conn:
+        conn.execute(
+            "update epoch set permitted_label_ids = array_append(permitted_label_ids, %s) where space_id = %s and epoch = 1",
+            (lbl_sec, room),
+        )
+    (first_claim,) = _claim(w)
+    # First check stores a restricted reading with unit "$M" on field "exposure"
+    w["s"].post(
+        f"/v1/tasks/{first_claim['task_id']}/reads",
+        json={"server": "store1", "items": [{"label_id": lbl_sec, "object_ref": "exp-1", "evidence": {"kind": "sql_row", "title": "Northwind Logistics", "fields": {"exposure": 120}}}]},
+    ).raise_for_status()
+    _finish(w, first_claim["task_id"], [_reading(m, source_id="exp-1", field="exposure", value="120", unit="$M")])
+
+    # Second check reads a public source for the same field without specifying a unit; _on_check inherits "$M" from prior
+    _act(w, mid, "check")
+    (second_claim,) = _claim(w)
+    w["s"].post(
+        f"/v1/tasks/{second_claim['task_id']}/reads",
+        json={"server": "store1", "items": [{"label_id": w["label"], "object_ref": "exp-2", "evidence": {"kind": "sql_row", "title": "Northwind Logistics", "fields": {"exposure": 150}}}]},
+    ).raise_for_status()
+    _finish(w, second_claim["task_id"], [_reading(m, source_id="exp-2", field="exposure", value="150", unit="")])
+
+    with tx() as conn:
+        rows = conn.execute(
+            "select shown, label_ids from monitor_reading where monitor_id = %s and subject_id = %s and figure_id = %s order by created_at",
+            (mid, sid, fid),
+        ).fetchall()
+    assert len(rows) == 2
+    assert rows[-1]["shown"] == "$150m"
+    assert lbl_sec in rows[-1]["label_ids"]
