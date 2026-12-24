@@ -467,10 +467,11 @@ def build_memory_history_router(db: Database) -> APIRouter:
                 if not label_set_readable(div_labels, permitted):
                     return {"turns": [], "truncated": False}
             thread_root = task.get("thread_root_id")
+            earlier_hidden = False
             if thread_root:
                 root_meta = conn.execute(
                     """
-                    select message_id, created_at
+                    select message_id, created_at, label_ids
                     from message
                     where message_id = %s
                       and space_id = %s
@@ -479,6 +480,25 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     """,
                     (thread_root, space["space_id"], task["epoch"], task["created_at"]),
                 ).fetchone()
+                if root_meta is None:
+                    # Strictly boolean: tell the agent earlier thread messages exist that it cannot read,
+                    # without revealing who joined, when, how many messages, or what they are about.
+                    hidden_row = conn.execute(
+                        """
+                        select exists (
+                          select 1
+                          from message
+                          where space_id = %s
+                            and (message_id = %s or thread_root_id = %s)
+                            and created_at <= %s
+                            and epoch < %s
+                        ) as hidden
+                        """,
+                        (space["space_id"], thread_root, thread_root, task["created_at"], task["epoch"]),
+                    ).fetchone()
+                    earlier_hidden = bool(hidden_row and hidden_row["hidden"])
+                elif not label_set_readable(root_meta["label_ids"], permitted):
+                    earlier_hidden = True
                 if root_meta:
                     # Include thread replies AND prior top-level session turns up to (and including) the root message,
                     # excluding any main-feed turns posted after the root message. Prioritize thread replies first,
@@ -677,6 +697,9 @@ def build_memory_history_router(db: Database) -> APIRouter:
                         **({"to_people": True} if r["kind"] == "chat" and space["kind"] != "personal" else {}),
                     }
                 )
-            return {"turns": turns, "truncated": truncated}
+            out: dict[str, Any] = {"turns": turns, "truncated": truncated}
+            if earlier_hidden:
+                out["earlier_messages_hidden"] = True
+            return out
 
     return router
