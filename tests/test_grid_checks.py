@@ -353,3 +353,26 @@ def test_a4_check_answer_refuses_wrong_currency_and_flags_quoted_other_currency(
     assert cad_bad.confidence == "low" and "in another currency" in cad_bad.check_flag.casefold()
     bare_ok = check_answer(doc, col(unit="$m"), ans("250", "| Revenue | 250 |", page=4), task_id="t")
     assert (bare_ok.confidence, bare_ok.check_flag) == ("high", "")
+
+
+def test_a9_grid_parses_and_checks_covenant_ratio_wording():
+    for raw in ("6.50 to 1.00", "6.50:1.00", "6.50 : 1.0", "6.50x"):
+        assert parse_answer(raw, "number", "x") == 6.5
+        assert display_value(parse_answer(raw, "number", "x"), "number", "x") == "6.5x"
+    with pytest.raises(ValueError, match=r"^write "):
+        parse_answer("6.50 to 1.00", "number", "%")
+    for bad in ("10 to 12", "5:30 pm", "1:1 meeting", "2024 to 2025"):
+        with pytest.raises(ValueError, match=r"^write "):
+            parse_answer(bad, "number", "x")
+    doc = Pages([
+        {"page": 1, "text": "Leverage Ratio shall not exceed 6.50 to 1.00."},
+        {"page": 2, "text": "Maximum Net Leverage is 6.50:1.00 and Interest Coverage is 2.50 : 1.0."},
+    ])
+    for val, quote, pg in (
+        ("6.50x", "exceed 6.50 to 1.00", 1),
+        ("6.50 to 1.00", "exceed 6.50 to 1.00", 1),
+        ("6.50 : 1.0", "Maximum Net Leverage is 6.50:1.00", 2),
+        ("2.50x", "Interest Coverage is 2.50 : 1.0", 2),
+    ):
+        chk = check_answer(doc, col(unit="x"), ans(val, quote, page=pg), task_id="t")
+        assert (chk.confidence, chk.check_flag) == ("high", ""), f"{val!r} against {quote!r}: {chk}"

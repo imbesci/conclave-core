@@ -296,3 +296,37 @@ def test_unified_table_reader_headers_whole_word_safety_and_cell_context():
     later_ctx = table_context_for(later, "Revenue\t310.0\t344.0", extra_header=top)
     assert later_ctx.header.scales == frozenset({6}) and later_ctx.columns == ("Metric", "FY2024", "FY2025")
     assert figure_supported(one("$344M"), "Revenue\t310.0\t344.0", context=later_ctx.header)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_val"),
+    [
+        ("6.50 to 1.00", "6.50"),
+        ("6.50:1.00", "6.50"),
+        ("6.50 : 1.0", "6.50"),
+        ("6.50x", "6.50"),
+        ("4.5:1", "4.5"),
+        ("5.25 : 1.0", "5.25"),
+        ("4.50 to 1", "4.50"),
+        ("1.00 to 1.00", "1.00"),
+        ("1.00:1.00", "1.00"),
+        ("0.75 to 1.00", "0.75"),
+    ],
+)
+def test_a9_covenant_ratios_are_multiples(text, expected_val):
+    figs = figures_in(text)
+    assert len(figs) == 1
+    assert (figs[0].value, figs[0].kind, figs[0].has_unit) == (Decimal(expected_val), "multiple", True)
+
+
+def test_a9_covenant_ratio_equivalences_and_non_multiples():
+    forms = ["6.50 to 1.00", "6.50:1.00", "6.50 : 1.0", "6.50x"]
+    for a in forms:
+        for b in forms:
+            assert figure_supported(one(a), f"Maximum Leverage Ratio shall not exceed {b}."), f"{a!r} vs {b!r}"
+    assert not figure_supported(one("6.50x"), "Maximum Leverage Ratio shall not exceed 5.50 to 1.00.")
+    assert not figure_supported(one("1.00"), "Maximum Leverage Ratio shall not exceed 6.50 to 1.00.")
+
+    # Ranges, clock times, 1:1 meetings, and year spans must NEVER become multiples.
+    for non_mult in ("10 to 12", "5:30 pm", "1:1 meeting", "2024 to 2025", "12:01 pm", "5:1 pm", "from 10% to 1%"):
+        assert not any(f.kind == "multiple" for f in figures_in(non_mult)), f"falsely parsed as multiple: {non_mult!r}"
