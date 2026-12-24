@@ -25,10 +25,16 @@ MAX_PENDING = 50
 @periodic("monitor-events", seconds=5)
 def _on_events(conn) -> int:
     noticed: dict[str, dict[str, Any]] = {}
+    seen_files: set[str] = set()
     for e in events.drain(conn, "monitors"):
         kind = e["kind"]
-        if kind.startswith(("file.", "artifact.")) and e["ref_id"]:
-            _file_event(conn, e, noticed)
+        if kind == "file.text_failed":
+            continue
+        if kind in ("file.uploaded", "file.text_ready", "artifact.created") and e["ref_id"]:
+            if e["ref_id"] in seen_files:
+                continue
+            if _file_event(conn, e, noticed):
+                seen_files.add(e["ref_id"])
         elif kind in ("document.added", "document.changed") and e["ref_id"]:
             _document_event(conn, e)
         elif kind == "data.changed":
@@ -46,25 +52,28 @@ def _look_soon(conn, monitor_ids: list[str]) -> None:
         )
 
 
-def _file_event(conn, e: dict, noticed: dict[str, dict[str, Any]]) -> None:
-    """A file or output appeared, changed, or had its text read. The event's name doesn't matter, only what is there now."""
+def _file_event(conn, e: dict, noticed: dict[str, dict[str, Any]]) -> bool:
+    """A file or output appeared, changed, or had its text read. Waits for ``file.text_ready`` while text is pending."""
     art = conn.execute(
-        """select a.*, s.kind as space_kind, s.current_epoch, p.permitted_label_ids
+        """select a.*, s.kind as space_kind, s.current_epoch, p.permitted_label_ids, ft.state as text_state
            from artifact a join space s using (space_id)
            join epoch p on p.space_id = s.space_id and p.epoch = s.current_epoch
+           left join file_text ft on ft.artifact_id = a.artifact_id
            where a.artifact_id = %s""",
         (e["ref_id"],),
     ).fetchone()
     if not art or not label_set_readable(art["label_ids"], set(art["permitted_label_ids"])):
-        return
+        return False
+    if art["text_state"] in ("waiting", "reading", "failed"):
+        return False
     if art["epoch"] < newest_member_epoch(conn, art["space_id"], art["space_kind"]):
-        return  # checks can't read it any more
+        return False  # checks can't read it any more
     monitors = conn.execute(
         "select * from monitor where space_id = %s and state in ('watching', 'attention') and 'files' = any(on_changes) limit 200",
         (art["space_id"],),
     ).fetchall()
     if not monitors:
-        return
+        return True
     series = {
         r["artifact_id"]
         for r in conn.execute(
@@ -112,6 +121,7 @@ def _file_event(conn, e: dict, noticed: dict[str, dict[str, Any]]) -> None:
             n["epoch"] = min(n["epoch"], art["epoch"])
             n["by"] = n["by"] if n["by"] == art["uploaded_by"] else None  # someone else's file is news to everyone
     _look_soon(conn, due)
+    return True
 
 
 def _where_named(conn, art: dict, subject: str) -> dict | None:

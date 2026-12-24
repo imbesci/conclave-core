@@ -435,8 +435,10 @@ def _tell_when_finished(conn, grid: dict, run: dict) -> None:
         done = f"{left['files'] - left['failed']} of {left['files']} files were read. The others say why they weren't."
     notify(
         conn, [run["requested_by"]], kind="grid.finished", title="Your review grid is ready",
+        safe_title="Your review grid is ready",
         body=f"{grid['title']}. {done}", link=f"/grids/{grid['grid_id']}", space_id=grid["space_id"], epoch=grid["epoch"],
         label_ids=grid["label_ids"], source={"grid_id": grid["grid_id"]}, dedupe_key=f"grid:{run['batch_id']}",
+        group_key=f"grid:{grid['grid_id']}", group_title="{n} updates on your review grid",
     )  # fmt: skip
 
 

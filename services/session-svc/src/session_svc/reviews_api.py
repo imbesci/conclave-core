@@ -241,6 +241,7 @@ def _tell_requester(conn, review: dict, title: str, body: str, artifact_id: str)
         [review["requested_by"]],
         kind="review",
         title=title,
+        safe_title=title,
         body=body,
         link=f"/spaces/{review['space_id']}/artifacts/{artifact_id}?review={review['review_id']}",
         space_id=review["space_id"],
@@ -248,6 +249,8 @@ def _tell_requester(conn, review: dict, title: str, body: str, artifact_id: str)
         label_ids=review["label_ids"],
         source={"feature": "review", "ref": review["review_id"], "artifact_id": artifact_id},
         dedupe_key=f"review:{review['review_id']}:{review['status']}:{review['attempts']}",
+        group_key=f"review:{review['series_id']}",
+        group_title="{n} review updates on a document",
     )
 
 

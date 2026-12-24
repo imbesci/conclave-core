@@ -40,7 +40,9 @@ from .notify import notify
 from .notify_delivery import claim, frozen, record_result
 from .notify_events import action_words, load_approval
 from .notify_prefs import firm_channels, public_url
+from .send_gate import approval_requires_in_app_check, message_egress_block
 from .tasks_api import _create_task_in_tx, _post_task_message_in_tx
+from .verification import room_modes
 
 log = logging.getLogger("conclave.chat")
 
@@ -272,6 +274,8 @@ def _channel(conn, provider: str, e: ChatEventIn, pid: str) -> list[dict]:
     # Refuse now rather than after the work: the answer would not be allowed to come back here.
     if not b["post_agent_answers"] or _check_bridge_egress(conn, binding=b, space=space, label_ids=[], permitted_label_ids=None):
         return [_reply("Answers from this room can’t be posted here. Ask in Conclave instead.", private=True, links=_open(f"/spaces/{b['space_id']}"))]
+    if room_modes(conn, b["space_id"])["effective"] == "required":
+        return [_reply("Answers from this room must be checked in Conclave before they can be posted here. Ask in Conclave instead.", private=True, links=_open(f"/spaces/{b['space_id']}"))]
     try:
         with conn.transaction():
             _ask(conn, provider, e, pid, b["space_id"], b)
@@ -284,6 +288,8 @@ def _channel(conn, provider: str, e: ChatEventIn, pid: str) -> list[dict]:
 def outside_block(conn, provider: str, a: dict, *, in_channel: bool, firm: dict | None = None) -> bool:
     """True when this approval has to be decided in the app."""
     if not (firm or firm_channels(conn))[provider]["allow_decisions"] or frozen(conn):
+        return True
+    if approval_requires_in_app_check(conn, a, a["space_id"]):
         return True
     stages, i = a["stages"] or [], int(a["current_stage"] or 0)
     role = stages[i].get("role", "requester") if i < len(stages) else "requester"
@@ -318,6 +324,8 @@ def _decide(conn, db: Database, provider: str, e: ChatEventIn, pid: str, outbox:
     except HTTPException as exc:
         if exc.status_code == 403:
             return [_reply("You can’t decide this approval.", private=True)]
+        if exc.status_code == 409 and isinstance(exc.detail, dict) and exc.detail.get("error") == "check_required":
+            return [_reply(str(exc.detail.get("reason") or "This must be checked in Conclave first."), private=True, links=_open(f"/inbox/{a['approval_id']}"))]
         return [_reply("This approval is no longer waiting.", private=True, links=_open(f"/inbox/{a['approval_id']}"))]
     if done["status"] != "pending" or int(done["current_stage"] or 0) != before:
         space = conn.execute("select * from space where space_id = %s", (a["space_id"],)).fetchone()
@@ -374,6 +382,10 @@ def _prepare_room(conn, r: dict) -> tuple[dict | None, str]:
         why = _check_bridge_egress(
             conn, binding=b, space=space, label_ids=m["label_ids"], permitted_label_ids=set(info["permitted_label_ids"])
         )
+        if not why:
+            vblock = message_egress_block(conn, m)
+            if vblock:
+                why = f"verification required before posting outside: {vblock[1]}"
         task_id, fallback = m["task_id"], f"New answer in {space['name']}"
     if why:
         return stop(why)

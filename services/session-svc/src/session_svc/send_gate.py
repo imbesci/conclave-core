@@ -21,10 +21,13 @@ from .helpers import _context_label_set, _task
 from .jobs import periodic
 from .verification import (
     PASSING,
+    check_message,
     check_summary,
     claims_of,
     content_reader,
     current_check,
+    message_run,
+    message_text,
     room_modes,
     start_check,
     text_digest,
@@ -194,6 +197,37 @@ def require_passed_release(conn, release: dict) -> None:
     if not _required(conn, "release", release["release_id"], release["source_space_id"]):
         return
     problem = _problem(conn, "release", release["release_id"], text_digest(release["redacted_text"]))
+    if problem:
+        raise _blocked(*problem)
+
+
+def approval_requires_in_app_check(conn, approval: dict, space_id: str) -> bool:
+    """True when an outgoing approval requires verification that hasn't passed yet."""
+    if not leaves_firm(approval["tool"]) or not _required(conn, "approval", approval["approval_id"], space_id):
+        return False
+    if _outgoing(approval) is None:
+        return True
+    return _problem(conn, "approval", approval["approval_id"], approval["args_digest"]) is not None
+
+
+def message_egress_block(conn, msg: dict, *, start_if_missing: bool = False) -> tuple[str, str] | None:
+    """Why an agent answer may not leave its room (sharing or Teams/Slack bridge), or ``None`` if allowed."""
+    if msg.get("kind") != "agent":
+        return None
+    if not _required(conn, "message", msg["message_id"], msg["space_id"]):
+        return None
+    sha = text_digest(message_text(msg))
+    if start_if_missing:
+        cur = current_check(conn, "message", msg["message_id"])
+        if not cur or cur["content_sha256"] != sha:
+            task = message_run(conn, msg)
+            if task:
+                check_message(conn, msg, task, requested_by=task["requested_by"])
+    return _problem(conn, "message", msg["message_id"], sha)
+
+
+def require_verified_message(conn, msg: dict) -> None:
+    problem = message_egress_block(conn, msg, start_if_missing=True)
     if problem:
         raise _blocked(*problem)
 

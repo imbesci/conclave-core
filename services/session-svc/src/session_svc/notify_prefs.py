@@ -35,7 +35,7 @@ def category_of(kind: str, severity: str) -> str:
         return "approvals"
     if kind == "mention" or kind.endswith(".mention"):
         return "mentions"
-    if kind.startswith(("reply", "comment", "review.")):
+    if kind == "review" or kind.startswith(("reply", "comment", "review.", "citation.")):
         return "replies"
     if kind.startswith("task.") or kind.endswith((".finished", ".failed", ".done", ".ready")):
         return "finished"

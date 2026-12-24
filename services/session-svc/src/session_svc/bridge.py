@@ -47,6 +47,7 @@ from .compliance import expire_wall_crossings
 from .config_api import _require_active, has_role, latest_platform_config
 from .live import hub
 from .notify_prefs import firm_channels, public_url
+from .send_gate import approval_requires_in_app_check, message_egress_block
 
 log = logging.getLogger("conclave.bridge")
 
@@ -545,11 +546,22 @@ def publish_space_answer_to_bridges(
     ).fetchall()
     if not bindings:
         return []
+    msg_row = conn.execute("select * from message where message_id = %s", (message_id,)).fetchone()
+    verify_block = (
+        message_egress_block(conn, msg_row, start_if_missing=True)
+        if msg_row
+        else message_egress_block(
+            conn,
+            {"message_id": message_id, "space_id": space["space_id"], "kind": "agent", "body": {"text": text}, "task_id": None},
+        )
+    )
     out: list[dict] = []
     for b in bindings:
         blocked_reason = _check_bridge_egress(
             conn, binding=b, space=space, label_ids=label_ids, permitted_label_ids=permitted_label_ids
         )
+        if not blocked_reason and verify_block:
+            blocked_reason = f"verification required before posting outside: {verify_block[1]}"
         if blocked_reason:
             out.append(
                 _record_delivery(
@@ -644,6 +656,7 @@ def publish_approval_to_bridges(
         card = build_approval_card(
             b["provider"], b, space, approval, names=approval_names(conn, approval),
             link=public_url(f"/inbox/{approval['approval_id']}"),
+            buttons=not approval_requires_in_app_check(conn, approval, space["space_id"]),
         )
         rec = _record_delivery(
             conn,

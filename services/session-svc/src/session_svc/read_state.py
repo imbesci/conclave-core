@@ -103,6 +103,17 @@ def mark_room(
         (space_id, principal_id),
     )
     if thread_root_id:
+        from .threads import require_thread
+
+        space = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
+        require_thread(conn, space, thread_root_id, principal_id)
+        conn.execute(
+            """insert into thread_read (principal_id, space_id, thread_root_id, last_read_at)
+               values (%s, %s, %s, now())
+               on conflict (principal_id, space_id, thread_root_id) do update
+                 set last_read_at = greatest(thread_read.last_read_at, now())""",
+            (principal_id, space_id, thread_root_id),
+        )
         _read_mentions(conn, principal_id, space_id, thread_root_id=thread_root_id)
     elif muted is not None:
         conn.execute(

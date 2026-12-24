@@ -6,7 +6,7 @@ room later never learns that an older conversation exists, even when people keep
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from conclave_db import Database
 from conclave_labels import label_set_readable
@@ -50,8 +50,10 @@ def require_thread(conn, space: dict, root_id: str, viewer: str | None) -> dict:
     return root
 
 
-def add_thread_summaries(conn, space_id: str, rows: list[dict], *, min_epoch: int, readable: list[int]) -> list[dict]:
-    """Give each message with replies its last reply (who and when) and who took part, from replies the viewer can read."""
+def add_thread_summaries(
+    conn, space_id: str, rows: list[dict], *, min_epoch: int, readable: list[int], viewer: str | None = None
+) -> list[dict]:
+    """Give each message with replies its last reply (who and when), participants, and viewer's read position."""
     roots = [r["message_id"] for r in rows if r.get("reply_count")]
     if not roots:
         return rows
@@ -69,10 +71,22 @@ def add_thread_summaries(conn, space_id: str, rows: list[dict], *, min_epoch: in
             (space_id, roots, min_epoch, readable),
         ).fetchall()
     }
+    read_at: dict[str, Any] = {}
+    if viewer:
+        read_at = {
+            r["thread_root_id"]: r["last_read_at"]
+            for r in conn.execute(
+                """select thread_root_id, last_read_at from thread_read
+                   where principal_id = %s and space_id = %s and thread_root_id = any(%s)""",
+                (viewer, space_id, roots),
+            ).fetchall()
+        }
     for row in rows:
         if s := found.get(row["message_id"]):
             row["last_reply_at"], row["last_reply_by"] = s["last_reply_at"], s["last_reply_by"]
             row["reply_authors"] = s["reply_authors"][:6]
+            if viewer:
+                row["thread_read_at"] = read_at.get(row["message_id"])
     return rows
 
 

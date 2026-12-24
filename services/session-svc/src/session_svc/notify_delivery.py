@@ -251,6 +251,12 @@ def body_may_leave(conn, space_id: str | None, label_ids: list[int], allow_body:
 
 def outside_message(conn, n: dict, allow_body: bool) -> dict[str, Any]:
     full = body_may_leave(conn, n["space_id"], n["label_ids"], allow_body)
+    if full and isinstance(n.get("source"), dict) and n["source"].get("message_id"):
+        from .send_gate import message_egress_block
+
+        msg = conn.execute("select * from message where message_id = %s", (n["source"]["message_id"],)).fetchone()
+        if msg and message_egress_block(conn, msg):
+            full = False
     return {
         "title": n["title"] if full else (n["safe_title"] or n["title"]),
         "body": n["body"][:600] if full else "",

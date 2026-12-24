@@ -21,6 +21,7 @@ from .epochs import epoch_info, members
 from .helpers import _principal, _space
 from .live import hub
 from .mentions import parse_mentions, room_people
+from .send_gate import require_verified_message
 from .threads import add_thread_summaries, require_thread
 
 
@@ -181,6 +182,14 @@ def build_messages_router(db: Database) -> APIRouter:
                     body.thread_root_id,
                 ),
             )
+            if body.thread_root_id and body.kind in ("chat", "task"):
+                conn.execute(
+                    """insert into thread_read (principal_id, space_id, thread_root_id, last_read_at)
+                       values (%s, %s, %s, now())
+                       on conflict (principal_id, space_id, thread_root_id) do update
+                         set last_read_at = greatest(thread_read.last_read_at, now())""",
+                    (body.author, space_id, body.thread_root_id),
+                )
             # Auto-title newly created untitled personal sessions (`ps_*`) from the user's first prompt/message.
             if (
                 space["kind"] == "personal"
@@ -214,7 +223,7 @@ def build_messages_router(db: Database) -> APIRouter:
                 require_thread(conn, _space(conn, space_id, for_update=False), thread_root_id, viewer)
             rows = _feed(conn, space_id, scope, limit=max(1, min(limit, 500)), root=thread_root_id)
             if not thread_root_id:
-                add_thread_summaries(conn, space_id, rows, min_epoch=scope[0], readable=sorted(scope[1]))
+                add_thread_summaries(conn, space_id, rows, min_epoch=scope[0], readable=sorted(scope[1]), viewer=viewer)
             return rows
 
     @router.get("/v1/spaces/{space_id}/messages/page")
@@ -273,7 +282,7 @@ def build_messages_router(db: Database) -> APIRouter:
                 more_before, more_after = len(rows) > limit, before is not None
                 rows = rows[-limit:]
             if not thread_root_id:
-                add_thread_summaries(conn, space_id, rows, min_epoch=scope[0], readable=sorted(scope[1]))
+                add_thread_summaries(conn, space_id, rows, min_epoch=scope[0], readable=sorted(scope[1]), viewer=viewer)
         return {
             "messages": rows,
             "older": _place(rows[0]) if rows and more_before else None,
@@ -310,6 +319,7 @@ def build_messages_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "unknown message")
             if not label_set_readable(src["label_ids"], viewer_permitted(conn, body.shared_by)):
                 raise HTTPException(404, "unknown message")
+            require_verified_message(conn, src)
             if src["body"].get("released") or src["body"].get("no_reshare"):
                 raise HTTPException(
                     403,

@@ -220,9 +220,11 @@ def pause(conn, m: dict, reason: str, *, tell: bool = True) -> None:
         space = conn.execute("select name from space where space_id = %s", (m["space_id"],)).fetchone()
         notify(
             conn, _space_owner(conn, m) or [m["run_as"]], kind="monitor.attention", severity="action",
-            title=_title(m, space["name"], "Monitor paused"), body=f"{m['name']}: {reason}", link=link_to(m["monitor_id"]),
+            title=_title(m, space["name"], "Monitor paused"), safe_title=f"Monitor paused in {space['name']}",
+            body=f"{m['name']}: {reason}", link=link_to(m["monitor_id"]),
             space_id=m["space_id"], epoch=m["epoch"], label_ids=m["label_ids"],
             source={"monitor_id": m["monitor_id"]},
+            group_key=f"monitor:{m['monitor_id']}", group_title=f"{{n}} updates for a monitor in {space['name']}",
         )  # fmt: skip
 
 
@@ -259,9 +261,11 @@ def raise_alerts(conn, m: dict, space: dict, alerts: list[dict], *, epoch: int, 
     first = fresh[0]["alert_id"]
     notify(
         conn, [p for p in _recipients(conn, m, labels) if p != skip], kind="monitor.alert", severity="alert",
-        title=_title(m, space["name"], "Monitor alert"), body=body, link=link_to(m["monitor_id"]),
+        title=_title(m, space["name"], "Monitor alert"), safe_title=f"Monitor alert in {space['name']}",
+        body=body, link=link_to(m["monitor_id"]),
         space_id=m["space_id"], epoch=min(epoch, m["epoch"]), label_ids=labels,
         source={"monitor_id": m["monitor_id"], "alert_id": first}, dedupe_key=f"monitor:{first}",
+        group_key=f"monitor-alert:{m['monitor_id']}", group_title=f"{{n}} alerts from a monitor in {space['name']}",
     )  # fmt: skip
     if m["post_in_room"]:
         _post_in_room(conn, m, space, body, labels, epoch)
@@ -582,9 +586,12 @@ def _count_failure(
         space = conn.execute("select name from space where space_id = %s", (m["space_id"],)).fetchone()
         notify(
             conn, [m["run_as"]], kind="monitor.attention", severity="action",
-            title=_title(m, space["name"], "Monitor needs attention"), body=f"{m['name']}: {reason}",
+            title=_title(m, space["name"], "Monitor needs attention"),
+            safe_title=f"Monitor needs attention in {space['name']}",
+            body=f"{m['name']}: {reason}",
             link=link_to(m["monitor_id"]), space_id=m["space_id"], epoch=m["epoch"], label_ids=m["label_ids"],
             source={"monitor_id": m["monitor_id"]},
+            group_key=f"monitor:{m['monitor_id']}", group_title=f"{{n}} updates for a monitor in {space['name']}",
         )  # fmt: skip
 
 

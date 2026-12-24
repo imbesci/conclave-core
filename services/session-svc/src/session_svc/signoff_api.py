@@ -194,8 +194,12 @@ def build_signoff_router(db: Database) -> APIRouter:
             if asked and asked["requested_by"] != body.principal_id:
                 notify(
                     conn, [asked["requested_by"]], kind="citation.reported", title="A citation was reported as wrong",
-                    body=reason, space_id=space["space_id"], epoch=msg["epoch"], label_ids=msg["label_ids"] or [],
+                    safe_title="A citation was reported as wrong",
+                    body=reason, link=f"/spaces/{space['space_id']}/messages/{msg['message_id']}",
+                    space_id=space["space_id"], epoch=msg["epoch"], label_ids=msg["label_ids"] or [],
                     source={"message_id": msg["message_id"]},
+                    group_key=f"citation:{msg['message_id']}",
+                    group_title="{n} citations reported as wrong",
                 )
             return {"reports": reports_of(conn, msg["message_id"])}
 

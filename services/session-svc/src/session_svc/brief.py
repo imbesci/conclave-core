@@ -195,6 +195,51 @@ def _monitor_attention(conn, r: Reader) -> list[Line]:
     ]
 
 
+@brief_section("grids", "Data rooms", order=55)
+def _grids(conn, r: Reader) -> list[Line]:
+    if not conn.execute("select to_regclass('grid') as t").fetchone()["t"]:
+        return []
+    rows = conn.execute(
+        f"""select x.grid_id, x.space_id, x.title, x.label_ids, x.updated_at, s.name as space_name,
+                   s.kind as space_kind, sm.joined_epoch
+            from grid x {_MEMBER}
+            where x.updated_at > %(since)s
+            order by x.updated_at desc limit 50""",
+        {"pid": r.principal_id, "since": r.since},
+    ).fetchall()
+    permitted = sorted(r.permitted)
+    out: list[Line] = []
+    for g in rows:
+        if not r.can_read(g["label_ids"]):
+            continue
+        floor = int(g["joined_epoch"]) if g["space_kind"] == "private" else 0
+        counts = conn.execute(
+            """select count(*) filter (where c.state = 'answered')::int as answered,
+                      count(*) filter (where c.flag <> '')::int as flagged
+               from grid_cell c
+               join grid_row gr on gr.row_id = c.row_id
+               left join grid_answer ans on ans.answer_id = coalesce(c.correction_id, c.answer_id)
+               where c.grid_id = %s and gr.epoch >= %s and gr.label_ids <@ %s::int[]
+                 and c.label_ids <@ %s::int[]
+                 and (ans.answer_id is null or (ans.epoch >= %s and ans.label_ids <@ %s::int[]))""",
+            (g["grid_id"], floor, permitted, permitted, floor, permitted),
+        ).fetchone()
+        answered, flagged = int(counts["answered"] or 0), int(counts["flagged"] or 0)
+        if not answered and not flagged:
+            continue
+        bits = [f"{answered} answered" if answered else "", f"{flagged} flagged" if flagged else ""]
+        detail = ", ".join(b for b in bits if b)
+        out.append(
+            Line(
+                f"{g['title']} ({g['space_name']}): {detail}",
+                f"/grids/{g['grid_id']}",
+                safe=f"Review grid updated in {g['space_name']}",
+                at=g["updated_at"],
+            )
+        )
+    return out
+
+
 def _cron_field(field: str, lo: int, hi: int) -> set[int]:
     out: set[int] = set()
     for part in field.split(","):
@@ -286,7 +331,9 @@ def _headline(sections: list[dict]) -> str:
     words = {
         "waiting": ("approval waiting", "approvals waiting"), "alerts": ("alert", "alerts"),
         "mentions": ("unread mention", "unread mentions"), "finished": ("piece of finished work", "pieces of finished work"),
-        "monitors": ("monitor that needs attention", "monitors that need attention"), "today": ("thing scheduled today", "things scheduled today"),
+        "monitors": ("monitor that needs attention", "monitors that need attention"),
+        "grids": ("data room with updates", "data rooms with updates"),
+        "today": ("thing scheduled today", "things scheduled today"),
     }
     parts = []
     for s in sections:
