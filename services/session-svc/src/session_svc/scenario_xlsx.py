@@ -22,12 +22,33 @@ MAX_COPY_CELLS = 20_000  # cells of repeated workings for the sensitivity table 
 MAX_COPY_COLUMNS = 400
 MAX_FORMULA = 8000  # Excel's own limit is 8,192 characters
 
-_DIRECT = {"abs": "ABS", "sqrt": "SQRT", "exp": "EXP", "ln": "LN", "floor": "INT", "date": "DATE", "year": "YEAR",
-           "month": "MONTH", "day": "DAY", "edate": "EDATE", "pmt": "PMT", "pv": "PV", "fv": "FV", "if": "IF", "and": "AND",
+_DIRECT = {"abs": "ABS", "sqrt": "SQRT", "exp": "EXP", "ln": "LN", "floor": "INT", "if": "IF", "and": "AND",
            "or": "OR", "not": "NOT"}  # fmt: skip
 _LISTS = {"sum": "SUM", "avg": "AVERAGE", "min": "MIN", "max": "MAX"}
 _LEVEL = {"=": 1, "!=": 1, "<": 1, "<=": 1, ">": 1, ">=": 1, "+": 2, "-": 2, "*": 3, "/": 3, "^": 4}
 _ATOM = 9
+_MIN_DAY = lang.MIN_DAY
+_MAX_DAY = lang.MAX_DAY
+_MIN_DATE_MONTH = 1900 * 12 + 2  # March 1900
+
+
+def _int_literal(node: Node) -> int | None:
+    if node[0] == "num" and node[1].is_integer():
+        return int(node[1])
+    if node[0] == "neg" and node[1][0] == "num" and node[1][1].is_integer():
+        return -int(node[1][1])
+    return None
+
+
+def _not_whole(node: Node, text: str) -> str | None:
+    if _int_literal(node) is not None:
+        return None
+    return f"ABS(({text})-ROUND({text},0))>1E-12*MAX(1,ABS({text}))"
+
+
+def _as_whole(node: Node, text: str) -> str:
+    n = _int_literal(node)
+    return str(n) if n is not None else f"ROUND({text},0)"
 
 
 @dataclass
@@ -191,25 +212,70 @@ class Writer:
         if fn == "yearfrac":
             return f"({self._in(args[1], t, 2)}-{self._in(args[0], t, 3)})/365", 3
         if fn == "round":
-            return f"ROUND({w[0]},{w[1] if len(args) == 2 else 0})", _ATOM
+            d = w[1] if len(args) == 2 else "0"
+            n = _int_literal(args[1]) if len(args) == 2 else 0
+            if n is not None and n > 0:
+                return f"IF(ABS({w[0]})>=1E+15,{w[0]},ROUND({w[0]},{d}))", _ATOM
+            return f"ROUND({w[0]},{d})", _ATOM
         if fn == "npv":
+            rate = self.write(args[0], t)
             flows = [self.across(self.row_of(a)) if self.varies(a) else self.write(a, t) for a in args[1:]]
-            return f"NPV({','.join([self.write(args[0], t), *flows])})", _ATOM
-        guess = f",{about:.4g}" if isinstance(about, float) and -0.9 < about < 10 else ""
+            return f"IF(({rate})<=-1,NA(),NPV({','.join([rate, *flows])}))", _ATOM
+        if fn in ("pmt", "pv", "fv"):
+            r, n, a3 = w[0], w[1], w[2]
+            a4 = w[3] if len(w) == 4 else "0"
+            bad = f"OR(({r})<=-1,({n})<=0)" if fn == "pmt" else f"({r})<=-1"
+            tiny = f"AND(ABS({r})<1E-8,ABS(({r})*({n}))<1E-7)"
+            if fn == "pmt":
+                approx = f"-((({a3})+({a4}))+({a3})*({r})*({n}))/(({n})*(1+({r})*(({n})-1)/2))"
+            elif fn == "pv":
+                approx = f"-(({a3})*({n})*(1+({r})*(({n})-1)/2)+({a4}))/(1+({r})*({n}))"
+            else:
+                approx = f"-(({a4})*(1+({r})*({n}))+({a3})*({n})*(1+({r})*(({n})-1)/2))"
+            return f"IF({bad},NA(),IF({tiny},{approx},{fn.upper()}({','.join(w)})))", _ATOM
+        if fn in ("year", "month", "day"):
+            d = w[0]
+            return f"IF(OR(({d})<{_MIN_DAY},({d})>={_MAX_DAY + 1}),NA(),{fn.upper()}({d}))", _ATOM
+        if fn == "date":
+            ry, rm, rd = (_as_whole(a, txt) for a, txt in zip(args, w, strict=True))
+            checks = [c for a, txt in zip(args, w, strict=True) if (c := _not_whole(a, txt))]
+            core = f"DATE({ry},{rm},{rd})"
+            checks.extend([f"{ry}<1900", f"{ry}>2199", f"{ry}*12+{rm}-1<{_MIN_DATE_MONTH}", f"{core}<{_MIN_DAY}", f"{core}>{_MAX_DAY}"])
+            return f"IF(OR({','.join(checks)}),NA(),{core})", _ATOM
+        if fn == "edate":
+            d, m = w[0], w[1]
+            rm = _as_whole(args[1], m)
+            core = f"EDATE(INT({d}),{rm})"
+            checks = [f"({d})<{_MIN_DAY}", f"({d})>={_MAX_DAY + 1}"]
+            if c := _not_whole(args[1], m):
+                checks.append(c)
+            checks.extend([f"{core}<{_MIN_DAY}", f"{core}>{_MAX_DAY}"])
+            return f"IF(OR({','.join(checks)}),NA(),{core})", _ATOM
+        guess = f",{about:.6g}" if isinstance(about, float) and -0.999 < about < 1e6 else ""
         if fn == "irr":
             spot = self.plain_row(args[0]) if len(args) == 1 else None
-            return f"IRR({self.across(spot or self.helpers[('flows', args)])}{guess})", _ATOM
+            core = f"IRR({self.across(spot or self.helpers[('flows', args)])}{guess})"
+            return f"IF(OR({core}<-0.99-1E-9,{core}>9999+1E-4),NA(),{core})", _ATOM
         if fn == "xirr":
             flows, days = self.row_of(args[0]), self.row_of(args[1])
-            # Excel's XIRR gives a meaningless number when the first amount is zero.
-            return f"IF({self.cell(flows)}=0,NA(),XIRR({self.across(flows)},{self.across(days)}{guess}))", _ATOM
+            fr, dr = self.across(flows), self.across(days)
+            f0 = self.cell(Spot(flows.sheet, flows.row, flows.col))
+            d0 = self.cell(Spot(days.sheet, days.row, days.col))
+            first_nz = f"MATCH(TRUE,INDEX({fr}<>0,0),0)"
+            sf = f"OFFSET({f0},0,{first_nz}-1,1,{flows.length + 1}-{first_nz})"
+            sd = f"OFFSET({d0},0,{first_nz}-1,1,{days.length + 1}-{first_nz})"
+            core = f"XIRR({sf},{sd}{guess})"
+            bad_days = f"OR(MIN({dr})<{_MIN_DAY},MAX({dr})>={_MAX_DAY + 1},INT(MIN({dr}))<INT({d0}))"
+            return f"IF({bad_days},NA(),IF(OR({core}<-0.99-1E-9,{core}>9999+1E-4),NA(),{core}))", _ATOM
         if fn in ("first", "last"):
             return self.cell(self.row_of(args[0]), 1 if fn == "first" else self.model.periods), _ATOM
         if fn == "at":
             row, n = self.row_of(args[0]), args[1]
             if n[0] == "num" and n[1].is_integer() and 1 <= n[1] <= self.model.periods:
                 return self.cell(row, int(n[1])), _ATOM
-            return f"INDEX({self.across(row)},MATCH({self.write(n, t)},{self.across(self.spots['period'])},0))", _ATOM
+            idx = self.write(n, t)
+            checked = _as_whole(n, idx) if _int_literal(n) is not None else f"IF(ABS(({idx})-ROUND({idx},0))<=1E-12*MAX(1,ABS({idx})),ROUND({idx},0),NA())"
+            return f"INDEX({self.across(row)},MATCH({checked},{self.across(self.spots['period'])},0))", _ATOM
         table = self.model.tables[args[0][1]]
         spot = self.spots[table["name"]]
         size = len(table["keys"]) - 1
@@ -217,7 +283,7 @@ class Writer:
         keys, values = (f"{ref}${column(c)}${spot.row}:${column(c)}${spot.row + size}" for c in (spot.col, spot.col + 1))
         key = self.write(args[1], t)
         text = isinstance(table["keys"][0], str)
-        found = f"INDEX({values},MATCH({key if text else f'ROUND({key},12)'},{keys},{0 if text else 1}))"
+        found = f"INDEX({values},MATCH({key if text else f'({key})+1E-12*ABS({key})'},{keys},{0 if text else 1}))"
         return (f"{found}/10000", 3) if table["type"] == "bps" else (found, _ATOM)
 
 

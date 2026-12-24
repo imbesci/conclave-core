@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 import uuid
+from contextlib import contextmanager
 
 import psycopg
 import pytest
+from fastapi.testclient import TestClient
 from psycopg.rows import dict_row
 
 SCHEMA = {
@@ -246,3 +250,195 @@ def test_a_generated_file_keeps_its_sources_labels_and_becomes_the_next_version(
             "select chunk_id from space_file_chunk where artifact_id = %s", (second["artifact_id"],)
         ).fetchall()
         assert [c["chunk_id"] for c in chunks] == [f"{second['artifact_id']}#0"]
+
+
+def test_cancelled_launch_never_restarts_after_failed_started_or_stale_reclaim(apps, world, tx):
+    from session_svc.launches import cancel_runs
+
+    s = apps["session"]
+    # Drain any leftover running background tasks from earlier tests.
+    with tx() as conn:
+        conn.execute("update agent_launch set status = 'cancelled' where status in ('queued', 'claimed', 'started')")
+        conn.execute("update task set status = 'cancelled', ended_at = now() where purpose <> 'chat' and status = 'running'")
+
+    # 1. Cancelled via cancel_runs while 'claimed': launch_failed, started, and stale reclaim must all ignore it.
+    ref_a = f"stopped_{uuid.uuid4().hex[:6]}"
+    lid_a = _enqueue(tx, world, ref_a)
+    claimed = _claim_all(s)
+    mine_a = next(c for c in claimed if c["launch_id"] == lid_a)
+    with tx() as conn:
+        assert cancel_runs(conn, purpose_ref=ref_a) == [mine_a["task_id"]]
+    fail_resp = s.post(f"/v1/launches/{lid_a}/failed", json={"error": "temporal start timeout"}).json()
+    assert fail_resp == {"ok": False, "retry": False}
+    assert s.post(f"/v1/launches/{lid_a}/started").json() == {"ok": False}
+    with tx() as conn:
+        conn.execute(
+            "update agent_launch set not_before = now() - interval '1 second', claimed_at = now() - interval '10 minutes' where launch_id = %s",
+            (lid_a,),
+        )
+    assert [c for c in _claim_all(s) if c["launch_id"] == lid_a] == []
+
+    # 2. Task cancelled directly (without cancel_runs) while launch is still 'claimed': launch_failed & started must refuse.
+    ref_b = f"direct_cancel_{uuid.uuid4().hex[:6]}"
+    lid_b = _enqueue(tx, world, ref_b)
+    mine_b = next(c for c in _claim_all(s) if c["launch_id"] == lid_b)
+    with tx() as conn:
+        conn.execute("update task set status = 'cancelled', ended_at = now() where task_id = %s", (mine_b["task_id"],))
+    assert s.post(f"/v1/launches/{lid_b}/failed", json={"error": "workflow failed"}).json() == {"ok": False, "retry": False}
+    with tx() as conn:
+        row_b = conn.execute("select status from agent_launch where launch_id = %s", (lid_b,)).fetchone()
+    assert row_b["status"] == "cancelled"
+    assert [c for c in _claim_all(s) if c["launch_id"] == lid_b] == []
+
+    ref_c = f"direct_started_{uuid.uuid4().hex[:6]}"
+    lid_c = _enqueue(tx, world, ref_c)
+    mine_c = next(c for c in _claim_all(s) if c["launch_id"] == lid_c)
+    with tx() as conn:
+        conn.execute("update task set status = 'cancelled', ended_at = now() where task_id = %s", (mine_c["task_id"],))
+    assert s.post(f"/v1/launches/{lid_c}/started").json() == {"ok": False}
+
+
+def test_concurrent_claims_enforce_group_limit_and_global_ceiling(apps, world, tx, monkeypatch):
+    from session_svc import app as session_app_mod
+
+    headers = {"Authorization": "Bearer test-token", "X-Conclave-Service": "tests"}
+
+    # 1. Exact 2-replica barrier overlap on one group with group_limit=1.
+    gkey = f"glim_{uuid.uuid4().hex[:6]}"
+    with tx() as conn:
+        conn.execute("update agent_launch set status = 'cancelled' where status in ('queued', 'claimed', 'started')")
+        conn.execute("update task set status = 'cancelled', ended_at = now() where purpose <> 'chat' and status = 'running'")
+    lids = {_enqueue(tx, world, f"{gkey}_{i}", group_key=gkey, group_limit=1) for i in range(4)}
+
+    barrier = threading.Barrier(2, timeout=0.5)
+    orig_tx = session_app_mod.db.tx
+
+    @contextmanager
+    def _synced_tx():
+        with orig_tx() as conn:
+            yield conn
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                pass
+
+    got: list[list[dict]] = [[], []]
+    session_app_mod.db.tx = _synced_tx
+    try:
+        def _replica(idx: int):
+            with TestClient(session_app_mod.app, headers=headers) as cli:
+                r = cli.post("/v1/launches/claim", json={"limit": 1})
+                r.raise_for_status()
+                got[idx] = r.json()
+
+        threads = [threading.Thread(target=_replica, args=(i,)) for i in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+    finally:
+        session_app_mod.db.tx = orig_tx
+
+    gkey_claims = [c for batch in got for c in batch if c["launch_id"] in lids]
+    assert len(gkey_claims) == 1, f"Expected 1 claim for group_limit=1, got {len(gkey_claims)}: {gkey_claims}"
+
+    # 2. High-contention 6-replica race across 6 distinct groups must respect global ceiling=3.
+    monkeypatch.setenv("CONCLAVE_BACKGROUND_MAX_RUNS", "3")
+    with tx() as conn:
+        conn.execute("update agent_launch set status = 'cancelled' where status in ('queued', 'claimed', 'started')")
+        conn.execute("update task set status = 'cancelled', ended_at = now() where purpose <> 'chat' and status = 'running'")
+    tag = uuid.uuid4().hex[:6]
+    all_lids: set[str] = set()
+    for g in range(6):
+        for j in range(3):
+            all_lids.add(_enqueue(tx, world, f"ceil_{tag}_{g}_{j}", group_key=f"cg_{tag}_{g}", group_limit=2))
+
+    start_gate = threading.Barrier(6, timeout=5)
+    batches: list[list[dict]] = [[] for _ in range(6)]
+
+    def _racer(idx: int):
+        with TestClient(session_app_mod.app, headers=headers) as cli:
+            start_gate.wait()
+            r = cli.post("/v1/launches/claim", json={"limit": 4})
+            r.raise_for_status()
+            batches[idx] = r.json()
+
+    racers = [threading.Thread(target=_racer, args=(i,)) for i in range(6)]
+    for t in racers:
+        t.start()
+    for t in racers:
+        t.join(timeout=15)
+
+    claimed = [c for b in batches for c in b if c["launch_id"] in all_lids]
+    assert len(claimed) == 3, f"Expected exactly ceiling=3 claims across 6 replicas, got {len(claimed)}"
+    assert len({c["launch_id"] for c in claimed}) == 3
+
+
+def test_busy_or_locked_group_does_not_block_other_groups(apps, world, tx):
+    s = apps["session"]
+    with tx() as conn:
+        conn.execute("update agent_launch set status = 'cancelled' where status in ('queued', 'claimed', 'started')")
+        conn.execute("update task set status = 'cancelled', ended_at = now() where purpose <> 'chat' and status = 'running'")
+
+    # 1. Group A is at its group_limit=1 with 80 older queued rows; Group B (newer) must be claimed immediately.
+    tag = uuid.uuid4().hex[:6]
+    a_first = _enqueue(tx, world, f"busy_a0_{tag}", group_key=f"busy_a_{tag}", group_limit=1)
+    assert [c["launch_id"] for c in _claim_all(s, limit=1)] == [a_first]
+    with tx() as conn:
+        from session_svc.launches import enqueue_run
+
+        for i in range(80):
+            enqueue_run(
+                conn, space_id=world["room"], requested_by=world["ada"], role="extractor_t",
+                prompt="busy", purpose="test", purpose_ref=f"busy_a_{tag}_{i}", result_schema=SCHEMA,
+                group_key=f"busy_a_{tag}", group_limit=1,
+            )
+    b1 = _enqueue(tx, world, f"other_b1_{tag}", group_key=f"other_b_{tag}", group_limit=2)
+    b2 = _enqueue(tx, world, f"other_b2_{tag}", group_key=f"other_b_{tag}", group_limit=2)
+    t0 = time.perf_counter()
+    got = _claim_all(s, limit=4)
+    elapsed = time.perf_counter() - t0
+    assert {c["launch_id"] for c in got} == {b1, b2}
+    assert elapsed < 1.0, f"Claiming around a busy group was too slow: {elapsed:.2f}s"
+
+    # 2. Fair ordering: even when Group C has high group_limit and many older rows, Group D isn't starved.
+    with tx() as conn:
+        conn.execute("update agent_launch set status = 'cancelled' where status in ('queued', 'claimed', 'started')")
+        conn.execute("update task set status = 'cancelled', ended_at = now() where purpose <> 'chat' and status = 'running'")
+        from session_svc.launches import enqueue_run
+
+        for i in range(10):
+            enqueue_run(
+                conn, space_id=world["room"], requested_by=world["ada"], role="extractor_t",
+                prompt="flood", purpose="test", purpose_ref=f"flood_c_{tag}_{i}", result_schema=SCHEMA,
+                group_key=f"flood_c_{tag}", group_limit=10,
+            )
+    d1 = _enqueue(tx, world, f"fair_d1_{tag}", group_key=f"fair_d_{tag}", group_limit=1)
+    fair_got = _claim_all(s, limit=4)
+    assert d1 in {c["launch_id"] for c in fair_got}, f"Busy Group C starved Group D: {fair_got}"
+
+    # 3. A locked space row in Room 1 must not block claiming a launch in Room 2.
+    room2 = s.post(
+        "/v1/spaces",
+        json={"kind": "private", "name": f"Room2_{tag}", "created_by": world["ada"], "members": [world["ada"]]},
+    ).json()["space_id"]
+    with tx() as conn:
+        conn.execute("update agent_launch set status = 'cancelled' where status in ('queued', 'claimed', 'started')")
+        conn.execute("update task set status = 'cancelled', ended_at = now() where purpose <> 'chat' and status = 'running'")
+    _enqueue(tx, world, f"locked_r1_{tag}", group_key=f"lr1_{tag}", group_limit=1)
+    with tx() as conn:
+        from session_svc.launches import enqueue_run
+
+        r2_lid = enqueue_run(
+            conn, space_id=room2, requested_by=world["ada"], role="extractor_t",
+            prompt="room2", purpose="test", purpose_ref=f"unlocked_r2_{tag}", result_schema=SCHEMA,
+            group_key=f"lr2_{tag}", group_limit=1,
+        )
+    url = os.environ["CONCLAVE_APP_DB_URL"]
+    with psycopg.connect(url, row_factory=dict_row) as holder:
+        holder.execute("select 1 from space where space_id = %s for update", (world["room"],))
+        t0 = time.perf_counter()
+        got_r2 = _claim_all(s, limit=4)
+        assert [c["launch_id"] for c in got_r2] == [r2_lid]
+        assert time.perf_counter() - t0 < 1.0
+        holder.rollback()

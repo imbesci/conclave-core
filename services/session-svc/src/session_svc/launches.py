@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -37,6 +38,7 @@ RECLAIM_SECONDS = 120
 MAX_ATTEMPTS = 3
 MAX_SCHEMA_BYTES = 40_000
 MAX_RESULT_BYTES = 400_000
+_CLAIM_LOCK_KEY = zlib.crc32(b"conclave.launches.claim")
 
 
 @dataclass(frozen=True)
@@ -126,12 +128,13 @@ def enqueue_run(
 
 
 def cancel_runs(conn, *, group_key: str | None = None, purpose_ref: str | None = None) -> list[str]:
-    """Drop queued runs and cancel running ones. A cancelled agent is refused its next tool and stops there."""
+    """Drop queued runs and cancel claimed or running ones. A cancelled agent is refused its next tool and stops."""
     if (group_key is None) == (purpose_ref is None):
         raise ValueError("give either group_key or purpose_ref")
     column, value = ("group_key", group_key) if group_key is not None else ("purpose_ref", purpose_ref)
     conn.execute(
-        f"update agent_launch set status = 'cancelled' where {column} = %s and status = 'queued'", (value,)
+        f"update agent_launch set status = 'cancelled' where {column} = %s and status in ('queued', 'claimed', 'started')",
+        (value,),
     )
     rows = conn.execute(
         f"""update task set status = 'cancelled', ended_at = now()
@@ -207,6 +210,7 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
         """Hand queued runs to the agents service, creating each task now so it gets the space's current access."""
         out: list[dict] = []
         with db.tx() as conn:
+            conn.execute("select pg_advisory_xact_lock(%s)", (_CLAIM_LOCK_KEY,))
             ceiling = int(os.environ.get("CONCLAVE_BACKGROUND_MAX_RUNS", "12"))
             running = conn.execute(
                 "select count(*)::int as n from task where purpose <> 'chat' and parent_task_id is null and status = 'running'"
@@ -217,7 +221,7 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                 """select l.* from agent_launch l join task t using (task_id)
                    where l.status = 'claimed' and t.status = 'running'
                      and l.claimed_at < now() - make_interval(secs => %s)
-                   order by l.claimed_at limit %s for update of l skip locked""",
+                   order by l.claimed_at limit %s for update of l for share of t skip locked""",
                 (RECLAIM_SECONDS, body.limit),
             ).fetchall()
             for row in stale:
@@ -225,43 +229,67 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                 out.append(_run_spec(row, row["task_id"]))
             room = min(body.limit - len(out), ceiling - running)
             while room > 0:
-                row = conn.execute(
+                rows = conn.execute(
                     """
-                    select l.* from agent_launch l
-                    where l.status = 'queued' and l.not_before <= now()
-                      and (select count(*) from agent_launch g join task t using (task_id)
-                           where g.group_key = l.group_key and g.status in ('claimed', 'started') and t.status = 'running'
-                          ) < l.group_limit
-                    order by l.created_at, l.launch_id limit 1 for update of l skip locked
-                    """
-                ).fetchone()
-                if not row:
+                    with active as (
+                      select g.group_key, count(*)::int as n
+                      from agent_launch g join task t using (task_id)
+                      where g.status in ('claimed', 'started') and t.status = 'running'
+                      group by g.group_key
+                    ),
+                    candidates as (
+                      select l.launch_id, l.group_limit, l.created_at,
+                             coalesce(a.n, 0) + row_number() over (
+                               partition by l.group_key order by l.created_at, l.launch_id
+                             ) as ord
+                      from agent_launch l
+                      left join active a on a.group_key = l.group_key
+                      where l.status = 'queued' and l.not_before <= now()
+                        and coalesce(a.n, 0) < l.group_limit
+                    )
+                    select l.*
+                    from candidates c
+                    join agent_launch l using (launch_id)
+                    join space s on s.space_id = l.space_id
+                    where c.ord <= c.group_limit
+                    order by c.ord, c.created_at, l.launch_id
+                    for update of l, s skip locked
+                    limit %s
+                    """,
+                    (room,),
+                ).fetchall()
+                if not rows:
                     break
-                spec = row["spec"]
-                try:
-                    with conn.transaction():
-                        task = create_task(
-                            conn,
-                            agent_role=row["role"],
-                            space_id=row["space_id"],
-                            requested_by=row["requested_by"],
-                            allowed_tools=spec.get("allowed_tools"),
-                            source_artifact_ids=spec.get("source_artifact_ids"),
-                            allow_service_requester=True,
-                            purpose=row["purpose"],
-                            purpose_ref=row["purpose_ref"],
-                            result_schema=row["result_schema"],
-                        )
-                except HTTPException as exc:
-                    _fail_launch(conn, row, str(exc.detail))
-                    continue
-                conn.execute(
-                    """update agent_launch set status = 'claimed', claimed_at = now(), attempts = attempts + 1, task_id = %s
-                       where launch_id = %s""",
-                    (task["task_id"], row["launch_id"]),
-                )
-                out.append(_run_spec(row, task["task_id"]))
-                room -= 1
+                failed_any = False
+                for row in rows:
+                    spec = row["spec"]
+                    try:
+                        with conn.transaction():
+                            task = create_task(
+                                conn,
+                                agent_role=row["role"],
+                                space_id=row["space_id"],
+                                requested_by=row["requested_by"],
+                                allowed_tools=spec.get("allowed_tools"),
+                                source_artifact_ids=spec.get("source_artifact_ids"),
+                                allow_service_requester=True,
+                                purpose=row["purpose"],
+                                purpose_ref=row["purpose_ref"],
+                                result_schema=row["result_schema"],
+                            )
+                    except HTTPException as exc:
+                        _fail_launch(conn, row, str(exc.detail))
+                        failed_any = True
+                        continue
+                    conn.execute(
+                        """update agent_launch set status = 'claimed', claimed_at = now(), attempts = attempts + 1, task_id = %s
+                           where launch_id = %s""",
+                        (task["task_id"], row["launch_id"]),
+                    )
+                    out.append(_run_spec(row, task["task_id"]))
+                    room -= 1
+                if not failed_any:
+                    break
         return out
 
     def _run_spec(row: dict, task_id: str) -> dict:
@@ -276,9 +304,22 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
     @router.post("/v1/launches/{launch_id}/started")
     def started(launch_id: str, _=AgentsCaller) -> dict:
         with db.tx() as conn:
-            conn.execute(
-                "update agent_launch set status = 'started' where launch_id = %s and status = 'claimed'", (launch_id,)
+            row = conn.execute(
+                "select launch_id, task_id from agent_launch where launch_id = %s and status = 'claimed' for update",
+                (launch_id,),
+            ).fetchone()
+            if not row:
+                return {"ok": False}
+            task = (
+                conn.execute("select status from task where task_id = %s for share", (row["task_id"],)).fetchone()
+                if row["task_id"]
+                else None
             )
+            if not task or task["status"] != "running":
+                status = "cancelled" if task and task["status"] == "cancelled" else "failed"
+                conn.execute("update agent_launch set status = %s where launch_id = %s", (status, launch_id))
+                return {"ok": False}
+            conn.execute("update agent_launch set status = 'started' where launch_id = %s", (launch_id,))
         return {"ok": True}
 
     @router.post("/v1/launches/{launch_id}/failed")
@@ -289,7 +330,16 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                 "select * from agent_launch where launch_id = %s and status = 'claimed' for update", (launch_id,)
             ).fetchone()
             if not row:
-                return {"ok": False}
+                return {"ok": False, "retry": False}
+            task = (
+                conn.execute("select status from task where task_id = %s for update", (row["task_id"],)).fetchone()
+                if row["task_id"]
+                else None
+            )
+            if not task or task["status"] != "running":
+                status = "cancelled" if task and task["status"] == "cancelled" else "failed"
+                conn.execute("update agent_launch set status = %s where launch_id = %s", (status, launch_id))
+                return {"ok": False, "retry": False}
             # Off the 'chat' path nothing was delivered yet, so close the unused task quietly.
             conn.execute("update agent_launch set task_id = null where launch_id = %s", (launch_id,))
             conn.execute(

@@ -221,3 +221,64 @@ def test_formulas_are_never_run_as_code():
     for text in ("x.__class__", "lambda: 1", "[].append", "f'{1}'", "a := 1", "1 if 2 else 3", "import os", "a\nb"):
         with pytest.raises(FormulaError):
             parse(text)
+
+
+def test_xirr_rejects_same_day_and_offsetting_cash_flows():
+    from session_svc import scenario_lang
+
+    def _run_xirr(cfs: list[float], dates: list[str]):
+        doc = {
+            "title": "XIRR edge",
+            "periods": len(cfs),
+            "inputs": [
+                {"name": "cf", "type": "currency", "per_period": True, "min": -500, "max": 500, "default": cfs},
+                {"name": "dt", "type": "date", "per_period": True, "default": dates},
+            ],
+            "formulas": [{"name": "r", "formula": "xirr(cf, dt)", "format": "percent"}],
+            "outputs": ["r"],
+        }
+        return load(normalise(doc)[0]).run().values["r"]
+
+    # Same-day offsetting cash flows must fail instead of returning -98.995%.
+    for cfs, dates in [
+        ([-100, 100], ["2025-01-01", "2025-01-01"]),
+        ([0, -100, 100], ["2025-01-01", "2026-01-01", "2026-01-01"]),
+        ([-100, 100, 0], ["2025-01-01", "2025-01-01", "2026-01-01"]),
+        ([-100, 100, 50, -50], ["2025-01-01", "2025-01-01", "2026-01-01", "2026-01-01"]),
+        ([-100, 100, 50], ["2025-01-01", "2025-01-01", "2026-01-01"]),
+        ([-100, 120], ["2025-01-01", "2025-01-01"]),
+    ]:
+        got = _run_xirr(cfs, dates)
+        assert isinstance(got, scenario_lang.Failure), (cfs, dates, got)
+
+    # Mid-schedule same-day offsetting flows net to zero cleanly, and leading zeros work.
+    assert math.isclose(_run_xirr([-100, 50, -50, 121], ["2025-01-01", "2025-06-01", "2025-06-01", "2026-01-01"]), 0.21, rel_tol=1e-9)
+    assert math.isclose(_run_xirr([0, -100, 121], ["2025-01-01", "2026-01-01", "2027-01-01"]), 0.21, rel_tol=1e-9)
+    assert math.isclose(_run_xirr([-100, 1], ["2025-01-01", "2026-01-01"]), -0.99, rel_tol=1e-9)
+    # Fractional serial dates truncate to whole days like Excel's XIRR.
+    assert math.isclose(scenario_lang.xirr([-100.0, 121.0], [45658.9, 46023.1]), 0.21, rel_tol=1e-9)
+
+
+def test_solve_accepts_unique_root_at_grid_point():
+    from session_svc import scenario_lang
+
+    # Exact interior grid point with multiple sign changes must not be double-counted as two roots.
+    for idx in (0, 100, 200, 300, len(scenario_lang._FACTORS) - 1):
+        x0 = scenario_lang._FACTORS[idx]
+        cfs = [-x0 * 1000.0, 1000.0, -x0 * 1000.0, 1000.0]
+        val = 0.0
+        for v in cfs[::-1]:
+            val = val * x0 + v
+        cfs[0] -= val
+        expected_rate = 1.0 / x0 - 1.0
+        got_rate = scenario_lang.irr(cfs)
+        assert math.isclose(got_rate, expected_rate, rel_tol=1e-9), (idx, got_rate, expected_rate)
+
+    # Same for xirr when a multi-sign-change unique root lands on an interior _LOG_RATES grid point.
+    u0 = scenario_lang._LOG_RATES[200]
+    days = [45658.0, 46023.0, 46388.0, 46753.0]
+    cfs_x = [-1000.0, 1000.0 * math.exp(u0), -1000.0, 1000.0 * math.exp(u0)]
+    origin = 3.0 if u0 < 0 else 0.0
+    val_x = sum(v * math.exp(-u0 * (k - origin)) for k, v in enumerate(cfs_x))
+    cfs_x[0] -= val_x * math.exp(-u0 * origin)
+    assert math.isclose(scenario_lang.xirr(cfs_x, days), math.exp(u0) - 1.0, rel_tol=1e-9)
