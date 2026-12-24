@@ -33,7 +33,14 @@ from .epochs import epoch_info
 from .evidence import check_evidence, source_text
 from .helpers import _principal, _space
 from .live import hub
-from .stored_files import MAX_CHUNK_CHARS, StoredFile, clean_name, save_artifact
+from .stored_files import (
+    MAX_CHUNK_CHARS,
+    StoredFile,
+    can_save_to_room,
+    clean_name,
+    require_room_save,
+    save_artifact,
+)
 from .uploads import _division_upload_labels, _room_file_min_epoch
 
 AgentsOrCoreCaller = require_caller_roles(
@@ -776,8 +783,10 @@ def build_scenarios_router(db: Database) -> APIRouter:
         )
         with db.tx() as conn:
             space, mem, parent, mine = _require_viewer_scenario(conn, scenario_id, body.saved_by)
-            if space.get("archived_at") is not None:
-                raise HTTPException(409, "this session is archived")
+            require_room_save(
+                conn, space, int(parent["epoch"]),
+                detail="Someone joined this room after this calculator was created, so a new version can't be saved into it.",
+            )
             actor = _principal(conn, body.saved_by)
             parent_doc = json.loads(parent["inline_content"])
             merged = _merge_human_changes(parent_doc, body, actor)
@@ -830,6 +839,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 "scenario_id": art["artifact_id"],
                 "space_id": space["space_id"],
                 "epoch": int(space["current_epoch"]),
+                "can_save": can_save_to_room(conn, space, int(art["epoch"])),
                 "title": doc["title"],
                 "filename": _excel_filename(doc["title"]),
                 "plan": plan,
@@ -843,8 +853,10 @@ def build_scenarios_router(db: Database) -> APIRouter:
         _reject_nul(scenario_id, body.saved_by, body.note, body.file.model_dump())
         with db.tx() as conn:
             space, _mem, art, _mine = _require_viewer_scenario(conn, scenario_id, body.saved_by)
-            if space.get("archived_at") is not None:
-                raise HTTPException(409, "this session is archived")
+            require_room_save(
+                conn, space, int(art["epoch"]),
+                detail="Someone joined this room after this calculator was created, so the Excel export can't be saved into it.",
+            )
             title = f"{art['title'] or 'Calculator'} (Excel)"
             note = body.note.strip()
             msg = (
@@ -858,6 +870,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 space=space,
                 saved_by=body.saved_by,
                 label_ids=art["label_ids"] or [],
+                source_epoch=int(art["epoch"]),
                 title=title,
                 note=note,
                 source={"feature": "scenario", "ref": art["artifact_id"], "series_id": art["series_id"]},

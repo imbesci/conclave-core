@@ -46,6 +46,34 @@ def clean_name(name: str, fallback: str = "file") -> str:
     return _SAFE_NAME_RE.sub("_", name).strip(" .")[:180] or fallback
 
 
+def can_save_to_room(conn, space: dict, *source_epochs: int) -> bool:
+    """Whether material from ``source_epochs`` may be saved into ``space`` at its current epoch.
+
+    Saving into a private room at its current epoch makes the result readable by everyone in the room now, so anything
+    built from an earlier epoch (before the newest current member joined) must not be saved back into the room.
+    """
+    from .uploads import _room_file_min_epoch
+
+    if space.get("archived_at") is not None:
+        return False
+    if not source_epochs:
+        return True
+    return min(int(e) for e in source_epochs) >= _room_file_min_epoch(conn, space)
+
+
+def require_room_save(conn, space: dict, *source_epochs: int, detail: str = "") -> None:
+    """Raise 409 if saving material from ``source_epochs`` into ``space`` would expose pre-join private content."""
+    from .uploads import _room_file_min_epoch
+
+    if space.get("archived_at") is not None:
+        raise HTTPException(409, "This session is archived.")
+    if source_epochs and min(int(e) for e in source_epochs) < _room_file_min_epoch(conn, space):
+        raise HTTPException(
+            409,
+            detail or "Someone joined this room after this was created, so it can't be saved into the room.",
+        )
+
+
 def save_artifact(
     conn,
     file: StoredFile,
@@ -54,6 +82,7 @@ def save_artifact(
     saved_by: str,
     label_ids: Iterable[int] = (),
     revises: dict | None = None,
+    source_epoch: int | None = None,
     title: str | None = None,
     note: str = "",
     source: dict[str, Any] | None = None,
@@ -70,6 +99,9 @@ def save_artifact(
     """
     from .artifacts_api import infer_mime_type, infer_render_mode
     from .uploads import _division_upload_labels
+
+    if source_epoch is not None:
+        require_room_save(conn, space, source_epoch)
 
     space_id, epoch = space["space_id"], int(space["current_epoch"])
     lids = sorted({*label_ids, *_division_upload_labels(conn, space), *((revises or {}).get("label_ids") or [])})

@@ -25,6 +25,7 @@ from .monitor_readings import READING_SCHEMA, Found, confirm, names_subject
 from .monitor_schedule import next_check
 from .monitor_store import applies, first_values, last_values, newest_member_epoch, owner_gone, reading_floor
 from .notify import notify
+from .stored_files import can_save_to_room
 
 BURST = timedelta(minutes=3)
 BACKOFF = (timedelta(minutes=15), timedelta(hours=1), timedelta(hours=4), timedelta(hours=24))
@@ -284,9 +285,9 @@ def raise_alerts(conn, m: dict, space: dict, alerts: list[dict], *, epoch: int, 
 def _post_in_room(conn, m: dict, space: dict, body: str, labels: list[int], epoch: int) -> None:
     """A line in the conversation, only when everyone in the room now may see both the monitor and the figures."""
     current = epoch_info(conn, m["space_id"], space["current_epoch"])
-    if min(epoch, m["epoch"]) < newest_member_epoch(conn, m["space_id"], space["kind"]):
+    if not can_save_to_room(conn, space, epoch, int(m["epoch"])):
         return
-    if space.get("archived_at") is not None or not label_set_readable(labels, set(current["permitted_label_ids"])):
+    if not label_set_readable(labels, set(current["permitted_label_ids"])):
         return
     conn.execute(
         """insert into message (message_id, space_id, epoch, author, kind, body, label_ids)

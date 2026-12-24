@@ -268,15 +268,7 @@ def test_governance_membership_late_joiner_revoked_label_and_excel_export_labels
         assert s.get(f"/v1/spaces/{world['solo']}/scenarios", params={"viewer": outsider}).status_code == 404
         assert s.post(f"/v1/scenarios/{sc_id}/workbook-plan", json={"viewer": outsider}).status_code == 404
 
-    # Late joiner (`late`) joins private room at epoch 2 -> cannot see epoch 1 scenario!
-    s.post(
-        f"/v1/spaces/{world['solo']}/members",
-        json={"principal_id": world["late"], "added_by": world["ana"]},
-    ).raise_for_status()
-    assert s.get(f"/v1/scenarios/{sc_id}", params={"viewer": world["late"]}).status_code == 404
-    assert s.get(f"/v1/spaces/{world['solo']}/scenarios", params={"viewer": world["late"]}).json() == []
-
-    # Export to Excel via core endpoint inherits `lbl_secret` automatically!
+    # Export to Excel via core endpoint before anyone else joins inherits `lbl_secret` automatically!
     exp = s.post(
         f"/v1/scenarios/{sc_id}/export-excel",
         json={
@@ -295,6 +287,39 @@ def test_governance_membership_late_joiner_revoked_label_and_excel_export_labels
     assert exp.status_code == 201, exp.text
     exp_art = exp.json()
     assert world["lbl_secret"] in exp_art["label_ids"]
+
+    # Late joiner (`late`) joins private room at epoch 2 -> cannot see epoch 1 scenario,
+    # and saving an export or new version of the pre-join scenario into the room is refused (409)!
+    s.post(
+        f"/v1/spaces/{world['solo']}/members",
+        json={"principal_id": world["late"], "added_by": world["ana"]},
+    ).raise_for_status()
+    assert s.get(f"/v1/scenarios/{sc_id}", params={"viewer": world["late"]}).status_code == 404
+    assert s.get(f"/v1/spaces/{world['solo']}/scenarios", params={"viewer": world["late"]}).json() == []
+    assert (
+        s.post(
+            f"/v1/scenarios/{sc_id}/export-excel",
+            json={
+                "saved_by": world["ana"],
+                "file": {
+                    "uri": "file:///tmp/secret-model-2.xlsx",
+                    "name": "Secret Deal Model.xlsx",
+                    "kind": "xlsx",
+                    "size_bytes": 123,
+                    "chunks": [{"text": "Interest cover 3.56x"}],
+                },
+                "post_message": True,
+            },
+        ).status_code
+        == 409
+    )
+    assert (
+        s.post(
+            f"/v1/scenarios/{sc_id}/versions",
+            json={"saved_by": world["ana"], "defaults": {"ebitda": 150}, "note": "Updated after late join"},
+        ).status_code
+        == 409
+    )
 
     # Create a credit-only scenario in `room` (where both ana and ben are members), then revoke ben's `g_credit`!
     t2 = s.post(
