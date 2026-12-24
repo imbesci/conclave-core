@@ -91,6 +91,8 @@
   ["round(-2.5)", -3],
   ["round(1.005, 2)", 1.01, "stored slightly below 1.005, rounded as Excel shows it"],
   ["round(2.675, 2)", 2.68],
+  ["round(1027541088282.125, 2)", 1027541088282.13, "exactly half in the 15th digit"],
+  ["round(100000000000000.5)", 100000000000001],
   ["round(1234.567, -2)", 1200],
   ["round(1250, -2)", 1300],
   ["round(1.45, 1)", 1.5],

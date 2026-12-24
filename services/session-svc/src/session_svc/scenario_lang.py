@@ -25,6 +25,7 @@ import math
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from decimal import ROUND_HALF_UP, Context
 from itertools import pairwise
 from typing import Any
 
@@ -572,7 +573,8 @@ def round_half_away(x: float, digits: int = 0) -> float:
     scaled = abs(x) * scale if digits >= 0 else abs(x) / scale
     if scaled >= 1e15:
         return x
-    whole = math.floor(float(f"{scaled:.14e}") + 0.5)
+    shown = Context(prec=15, rounding=ROUND_HALF_UP).create_decimal(scaled)  # formatting would round halves to even
+    whole = math.floor(float(shown) + 0.5)
     out = whole / scale if digits >= 0 else whole * scale
     return -out if x < 0 else out
 

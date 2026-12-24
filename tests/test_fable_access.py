@@ -456,3 +456,17 @@ def test_a_service_is_ready_once_it_has_reached_its_database():
     assert c.get("/readyz").status_code == 200
     problems.append(RuntimeError("restarting"))
     assert c.get("/readyz").status_code == 200  # a busy database doesn't take every pod out
+
+
+def test_a_second_different_decision_is_not_reported_as_recorded(apps, w):
+    s = apps["session"]
+    ann = w.person("ann")
+    t = w.task(f"personal_{ann}", ann)
+    a = w.ok(s.post("/v1/approvals", json={
+        "task_id": t["task_id"], "tool": "actions.email_send", "args_digest": "sha256:q",
+        "summary": {"to": ["x@corp.example"], "subject": "s", "body": "b"}}))
+    path = f"/v1/approvals/{a['approval_id']}/decide"
+    assert w.ok(s.post(path, json={"principal_id": ann, "allow": True}))["status"] == "approved"
+    assert w.ok(s.post(path, json={"principal_id": ann, "allow": True}))["status"] == "approved"  # a repeated click
+    late = s.post(path, json={"principal_id": ann, "allow": False})
+    assert late.status_code == 409 and "not recorded" in late.json()["detail"]

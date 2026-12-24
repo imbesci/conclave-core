@@ -87,6 +87,12 @@ def _decide_approval_in_tx(
             raise HTTPException(403, "not authorized to decide this approval stage")
         if row["status"] == "expired":
             raise HTTPException(409, "approval has expired")
+        said = "approved" if allow else "declined"
+        by_them = [s["status"] for s in row.get("stages") or [] if s.get("decided_by") == principal_id]
+        if not row.get("stages") and row["approver"] == principal_id:
+            by_them = [row["status"]]
+        if said not in by_them:  # the same decision sent twice is fine; a different one must not look recorded
+            raise HTTPException(409, f"This was already {row['status']}, so your decision was not recorded.")
         return row
     if task["status"] != "running":
         raise HTTPException(409, f"cannot decide approval for task in status {task['status']!r}")

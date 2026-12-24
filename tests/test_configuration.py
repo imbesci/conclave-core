@@ -504,7 +504,7 @@ def test_audit_hardening_invariants_and_bypass_prevention(apps, cfg_world):
     assert (
         s.post(f"/v1/approvals/{g1['approval_id']}/decide", json={"principal_id": "cfg_user", "allow": True})
         .status_code
-        == 200
+        == 409
         and s.get(f"/v1/approvals/{g1['approval_id']}").json()["status"] == "cancelled"
     )
     assert all(
