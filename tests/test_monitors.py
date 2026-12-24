@@ -427,12 +427,12 @@ def test_losing_a_label_hides_what_was_read_with_it(w, apps):
     who = f"eve_{w['tag']}"
     s.post("/v1/principals", json={"principal_id": who, "display_name": "Eve", "groups": [w["group"]]}).raise_for_status()
     m = _create(w, _room(w, who), name="Labelled")
-    _check(w, m, 9.1)
-    assert _get(w, m["monitor_id"], who)["latest"][0]["shown"] == "9.1%"
+    _check(w, m, 7.8432197)
+    assert _get(w, m["monitor_id"], who)["latest"][0]["shown"] == "7.8432197%"
     s.post("/v1/entitlements/events", json={"principal_id": who, "group_id": w["group"], "op": "remove"}).raise_for_status()
     d = _get(w, m["monitor_id"], who)
     assert (d["latest"], d["history"], d["alerts"], d["checks"], d["last_check"], d["breaches"]) == ([], [], [], [], None, 0)
-    assert "9.1" not in str(d)
+    assert "7.8432197" not in str(d)
 
 
 def test_a_newer_membership_pauses_an_absent_owner_and_tells_the_room_owner(w, tx):
@@ -798,7 +798,7 @@ def test_an_agent_lists_what_the_room_may_see_and_may_not_pause_after_reading(w)
 def test_compliance_queries_do_not_show_private_monitors(w, apps):
     s = w["s"]
     m = _create(w, _room(w), name=f"Project Zephyr{w['tag']} covenant")
-    _check(w, m, 9.1)
+    _check(w, m, 7.8432197)
     boss = f"comp_{w['tag']}"
     s.post("/v1/principals", json={"principal_id": boss, "display_name": "Comp", "is_compliance": True}).raise_for_status()
     s.post("/v1/roles", json={"principal_id": boss, "role": "compliance_admin", "scope_id": "*"}).raise_for_status()
@@ -809,7 +809,7 @@ def test_compliance_queries_do_not_show_private_monitors(w, apps):
     for stream in ("monitor_reading", "monitor_alert", "agent_launch"):
         page = s.get("/v1/audit/events", params={"actor": boss, "stream": stream, "limit": 250}).json()["events"]
         mine = [e["record"] for e in page if e["record"].get("space_id") == m["space_id"]]
-        assert mine and "9.1" not in str([{k: v for k, v in r.items() if not k.endswith("_at")} for r in mine])
+        assert mine and "7.8432197" not in str([{k: v for k, v in r.items() if not k.endswith("_at")} for r in mine])
 
 
 def test_a_watchlist_marks_each_breach_and_tells_people_once_for_all(w, tx):
