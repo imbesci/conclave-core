@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Any
@@ -28,7 +29,8 @@ from . import scenario_words as words
 from . import scenario_xlsx as xlsx
 from .artifacts_api import _scan_inline_dlp, _task_taint_labels
 from .config_api import check_tool_policy_allowed
-from .evidence import check_evidence, source_text
+from .evidence import HeaderContext, match_quote, source_text
+from .grid_checks import FileText, find_quote, value_in, wrong_currency
 from .helpers import _principal
 from .live import hub
 from .room_files import active_task, log_reads
@@ -51,6 +53,7 @@ AgentsOrCoreCaller = require_caller_roles(
 SCENARIO_KIND = "scenario"
 SCENARIO_MIME = "application/vnd.conclave.scenario+json"
 MAX_SCENARIO_BYTES = 200_000
+_FIX_SOURCE = "quote the words that give this figure, or omit `source` to show it as an assumption"
 
 
 def _reject_nul(*values: Any, depth: int = 0) -> None:
@@ -508,6 +511,32 @@ def _serialize_scenario(
     }
 
 
+def _source_problem(item: dict[str, Any], quote: str, text: str, context: HeaderContext | None = None) -> str:
+    """Why this figure can't be shown as coming from ``text`` (what was read, or the file section holding the quote)."""
+    bare = " ".join(re.sub(r'["{}\[\],]', "", quote).split())  # an agent sees a record as JSON; the log has plain lines
+    if not any(match_quote(q, text) in ("exact", "close") for q in (quote, bare)):
+        return "the quoted words aren't in it"
+    if "values" in item:
+        values, kind = item["values"], item["type"]
+    else:
+        default = item.get("default")
+        values, kind = default if isinstance(default, list) else [default], item["type"]
+    if kind not in (*sm.NUMBER_TYPES, "date"):
+        return ""
+    column = {
+        "answer_type": "date" if kind == "date" else "number",
+        "unit": {"percent": "%", "bps": "bps", "multiple": "x"}.get(kind, item.get("unit") or ""),
+    }
+    # One figure must be in the quoted words. A list of them may stand around the quote, in the same passage.
+    where = quote if len(values) == 1 else f"{quote}\n{text}"
+    for v in values:
+        if other := wrong_currency(v, column, where, context=context):
+            return f"it gives {v} in {other}"
+        if value_in(v, column, where, context=context) is False:
+            return f"{v} isn't in the {'quoted words' if len(values) == 1 else 'passage quoted'}"
+    return ""
+
+
 def _check_and_enrich_agent_sources(
     conn,
     task: dict[str, Any],
@@ -515,7 +544,8 @@ def _check_and_enrich_agent_sources(
     permitted: set[int],
     doc: dict[str, Any],
 ) -> tuple[set[int], list[str], list[str]]:
-    """Ensure every cited source in an agent-authored calculator was actually read in this run (or is a readable room file).
+    """Ensure every cited source in an agent-authored calculator was actually read in this run (or is a readable room
+    file), holds the quoted words, and gives the figure the input is set to.
 
     Returns ``(extra_label_ids, problems, warnings)``.
     """
@@ -556,6 +586,16 @@ def _check_and_enrich_agent_sources(
                     )
                     continue
                 ref = ref.model_copy(update={"artifact_id": art_id})
+                place = find_quote(FileText(conn, art_id), ref.quote, ref.page, ref.sheet) if ref.quote else None
+                if place:
+                    problem = _source_problem(item, ref.quote, place.source, place.table.header or None)
+                elif ref.quote and (read := source_text(conn, root_id, ref)):
+                    problem = _source_problem(item, ref.quote, read)
+                else:
+                    problem = "the quoted words aren't in it" if ref.quote else "it needs the words you took it from in `quote`"
+                if problem:
+                    problems.append(f"{where}: {problem}; {_FIX_SOURCE}")
+                    continue
                 raw_src["artifact_id"] = art_id
                 extra_labels |= set(art["label_ids"] or [])
                 # Always record a read_log row (even when label_ids is empty) so FIDES marks untrusted reads.
@@ -570,23 +610,20 @@ def _check_and_enrich_agent_sources(
             # Otherwise verify the run actually read this source in `read_log`.
             src_txt = source_text(conn, root_id, ref)
             if not src_txt:
-                # Also accept a read_log row with matching server + object_ref even if evidence JSON was empty.
                 exists = conn.execute(
                     "select 1 from read_log where root_task_id = %s and server = %s and object_ref = %s limit 1",
                     (root_id, ref.server, ref.object_ref),
                 ).fetchone()
-                if not exists:
-                    problems.append(
-                        f"{where}: this run did not read `{ref.server}:{ref.object_ref}`; "
-                        "read the source first or omit `source` to show it as an assumption"
-                    )
-                    continue
-            elif ref.quote:
-                match = check_evidence(conn, root_id, ref)
-                if match == "missing":
-                    warnings.append(
-                        f"{where}: the quote could not be confirmed verbatim in `{ref.server}:{ref.object_ref}`"
-                    )
+                problems.append(
+                    f"{where}: `{ref.server}:{ref.object_ref}` has no text to quote; omit `source` to show it as an assumption"
+                    if exists
+                    else f"{where}: this run did not read `{ref.server}:{ref.object_ref}`; "
+                    "read the source first or omit `source` to show it as an assumption"
+                )
+                continue
+            problem = _source_problem(item, ref.quote, src_txt) if ref.quote else "it needs the words you took it from in `quote`"
+            if problem:
+                problems.append(f"{where}: {problem}; {_FIX_SOURCE}")
     return extra_labels, problems, warnings
 
 

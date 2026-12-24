@@ -452,12 +452,12 @@ def test_unlabeled_scenario_reads_and_sources_record_read_log_for_untrusted_tain
         f"/v1/spaces/{world['room']}/uploads",
         json={
             "uploaded_by": world["ben"], "uri": "file:///tmp/unlabeled.txt", "name": "unlabeled.txt",
-            "kind": "text", "size_bytes": 10, "chunks": [{"ord": 0, "text": "EBITDA is 120"}],
+            "kind": "text", "size_bytes": 10, "chunks": [{"ord": 0, "text": "EBITDA is $80m"}],
         },
     ).json()["artifact_id"]
     t_create = s.post("/v1/tasks", json={"space_id": world["room"], "requested_by": world["ana"], "agent_role": "lead"}).json()["task_id"]
     doc = _simple_doc("Sourced Unlabeled")
-    doc["inputs"][0]["source"] = {"server": "room_files", "object_ref": f"{art}#0", "artifact_id": art, "quote": "EBITDA is 120"}
+    doc["inputs"][0]["source"] = {"server": "room_files", "object_ref": f"{art}#0", "artifact_id": art, "quote": "EBITDA is $80m"}
     s.post(f"/v1/tasks/{t_create}/scenarios", json={"document": doc}).raise_for_status()
     with db.tx() as conn:
         n_src = conn.execute("select count(*)::int as n from read_log where root_task_id = %s", (t_create,)).fetchone()["n"]
@@ -773,7 +773,7 @@ def test_scenario_attribution_and_sources_are_server_controlled(apps, world):
                 {
                     "label_id": world["lbl_credit"],
                     "object_ref": f"exp-a15-{tag}",
-                    "evidence": {"kind": "sql_row", "title": "Deal", "fields": {"ebitda": "80m", "debt": "300m"}},
+                    "evidence": {"kind": "sql_row", "title": "Deal", "fields": {"ebitda": "80m", "debt": "300m", "grid": "200 bps, 350 bps"}},
                 }
             ],
         },
@@ -792,7 +792,7 @@ def test_scenario_attribution_and_sources_are_server_controlled(apps, world):
             "keys": [2, 4],
             "values": [200, 350],
             "type": "bps",
-            "source": {"server": "store1", "object_ref": f"exp-a15-{tag}", "quote": "80m"},
+            "source": {"server": "store1", "object_ref": f"exp-a15-{tag}", "quote": "200 bps, 350 bps"},
         }
     ]
     v1_r = s.post(f"/v1/tasks/{t1}/scenarios", json={"document": agent_doc})

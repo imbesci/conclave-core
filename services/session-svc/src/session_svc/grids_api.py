@@ -436,8 +436,17 @@ def build_grids_router(db: Database) -> APIRouter:
                         "update grid_cell set flag = %s, flag_reason = %s where row_id = %s and column_id = %s",
                         (flag, reason, c["row_id"], column_id),
                     )
-            _changed(conn, grid)
             asked_differently = any(column[k] != old[k] for k in ("question", "options", "guidance"))
+            if asked_differently:
+                # An agent is still answering the old wording: its answer is dropped, and those files are asked this one.
+                running = conn.execute(
+                    """update grid_cell set attempt = attempt + 1, state = 'queued'
+                       where column_id = %s and state in ('queued', 'running') returning row_id, column_id, attempt""",
+                    (column_id,),
+                ).fetchall()
+                plan(conn, grid_id, body.actor, running)
+                feed(conn, grid_id)
+            _changed(conn, grid)
             return {"column": public_column(column), "should_ask_again": asked_differently}
 
     @router.delete("/v1/grids/{grid_id}/columns/{column_id}")

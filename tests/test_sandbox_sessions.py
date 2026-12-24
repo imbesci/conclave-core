@@ -119,7 +119,7 @@ def test_background_runs_get_their_own_session(apps, world, room):
     one, two = (_scope(apps, r) for r in runs)
     assert one["background"] and one["key"] != two["key"] and one["key"] != _scope(apps, _task(apps, room, world["ada"]))["key"]
     assert [c["alive"] for c in _check(apps, one, two)] == [True, True]
-    apps["session"].post(f"/v1/tasks/{runs[0]}/status", json={"status": "done"}).raise_for_status()
+    apps["session"].post(f"/v1/tasks/{runs[0]}/status", json={"status": "failed"}).raise_for_status()
     assert [c["alive"] for c in _check(apps, one, two)] == [False, True]
 
 

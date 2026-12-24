@@ -16,13 +16,17 @@ from typing import Any, Literal
 
 from conclave_contracts import EvidenceRef
 
+from .claim_subjects import names_in
+from .claims import snippet
 from .evidence import (
     Figure,
     HeaderContext,
+    TableRowContext,
     _flatten,
     figure_supported,
     match_quote,
     normalize,
+    source_words,
     table_context_for,
 )
 from .monitor_rules import Typed, ValueProblem, parse_date, parse_value, show
@@ -227,6 +231,37 @@ def _as_of(raw: str, source: str) -> tuple[date | None, str]:
     return d, raw.strip()
 
 
+_CLAUSE_RE = re.compile(r"[,;|](?!\d)|\b(?:and|but|while|whereas|versus|vs\.?|against|compared (?:to|with)|than)\b", re.IGNORECASE)
+
+
+def _about_another(subject: str, value: Typed, quote: str, text: str, row: TableRowContext) -> bool:
+    """A peer comparison gives the same figure for every name, so the words around it must not name another one."""
+    own = set(re.findall(r"[^\W_]+", normalize(subject)))
+
+    def verdict(words: str) -> bool | None:
+        if names_subject(subject, words):
+            return False
+        return True if names_in(words) - own else None
+
+    if row.row_label:
+        columns = [c for i, c in enumerate(row.columns) if i < len(row.cells) and _in_quote(value, row.cells[i], context=row.cell_header(i))]
+        here = [verdict(f"{row.row_label} | {c}") for c in columns] or [verdict(row.row_label)]
+        if any(v is False for v in here):
+            return False
+        if any(here):
+            return True
+    else:
+        parts = [p for p in _CLAUSE_RE.split(quote) if _in_quote(value, p, context=row.header or None)] or [quote]
+        here = [v for v in map(verdict, parts) if v is not None]
+        if here:
+            return all(here)
+        said = source_words(quote, text)
+        at = text.find(said)
+        if at >= 0 and (got := verdict(snippet(text, at, at + len(said)))) is not None:
+            return got
+    return False
+
+
 def confirm(conn, root_task_id: str, subject: str, entry: dict[str, Any]) -> Found:
     """Check one reported figure against the run's own reads."""
     if entry.get("status") != "found":
@@ -284,7 +319,12 @@ def confirm(conn, root_task_id: str, subject: str, entry: dict[str, Any]) -> Fou
         if not names_subject(subject, about):
             return _unconfirmed(f"The source doesn't mention {subject}.")
         value = parse_value(entry.get("value"), unit)
-        if not _in_quote(value, quote, context=row_ctx.header or None):
+        if _about_another(subject, value, quote, text, row_ctx):
+            return _unconfirmed(f"The quoted words are about another name, not {subject}.")
+        in_cell = any(
+            c and c in quote and _in_quote(value, c, context=row_ctx.cell_header(i)) for i, c in enumerate(row_ctx.cells)
+        )
+        if not (in_cell or _in_quote(value, quote, context=row_ctx.header or None)):
             return _unconfirmed(f"The quote doesn't contain {show(value)}.")
     except ValueProblem as exc:
         return _unconfirmed(f"The value couldn't be read: {exc}.")
@@ -298,7 +338,7 @@ def confirm(conn, root_task_id: str, subject: str, entry: dict[str, Any]) -> Fou
     ref_out = EvidenceRef(
         server=server, object_ref=row["object_ref"][:300], task_id=root_task_id,
         artifact_id=ev.get("artifact_id") if server == "room_files" else None,
-        page=int(page) if isinstance(page, int) and page >= 1 else None, quote=quote[:1000],
+        page=int(page) if isinstance(page, int) and page >= 1 else None, quote=source_words(quote, text)[:1000],
     )  # fmt: skip
     return Found("value", value, ref_out.model_dump(exclude_none=True), how, as_of, as_of_text)
 

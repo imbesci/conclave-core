@@ -28,6 +28,7 @@ from .helpers import (
     intersect_scope,
     log,
 )
+from .jobs import periodic
 from .live import hub
 from .messages_api import latest_versions
 from .scheduler import finalize_playbook_run, service_principal_id
@@ -272,6 +273,104 @@ class DeliverIn(BaseModel):
     usage: dict[str, Any] | None = None
 
 
+def end_run(conn, task_id: str, status: str, usage: dict[str, Any] | None = None) -> None:
+    """End a run and everything it started, tell the open pages, and close its approvals and playbook run."""
+    tree_rows = conn.execute(
+        """
+        with recursive tree as (
+          select task_id, root_task_id, space_id, epoch, thread_root_id from task where task_id = %s
+          union all select t.task_id, t.root_task_id, t.space_id, t.epoch, t.thread_root_id from task t join tree on t.parent_task_id = tree.task_id
+        )
+        select task_id, root_task_id, space_id, epoch, thread_root_id from tree order by task_id
+        """,
+        (task_id,),
+    ).fetchall()
+    tree_ids = [r["task_id"] for r in tree_rows]
+    if tree_ids:
+        # Lock task rows before touching playbook_run (consistent lock order with deliver()).
+        conn.execute(
+            "update task set status = %s, ended_at = now() where task_id = any(%s) and status = 'running'",
+            (status, tree_ids),
+        )
+        if usage:
+            conn.execute(
+                "update task set usage = %s::jsonb where task_id = %s",
+                (json.dumps(usage, default=str), task_id),
+            )
+        root_row = tree_rows[0]
+        sp_row = conn.execute(
+            "select space_id, kind from space where space_id = %s", (root_row["space_id"],)
+        ).fetchone()
+        eff_epoch, eff_labels, tr_id = (
+            effective_thread_visibility(conn, sp_row, epoch=int(root_row["epoch"]), task=root_row)
+            if sp_row
+            else (int(root_row["epoch"]), [], root_row.get("thread_root_id"))
+        )
+        hub.clear_task(
+            root_row["space_id"],
+            root_row["root_task_id"],
+            int(root_row["epoch"]),
+            terminal=True,
+            thread_root_id=tr_id,
+            vis_epoch=eff_epoch,
+            vis_labels=eff_labels,
+            conn=conn,
+        )
+        hub.publish_space_event(
+            root_row["space_id"],
+            "status",
+            epoch=eff_epoch,
+            task_id=root_row["root_task_id"],
+            thread_root_id=tr_id,
+            vis_epoch=eff_epoch,
+            vis_labels=eff_labels,
+            conn=conn,
+        )
+        if status in ("cancelled", "failed"):
+            conn.execute(
+                "update approval set status = 'cancelled', decided_at = now() where task_id = any(%s) and status = 'pending'",
+                (tree_ids,),
+            )
+            for tid in tree_ids:
+                finalize_playbook_run(conn, tid, status=status)
+
+
+# A run is left "running" for good when its worker or workflow is lost. The margin covers waiting for a sandbox or a retry.
+LOST_MARGIN_SECONDS = 3600
+LOST_CHAT_SECONDS = 24 * 3600
+
+
+@periodic("lost-runs", seconds=60)
+def end_lost_runs(conn) -> int:
+    """End runs that can't still be working, so they stop using up the firm's and the rooms' limits. The feature that
+    asked hears of it like any other failed run. A chat run may wait for an approval for days, so it is left alone while
+    one is open and until a day after the last thing it did."""
+    limit = int(latest_platform_config(conn)["max_task_runtime_seconds"]) * 2 + LOST_MARGIN_SECONDS
+    lost = conn.execute(
+        """select t.task_id from task t
+           where t.status = 'running' and t.parent_task_id is null
+             and case when t.purpose <> 'chat' then t.created_at < now() - make_interval(secs => %(limit)s)
+                 else t.created_at < now() - make_interval(secs => %(chat)s)
+                   and not exists (select 1 from task c join approval a using (task_id)
+                                   where c.root_task_id = t.task_id
+                                     and ((a.status = 'pending' and coalesce(a.expires_at, now()) >= now() - make_interval(secs => %(chat)s))
+                                          or a.decided_at > now() - make_interval(secs => %(chat)s)))
+                   and not exists (select 1 from task c where c.root_task_id = t.task_id
+                                   and greatest(c.created_at, c.ended_at) > now() - make_interval(secs => %(chat)s))
+                 end
+           order by t.created_at limit 50""",
+        {"limit": limit, "chat": LOST_CHAT_SECONDS},
+    ).fetchall()
+    for r in lost:
+        log.error("run %s never reported back; ending it", r["task_id"])
+        end_run(conn, r["task_id"], "failed")
+        conn.execute(
+            "update task set result = %s where task_id = %s and result is null",
+            (json.dumps({"error": "the run stopped responding"}), r["task_id"]),
+        )
+    return len(lost)
+
+
 def build_tasks_router(db: Database) -> APIRouter:
     router = APIRouter()
 
@@ -419,64 +518,11 @@ def build_tasks_router(db: Database) -> APIRouter:
     @router.post("/v1/tasks/{task_id}/status")
     def set_status(task_id: str, body: StatusIn, _=ServiceCaller) -> dict:
         with db.tx() as conn:
-            tree_rows = conn.execute(
-                """
-                with recursive tree as (
-                  select task_id, root_task_id, space_id, epoch, thread_root_id from task where task_id = %s
-                  union all select t.task_id, t.root_task_id, t.space_id, t.epoch, t.thread_root_id from task t join tree on t.parent_task_id = tree.task_id
-                )
-                select task_id, root_task_id, space_id, epoch, thread_root_id from tree order by task_id
-                """,
-                (task_id,),
-            ).fetchall()
-            tree_ids = [r["task_id"] for r in tree_rows]
-            if tree_ids:
-                # Lock task rows before touching playbook_run (consistent lock order with deliver()).
-                conn.execute(
-                    "update task set status = %s, ended_at = now() where task_id = any(%s) and status = 'running'",
-                    (body.status, tree_ids),
-                )
-                if body.usage:
-                    conn.execute(
-                        "update task set usage = %s::jsonb where task_id = %s",
-                        (json.dumps(body.usage, default=str), task_id),
-                    )
-                root_row = tree_rows[0]
-                sp_row = conn.execute(
-                    "select space_id, kind from space where space_id = %s", (root_row["space_id"],)
-                ).fetchone()
-                eff_epoch, eff_labels, tr_id = (
-                    effective_thread_visibility(conn, sp_row, epoch=int(root_row["epoch"]), task=root_row)
-                    if sp_row
-                    else (int(root_row["epoch"]), [], root_row.get("thread_root_id"))
-                )
-                hub.clear_task(
-                    root_row["space_id"],
-                    root_row["root_task_id"],
-                    int(root_row["epoch"]),
-                    terminal=True,
-                    thread_root_id=tr_id,
-                    vis_epoch=eff_epoch,
-                    vis_labels=eff_labels,
-                    conn=conn,
-                )
-                hub.publish_space_event(
-                    root_row["space_id"],
-                    "status",
-                    epoch=eff_epoch,
-                    task_id=root_row["root_task_id"],
-                    thread_root_id=tr_id,
-                    vis_epoch=eff_epoch,
-                    vis_labels=eff_labels,
-                    conn=conn,
-                )
-                if body.status in ("cancelled", "failed"):
-                    conn.execute(
-                        "update approval set status = 'cancelled', decided_at = now() where task_id = any(%s) and status = 'pending'",
-                        (tree_ids,),
-                    )
-                    for tid in tree_ids:
-                        finalize_playbook_run(conn, tid, status=body.status)
+            if body.status == "done":
+                t = conn.execute("select purpose, parent_task_id from task where task_id = %s", (task_id,)).fetchone()
+                if t and t["purpose"] != "chat" and t["parent_task_id"] is None:
+                    raise HTTPException(409, "a background run ends with a result")
+            end_run(conn, task_id, body.status, body.usage)
         return {"ok": True}
 
     @router.post("/v1/tasks/{task_id}/reads")
@@ -543,6 +589,9 @@ def build_tasks_router(db: Database) -> APIRouter:
                     "repeat": True,
                 }
             root = _task(conn, task["root_task_id"])
+            if root["purpose"] != "chat":
+                # The feature that asked is waiting for it at /result; nobody in the room asked for a message.
+                raise HTTPException(409, {"error": "task_not_deliverable", "reason": "a background run ends with a result"})
             space = _space(conn, task["space_id"], for_update=True)
             info = epoch_info(conn, space["space_id"], task["epoch"])
             if task["status"] != "running" or (info and info["end_reason"] == "revocation"):

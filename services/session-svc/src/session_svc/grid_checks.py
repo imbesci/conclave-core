@@ -211,7 +211,7 @@ def cell_of(place: Place, quote: str, claims: list | None = None) -> tuple[str |
 
 
 # ------------------------------------------------------------------ the check itself
-def _other_currency_in(value: Any, column: dict, source: str, *, context: HeaderContext | None = None) -> str | None:
+def wrong_currency(value: Any, column: dict, source: str, *, context: HeaderContext | None = None) -> str | None:
     """If ``source`` holds ``value`` in a currency other than the column's unit currency, return that currency code."""
     if column["answer_type"] != "number":
         return None
@@ -231,7 +231,7 @@ def _other_currency_in(value: Any, column: dict, source: str, *, context: Header
     return None
 
 
-def _value_in(value: Any, column: dict, source: str, *, context: HeaderContext | None = None) -> bool | None:
+def value_in(value: Any, column: dict, source: str, *, context: HeaderContext | None = None) -> bool | None:
     """Whether the typed value is written in ``source``. ``None`` when that can't be decided by rule."""
     kind = column["answer_type"]
     if kind == "number":
@@ -319,17 +319,17 @@ def check_answer(text: FileText, column: dict, answer: dict[str, Any], *, task_i
     table_hdr = HeaderContext()
     for p in places:
         table_hdr = table_hdr.merge(p.table.header)
-    supported = _value_in(value, column, quoted, context=table_hdr or None)
+    supported = value_in(value, column, quoted, context=table_hdr or None)
     if supported:
         out.reasons.append(f"The {noun} is in the quoted words.")
     elif supported is False:
-        other_cur = _other_currency_in(value, column, quoted, context=table_hdr or None)
+        other_cur = wrong_currency(value, column, quoted, context=table_hdr or None)
         if other_cur:
             level = 0
             ours_cur = unit_currency(unit)
             out.check_flag = "The number is in another currency"
             out.reasons.append(f"The quoted words give this number in {other_cur}, not {ours_cur}.")
-        elif _value_in(value, column, "\n".join(p.source for p in places), context=table_hdr or None):
+        elif value_in(value, column, "\n".join(p.source for p in places), context=table_hdr or None):
             level = min(level, 1)
             out.reasons.append(f"The {noun} is next to the quoted words, not in them.")
         else:

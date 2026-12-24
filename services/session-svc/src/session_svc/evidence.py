@@ -845,7 +845,7 @@ def match_quote(quote: str, source: str) -> QuoteMatch:
         return "missing"
     hay = re.findall(r"[\w.%$]+", s)
     span = len(words) + max(2, len(words) // 6)
-    best = 0
+    best, best_window = 0, []
     for i, w in enumerate(hay):
         if w not in words[:2]:
             continue
@@ -854,10 +854,46 @@ def match_quote(quote: str, source: str) -> QuoteMatch:
             if word in window[cursor:]:
                 cursor = window.index(word, cursor) + 1
                 hits += 1
-        best = max(best, hits)
+        if hits > best:
+            best, best_window = hits, window[:cursor]
     if best / len(words) < 0.9:
         return "missing"
+    if _turning_words(best_window) != _turning_words(words):
+        return "missing"  # "shall permit" for "shall not permit" is one word off and the opposite
     return "close" if all(figure_supported(f, source) for f in figures_in(quote)) else "missing"
+
+
+# Words that turn a sentence round. A quote may lose a footnote mark, never one of these.
+_TURNING = frozenset(
+    """not no never none nor neither without unless except excluding cannot may might shall must should will would can could
+    only if until least most more less than above below don doesn didn isn aren wasn weren won wouldn couldn shouldn hasn
+    haven hadn""".split()  # noqa: SIM905
+)
+
+
+def _turning_words(words: Iterable[str]) -> list[str]:
+    return sorted(w for w in (x.strip(".") for x in words) if w in _TURNING)
+
+
+def source_words(quote: str, source: str) -> str:
+    """The source's own words for a quote that is only ``close``, so a slip in the quote is never shown as its text."""
+    if match_quote(quote, source) != "close":
+        return quote
+
+    def words(t: str) -> set[str]:
+        return {w.strip(".") for w in re.findall(r"[\w.%$]+", normalize(t))} - {""}
+
+    want = words(quote)
+    size = len(quote.split()) + max(2, len(quote.split()) // 6)
+    spans = [m.span() for m in re.finditer(r"\S+", source)]
+    ours = [not want.isdisjoint(words(source[a:b])) for a, b in spans]
+    best, shown = (0, 0), quote
+    for i in (i for i, mine in enumerate(ours) if mine):
+        inside = [j for j in range(i, min(i + size, len(spans))) if ours[j]]
+        score = (len(inside), -(inside[-1] - i))
+        if score > best:
+            best, shown = score, source[spans[i][0] : spans[inside[-1]][1]]
+    return shown
 
 
 @dataclass

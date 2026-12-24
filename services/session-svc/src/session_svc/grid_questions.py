@@ -163,6 +163,8 @@ def _parse_number(text: str, unit: str, *, first: bool = False) -> float:
     if len(figures) > 1 and not first:
         raise ValueError("write a single number")
     f = figures[0]
+    if first and re.match(r",\d{1,2}(?!\d)", text[f.end :]):
+        raise ValueError("write the number with a decimal point")  # "4,50x" is 4.5, not 4
     theirs, ours = period_of(text), period_of(unit)
     if theirs and ours and theirs != ours:
         factor = {("year", "month"): Decimal(12), ("month", "year"): 1 / Decimal(12)}.get((theirs, ours))

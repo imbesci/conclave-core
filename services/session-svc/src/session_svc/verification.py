@@ -36,7 +36,7 @@ from .claims import (
 )
 from .config_common import latest_platform_config
 from .epochs import epoch_info, members
-from .evidence import Source, TableRowContext, match_quote, run_sources, table_context_for
+from .evidence import Source, TableRowContext, match_quote, run_sources, source_words, table_context_for
 from .jobs import periodic
 from .launches import Outcome, cancel_runs, enqueue_run, on_result
 
@@ -492,7 +492,7 @@ def _locator(sources: list[Source]) -> Callable[..., EvidenceRef | None]:
     def has(s: Source, quote: str) -> str | None:
         if match_quote(quote, s.text) in ("exact", "close"):
             if re.search(r"[A-Za-z]{3}", quote):
-                return quote
+                return source_words(quote, s.text)
             at = s.text.find(quote.strip())  # "344" alone says nothing, so show the line it is in
             return snippet(s.text, at, at + len(quote.strip())) if at >= 0 else None
         # An agent sees a record as JSON; the log has it as plain lines.

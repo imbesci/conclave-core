@@ -17,6 +17,8 @@ from conclave_service import ServiceCaller
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
+from .jobs import periodic
+
 log = logging.getLogger("conclave.events")
 
 RETENTION_DAYS = 30
@@ -45,6 +47,32 @@ def emit(
     return int(row["event_id"])
 
 
+def _horizon(conn) -> str:
+    """Every transaction below this one that could have written an event has ended.
+
+    The server's own oldest transaction is not used as it is: sessions of the other databases on the instance can't
+    write here, and one of them left open would hold up every event. ``pg_locks`` shows which database an open
+    transaction belongs to; one it doesn't show (just ended, or prepared) counts as ours.
+    """
+    return conn.execute(
+        """
+        with s as materialized (select pg_current_snapshot() as snap),
+        elsewhere as materialized (
+          select l.transactionid::text as xid from pg_locks l join pg_stat_activity a using (pid)
+          where l.locktype = 'transactionid' and l.mode = 'ExclusiveLock' and l.granted
+            and a.datid <> (select oid from pg_database where datname = current_database())
+        )
+        select least(
+                 (select min(x::text::numeric) from s, pg_snapshot_xip(s.snap) x
+                  where not exists (select 1 from elsewhere e where e.xid = x::xid::text)),
+                 pg_snapshot_xmax(s.snap)::text::numeric,
+                 pg_current_xact_id_if_assigned()::text::numeric
+               )::text as x
+        from s
+        """
+    ).fetchone()["x"]
+
+
 def drain(
     conn,
     consumer: str,
@@ -56,10 +84,10 @@ def drain(
     """Return the next events for ``consumer`` and move its cursor, all in the caller's transaction.
 
     Handle them in the same transaction: if it rolls back, the cursor rolls back too, so nothing is lost. Ordering by
-    transaction id and stopping at the oldest open transaction means a slow writer's event is never skipped. A new
-    consumer starts at the present. Returns nothing if another replica is draining for the same consumer.
+    transaction id and stopping at the oldest open transaction of this database means a slow writer's event is never
+    skipped. A new consumer starts at the present. Returns nothing if another replica is draining for the same consumer.
     """
-    xmin = conn.execute("select pg_snapshot_xmin(pg_current_snapshot())::text as x").fetchone()["x"]
+    xmin = _horizon(conn)
     conn.execute(
         """insert into domain_event_cursor (consumer, last_txid)
            values (%s, %s::xid8) on conflict (consumer) do nothing""",
@@ -245,6 +273,30 @@ def prune(conn) -> int:
     return conn.execute(
         "delete from domain_event where created_at < now() - make_interval(days => %s)", (RETENTION_DAYS,)
     ).rowcount
+
+
+LATE_AFTER_SECONDS = 60
+
+
+@periodic("events-late", seconds=60)
+def warn_when_late(conn) -> int:
+    """Notifications, checks and monitors all wait behind the oldest open transaction here, so say when one holds them up."""
+    late = conn.execute(
+        """select count(*)::int as n, coalesce(extract(epoch from now() - min(created_at)), 0)::int as seconds
+           from domain_event where txid >= %s::xid8 and created_at < now() - make_interval(secs => %s)""",
+        (_horizon(conn), LATE_AFTER_SECONDS),
+    ).fetchone()
+    if late["n"]:
+        pids = conn.execute(
+            """select array_agg(pid order by xact_start) as pids from pg_stat_activity
+               where datname = current_database() and pid <> pg_backend_pid()
+                 and xact_start < now() - make_interval(secs => %s)""",
+            (LATE_AFTER_SECONDS,),
+        ).fetchone()["pids"]
+        log.warning(
+            "%d events have waited up to %d s behind an open transaction (Postgres sessions %s)", late["n"], late["seconds"], pids
+        )
+    return late["n"]
 
 
 class ExternalEvent(BaseModel):

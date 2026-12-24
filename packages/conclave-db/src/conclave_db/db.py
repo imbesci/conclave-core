@@ -14,6 +14,8 @@ from psycopg_pool import ConnectionPool
 
 log = logging.getLogger("conclave.db")
 
+IDLE_IN_TRANSACTION_MS = 5 * 60 * 1000
+
 _COMMIT_HOOKS_LOCK = threading.Lock()
 _COMMIT_HOOKS: dict[int, list[Callable[[], None]]] = {}
 
@@ -74,6 +76,9 @@ class Database:
     def __init__(self, url: str | None = None, min_size: int = 1, max_size: int = 10) -> None:
         self.url = url or connect_url()
         kwargs: dict[str, Any] = {"row_factory": dict_row, "autocommit": False}
+        if "options=" not in self.url:
+            # A connection left open in the middle of a transaction holds its locks and every event behind it.
+            kwargs["options"] = f"-c idle_in_transaction_session_timeout={IDLE_IN_TRANSACTION_MS}"
         connection_class = IamConnection if os.environ.get("CONCLAVE_APP_DB_IAM") == "1" else psycopg.Connection
         self.pool = ConnectionPool(
             self.url,

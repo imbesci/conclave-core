@@ -36,6 +36,7 @@ from .evidence import (
     matching_dates,
     matching_figures,
     parse_tables,
+    source_words,
     split_table_cells,
 )
 
@@ -851,7 +852,7 @@ def _find_quote(
         if deadline is not None and time.monotonic() >= deadline:
             return None
         if match_quote(quote, p.source.text) in ("exact", "close"):
-            return ref_for(p.source, quote)
+            return ref_for(p.source, source_words(quote, p.source.text))
     return None
 
 
