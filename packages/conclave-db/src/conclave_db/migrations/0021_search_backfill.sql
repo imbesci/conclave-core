@@ -2,10 +2,29 @@
 -- first: rows written meanwhile index themselves, and this only reads the source tables.
 
 insert into search_entry (kind, ref_id, space_id, epoch, label_ids, author, created_at, tsv)
-select case when m.kind = 'agent' then 'answer' else 'message' end, m.message_id, m.space_id, m.epoch, m.label_ids,
-       case when m.kind = 'agent' then 'agent' else m.author end, m.created_at,
+select case when m.kind = 'agent' then 'answer' else 'message' end,
+       m.message_id,
+       m.space_id,
+       case
+         when m.thread_root_id is null then m.epoch
+         when r.message_id is null then 0
+         when s.kind = 'private' then least(m.epoch, r.epoch)
+         else m.epoch
+       end,
+       case
+         when m.thread_root_id is not null and coalesce(cardinality(r.label_ids), 0) > 0 then
+           coalesce(
+             array(select distinct x from unnest(coalesce(m.label_ids, '{}') || r.label_ids) as x order by 1),
+             '{}'::int[]
+           )
+         else coalesce(m.label_ids, '{}')
+       end,
+       case when m.kind = 'agent' then 'agent' else m.author end,
+       m.created_at,
        conclave_search_vector(conclave_message_text(m.kind, m.body))
 from message m
+join space s using (space_id)
+left join message r on r.message_id = m.thread_root_id and r.space_id = m.space_id and r.thread_root_id is null
 where btrim(conclave_message_text(m.kind, m.body)) <> ''
 on conflict do nothing;
 

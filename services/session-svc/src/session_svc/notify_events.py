@@ -80,18 +80,16 @@ def _on_message(conn, e: dict) -> None:
     ).fetchone()
     if not m or m["kind"] not in ("chat", "task") or m["space_kind"] == "personal":
         return
+    from .viewer_access import effective_thread_visibility
+
     text = str(m["body"].get("text") or m["body"].get("prompt") or "")
-    eff_epoch = int(m["epoch"])
-    eff_labels = sorted(set(m["label_ids"] or []))
-    if m["thread_root_id"]:
-        # A reply in a thread older than someone's membership (or carrying extra labels) stays unknown to them.
-        root = conn.execute(
-            "select epoch, label_ids from message where space_id = %s and message_id = %s",
-            (m["space_id"], m["thread_root_id"]),
-        ).fetchone()
-        if root:
-            eff_epoch = min(eff_epoch, int(root["epoch"]))
-            eff_labels = sorted(set(eff_labels) | set(root["label_ids"] or []))
+    eff_epoch, eff_labels, _rid = effective_thread_visibility(
+        conn,
+        {"space_id": m["space_id"], "kind": m["space_kind"]},
+        epoch=int(m["epoch"]),
+        label_ids=m["label_ids"] or [],
+        source_message=m,
+    )
     author, room, link = _name(conn, m["author"]), m["space_name"], f"/spaces/{m['space_id']}/messages/{m['message_id']}"
     common: dict[str, Any] = {
         "body": text[:400], "link": link, "space_id": m["space_id"], "epoch": eff_epoch, "label_ids": eff_labels,
@@ -247,6 +245,13 @@ def _on_approval(conn, e: dict) -> None:
     a = load_approval(conn, e["ref_id"])
     if not a:
         return
+    from .viewer_access import effective_thread_visibility
+
+    root = conn.execute("select * from task where task_id = %s", (a["task_id"],)).fetchone()
+    space_meta = {"space_id": a["space_id"], "kind": a["space_kind"]}
+    eff_epoch, labels, _rid = effective_thread_visibility(
+        conn, space_meta, epoch=int(a["epoch"]), label_ids=_context_label_set(conn, root) if root else [], task=root
+    )
     who = _last_decider(a)
     if a["status"] == "pending" and a["task_status"] == "running":
         stage = int(a["current_stage"] or 0)
@@ -257,8 +262,6 @@ def _on_approval(conn, e: dict) -> None:
             r["principal_id"]
             for r in conn.execute("select principal_id from space_member where space_id = %s", (a["space_id"],)).fetchall()
         }
-        root = conn.execute("select * from task where task_id = %s", (a["task_id"],)).fetchone()
-        labels = sorted(_context_label_set(conn, root))
         summary = a["summary"] or {}
         to = ", ".join(str(x) for x in summary.get("to") or [])[:200]
         about = " · ".join(x for x in (f"To: {to}" if to else "", str(summary.get("subject") or "")[:200]) if x)
@@ -272,7 +275,7 @@ def _on_approval(conn, e: dict) -> None:
                 # Someone outside the room (Compliance, a division admin) reads the details in the approvals inbox,
                 # which decides what they may see. Here they get the title only.
                 body=about if inside else "", link=f"/inbox/{a['approval_id']}",
-                space_id=a["space_id"] if inside else None, epoch=a["epoch"] if inside else None,
+                space_id=a["space_id"] if inside else None, epoch=eff_epoch if inside else None,
                 label_ids=labels if inside else [], dedupe_key=f"approval:{a['approval_id']}:{stage}",
                 source={"approval_id": a["approval_id"], "stage": stage},
             )
@@ -288,7 +291,7 @@ def _on_approval(conn, e: dict) -> None:
     )
     notify(
         conn, [a["approver"]], kind="approval.decided", title=title, body=str(a.get("decision_reason") or "")[:400],
-        link=f"/spaces/{a['space_id']}", space_id=a["space_id"], epoch=a["epoch"],
+        link=f"/spaces/{a['space_id']}", space_id=a["space_id"], epoch=eff_epoch, label_ids=labels,
         dedupe_key=f"approval:{a['approval_id']}:{a['status']}", source={"approval_id": a["approval_id"], "actor": who},
     )
 
@@ -321,13 +324,20 @@ def _on_task(conn, e: dict) -> None:
         "select body ->> 'prompt' as prompt from message where task_id = %s and kind = 'task' order by created_at limit 1",
         (t["task_id"],),
     ).fetchone()
+    from .viewer_access import effective_thread_visibility
+
     space_id, epoch = (m["space_id"], m["epoch"]) if m else (t["space_id"], t["epoch"])
     name, kind = (m["name"], m["kind"]) if m else (t["space_name"], t["space_kind"])
+    raw_labels = list(m["label_ids"]) if m else []
+    if space_id == t["space_id"]:
+        epoch, raw_labels, _rid = effective_thread_visibility(
+            conn, {"space_id": space_id, "kind": kind}, epoch=int(epoch), label_ids=raw_labels, task=t, source_message=m
+        )
     done = status == "done"
     plain = "Your answer is ready" if done else "Work you asked for didn’t finish"
     source: dict[str, Any] = {
         "task_id": t["task_id"], "message_id": m["message_id"] if m else None,
-        "thread_root_id": m["thread_root_id"] if m else None,
+        "thread_root_id": m["thread_root_id"] if m else t.get("thread_root_id"),
     }
     if chat and not chat["binding_id"]:
         source["chat"] = {"provider": chat["provider"], "conversation_id": chat["conversation_id"], "thread_ref": chat["thread_ref"]}
@@ -338,7 +348,7 @@ def _on_task(conn, e: dict) -> None:
         safe_title=plain if kind == "personal" else f"{plain} in {name}",
         body=f"You asked: {asked['prompt'][:300]}" if asked and asked["prompt"] else "",
         link=f"/spaces/{space_id}/messages/{m['message_id']}" if m else f"/spaces/{space_id}",
-        space_id=space_id, epoch=epoch, label_ids=m["label_ids"] if m else [], dedupe_key=f"task:{t['task_id']}",
+        space_id=space_id, epoch=epoch, label_ids=raw_labels, dedupe_key=f"task:{t['task_id']}",
         source=source,
     )
 

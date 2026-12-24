@@ -178,14 +178,23 @@ def build_signoff_router(db: Database) -> APIRouter:
                    where subject_kind = %s and subject_id = %s and withdrawn_at is null and content_sha256 <> %s""",
                 (body.subject_kind, body.subject_id, sha),
             )
+            from .viewer_access import effective_thread_visibility
+
+            dsk_epoch, dsk_labels, _rid = (
+                effective_thread_visibility(
+                    conn, space, epoch=int(row["epoch"]), label_ids=row["label_ids"] or [], source_message=row
+                )
+                if body.subject_kind == "message"
+                else (int(row["epoch"]), list(row["label_ids"] or []), None)
+            )
             conn.execute(
                 """insert into desk_approval (desk_approval_id, subject_kind, subject_id, series_id, space_id, epoch,
                                               label_ids, content_sha256, approved_by, note)
                    values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                    on conflict (subject_kind, subject_id, approved_by) where withdrawn_at is null do nothing""",
                 (
-                    new_id("dsk"), body.subject_kind, body.subject_id, row.get("series_id"), space["space_id"], row["epoch"],
-                    row["label_ids"] or [], sha, body.principal_id, note,
+                    new_id("dsk"), body.subject_kind, body.subject_id, row.get("series_id"), space["space_id"], dsk_epoch,
+                    dsk_labels, sha, body.principal_id, note,
                 ),
             )  # fmt: skip
             return {"approvals": approvals_of(conn, body.subject_kind, body.subject_id, sha, body.principal_id, mine)}
@@ -239,13 +248,17 @@ def build_signoff_router(db: Database) -> APIRouter:
                 and _evidence_in_check(conn, check["check_id"], ev)
             ):
                 report_labels.update(check["label_ids"] or [])
-            sorted_labels = sorted(report_labels)
+            from .viewer_access import effective_thread_visibility
+
+            rpt_epoch, sorted_labels, _rid = effective_thread_visibility(
+                conn, space, epoch=int(msg["epoch"]), label_ids=report_labels, source_message=msg
+            )
             conn.execute(
                 """insert into citation_report (report_id, message_id, task_id, space_id, epoch, label_ids, claim_n, server,
                                                 object_ref, quote, reason, reported_by)
                    values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 (
-                    new_id("rpt"), msg["message_id"], msg["task_id"], msg["space_id"], msg["epoch"], sorted_labels,
+                    new_id("rpt"), msg["message_id"], msg["task_id"], msg["space_id"], rpt_epoch, sorted_labels,
                     body.claim_n, clean(ev.server) if ev else "", clean(ev.object_ref) if ev else "",
                     clean(ev.quote) if ev else "", reason, body.principal_id,
                 ),
@@ -260,7 +273,7 @@ def build_signoff_router(db: Database) -> APIRouter:
                     conn, [asked["requested_by"]], kind="citation.reported", title="A citation was reported as wrong",
                     safe_title="A citation was reported as wrong",
                     body=reason, link=f"/spaces/{space['space_id']}/messages/{msg['message_id']}",
-                    space_id=space["space_id"], epoch=msg["epoch"], label_ids=sorted_labels,
+                    space_id=space["space_id"], epoch=rpt_epoch, label_ids=sorted_labels,
                     source={"message_id": msg["message_id"]},
                     group_key=f"citation:{msg['message_id']}",
                     group_title="{n} citations reported as wrong",

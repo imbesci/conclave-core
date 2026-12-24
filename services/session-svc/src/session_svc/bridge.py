@@ -555,11 +555,16 @@ def publish_space_answer_to_bridges(
             {"message_id": message_id, "space_id": space["space_id"], "kind": "agent", "body": {"text": text}, "task_id": None},
         )
     )
+    from .uploads import _room_file_min_epoch
+
+    private_thread_floor = _room_file_min_epoch(conn, space) if space["kind"] == "private" else 0
     out: list[dict] = []
     for b in bindings:
         blocked_reason = _check_bridge_egress(
             conn, binding=b, space=space, label_ids=label_ids, permitted_label_ids=permitted_label_ids
         )
+        if not blocked_reason and space["kind"] == "private" and epoch < private_thread_floor:
+            blocked_reason = "pre-join thread answer cannot be posted to a room channel"
         if not blocked_reason and verify_block:
             blocked_reason = f"verification required before posting outside: {verify_block[1]}"
         if blocked_reason:
@@ -628,6 +633,18 @@ def publish_approval_to_bridges(
         task_label_ids = sorted(row["ls"] or []) if row else []
     from .chat_api import outside_block
     from .notify_events import load_approval
+    from .uploads import _room_file_min_epoch
+    from .viewer_access import effective_thread_visibility
+
+    if approval.get("task_id"):
+        apr_task = conn.execute(
+            "select task_id, root_task_id, thread_root_id from task where task_id = %s",
+            (approval["task_id"],),
+        ).fetchone()
+        epoch, task_label_ids, _rid = effective_thread_visibility(
+            conn, space, epoch=int(epoch), label_ids=task_label_ids or [], task=apr_task
+        )
+    private_thread_floor = _room_file_min_epoch(conn, space) if space["kind"] == "private" else 0
 
     kind: Literal["approval_card", "approval_update"] = "approval_update" if is_update else "approval_card"
     loaded_apr = load_approval(conn, approval["approval_id"]) or {
@@ -646,6 +663,8 @@ def publish_approval_to_bridges(
             permitted_label_ids=None,
             is_approval=True,
         )
+        if not blocked_reason and space["kind"] == "private" and epoch < private_thread_floor:
+            blocked_reason = "pre-join thread approval cannot be posted to a room channel"
         if blocked_reason:
             out.append(
                 _record_delivery(

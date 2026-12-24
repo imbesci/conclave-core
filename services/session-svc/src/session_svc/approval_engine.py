@@ -801,6 +801,11 @@ def build_approval_policy_router(db: Database) -> APIRouter:
 
             row = approval_requested(conn, row, task)
             if row["status"] == "pending":
+                from .viewer_access import effective_thread_visibility
+
+                eff_epoch, eff_labels, root_id = effective_thread_visibility(
+                    conn, space, epoch=int(task["epoch"]), label_ids=label_ids, task=task
+                )
                 existing_msg = conn.execute(
                     "select message_id from message where task_id = %s and kind = 'approval' and body->>'approval_id' = %s",
                     (body.task_id, row["approval_id"]),
@@ -816,30 +821,31 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 )
                 if not existing_msg:
                     conn.execute(
-                        """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id)
-                           values (%s, %s, %s, 'system', 'approval', %s, %s, %s)""",
+                        """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id, thread_root_id)
+                           values (%s, %s, %s, 'system', 'approval', %s, %s, %s, %s)""",
                         (
                             new_id("msg"),
                             task["space_id"],
-                            task["epoch"],
+                            eff_epoch,
                             card_body,
-                            label_ids,
+                            eff_labels,
                             body.task_id,
+                            root_id,
                         ),
                     )
                 else:
                     conn.execute(
-                        "update message set body = %s where message_id = %s",
-                        (card_body, existing_msg["message_id"]),
+                        "update message set body = %s, epoch = %s, label_ids = %s, thread_root_id = %s where message_id = %s",
+                        (card_body, eff_epoch, eff_labels, root_id, existing_msg["message_id"]),
                     )
                 from .bridge import dispatch_pending_bridge_deliveries, publish_approval_to_bridges
 
                 publish_approval_to_bridges(
                     conn,
                     space=space,
-                    epoch=task["epoch"],
+                    epoch=eff_epoch,
                     approval=row,
-                    task_label_ids=label_ids,
+                    task_label_ids=eff_labels,
                     outbox=outbox,
                 )
                 res_out = {

@@ -127,16 +127,23 @@ def start_draft(conn, *, space: dict, scope: Viewer, request: str, message_id: s
     if working >= MAX_WORKING:
         raise HTTPException(429, "several suggestions are still being prepared; try again in a minute")
     labels: list[int] = []
+    draft_epoch = int(space["current_epoch"])
     answer = ""
     if message_id:
+        from .viewer_access import effective_thread_visibility
+
         msg = source_message(conn, space, scope, message_id)
+        eff_epoch, eff_labels, _rid = effective_thread_visibility(
+            conn, space, epoch=int(msg["epoch"]), label_ids=msg["label_ids"], source_message=msg
+        )
         info = epoch_info(conn, space["space_id"], space["current_epoch"])
         # The run reads for everyone here now, so it can't be shown what some of them can't see.
-        if not can_save_to_room(conn, space, int(msg["epoch"])) or not label_set_readable(
-            msg["label_ids"], set(info["permitted_label_ids"])
+        if not can_save_to_room(conn, space, eff_epoch) or not label_set_readable(
+            eff_labels, set(info["permitted_label_ids"])
         ):
             raise HTTPException(409, "Suggestions aren't available for this answer. You can fill in the form yourself.")
-        labels = list(msg["label_ids"])
+        draft_epoch = eff_epoch if space["kind"] == "private" else int(space["current_epoch"])
+        labels = eff_labels
         answer = str(msg["body"].get("text") or "")[:MAX_SOURCE_CHARS]
     draft_id = new_id("mdr")
     launch_id = enqueue_run(
@@ -147,7 +154,7 @@ def start_draft(conn, *, space: dict, scope: Viewer, request: str, message_id: s
     return conn.execute(
         """insert into monitor_draft (draft_id, space_id, requested_by, epoch, label_ids, request, message_id, launch_id)
            values (%s, %s, %s, %s, %s, %s, %s, %s) returning *""",
-        (draft_id, space["space_id"], scope.principal_id, space["current_epoch"], labels, request, message_id, launch_id),
+        (draft_id, space["space_id"], scope.principal_id, draft_epoch, labels, request, message_id, launch_id),
     ).fetchone()
 
 

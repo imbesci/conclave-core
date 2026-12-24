@@ -602,7 +602,18 @@ def past_authors(conn, viewer: Viewer, name: str) -> list[dict]:
     seen = {
         r["author"]
         for r in conn.execute(
-            f"select distinct x.author from search_entry x where {_MAY_SEE}{_limits(ask)}", ask.params()
+            f"""select distinct x.author from search_entry x
+                left join message m on x.kind in ('message', 'answer') and m.message_id = x.ref_id
+                left join message r on r.message_id = m.thread_root_id and r.space_id = m.space_id and r.thread_root_id is null
+                left join space s on s.space_id = x.space_id
+                where {_MAY_SEE}{_limits(ask)}
+                  and (m.thread_root_id is null or (
+                    r.message_id is not null
+                    and (s.kind <> 'private' or r.space_id <> all(%(late)s::text[])
+                         or r.epoch >= (%(since)s::int[])[array_position(%(late)s::text[], r.space_id)])
+                    and r.label_ids <@ %(labels)s::int[]
+                  ))""",
+            ask.params(),
         ).fetchall()
     }
     return [r for r in rows if r["principal_id"] in seen]

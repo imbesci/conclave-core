@@ -89,6 +89,11 @@ create or replace function conclave_index_message() returns trigger
 language plpgsql as $$
 declare
   words text;
+  eff_epoch int := new.epoch;
+  eff_labels int[] := coalesce(new.label_ids, '{}');
+  root_epoch int;
+  root_labels int[];
+  sp_kind text;
 begin
   if tg_op = 'DELETE' then
     delete from search_entry where kind in ('message', 'answer') and ref_id = old.message_id;
@@ -101,9 +106,27 @@ begin
     end if;
     return new;
   end if;
+  if new.thread_root_id is not null then
+    select m.epoch, m.label_ids, s.kind into root_epoch, root_labels, sp_kind
+    from message m join space s using (space_id)
+    where m.message_id = new.thread_root_id and m.space_id = new.space_id and m.thread_root_id is null;
+    if found then
+      if sp_kind = 'private' then
+        eff_epoch := least(eff_epoch, root_epoch);
+      end if;
+      if coalesce(cardinality(root_labels), 0) > 0 then
+        eff_labels := coalesce(
+          array(select distinct x from unnest(eff_labels || root_labels) as x order by 1),
+          '{}'::int[]
+        );
+      end if;
+    else
+      eff_epoch := 0;
+    end if;
+  end if;
   insert into search_entry (kind, ref_id, space_id, epoch, label_ids, author, created_at, tsv)
-  values (case when new.kind = 'agent' then 'answer' else 'message' end, new.message_id, new.space_id, new.epoch,
-          new.label_ids, case when new.kind = 'agent' then 'agent' else new.author end, new.created_at,
+  values (case when new.kind = 'agent' then 'answer' else 'message' end, new.message_id, new.space_id, eff_epoch,
+          eff_labels, case when new.kind = 'agent' then 'agent' else new.author end, new.created_at,
           conclave_search_vector(words))
   on conflict (kind, ref_id) do update
     set epoch = excluded.epoch, label_ids = excluded.label_ids, tsv = excluded.tsv;
@@ -169,7 +192,7 @@ end;
 $$;
 
 drop trigger if exists trg_search_message on message;
-create trigger trg_search_message after insert or update of body, label_ids, epoch or delete on message
+create trigger trg_search_message after insert or update of body, label_ids, epoch, thread_root_id or delete on message
   for each row execute function conclave_index_message();
 drop trigger if exists trg_search_note on memory;
 create trigger trg_search_note after insert or update or delete on memory

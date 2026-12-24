@@ -136,6 +136,59 @@ def live_thread_visibility(conn, space_id: str, thread_root_id: str | None) -> t
     return int(root["epoch"]), list(root["label_ids"] or [])
 
 
+def effective_thread_visibility(
+    conn,
+    space: dict,
+    *,
+    epoch: int,
+    label_ids: Iterable[int] = (),
+    thread_root_id: str | None = None,
+    task: dict | None = None,
+    source_message: dict | None = None,
+) -> tuple[int, list[int], str | None]:
+    """Single rule for anything produced inside a thread or copied from a message.
+
+    Anything produced inside a thread (or copied from a threaded message) is AT MOST as visible as the
+    thread's first message:
+    - In ``private`` rooms, ``epoch`` is clamped to ``min(epoch, root.epoch)`` (and ``source_message.epoch``
+      when given).
+    - ``label_ids`` always includes the union of ``root.label_ids`` (and ``source_message.label_ids`` when
+      given).
+    - Returns ``(effective_epoch, effective_label_ids, thread_root_id)``.
+    """
+    eff_epoch = int(epoch)
+    eff_labels = {int(x) for x in label_ids}
+    root_id = thread_root_id
+    if source_message is not None:
+        if space["kind"] == "private" and source_message.get("epoch") is not None:
+            eff_epoch = min(eff_epoch, int(source_message["epoch"]))
+        eff_labels |= {int(x) for x in (source_message.get("label_ids") or [])}
+        if not root_id:
+            root_id = source_message.get("thread_root_id")
+    if task is not None and not root_id:
+        root_id = task.get("thread_root_id")
+        if not root_id and task.get("root_task_id") and task["root_task_id"] != task.get("task_id"):
+            rt = conn.execute(
+                "select thread_root_id from task where task_id = %s",
+                (task["root_task_id"],),
+            ).fetchone()
+            if rt:
+                root_id = rt.get("thread_root_id")
+    if root_id:
+        root = conn.execute(
+            "select epoch, label_ids, thread_root_id from message where message_id = %s and space_id = %s",
+            (root_id, space["space_id"]),
+        ).fetchone()
+        if root and root["thread_root_id"] is None:
+            if space["kind"] == "private":
+                eff_epoch = min(eff_epoch, int(root["epoch"]))
+            eff_labels |= {int(x) for x in (root["label_ids"] or [])}
+        elif space["kind"] == "private":
+            # Fail closed if a referenced thread root is missing or malformed.
+            eff_epoch = 0
+    return eff_epoch, sorted(eff_labels), root_id
+
+
 def visible_thread(
     conn,
     space_id: str,

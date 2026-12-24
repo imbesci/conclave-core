@@ -22,7 +22,7 @@ from .mentions import parse_mentions, room_people
 from .send_gate import require_verified_message
 from .threads import add_thread_summaries, require_thread
 from .viewer_access import (
-    live_thread_visibility,
+    effective_thread_visibility,
     message_visible_in_scope,
     room_scope,
     visible_artifact,
@@ -186,7 +186,9 @@ def build_messages_router(db: Database) -> APIRouter:
                             msg_epoch = min(msg_epoch, int(art["epoch"]))
                     if attached:
                         msg_body["attachments"] = attached
-            label_ids_sorted = sorted(msg_labels)
+            msg_epoch, label_ids_sorted, _rid = effective_thread_visibility(
+                conn, space, epoch=msg_epoch, label_ids=msg_labels, thread_root_id=body.thread_root_id
+            )
             conn.execute(
                 """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id, thread_root_id)
                    values (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
@@ -228,21 +230,14 @@ def build_messages_router(db: Database) -> APIRouter:
                         "update space set name = %s, title_customized = true where space_id = %s and not title_customized",
                         (auto_title, space_id),
                     )
-            eff_epoch = msg_epoch
-            eff_labels = list(label_ids_sorted)
-            if body.thread_root_id:
-                r_epoch, r_labels = live_thread_visibility(conn, space_id, body.thread_root_id)
-                if r_epoch is not None:
-                    eff_epoch = min(eff_epoch, r_epoch)
-                eff_labels = sorted(set(eff_labels) | set(r_labels))
             hub.publish_space_event(
                 space_id,
                 "message",
                 epoch=msg_epoch,
                 task_id=body.task_id,
                 thread_root_id=body.thread_root_id,
-                vis_epoch=eff_epoch,
-                vis_labels=eff_labels,
+                vis_epoch=msg_epoch,
+                vis_labels=label_ids_sorted,
                 conn=conn,
             )
         return {"message_id": message_id, "epoch": msg_epoch, "label_ids": label_ids_sorted}
@@ -451,6 +446,7 @@ def build_messages_router(db: Database) -> APIRouter:
                     raise HTTPException(404, "unknown artifact series")
                 if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > body.epoch):
                     raise HTTPException(404, "unknown artifact series")
+            art_epoch = int(body.epoch)
             if parent is not None:
                 series_id = parent["series_id"]
                 conn.execute("select artifact_id from artifact where series_id = %s for update", (series_id,))
@@ -460,6 +456,19 @@ def build_messages_router(db: Database) -> APIRouter:
                 version = int(max_row["mv"] or 1) + 1
                 parent_id = parent["artifact_id"]
                 lids = sorted(set(lids) | set(parent["label_ids"] or []))
+                if space["kind"] == "private":
+                    art_epoch = min(art_epoch, int(parent["epoch"]))
+            art_task = (
+                conn.execute(
+                    "select task_id, root_task_id, thread_root_id from task where task_id = %s and space_id = %s",
+                    (body.task_id, body.space_id),
+                ).fetchone()
+                if body.task_id
+                else None
+            )
+            art_epoch, lids, root_id = effective_thread_visibility(
+                conn, space, epoch=art_epoch, label_ids=lids, task=art_task
+            )
             sha = body.content_sha256 or str(body.meta.get("raw_sha256") or "")
             conn.execute(
                 """insert into artifact (
@@ -470,7 +479,7 @@ def build_messages_router(db: Database) -> APIRouter:
                 (
                     artifact_id,
                     body.space_id,
-                    body.epoch,
+                    art_epoch,
                     body.task_id,
                     lids,
                     body.uri,
@@ -487,7 +496,15 @@ def build_messages_router(db: Database) -> APIRouter:
                     json.dumps(body.meta or {}),
                 ),
             )
-            hub.publish_space_event(body.space_id, "artifact", epoch=int(body.epoch), conn=conn)
+            hub.publish_space_event(
+                body.space_id,
+                "artifact",
+                epoch=art_epoch,
+                thread_root_id=root_id,
+                vis_epoch=art_epoch,
+                vis_labels=lids,
+                conn=conn,
+            )
         return {"artifact_id": artifact_id, "series_id": series_id, "version": version, "render_mode": rmode}
 
 

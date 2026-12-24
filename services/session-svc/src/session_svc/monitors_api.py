@@ -153,25 +153,32 @@ def build_monitors_router(db: Database) -> APIRouter:
             definition = clean_definition(body)
             people = clean_people(conn, space_id, body.tell_people, body.created_by)
             # What it was written from decides who may see it: an answer some people here can't read stays that way.
-            epoch, labels, found, task_id = space["current_epoch"], set(), {}, None
+            from .viewer_access import effective_thread_visibility
+
+            epoch, labels, found, task_id = int(space["current_epoch"]), set(), {}, None
             if body.message_id:
                 msg = source_message(conn, space, scope, body.message_id)
-                epoch, labels = min(epoch, msg["epoch"]), set(msg["label_ids"])
+                eff_epoch, eff_labels, _rid = effective_thread_visibility(
+                    conn, space, epoch=epoch, label_ids=labels, source_message=msg
+                )
+                epoch, labels = eff_epoch, set(eff_labels)
             if body.draft_id:
                 draft = own_draft(conn, body.draft_id, scope, space_id)
-                epoch, labels = min(epoch, draft["epoch"]), labels | set(draft["label_ids"])
+                epoch = min(epoch, int(draft["epoch"])) if space["kind"] == "private" else int(space["current_epoch"])
+                labels = labels | set(draft["label_ids"])
                 task_id = draft["task_id"]
                 if draft["status"] == "ready" and task_id:
                     found = match_readings(
                         definition, [(r["subject"], r["figure"], unpack(r)) for r in draft["readings"]]
                     )
+            mon_epoch = epoch if space["kind"] == "private" else int(space["current_epoch"])
             m = create_monitor(
                 conn, space=space, definition=definition, tell_people=people, created_by=body.created_by,
-                epoch=epoch if space["kind"] == "private" else space["current_epoch"], label_ids=sorted(labels),
+                epoch=mon_epoch, label_ids=sorted(labels),
                 source_message_id=body.message_id,
             )  # fmt: skip
             if found and task_id:
-                start_from(conn, m, found, task_id=task_id, epoch=draft["epoch"], labels=sorted(labels))
+                start_from(conn, m, found, task_id=task_id, epoch=mon_epoch, labels=sorted(labels))
             if len(found) < len(m["subjects"]) * len(m["figures"]):
                 m = conn.execute("select * from monitor where monitor_id = %s for update", (m["monitor_id"],)).fetchone()
                 start_check(conn, m, "first")
@@ -363,11 +370,15 @@ def build_monitors_router(db: Database) -> APIRouter:
             ).fetchone()
             if made:  # the same call again, after a lost reply
                 return {**_announce(made), "needs_confirmation": made["state"] == "confirm"}
+            from .viewer_access import effective_thread_visibility
+
             wait = bool(task["parent_task_id"]) or _read_other_material(conn, task)
-            labels = _context_label_set(conn, task)
+            eff_epoch, labels, _rid = effective_thread_visibility(
+                conn, space, epoch=int(task["epoch"]), label_ids=_context_label_set(conn, task), task=task
+            )
             m = create_monitor(
                 conn, space=space, definition=definition, tell_people=people, created_by=task["requested_by"],
-                epoch=task["epoch"], label_ids=labels, state="confirm" if wait else "watching",
+                epoch=eff_epoch, label_ids=labels, state="confirm" if wait else "watching",
                 source_task_id=task["root_task_id"], source_call=body.call_id,
             )  # fmt: skip
             checked = [
@@ -375,7 +386,7 @@ def build_monitors_router(db: Database) -> APIRouter:
                 for r in body.readings
             ]
             found = match_readings(definition, checked)
-            start_from(conn, m, found, task_id=task["root_task_id"], epoch=task["epoch"], labels=labels)
+            start_from(conn, m, found, task_id=task["root_task_id"], epoch=eff_epoch, labels=labels)
             m = conn.execute("select * from monitor where monitor_id = %s for update", (m["monitor_id"],)).fetchone()
             if not wait and len(found) < len(m["subjects"]) * len(m["figures"]):
                 start_check(conn, m, "first")

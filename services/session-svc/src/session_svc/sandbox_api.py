@@ -167,30 +167,40 @@ def build_sandbox_router(db: Database) -> APIRouter:
         if "\x00" in body.actor or (body.thread_root_id and "\x00" in body.thread_root_id):
             raise HTTPException(400, "NUL bytes are not permitted in text fields")
         with db.tx() as conn:
+            from .viewer_access import effective_thread_visibility
+
             space, _min_epoch, _mine = room_scope(conn, space_id, body.actor)
             thread = None if space["kind"] == "personal" else body.thread_root_id
-            vis_epoch = int(space["current_epoch"])
-            vis_labels: list[int] = []
             if thread:
-                root, _sp, _me, _mi = visible_thread(conn, space_id, thread, body.actor)
-                vis_epoch = min(vis_epoch, int(root["epoch"]))
-                vis_labels = list(root["label_ids"] or [])
-            emit(conn, RESET_KIND, ref_id=thread or "", space_id=space_id, epoch=space["current_epoch"], actor=body.actor)
+                visible_thread(conn, space_id, thread, body.actor)
+            vis_epoch, vis_labels, _rid = effective_thread_visibility(
+                conn, space, epoch=int(space["current_epoch"]), thread_root_id=thread
+            )
+            emit(
+                conn,
+                RESET_KIND,
+                ref_id=thread or "",
+                space_id=space_id,
+                epoch=vis_epoch,
+                actor=body.actor,
+                label_ids=vis_labels,
+            )
             conn.execute(
-                """insert into message (message_id, space_id, epoch, author, kind, body, thread_root_id)
-                   values (%s, %s, %s, 'system', 'event', %s, %s)""",
+                """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, thread_root_id)
+                   values (%s, %s, %s, 'system', 'event', %s, %s, %s)""",
                 (
                     new_id("msg"),
                     space_id,
-                    space["current_epoch"],
+                    vis_epoch,
                     json.dumps({"text": "Python was started fresh · earlier variables and working files are gone"}),
+                    vis_labels,
                     thread,
                 ),
             )
             hub.publish_space_event(
                 space_id,
                 "message",
-                epoch=space["current_epoch"],
+                epoch=vis_epoch,
                 thread_root_id=thread,
                 vis_epoch=vis_epoch,
                 vis_labels=vis_labels,

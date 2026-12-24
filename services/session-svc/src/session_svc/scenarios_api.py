@@ -41,7 +41,7 @@ from .stored_files import (
     version_epoch,
 )
 from .uploads import _division_upload_labels, _room_file_min_epoch
-from .viewer_access import room_scope, visible_artifact_scope
+from .viewer_access import effective_thread_visibility, room_scope, visible_artifact_scope
 
 AgentsOrCoreCaller = require_caller_roles(
     "agents:conclave-agents-worker", "agents:conclave-agents-api", "core:conclave-core"
@@ -179,6 +179,7 @@ def _insert_scenario_version(
     template_id: str | None = None,
     post_message: bool = False,
     message_text: str | None = None,
+    thread_root_id: str | None = None,
 ) -> dict[str, Any]:
     raw_json = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
     raw_bytes = raw_json.encode("utf-8")
@@ -265,16 +266,28 @@ def _insert_scenario_version(
         message_id = new_id("msg")
         conn.execute(
             """
-            insert into message (message_id, space_id, epoch, author, kind, body, label_ids)
-            values (%s, %s, %s, %s, 'chat', %s, %s)
+            insert into message (message_id, space_id, epoch, author, kind, body, label_ids, thread_root_id)
+            values (%s, %s, %s, %s, 'chat', %s, %s, %s)
             """,
-            (message_id, space["space_id"], epoch, actor_id, json.dumps(msg_body), label_ids),
+            (message_id, space["space_id"], epoch, actor_id, json.dumps(msg_body), label_ids, thread_root_id),
         )
         hub.publish_space_event(
-            space["space_id"], "message", epoch=epoch, vis_epoch=epoch, vis_labels=label_ids, conn=conn
+            space["space_id"],
+            "message",
+            epoch=epoch,
+            thread_root_id=thread_root_id,
+            vis_epoch=epoch,
+            vis_labels=label_ids,
+            conn=conn,
         )
     hub.publish_space_event(
-        space["space_id"], "artifact", epoch=epoch, vis_epoch=epoch, vis_labels=label_ids, conn=conn
+        space["space_id"],
+        "artifact",
+        epoch=epoch,
+        thread_root_id=thread_root_id,
+        vis_epoch=epoch,
+        vis_labels=label_ids,
+        conn=conn,
     )
     return {**dict(row), "_message_id": message_id}
 
@@ -856,11 +869,14 @@ def build_scenarios_router(db: Database) -> APIRouter:
             lids = sorted(set(_task_taint_labels(conn, task, space)) | extra_labels)
             if not label_set_readable(lids, permitted):
                 raise HTTPException(403, "task labels exceed current room epoch")
+            eff_epoch, lids, root_id = effective_thread_visibility(
+                conn, space, epoch=int(task["epoch"]), label_ids=lids, task=task
+            )
 
             art = _insert_scenario_version(
                 conn,
                 space=space,
-                epoch=int(task["epoch"]),
+                epoch=eff_epoch,
                 doc=doc,
                 model=model,
                 label_ids=lids,
@@ -869,6 +885,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 task_id=task_id,
                 author_role=task["agent_role"],
                 save_note=body.note,
+                thread_root_id=root_id,
             )
             run = model.run()
             return {
@@ -1069,11 +1086,15 @@ def build_scenarios_router(db: Database) -> APIRouter:
             lids = sorted(set(_task_taint_labels(conn, task, space)) | set(parent["label_ids"] or []) | extra_labels)
             if not label_set_readable(lids, permitted):
                 raise HTTPException(403, "task labels exceed current room epoch")
+            upd_epoch = min(int(task["epoch"]), int(parent["epoch"])) if space["kind"] == "private" else int(task["epoch"])
+            eff_epoch, lids, root_id = effective_thread_visibility(
+                conn, space, epoch=upd_epoch, label_ids=lids, task=task
+            )
 
             art = _insert_scenario_version(
                 conn,
                 space=space,
-                epoch=int(task["epoch"]),
+                epoch=eff_epoch,
                 doc=doc,
                 model=model,
                 label_ids=lids,
@@ -1083,6 +1104,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 author_role=task["agent_role"],
                 parent=parent,
                 save_note=body.note,
+                thread_root_id=root_id,
             )
             run = model.run()
             return {

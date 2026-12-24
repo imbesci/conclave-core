@@ -61,6 +61,9 @@ def notify(
         if not person or not person["active"] or person["is_service"]:
             continue
         if space_id:
+            from .compliance import expire_wall_crossings
+
+            expire_wall_crossings(conn, space_id=space_id, principal_id=pid)
             member = conn.execute(
                 """select m.joined_epoch, s.kind from space_member m join space s using (space_id)
                    where m.space_id = %s and m.principal_id = %s""",
