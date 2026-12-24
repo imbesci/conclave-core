@@ -14,12 +14,11 @@ People use the first set of endpoints, agents the ones under ``/v1/tasks/{task_i
 
 from __future__ import annotations
 
-import json
 from typing import Any, Literal
 
 from conclave_db import Database
-from conclave_labels import Label, label_set_readable
-from conclave_policy import intern_label, viewer_permitted
+from conclave_labels import label_set_readable
+from conclave_policy import viewer_permitted
 from conclave_service import EdgeOrCoreCaller
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -54,6 +53,7 @@ from .monitor_store import (
     viewer_in,
     visible_monitor,
 )
+from .room_files import log_reads
 
 
 class CreateIn(MonitorIn):
@@ -443,15 +443,7 @@ def build_monitors_router(db: Database) -> APIRouter:
 
     def _log_read(conn, task: dict, m: dict, labels: list[int], values: list[str]) -> None:
         evidence = {"kind": "monitor", "title": m["name"], "text": "\n".join(values)[:4000], "untrusted": True}
-        for i, lid in enumerate(labels or [int(intern_label(conn, Label.of([], [])))]):
-            conn.execute(
-                """insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
-                   values (%s, %s, %s, 'monitors', %s, %s)""",
-                (
-                    task["task_id"], task["root_task_id"], lid, m["monitor_id"],
-                    json.dumps(evidence) if i == 0 else "{}",
-                ),
-            )  # fmt: skip
+        log_reads(conn, task, "monitors", [(m["monitor_id"], labels, evidence)])
 
     @router.post("/v1/tasks/{task_id}/monitors/{monitor_id}/pause")
     def agent_pause(task_id: str, monitor_id: str, _=AgentsCaller) -> dict:
@@ -477,6 +469,7 @@ def build_monitors_router(db: Database) -> APIRouter:
                               pending = '[]' where monitor_id = %s returning *""",
                     (monitor_id,),
                 ).fetchone()
+            _log_read(conn, task, m, list(m["label_ids"] or []), [])
             return _announce(m)
 
     return router

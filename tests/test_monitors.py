@@ -1440,3 +1440,21 @@ def test_revised_files_and_inline_artifacts_reach_monitors_once(w, tx, monkeypat
         _job("monitor-events")
     assert _due(tx, mid) is not None
     assert handled == [("file.text_ready", v3_inline)]
+
+
+def test_monitor_agent_tools_log_reads_even_with_empty_labels(w, tx):
+    room = _room(w)
+    m = _create(w, room)
+    mid = m["monitor_id"]
+
+    t_list = _lead(w, room)
+    w["s"].get(f"/v1/tasks/{t_list}/monitors").raise_for_status()
+    with tx() as conn:
+        n_list = conn.execute("select count(*)::int as n from read_log where root_task_id = %s and server = 'monitors'", (t_list,)).fetchone()["n"]
+    assert n_list >= 1
+
+    t_pause = _lead(w, room)
+    w["s"].post(f"/v1/tasks/{t_pause}/monitors/{mid}/pause").raise_for_status()
+    with tx() as conn:
+        n_pause = conn.execute("select count(*)::int as n from read_log where root_task_id = %s and server = 'monitors'", (t_pause,)).fetchone()["n"]
+    assert n_pause >= 1

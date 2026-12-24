@@ -33,6 +33,7 @@ from .epochs import epoch_info
 from .evidence import check_evidence, source_text
 from .helpers import _principal, _space
 from .live import hub
+from .room_files import log_reads
 from .stored_files import (
     MAX_CHUNK_CHARS,
     StoredFile,
@@ -467,22 +468,13 @@ def _check_and_enrich_agent_sources(
                 ref = ref.model_copy(update={"artifact_id": art_id})
                 raw_src["artifact_id"] = art_id
                 extra_labels |= set(art["label_ids"] or [])
-                # Ensure read_log records taint for this cited room file.
-                for lid in art["label_ids"] or []:
-                    conn.execute(
-                        """
-                        insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
-                        values (%s, %s, %s, %s, %s, %s)
-                        """,
-                        (
-                            task["task_id"],
-                            root_id,
-                            int(lid),
-                            ref.server,
-                            ref.object_ref,
-                            json.dumps({"artifact_id": art_id}),
-                        ),
-                    )
+                # Always record a read_log row (even when label_ids is empty) so FIDES marks untrusted reads.
+                log_reads(
+                    conn,
+                    task,
+                    ref.server,
+                    [(ref.object_ref, list(art["label_ids"] or []), {"artifact_id": art_id})],
+                )
                 continue
 
             # Otherwise verify the run actually read this source in `read_log`.
@@ -961,20 +953,18 @@ def build_scenarios_router(db: Database) -> APIRouter:
             if not label_set_readable(art["label_ids"], permitted):
                 raise HTTPException(404, "calculator not found")
 
-            for lid in art["label_ids"] or []:
-                conn.execute(
-                    """
-                    insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
-                    values (%s, %s, %s, 'artifacts', %s, %s)
-                    """,
+            log_reads(
+                conn,
+                task,
+                "artifacts",
+                [
                     (
-                        task_id,
-                        task["root_task_id"],
-                        int(lid),
                         art["artifact_id"],
-                        json.dumps({"kind": "scenario", "artifact_id": art["artifact_id"], "title": art["title"]}),
-                    ),
-                )
+                        list(art["label_ids"] or []),
+                        {"kind": "scenario", "artifact_id": art["artifact_id"], "title": art["title"]},
+                    )
+                ],
+            )
 
             doc = json.loads(art["inline_content"])
             model = sm.load(doc)
@@ -1023,20 +1013,18 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "calculator not found")
 
             parent_art_id = parent["artifact_id"]
-            for lid in parent["label_ids"] or []:
-                conn.execute(
-                    """
-                    insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
-                    values (%s, %s, %s, 'artifacts', %s, %s)
-                    """,
+            log_reads(
+                conn,
+                task,
+                "artifacts",
+                [
                     (
-                        task_id,
-                        task["root_task_id"],
-                        int(lid),
                         parent_art_id,
-                        json.dumps({"kind": "scenario", "artifact_id": parent_art_id, "title": parent["title"]}),
-                    ),
-                )
+                        list(parent["label_ids"] or []),
+                        {"kind": "scenario", "artifact_id": parent_art_id, "title": parent["title"]},
+                    )
+                ],
+            )
 
         # Phase 2: re-check task/epoch atomically, validate, check sources/DLP, lock series, and insert v(N+1).
         with db.tx() as conn:
