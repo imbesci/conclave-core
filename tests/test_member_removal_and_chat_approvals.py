@@ -274,6 +274,12 @@ def test_late_joiner_cannot_probe_prejoin_peer_approval_outcome_via_chat_bridge(
     apr_id = f"apr_chatpj_{t}"
     ws_id = f"ws_{t}"
     with _tx() as conn:
+        prev_slack = conn.execute(
+            "select enabled from notification_channel where channel = 'slack'"
+        ).fetchone()
+        prev_conn = conn.execute(
+            "select * from chat_connection where provider = 'slack'"
+        ).fetchone()
         conn.execute("update notification_channel set enabled = true where channel = 'slack'")
         conn.execute(
             """insert into chat_connection (provider, workspace_id, workspace_name, bot_name, state, seen_at)
@@ -304,44 +310,66 @@ def test_late_joiner_cannot_probe_prejoin_peer_approval_outcome_via_chat_bridge(
             (f"cha_c_{t}", ws_id, f"U_CAROL_{t}", carol, f"cha_b_{t}", ws_id, f"U_BOB_{t}", bob),
         )
 
-    # Epoch 2: Carol joins late (joined_epoch = 2 > t1.epoch = 1).
-    s.post(f"/v1/spaces/{room}/members", json={"principal_id": carol, "added_by": alice}).raise_for_status()
+    try:
+        # Epoch 2: Carol joins late (joined_epoch = 2 > t1.epoch = 1).
+        s.post(f"/v1/spaces/{room}/members", json={"principal_id": carol, "added_by": alice}).raise_for_status()
 
-    r_carol = s.post(
-        "/v1/chat/slack/events",
-        json={
-            "event_id": f"ev_c_{t}",
-            "type": "decide",
-            "workspace_id": ws_id,
-            "user_id": f"U_CAROL_{t}",
-            "user_name": "Carol",
-            "scope": "personal",
-            "conversation_id": f"D_CAROL_{t}",
-            "approval_id": apr_id,
-            "allow": True,
-        },
-    )
-    assert r_carol.status_code == 200, r_carol.text
-    carol_text = " | ".join(rep.get("text", "") for rep in r_carol.json().get("replies", []))
-    assert "Approved" not in carol_text and "Bob" not in carol_text, (
-        f"Late joiner Carol learned pre-join peer approval outcome via chat bridge: {carol_text!r}"
-    )
+        r_carol = s.post(
+            "/v1/chat/slack/events",
+            json={
+                "event_id": f"ev_c_{t}",
+                "type": "decide",
+                "workspace_id": ws_id,
+                "user_id": f"U_CAROL_{t}",
+                "user_name": "Carol",
+                "scope": "personal",
+                "conversation_id": f"D_CAROL_{t}",
+                "approval_id": apr_id,
+                "allow": True,
+            },
+        )
+        assert r_carol.status_code == 200, r_carol.text
+        carol_text = " | ".join(rep.get("text", "") for rep in r_carol.json().get("replies", []))
+        assert "Approved" not in carol_text and "Bob" not in carol_text, (
+            f"Late joiner Carol learned pre-join peer approval outcome via chat bridge: {carol_text!r}"
+        )
 
-    # Positive check: epoch-1 member Bob still sees the outcome.
-    r_bob = s.post(
-        "/v1/chat/slack/events",
-        json={
-            "event_id": f"ev_b_{t}",
-            "type": "decide",
-            "workspace_id": ws_id,
-            "user_id": f"U_BOB_{t}",
-            "user_name": "Bob",
-            "scope": "personal",
-            "conversation_id": f"D_BOB_{t}",
-            "approval_id": apr_id,
-            "allow": True,
-        },
-    )
-    assert r_bob.status_code == 200, r_bob.text
-    bob_text = " | ".join(rep.get("text", "") for rep in r_bob.json().get("replies", []))
-    assert "Approved" in bob_text, f"Epoch-1 member Bob should still see approval outcome: {bob_text!r}"
+        # Positive check: epoch-1 member Bob still sees the outcome.
+        r_bob = s.post(
+            "/v1/chat/slack/events",
+            json={
+                "event_id": f"ev_b_{t}",
+                "type": "decide",
+                "workspace_id": ws_id,
+                "user_id": f"U_BOB_{t}",
+                "user_name": "Bob",
+                "scope": "personal",
+                "conversation_id": f"D_BOB_{t}",
+                "approval_id": apr_id,
+                "allow": True,
+            },
+        )
+        assert r_bob.status_code == 200, r_bob.text
+        bob_text = " | ".join(rep.get("text", "") for rep in r_bob.json().get("replies", []))
+        assert "Approved" in bob_text, f"Epoch-1 member Bob should still see approval outcome: {bob_text!r}"
+    finally:
+        with _tx() as conn:
+            if prev_slack is not None:
+                conn.execute(
+                    "update notification_channel set enabled = %s where channel = 'slack'",
+                    (prev_slack["enabled"],),
+                )
+            if prev_conn is None:
+                conn.execute("delete from chat_connection where provider = 'slack'")
+            else:
+                conn.execute(
+                    """update chat_connection set workspace_id = %s, workspace_name = %s, bot_name = %s, state = %s, seen_at = %s
+                       where provider = 'slack'""",
+                    (
+                        prev_conn["workspace_id"],
+                        prev_conn["workspace_name"],
+                        prev_conn["bot_name"],
+                        prev_conn["state"],
+                        prev_conn["seen_at"],
+                    ),
+                )

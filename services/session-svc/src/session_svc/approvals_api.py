@@ -72,12 +72,10 @@ def _decide_approval_in_tx(
 
     person = require_active_principal(conn, principal_id)
     if row["status"] != "pending":
-        if not viewer_may_read_approval(conn, row, principal_id, person=person):
+        if not viewer_may_read_approval(conn, row, principal_id, person=person, include_future_stages=True):
             raise HTTPException(403, "not authorized to decide this approval stage")
         if row["status"] == "expired":
             raise HTTPException(409, "approval has expired")
-        if row["status"] == "cancelled":
-            raise HTTPException(409, "approval was cancelled")
         return row
     task = _task(conn, row["task_id"])
     if task["status"] != "running":

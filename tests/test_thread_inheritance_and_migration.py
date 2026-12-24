@@ -352,6 +352,11 @@ def test_prejoin_thread_artifacts_scenarios_monitors_and_resets_inherit_root_epo
     assert mon_id not in carol_mons
     assert mon_id in alice_mons
 
+    # Clean up the monitor and its queued first-check agent_launch so later suites see an empty launch queue.
+    s.delete(f"/v1/monitors/{mon_id}", params={"actor": alice}).raise_for_status()
+    with _tx() as conn:
+        conn.execute("update agent_launch set status = 'cancelled' where space_id = %s and status = 'queued'", (room,))
+
 
 def test_prejoin_thread_past_author_does_not_leak_via_search_from_filter(apps):
     """Finding 10: search_entry clamps thread replies to root visibility and past_authors checks roots too,
