@@ -874,3 +874,74 @@ def test_private_room_new_versions_preserve_base_epoch_across_edits_uploads_and_
     with db.tx() as conn:
         v3_row = conn.execute("select epoch from artifact where artifact_id = %s", (end["new_artifact_id"],)).fetchone()
         assert v3_row["epoch"] == 1
+
+
+def test_address_warns_sender_before_sending_message_with_prejoin_file_without_leaking(apps, world):
+    """Leftover #17: /address warns the sender which late joiners won't see a message attaching a pre-join file,
+    while hiding everything from the late joiner and outsiders."""
+    s = apps["session"]
+    room = _room(s, world, "ada", "bo")
+    old_file = _stored(s, room, world["ada"], "Prejoin Terms.pdf", "pdf")["artifact_id"]
+
+    # Before anyone else joins, no one is excluded.
+    r0 = s.post(
+        f"/v1/spaces/{room}/address",
+        json={"author": world["ada"], "text": "Please review", "to": "people", "artifact_ids": [old_file]},
+    )
+    assert r0.status_code == 200 and r0.json()["hidden_from"] == [] and r0.json()["attachment_notice"] == ""
+
+    # Cy joins at epoch 2.
+    s.post(f"/v1/spaces/{room}/members", json={"principal_id": world["cy"], "added_by": world["ada"]}).raise_for_status()
+    r1 = s.post(
+        f"/v1/spaces/{room}/address",
+        json={"author": world["ada"], "text": "", "to": "people", "artifact_ids": [old_file]},
+    )
+    assert r1.status_code == 200
+    b1 = r1.json()
+    assert [p["principal_id"] for p in b1["hidden_from"]] == [world["cy"]]
+    assert f"Cy {world['tag']} won't see this message, because the file is from before they joined." == b1["attachment_notice"]
+
+    # Agent mode also warns the sender cleanly.
+    r_agent = s.post(
+        f"/v1/spaces/{room}/address",
+        json={"author": world["ada"], "text": "Summarize this", "to": "agent", "artifact_ids": [old_file]},
+    )
+    assert r_agent.status_code == 200 and "can't open" in r_agent.json()["attachment_notice"]
+
+    # Dee joins at epoch 3 -> both Cy and Dee are named to Ada.
+    s.post(f"/v1/spaces/{room}/members", json={"principal_id": world["dee"], "added_by": world["ada"]}).raise_for_status()
+    r2 = s.post(
+        f"/v1/spaces/{room}/address",
+        json={"author": world["ada"], "text": "FYI", "to": "people", "artifact_ids": [old_file]},
+    )
+    assert r2.status_code == 200
+    assert {p["principal_id"] for p in r2.json()["hidden_from"]} == {world["cy"], world["dee"]}
+    assert "won't see this message" in r2.json()["attachment_notice"]
+
+    # A file uploaded AFTER Dee joined excludes nobody.
+    new_file = _stored(s, room, world["ada"], "Current Terms.pdf", "pdf")["artifact_id"]
+    r_new = s.post(
+        f"/v1/spaces/{room}/address",
+        json={"author": world["ada"], "text": "FYI", "to": "people", "artifact_ids": [new_file]},
+    )
+    assert r_new.status_code == 200 and r_new.json()["hidden_from"] == [] and r_new.json()["attachment_notice"] == ""
+
+    # Late joiner probing /address with the pre-join artifact gets 404 (learns nothing).
+    assert (
+        s.post(
+            f"/v1/spaces/{room}/address",
+            json={"author": world["cy"], "text": "probe", "to": "people", "artifact_ids": [old_file]},
+        ).status_code
+        == 404
+    )
+
+    # Actually sending the message still hides it from Cy and Dee while showing it to Bo.
+    sent = s.post(
+        f"/v1/spaces/{room}/messages",
+        json={"author": world["ada"], "kind": "chat", "body": {"text": "Quiet check"}, "artifact_ids": [old_file]},
+    )
+    assert sent.status_code == 200 and sent.json()["epoch"] == 1
+    mid = sent.json()["message_id"]
+    assert any(m["message_id"] == mid for m in s.get(f"/v1/spaces/{room}/messages", params={"viewer": world["bo"]}).json())
+    assert all(m["message_id"] != mid for m in s.get(f"/v1/spaces/{room}/messages", params={"viewer": world["cy"]}).json())
+    assert all(m["message_id"] != mid for m in s.get(f"/v1/spaces/{room}/messages", params={"viewer": world["dee"]}).json())
