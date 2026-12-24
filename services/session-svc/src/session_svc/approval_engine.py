@@ -27,6 +27,7 @@ from .config_common import (
     check_tool_policy_allowed,
     has_role,
 )
+from .live import hub
 
 
 def _groups_touched_by_labels(conn, label_ids: list[int]) -> set[str]:
@@ -839,6 +840,10 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                     )
                 from .bridge import publish_approval_to_bridges
 
+                hub.publish_space_event(
+                    space["space_id"], "message", epoch=eff_epoch, task_id=body.task_id, thread_root_id=root_id,
+                    vis_epoch=eff_epoch, vis_labels=eff_labels, conn=conn,
+                )  # fmt: skip
                 publish_approval_to_bridges(
                     conn,
                     space=space,

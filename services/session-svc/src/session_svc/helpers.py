@@ -14,6 +14,7 @@ from fastapi import HTTPException
 from .compliance import has_active_wall_crossing
 from .config_common import barrier_conflicts
 from .epochs import start_new_epoch
+from .live import hub
 
 _AgentsOrCoreCaller = require_caller_roles(
     "agents:conclave-agents-worker", "agents:conclave-agents-api", "core:conclave-core"
@@ -245,6 +246,7 @@ def _event(conn, space_id: str, epoch: int, text: str, **extra: Any) -> None:
         "insert into message (message_id, space_id, epoch, author, kind, body) values (%s, %s, %s, 'system', 'event', %s)",
         (new_id("msg"), space_id, epoch, json.dumps({"text": text, **extra})),
     )
+    hub.publish_space_event(space_id, "message", epoch=epoch, conn=conn)
 
 
 def _covers(a: str, b: str) -> bool:

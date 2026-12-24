@@ -21,6 +21,7 @@ from .config_api import (
     evaluate_approval_policies,
 )
 from .helpers import _context_label_set, _space, _task
+from .live import hub
 from .send_gate import approval_requested, may_send, require_passed_approval
 
 
@@ -141,6 +142,9 @@ def _decide_approval_in_tx(
                    where approval_id = %s returning *""",
                 (json.dumps(stages), len(stages), clean_reason, approval_id),
             ).fetchone()
+    hub.publish_space_event(
+        task["space_id"], "approval", epoch=int(task["epoch"]), thread_root_id=task.get("thread_root_id"), conn=conn
+    )
     return updated
 
 
@@ -252,6 +256,10 @@ def build_approvals_router(db: Database) -> APIRouter:
                         "update message set body = %s, epoch = %s, label_ids = %s, thread_root_id = %s where message_id = %s",
                         (card_body, eff_epoch, eff_labels, root_id, existing_msg["message_id"]),
                     )
+                hub.publish_space_event(
+                    space["space_id"], "message", epoch=eff_epoch, task_id=body.task_id, thread_root_id=root_id,
+                    vis_epoch=eff_epoch, vis_labels=eff_labels, conn=conn,
+                )  # fmt: skip
                 publish_approval_to_bridges(
                     conn,
                     space=space,

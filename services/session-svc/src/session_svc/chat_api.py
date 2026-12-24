@@ -39,7 +39,6 @@ from .config_common import _require_active
 from .epochs import epoch_info
 from .helpers import _context_label_set, _ensure_personal_space
 from .launches import Outcome, on_result
-from .live import hub
 from .notify import notify
 from .notify_delivery import claim, frozen, record_result
 from .notify_events import action_words, load_approval
@@ -253,7 +252,6 @@ def _ask(conn, provider: str, e: ChatEventIn, pid: str, space_id: str, binding: 
         "insert into chat_task (task_id, provider, conversation_id, thread_ref, binding_id) values (%s, %s, %s, %s, %s)",
         (task["task_id"], provider, e.conversation_id, e.thread_ref, binding["binding_id"] if binding else None),
     )
-    hub.publish_space_event(space_id, "message", epoch=task["epoch"], task_id=task["task_id"], conn=conn)
 
 
 @on_result("chat")

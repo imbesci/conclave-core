@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 
 from .epochs import epoch_info, members, start_new_epoch
 from .jobs import periodic
+from .live import hub
 
 log = logging.getLogger("conclave.compliance")
 
@@ -33,6 +34,7 @@ def _event(conn, space_id: str, epoch: int, text: str, **extra: Any) -> None:
         "insert into message (message_id, space_id, epoch, author, kind, body) values (%s, %s, %s, 'system', 'event', %s)",
         (new_id("msg"), space_id, epoch, json.dumps({"text": text, **extra})),
     )
+    hub.publish_space_event(space_id, "message", epoch=epoch, conn=conn)
 
 
 def _require_compliance(conn, principal_id: str) -> dict:
@@ -115,8 +117,6 @@ def _remove_wall_crossed_member(
     if not deleted:
         return {"space_id": space_id, "removed": False}
     if space["kind"] == "division":
-        from .live import hub
-
         hub.publish_space_event(space_id, "epoch", epoch=int(space["current_epoch"]), conn=conn)
         return {"space_id": space_id, "removed": True, "epoch": space["current_epoch"]}
     info = start_new_epoch(conn, space, "revocation")
@@ -631,6 +631,7 @@ def build_compliance_router(db: Database) -> APIRouter:
                    values (%s, %s, %s, 'agent:release', 'agent', %s, '{}')""",
                 (msg_id, target["space_id"], target["current_epoch"], json.dumps(msg_body)),
             )
+            hub.publish_space_event(target["space_id"], "message", epoch=int(target["current_epoch"]), conn=conn)
             updated = conn.execute(
                 """update release_request
                    set status = 'approved', approver = %s, decided_at = now(), released_message_id = %s

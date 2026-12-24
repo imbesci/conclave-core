@@ -238,6 +238,7 @@ def _post_task_message_in_tx(conn, *, space_id: str, epoch: int, author: str, ta
            values (%s, %s, %s, %s, 'task', %s, %s)""",
         (message_id, space_id, epoch, author, json.dumps(body), task_id),
     )
+    hub.publish_space_event(space_id, "message", epoch=epoch, task_id=task_id, conn=conn)
     return message_id
 
 

@@ -33,6 +33,7 @@ from .config_common import (
     latest_platform_config,
 )
 from .epochs import start_new_epoch
+from .live import hub
 
 DEFAULT_TOKEN_BUDGET_PER_TASK = 1_000_000
 
@@ -492,6 +493,7 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                     ),
                 ),
             )
+            hub.publish_space_event(space_id, "message", epoch=info["epoch"], conn=conn)
         return {"space_id": space_id, "epoch": info["epoch"], "removed_count": len(removed)}
 
     # ------------------------------------------------------------ playbooks & scheduled briefs

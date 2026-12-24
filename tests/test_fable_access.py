@@ -470,3 +470,27 @@ def test_a_second_different_decision_is_not_reported_as_recorded(apps, w):
     assert w.ok(s.post(path, json={"principal_id": ann, "allow": True}))["status"] == "approved"  # a repeated click
     late = s.post(path, json={"principal_id": ann, "allow": False})
     assert late.status_code == 409 and "not recorded" in late.json()["detail"]
+
+
+def test_open_rooms_hear_of_approvals_and_notices_at_once(apps, w, monkeypatch):
+    """The web app reloads a room when told to, so whatever appears in one has to be announced."""
+    from session_svc.live import hub
+
+    heard, real = [], hub.publish_space_event
+    monkeypatch.setattr(hub, "publish_space_event", lambda sid, kind, **k: (heard.append((sid, kind)), real(sid, kind, **k)))
+    s = apps["session"]
+    ann, ben = w.person("ann"), w.person("ben")
+    room = w.room(ann)
+    assert (room, "message") in heard
+    t = w.task(room, ann)
+    heard.clear()
+    a = w.ok(s.post("/v1/approvals", json={
+        "task_id": t["task_id"], "tool": "actions.email_send", "args_digest": "sha256:q",
+        "summary": {"to": ["x@corp.example"], "subject": "s", "body": "b"}}))
+    assert (room, "message") in heard
+    heard.clear()
+    w.ok(s.post(f"/v1/approvals/{a['approval_id']}/decide", json={"principal_id": ann, "allow": True}))
+    assert (room, "approval") in heard
+    heard.clear()
+    w.ok(s.post(f"/v1/spaces/{room}/members", json={"principal_id": ben, "added_by": ann}))
+    assert (room, "message") in heard
