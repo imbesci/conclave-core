@@ -654,9 +654,22 @@ def build_reviews_router(db: Database) -> APIRouter:
     def cancel_review(space_id: str, review_id: str, body: ActorIn, _=EdgeOrCoreCaller) -> dict:
         _reject_nul(space_id, review_id, body.actor)
         with db.tx() as conn:
-            r, *_rest = _visible(conn, space_id, review_id, body.actor, lock=True)
-            if r["requested_by"] != body.actor:
+            preview, *_ = _visible(conn, space_id, review_id, body.actor, lock=False)
+            if preview["requested_by"] != body.actor:
                 raise HTTPException(403, "only the person who asked can stop this")
+            # Lock agent_launch -> task before artifact_review (matching launches.py) so Stop racing submit_result never deadlocks.
+            if preview["status"] == "running":
+                launches = conn.execute(
+                    "select launch_id, task_id from agent_launch where purpose_ref = %s order by launch_id for update",
+                    (review_id,),
+                ).fetchall()
+                task_ids = [row["task_id"] for row in launches if row["task_id"]]
+                if task_ids:
+                    conn.execute(
+                        "select task_id from task where root_task_id = any(%s) order by task_id for update",
+                        (task_ids,),
+                    )
+            r, *_rest = _visible(conn, space_id, review_id, body.actor, lock=True)
             was = r["status"]
             if was in ACTIVE:
                 if was == "running":
