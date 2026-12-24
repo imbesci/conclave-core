@@ -1199,3 +1199,32 @@ def test_personal_session_auto_title_stays_out_of_monitor_safe_titles(w, tx):
             assert "Project Zeus" not in json.dumps(outside_message(conn, n, allow_body=False))
         ob = outside_brief(conn, build_brief(conn, w["ada"]), allow_body=False)
         assert "Project Zeus" not in json.dumps(ob)
+
+
+def test_prejoin_null_epoch_check_stays_hidden_after_share(w, tx):
+    import json
+
+    room = _room(w)
+    m = _create(w, room)
+    mid = m["monitor_id"]
+    secret_err = f"EPOCH1_SECRET_FAILURE_{uuid.uuid4().hex[:6]}"
+    with tx() as conn:
+        # Newly created checks must always have a non-null epoch stamped at start_check
+        started_ep = conn.execute("select epoch from monitor_check where monitor_id = %s", (mid,)).fetchone()["epoch"]
+        assert started_ep == 1
+        conn.execute(
+            "update monitor_check set status = 'ok', ended_at = now() - interval '2 hours' where monitor_id = %s and status = 'running'",
+            (mid,),
+        )
+        # Even a legacy NULL-epoch failed check must not inherit monitor.epoch after share()
+        conn.execute(
+            """insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, status, trigger, problem, created_at, ended_at)
+               values (%s, %s, %s, null, '{}', 'failed', 'manual', %s, now() - interval '1 hour', now() - interval '1 hour')""",
+            (f"mck_null_{uuid.uuid4().hex[:6]}", mid, room, secret_err),
+        )
+    w["s"].post(f"/v1/spaces/{room}/members", json={"principal_id": w["dee"], "added_by": w["ada"]}).raise_for_status()
+    _act(w, mid, "share").raise_for_status()
+    dee_mon = _get(w, mid, w["dee"])
+    assert secret_err not in json.dumps(dee_mon)
+    dee_list = w["s"].get("/v1/monitors", params={"viewer": w["dee"], "space_id": room}).json()["monitors"]
+    assert secret_err not in json.dumps(dee_list)

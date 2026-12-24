@@ -168,9 +168,9 @@ def start_check(conn, m: dict, trigger: str) -> str | None:
         group_key=f"monitors:{m['space_id']}", group_limit=2,
     )  # fmt: skip
     conn.execute(
-        """insert into monitor_check (check_id, monitor_id, space_id, label_ids, trigger, documents, launch_id)
-           values (%s, %s, %s, %s, %s, %s, %s)""",
-        (check_id, m["monitor_id"], m["space_id"], m["label_ids"], trigger, json.dumps(documents), launch_id),
+        """insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, trigger, documents, launch_id)
+           values (%s, %s, %s, %s, %s, %s, %s, %s)""",
+        (check_id, m["monitor_id"], m["space_id"], space["current_epoch"], m["label_ids"], trigger, json.dumps(documents), launch_id),
     )
     return check_id
 

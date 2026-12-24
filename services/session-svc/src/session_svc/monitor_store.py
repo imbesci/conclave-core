@@ -241,7 +241,7 @@ def summaries(conn, monitors: list[dict], scopes: dict[str, Viewer]) -> list[dic
             for c in conn.execute(
                 "select * from monitor_check where monitor_id = %s order by created_at desc limit 10", (m["monitor_id"],)
             ).fetchall()
-            if c["status"] == "running" or scope.may_read({**c, "epoch": c["epoch"] or m["epoch"]})
+            if c["status"] == "running" or scope.may_read({**c, "epoch": 0 if c["epoch"] is None else c["epoch"]})
         ]
         last_alert = conn.execute(
             """select summary, created_at from monitor_alert
@@ -335,6 +335,6 @@ def detail(conn, m: dict, scope: Viewer) -> dict[str, Any]:
                order by created_at desc limit 40""",
             (m["monitor_id"],),
         ).fetchall()
-        if scope.may_read({**c, "epoch": c["epoch"] or m["epoch"]})
+        if scope.may_read({**c, "epoch": 0 if c["epoch"] is None else c["epoch"]})
     ]
     return out
