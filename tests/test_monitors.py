@@ -740,8 +740,9 @@ def test_an_agent_sets_one_up_and_waits_if_it_read_anything(w, tx):
     room = _room(w, w["bo"])
     s = w["s"]
     task = _lead(w, room)
-    r = s.post(f"/v1/tasks/{task}/monitors", json=HEADROOM).json()
+    r = s.post(f"/v1/tasks/{task}/monitors", json={**HEADROOM, "call_id": "call-1"}).json()
     assert (r["state"], r["needs_confirmation"]) == ("watching", False)
+    assert s.post(f"/v1/tasks/{task}/monitors", json={**HEADROOM, "call_id": "call-1"}).json()["monitor_id"] == r["monitor_id"]
 
     task = _lead(w, room)
     _read_record(w, task, 9.1)
@@ -772,7 +773,7 @@ def test_an_agent_lists_what_the_room_may_see_and_may_not_pause_after_reading(w)
     m = _create(w, room)
     _check(w, m, 9.1)
     task = _lead(w, room)
-    (got,) = s.get(f"/v1/tasks/{task}/monitors").json()
+    (got,) = s.get(f"/v1/tasks/{task}/monitors").json()["monitors"]
     assert got["latest"] == ["Northwind Logistics: Covenant headroom 9.1%"] and got["breaches"] == 1
     assert s.get(f"/v1/tasks/{task}/label-set").json()["label_ids"] == [w["label"]]
     assert s.post(f"/v1/tasks/{task}/monitors/{m['monitor_id']}/pause").json()["state"] == "paused"
@@ -787,7 +788,7 @@ def test_an_agent_lists_what_the_room_may_see_and_may_not_pause_after_reading(w)
 
     s.post(f"/v1/spaces/{room}/members", json={"principal_id": w["dee"], "added_by": w["ada"]}).raise_for_status()
     task = _lead(w, room)
-    assert s.get(f"/v1/tasks/{task}/monitors").json() == []
+    assert s.get(f"/v1/tasks/{task}/monitors").json() == {"monitors": [], "label_ids": []}
     assert s.post(f"/v1/tasks/{task}/monitors/{m['monitor_id']}/pause").status_code == 404
 
 
@@ -861,6 +862,7 @@ def test_totals_are_read_from_the_group_they_name(w):
         f"/v1/tasks/{c['task_id']}/reads",
         json={"server": "store1", "items": [{"label_id": w["label"], "object_ref": ref, "evidence": evidence}]},
     ).raise_for_status()
-    _finish(w, c["task_id"], [_reading(m, source_id=ref, field="total", group="Northwind Logistics", unit="USD")])
+    _finish(w, c["task_id"], [_reading(m, source_id="", field="exposure", group="Northwind Logistics", unit="USD")])
     d = _get(w, m["monitor_id"])
     assert d["latest"][0]["shown"] == "$215m" and d["breaches"] == 1
+    assert d["latest"][0]["evidence"]["object_ref"] == ref

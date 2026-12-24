@@ -92,6 +92,7 @@ class AgentReading(BaseModel):
 
 class AgentCreateIn(MonitorIn):
     readings: list[AgentReading] = Field(default_factory=list, max_length=40)
+    call_id: str | None = Field(default=None, max_length=200)
 
 
 def _announce(m: dict) -> dict[str, Any]:
@@ -365,12 +366,17 @@ def build_monitors_router(db: Database) -> APIRouter:
                 raise HTTPException(403, "only a person in the conversation can ask for a monitor")
             definition = clean_definition(body)
             people = clean_people(conn, space["space_id"], body.tell_people, task["requested_by"])
+            made = body.call_id and conn.execute(
+                "select * from monitor where source_task_id = %s and source_call = %s", (task["root_task_id"], body.call_id)
+            ).fetchone()
+            if made:  # the same call again, after a lost reply
+                return {**_announce(made), "needs_confirmation": made["state"] == "confirm"}
             wait = bool(task["parent_task_id"]) or _read_other_material(conn, task)
             labels = _context_label_set(conn, task)
             m = create_monitor(
                 conn, space=space, definition=definition, tell_people=people, created_by=task["requested_by"],
                 epoch=task["epoch"], label_ids=labels, state="confirm" if wait else "watching",
-                source_task_id=task["root_task_id"],
+                source_task_id=task["root_task_id"], source_call=body.call_id,
             )  # fmt: skip
             checked = [
                 (r.subject, r.figure, confirm(conn, task["root_task_id"], r.subject, {**r.model_dump(), "status": "found"}))
@@ -400,7 +406,7 @@ def build_monitors_router(db: Database) -> APIRouter:
             }  # fmt: skip
 
     @router.get("/v1/tasks/{task_id}/monitors")
-    def agent_list(task_id: str, _=AgentsCaller) -> list[dict]:
+    def agent_list(task_id: str, _=AgentsCaller) -> dict:
         """This conversation's monitors with their newest values, logged as read like any other source."""
         with db.tx() as conn:
             task, space, scope = _agent_task(conn, task_id, "monitors.list")
@@ -412,19 +418,20 @@ def build_monitors_router(db: Database) -> APIRouter:
                 ).fetchall()
                 if scope.may_read(m)
             ]
-            out = []
+            out, seen = [], set()
             for m, s in zip(rows, summaries(conn, rows, {space["space_id"]: scope}), strict=True):
                 names = {x["id"]: x["name"] for x in (*m["subjects"], *m["figures"])}
                 values = [
                     f"{names[c['subject']]}: {names[c['figure']]} {c['shown'] or 'not available'}" for c in s["latest"]
                 ]
-                labels = {lid for lid in m["label_ids"]} | _reading_labels(conn, m, scope)
+                labels = set(m["label_ids"]) | _reading_labels(conn, m, scope)
+                seen |= labels
                 _log_read(conn, task, m, sorted(labels), values)
                 out.append(
                     {**_announce(m), "latest": values, "breaches": s["breaches"], "needs": s["state_reason"],
                      "last_alert": s["last_alert"]["summary"] if s["last_alert"] else ""}
                 )  # fmt: skip
-            return out
+            return {"monitors": out, "label_ids": sorted(seen)}
 
     def _reading_labels(conn, m: dict, scope: Viewer) -> set[int]:
         rows = conn.execute(

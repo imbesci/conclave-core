@@ -39,7 +39,7 @@ READING_SCHEMA: dict[str, Any] = {
         "unit": {"type": "string", "maxLength": 20, "description": "%, bps, x, USD, $M ... when the value leaves it out"},
         "as_of": {"type": "string", "maxLength": 60, "description": "The date it applies to, as the source writes it"},
         "server": {"type": "string", "enum": list(READABLE)},
-        "source_id": {"type": "string", "maxLength": 300, "description": "The id of the record, passage or file read"},
+        "source_id": {"type": "string", "maxLength": 300, "description": "The id of the record, passage or file read; leave out for a total"},
         "field": {"type": "string", "maxLength": 80, "description": "Warehouse only: the field holding the value"},
         "group": {"type": "string", "maxLength": 120, "description": "Warehouse totals only: the group's name"},
         "quote": {"type": "string", "maxLength": 600, "description": "The words around the value, copied exactly"},
@@ -106,6 +106,24 @@ def _rows(conn, root_task_id: str, server: str, ref: str) -> list[dict]:
     ).fetchall()
 
 
+def _totals(conn, root_task_id: str, entry: dict[str, Any]) -> list[dict]:
+    """The one total this run asked for that has the named group. The warehouse gives totals no id the run can see."""
+    name, group = str(entry.get("field") or ""), normalize(str(entry["group"]))
+    rows = conn.execute(
+        """select distinct on (object_ref) object_ref, evidence from read_log
+           where root_task_id = %s and server = 'store1' and evidence->>'kind' = 'sql_aggregate'
+           order by object_ref, id desc limit 50""",
+        (root_task_id,),
+    ).fetchall()
+    fits = [
+        r
+        for r in rows
+        if any(normalize(str(g.get("group"))) == group for g in r["evidence"].get("rows") or [] if isinstance(g, dict))
+        and (name in ("", "total", "count") or f":{name}:" in r["object_ref"])
+    ]
+    return fits if len(fits) == 1 else []
+
+
 def _unconfirmed(problem: str) -> Found:
     return Found("unverified", problem=problem)
 
@@ -124,9 +142,10 @@ def confirm(conn, root_task_id: str, subject: str, entry: dict[str, Any]) -> Fou
         why = re.sub(r"\s+", " ", str(entry.get("why") or "")).strip()[:240]
         return Found("unavailable", problem="Not found in the sources this space can read." + (f" {why}" if why else ""))
     server, ref = str(entry.get("server") or ""), str(entry.get("source_id") or "").strip()
-    if server not in READABLE or not ref:
+    totals = _totals(conn, root_task_id, entry) if server == "store1" and entry.get("group") else []
+    if server not in READABLE or not (ref or totals):
         return _unconfirmed("The check didn't say where it found this.")
-    rows = _rows(conn, root_task_id, server, ref)
+    rows = (_rows(conn, root_task_id, server, ref) if ref else []) or totals
     if not rows:
         return _unconfirmed("The check named a source it hadn't opened.")
     how = {"server": server, "source_id": ref, "query": str(entry.get("query") or "")[:200]}
@@ -200,7 +219,7 @@ def _from_record(
             if row.get(key) is None:
                 return r, _unconfirmed("The total is empty."), "", {}
             label = f"{row.get('group')}: {_plain(row[key])}"
-            return r, parse_value(_plain(row[key]), unit), label, {"field": key, "group": row.get("group"), "unit": unit}
+            return r, parse_value(_plain(row[key]), unit), label, {"field": name or key, "group": row.get("group"), "unit": unit}
     return None
 
 

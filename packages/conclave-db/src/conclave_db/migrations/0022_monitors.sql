@@ -32,6 +32,7 @@ create table if not exists monitor (
   fail_count     int not null default 0,
   told_attention boolean not null default false,
   source_task_id text,
+  source_call    text,                               -- the agent's tool call, so a repeated call makes no second one
   source_message_id text,
   created_at     timestamptz not null default now(),
   updated_at     timestamptz not null default now()
@@ -39,7 +40,7 @@ create table if not exists monitor (
 create index if not exists monitor_space_idx on monitor (space_id, created_at desc);
 create index if not exists monitor_due_idx on monitor (least(next_check_at, event_due_at, retry_at))
   where state in ('watching', 'attention');
-create index if not exists monitor_source_task_idx on monitor (source_task_id) where source_task_id is not null;
+create unique index if not exists monitor_source_call_uq on monitor (source_task_id, source_call);
 
 create table if not exists monitor_check (
   check_id    text primary key,

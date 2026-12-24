@@ -135,22 +135,22 @@ def parse_definition(raw: dict[str, Any]) -> MonitorIn:
 def create_monitor(
     conn, *, space: dict, definition: dict[str, Any], tell_people: list[str], created_by: str, epoch: int,
     label_ids: list[int], state: str = "watching", state_reason: str = "", source_task_id: str | None = None,
-    source_message_id: str | None = None,
+    source_call: str | None = None, source_message_id: str | None = None,
 ) -> dict:  # fmt: skip
     n = conn.execute("select count(*)::int as n from monitor where space_id = %s", (space["space_id"],)).fetchone()["n"]
     if n >= MAX_PER_SPACE:
-        raise HTTPException(409, f"this space already has {MAX_PER_SPACE} monitors; delete one first")
+        raise HTTPException(400, f"this space already has {MAX_PER_SPACE} monitors; delete one first")
     d = definition
     return conn.execute(
         """insert into monitor (monitor_id, space_id, epoch, label_ids, name, created_by, run_as, state, state_reason,
                  subjects, figures, conditions, schedule, on_changes, tell, tell_people, post_in_room, daily_limit,
-                 next_check_at, source_task_id, source_message_id)
-           values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) returning *""",
+                 next_check_at, source_task_id, source_call, source_message_id)
+           values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) returning *""",
         (
             new_id("mon"), space["space_id"], epoch, sorted(set(label_ids)), d["name"], created_by, created_by, state,
             state_reason, json.dumps(d["subjects"]), json.dumps(d["figures"]), json.dumps(d["conditions"]),
             json.dumps(d["schedule"]), d["on_changes"], d["tell"], tell_people, d["post_in_room"], d["daily_limit"],
-            next_check(d["schedule"]), source_task_id, source_message_id,
+            next_check(d["schedule"]), source_task_id, source_call, source_message_id,
         ),
     ).fetchone()  # fmt: skip
 
