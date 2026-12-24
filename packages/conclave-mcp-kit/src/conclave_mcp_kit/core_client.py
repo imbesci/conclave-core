@@ -60,6 +60,14 @@ class CoreClient:
         if items:
             await self._post(f"{self.session_url}/v1/tasks/{task_id}/reads", {"server": server, "items": items})
 
+    async def emit_events(self, events: list[dict[str, Any]]) -> int:
+        """Report changed record or document ids and labels to core's event stream (ids and labels only)."""
+        recorded = 0
+        for i in range(0, len(events), 500):
+            res = await self._post(f"{self.session_url}/v1/events", {"events": events[i : i + 500]})
+            recorded += int(res.get("recorded", 0))
+        return recorded
+
     async def label_set(self, task_id: str) -> list[int]:
         return (await self.label_set_info(task_id))["label_ids"]
 

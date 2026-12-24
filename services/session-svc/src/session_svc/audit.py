@@ -402,6 +402,17 @@ def _require_compliance_actor(conn, actor: str | None) -> None:
         raise HTTPException(403, "compliance_admin role required")
 
 
+# What people wrote or a run read, by stream. Who did what and when stays visible to compliance.
+_CONTENT_FIELDS: dict[str, tuple[str, ...]] = {
+    "agent_launch": ("prompt",),
+    "monitor": ("name", "state_reason", "subjects", "figures", "conditions", "sources", "pending", "tripped"),
+    "monitor_check": ("problem", "documents"),
+    "monitor_reading": ("value", "step", "shown", "as_of", "as_of_text", "evidence", "how", "problem"),
+    "monitor_alert": ("summary", "before_shown", "after_shown", "evidence"),
+    "monitor_draft": ("request", "proposal", "readings", "problem"),
+}
+
+
 def _sanitize_audit_record(
     stream: str,
     record: Any,
@@ -429,6 +440,10 @@ def _sanitize_audit_record(
         out["_redacted"] = True
     elif stream == "artifact" and sid in private_or_personal_spaces:
         out.pop("inline_content", None)
+    elif stream in _CONTENT_FIELDS and sid in private_or_personal_spaces:
+        for field in _CONTENT_FIELDS[stream]:
+            out.pop(field, None)
+        out["_redacted"] = True
     return out
 
 
@@ -487,7 +502,7 @@ def build_audit_router(db: Database) -> APIRouter:
                         or coalesce(record->>'task_id', '') ilike %s
                         or (
                             not (
-                                stream in ('message', 'memory', 'artifact')
+                                stream = any(%s::text[])
                                 and coalesce(record->>'space_id', '') in (
                                     select space_id from space where kind in ('personal', 'private')
                                 )
@@ -497,7 +512,7 @@ def build_audit_router(db: Database) -> APIRouter:
                     )"""
                 )
                 pat = f"%{q.strip()}%"
-                params.extend([pat, pat, pat, pat, pat])
+                params.extend([pat, pat, pat, pat, ["message", "memory", "artifact", *_CONTENT_FIELDS], pat])
             where = f"where {' and '.join(clauses)}" if clauses else ""
             rows = conn.execute(
                 f"""select seq, stream, record_id, op, record, exported, recorded_at
