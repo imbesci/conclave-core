@@ -23,8 +23,11 @@ class ArtifactStore:
         return f"{space}/e{epoch}/{uuid.uuid4().hex[:12]}-{Path(name).name}"
 
     async def put(self, space: str, epoch: int, name: str, data: bytes) -> str:
-        key = self._key(space, epoch, name)
-        uri = f"{self.base}/{key}"
+        uri = f"{self.base}/{self._key(space, epoch, name)}"
+        await self.write(uri, space, data)
+        return uri
+
+    async def write(self, uri: str, space: str, data: bytes) -> None:
         parsed = urlparse(uri)
         if parsed.scheme == "file":
             path = Path(parsed.path)
@@ -44,7 +47,6 @@ class ArtifactStore:
             )
         else:
             raise ValueError(f"unsupported artifact store {self.base}")
-        return uri
 
     async def get(self, uri: str) -> bytes:
         parsed = urlparse(uri)
