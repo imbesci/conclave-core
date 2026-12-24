@@ -892,3 +892,38 @@ def test_totals_are_read_from_the_group_they_name(w):
     )
     assert r.status_code == 201, r.text
     assert r.json()["first_readings"][0]["value"] == "$215m"
+
+
+def test_confirm_rejects_currency_mismatch_and_opposite_accounting_sign(w, tx):
+    from session_svc.monitor_readings import confirm
+
+    room = _room(w)
+    task = _lead(w, room)
+    quote = "Northwind net income was ($50M) and debt is ¥100M."
+    w["s"].post(
+        f"/v1/tasks/{task}/reads",
+        json={
+            "server": "docs",
+            "items": [{"label_id": w["label"], "object_ref": "doc-mon#0", "evidence": {"kind": "passage", "doc_id": "doc-mon", "text": quote}}],
+        },
+    ).raise_for_status()
+    with tx() as conn:
+        res_cur = confirm(
+            conn, task, "Northwind",
+            {"status": "found", "value": "$100M", "server": "docs", "source_id": "doc-mon#0", "quote": quote},
+        )
+        res_sign = confirm(
+            conn, task, "Northwind",
+            {"status": "found", "value": "$50M", "server": "docs", "source_id": "doc-mon#0", "quote": quote},
+        )
+        res_ok_loss = confirm(
+            conn, task, "Northwind",
+            {"status": "found", "value": "-$50M", "server": "docs", "source_id": "doc-mon#0", "quote": quote},
+        )
+        res_ok_jpy = confirm(
+            conn, task, "Northwind",
+            {"status": "found", "value": "¥100M", "server": "docs", "source_id": "doc-mon#0", "quote": quote},
+        )
+    assert res_cur.status != "value"
+    assert res_sign.status != "value"
+    assert res_ok_loss.status == "value" and res_ok_jpy.status == "value"

@@ -40,15 +40,39 @@ def evaluate(expression: str, inputs: Mapping[str, Decimal]) -> Decimal:
         raise BadFormula("the formula is too long")
     if sum(isinstance(n, ast.Constant) for n in nodes) > MAX_CONSTANTS:
         raise BadFormula("the formula has too many numbers of its own")
-    if not any(isinstance(n, ast.Name) and n.id in inputs for n in nodes):
+    used = sorted({n.id for n in nodes if isinstance(n, ast.Name) and n.id in inputs})
+    if not used:
         raise BadFormula("the formula uses no input")
     with localcontext(Context(prec=28)):
         try:
             value = _value(tree, inputs)
         except (DecimalException, ZeroDivisionError, OverflowError) as exc:
             raise BadFormula("the formula can't be worked out") from exc
-    if not value.is_finite():
-        raise BadFormula("the formula can't be worked out")
+        if not value.is_finite():
+            raise BadFormula("the formula can't be worked out")
+        # Verify the result actually depends on the inputs, defeating algebraic cancellations like (a * 100) / a,
+        # a - (+a) + 100, or (a + 1) - a. Each variable gets a distinct multiplier and offset so even a - b with a == b shifts.
+        changed = False
+        for mult_base, add_base in (("1.0", "0.0"), ("0.9", "0.0")):
+            perturbed = dict(inputs)
+            for idx, name in enumerate(used):
+                v = inputs[name]
+                if mult_base == "1.0":
+                    factor = Decimal(f"1.0{(idx % 7) + 1}3719")
+                    offset = Decimal(f"0.0{(idx % 7) + 1}7311")
+                else:
+                    factor = Decimal(f"0.9{8 - (idx % 7)}137")
+                    offset = Decimal(f"0.0{(idx % 7) + 1}2917")
+                perturbed[name] = v * factor + offset
+            try:
+                other = _value(tree, perturbed)
+            except (BadFormula, DecimalException, ZeroDivisionError, OverflowError):
+                continue
+            if other.is_finite() and abs(other - value) > Decimal("1e-18"):
+                changed = True
+                break
+        if not changed:
+            raise BadFormula("the formula cancels out its own input")
     return value
 
 

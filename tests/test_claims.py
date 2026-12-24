@@ -58,6 +58,14 @@ Management is confident [doc-review]. 😀 Cash was "well above the level the bo
     assert split_claims("Happy to help. Which company do you mean?") == []
 
 
+def test_table_first_column_claims_are_not_skipped():
+    table = "| Metric Value | Description |\n|---|---|\n| $999M | FY2026 EBITDA |\n| 2035 | Revolver maturity |\n"
+    claims = split_claims(table)
+    texts = [c.text for c in claims]
+    assert any("$999M" in t for t in texts)
+    assert any("2035" in t for t in texts)
+
+
 @pytest.mark.parametrize(
     "answer",
     [
@@ -72,6 +80,32 @@ def test_what_the_source_says_is_supported_with_its_words(answer):
     ((_claim, found),) = verdicts(answer)
     assert found and found.verdict == "supported" and found.method == "rule"
     assert all(e.quote in REVIEW and e.task_id == "t_1" for e in found.evidence)
+
+
+def test_plain_ranges_and_header_scaled_tables_still_pass_by_rule():
+    ranged = src("Guidance for FY26 EBITDA is $340–350M, with leverage of 3.0 to 3.5x.")
+    assert verdicts("FY26 EBITDA guidance is $340M to $350M.", ranged)[0][1].verdict == "supported"
+    assert verdicts("Target leverage is 3.0x.", ranged)[0][1].verdict == "supported"
+    tbl = src("Q4 results ($M) | Revenue | 344 | Adj. EBITDA | 57.4 | Margin (%) | 16.7")
+    assert verdicts("Revenue was $344M.", tbl)[0][1].verdict == "supported"
+    assert verdicts("Margin was 16.7%.", tbl)[0][1].verdict == "supported"
+    two = src("Northwind debt is $344M and cash is $12M.")
+    assert verdicts("Northwind debt is $344M.", two)[0][1].verdict == "supported"
+    assert verdicts("Northwind cash is $12M.", two)[0][1].verdict == "supported"
+
+
+def test_swapped_metrics_negations_and_unrelated_dates_defer_to_checker():
+    assert verdicts("Northwind cash is $344M.", src("Northwind debt is $344M and cash is $12M."))[0][1] is None
+    assert (
+        verdicts(
+            "Northwind is in compliance with its 4.5x leverage covenant.",
+            src("Northwind is not in compliance with its 4.5x leverage covenant."),
+        )[0][1]
+        is None
+    )
+    assert verdicts("The senior revolver matures in 2028.", src("The Los Angeles Olympics take place in 2028."))[0][1] is None
+    assert verdicts("Northwind debt is $344M.", src("Northwind debt was $344M ($12M cash)."))[0][1] is None
+    assert verdicts("Revenue was 344.", src("Revenue was $344M."))[0][1] is None
 
 
 @pytest.mark.parametrize(
@@ -112,6 +146,22 @@ def test_notes_agent_files_and_typed_in_numbers_prove_nothing():
         assert verdicts(claim, weak)[0][1] is None
     worked = src(said, server="sandbox", ref="cell-1", code="print('Leverage is', debt / ebitda)", inputs=["art_2"])
     assert verdicts(claim, worked)[0][1].verdict == "calculated"
+    # Constant-folded or literal-built sandbox expressions must not pass as calculated.
+    for fake_code in (
+        'print(f"Revenue is ${500+499}M")',
+        'x = 500\ny = 499\nprint(f"Revenue is ${x + y}M")',
+        'print("Revenue is $" + str(int("9" * 3)) + "M")',
+    ):
+        fake = src("Revenue is $999M", server="sandbox", ref="cell-1", code=fake_code, inputs=["doc-1"])
+        assert verdicts("Revenue is $999M.", fake)[0][1] is None
+    real = src(
+        "Revenue is $999M",
+        server="sandbox",
+        ref="cell-2",
+        code="df = load('doc-1')\nprint(f'Revenue is ${df[\"rev\"].sum():.0f}M')",
+        inputs=["doc-1"],
+    )
+    assert verdicts("Revenue is $999M.", real)[0][1].verdict == "calculated"
 
 
 # ---------------------------------------------------------------- what the agent proposes
@@ -171,14 +221,56 @@ def test_a_calculated_figure_needs_supported_inputs_and_the_right_result():
     assert misread.verdict == "unsupported"
 
 
+def test_arithmetic_recheck_rejects_percent_100x_inflation_and_double_scaling():
+    def any_loc(server, ref, page, quote):
+        return EvidenceRef(server="docs", object_ref="doc-1#0", task_id="t1", quote=quote)
+
+    c = split_claims("The default rate is 50%.")[0]
+    inflated = recheck(
+        c,
+        {
+            "verdict": "calculated",
+            "calculations": [
+                {
+                    "expression": "a",
+                    "inputs": [{"name": "a", "value": "0.5%", "server": "docs", "object_ref": "doc-1#0", "quote": "Default rate is 0.5%."}],
+                }
+            ],
+        },
+        any_loc,
+    )
+    assert inflated.verdict not in ("supported", "calculated")
+
+    c750 = split_claims("Growth was 750%.")[0]
+    doubled = recheck(
+        c750,
+        {
+            "verdict": "calculated",
+            "calculations": [
+                {
+                    "expression": "(a - b) / b * 100",
+                    "inputs": [
+                        {"name": "a", "value": "$344M", "server": "docs", "object_ref": "doc-1#0", "quote": "Revenue was $344M."},
+                        {"name": "b", "value": "$320M", "server": "docs", "object_ref": "doc-1#0", "quote": "Prior was $320M."},
+                    ],
+                }
+            ],
+        },
+        any_loc,
+    )
+    assert doubled.verdict not in ("supported", "calculated")
+
+
 def test_the_formula_language_is_small():
     x = {"a": Decimal(344), "b": Decimal(320)}
     assert round(evaluate("(a - b) / b * 100", x), 2) == Decimal("7.50")
     assert evaluate("sum(a, b) / 2", x) == 332
     assert round(evaluate("(a / b) ** (1 / 3) - 1", x), 4) == Decimal("0.0244")
+    assert evaluate("a - b", {"a": Decimal(100), "b": Decimal(100)}) == 0
     for bad in (
         "__import__('os').system('true')", "a.real", "a if b else 1", "open('x')", "a[0]", "lambda: a", "1 + 1", "a * 0 + 344",
-        "a / a * 100", "a - a + 100", "c + 1", "a / (b - b)", "a ** 9999", "a +", "'a' * 3", "a" + " + a" * 80, "a < b",
+        "a / a * 100", "a - a + 100", "(a * 100) / a", "a - (+a) + 100", "(a + 1) - a", "a / (a + a)",
+        "c + 1", "a / (b - b)", "a ** 9999", "a +", "'a' * 3", "a" + " + a" * 80, "a < b",
         "b * 100 / 100 * 1000 / 1000", "sum(*a)",
     ):  # fmt: skip
         with pytest.raises(BadFormula):

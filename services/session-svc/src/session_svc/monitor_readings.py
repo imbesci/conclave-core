@@ -85,7 +85,9 @@ def _in_quote(value: Typed, quote: str) -> bool:
     if value.kind in ("percent", "multiple", "amount", "number") and value.value is not None:
         unit = value.kind in ("percent", "multiple") or value.step >= 1000
         kind = "amount" if value.kind == "number" else value.kind
-        claim = Figure(value.value, value.step, kind, unit, bool(value.currency), value.text)  # type: ignore[arg-type]
+        claim = Figure(
+            value.value, value.step, kind, unit, bool(value.currency), value.text, currency=value.currency or ""
+        )  # type: ignore[arg-type]
         return figure_supported(claim, re.sub(r"(\d)\s*(?:bp|basis point)\b", r"\1 bps", quote, flags=re.IGNORECASE))
     # Ratings keep their case, so "A" isn't found in "a review"; "BB" isn't found in "BB-".
     text, hay = value.text, unicodedata.normalize("NFKC", quote).replace("−", "-")

@@ -6,18 +6,21 @@ Nothing here calls a model or the database, so the same answer and sources alway
 
 from __future__ import annotations
 
+import ast
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from decimal import Decimal
+from decimal import Decimal, DecimalException, InvalidOperation
 from typing import Any, Literal
 
 from conclave_contracts import EvidenceRef
 
 from .evidence import (
+    _RANGE_GAP_RE,
     DateMention,
     Figure,
     Source,
+    _currency_code,
     dates_in,
     figures_in,
     match_quote,
@@ -38,6 +41,21 @@ _DOWN = {"fell", "fall", "falls", "falling", "down", "decrease", "decreased", "d
          "lower", "dropped", "drop", "shrank", "narrowed", "contracted", "loss", "losses", "lost"}  # fmt: skip
 _BELOW = {"below", "under", "beneath", "maximum", "cap", "capped"}
 _ABOVE = {"above", "over", "exceeds", "exceeded", "exceeding", "minimum", "floor"}
+_NEGATIONS = frozenset({
+    "no", "not", "never", "neither", "nor", "none", "nothing", "nowhere", "without", "non",
+    "cannot", "cant", "didnt", "doesnt", "dont", "isnt", "arent", "wasnt", "werent", "wont", "wouldnt",
+    "couldnt", "shouldnt", "hasnt", "havent", "hadnt", "mustnt",
+    "fail", "failed", "fails", "failing", "failure",
+    "breach", "breached", "breaches", "breaching",
+    "default", "defaulted", "defaults", "defaulting",
+    "unable", "lack", "lacks", "lacking", "absent", "unmet",
+    "exclude", "excluded", "excludes", "excluding",
+    "noncompliance", "violate", "violated", "violates", "violation",
+})
+_CLAUSE_SEP_RE = re.compile(
+    r"[,;:|—–]|\b(?:and|but|while|whereas|versus|vs\.?|against|compared\s+to|with)\b",
+    re.IGNORECASE,
+)
 _STOP = {
     "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "for", "from", "had", "has", "have", "if", "in",
     "into", "is", "it", "its", "more", "less", "most", "not", "of", "on", "or", "our", "that", "the", "their", "them",
@@ -148,8 +166,14 @@ def _blocks(text: str) -> Iterable[tuple[int, int, str, str]]:
                 row = text[cells[0][0] : cells[0][1]] if cells else ""
                 for c, (a, b) in enumerate(cells):
                     head = heads[c] if c < len(heads) else ""
-                    if b > a and (c > 0 or len(cells) == 1):
-                        yield a, b, "cell", " · ".join(x for x in (_plain(row), _plain(head)) if x)
+                    if b <= a:
+                        continue
+                    if c == 0 and len(cells) > 1:
+                        label = next((text[oa:ob] for oa, ob in cells[1:] if ob > oa), "")
+                        ctx = " · ".join(x for x in (_plain(label), _plain(head)) if x)
+                    else:
+                        ctx = " · ".join(x for x in (_plain(row), _plain(head)) if x)
+                    yield a, b, "cell", ctx
                 i += 1
             continue
         if not stripped or re.fullmatch(r"[-*_=\s]{3,}", stripped):
@@ -248,14 +272,27 @@ def _with_header_unit(f: Figure, context: str) -> Figure:
     """A bare number in a table takes the unit its row or column names."""
     if f.has_unit:
         return f
-    m = re.search(r"\(?[$€£¥]?\s?(%|bps|bn|billion|mm|mn|million|m|k|thousand|x)\)?(?!\w)", context, re.IGNORECASE)
-    if not m or (m[1].isalpha() and len(m[1]) == 1 and "(" not in m[0] and not re.search(r"[$€£¥]", m[0])):
+    m = re.search(
+        r"\(?(?P<cur>[$€£¥]|USD|EUR|GBP|JPY|CHF|CAD|AUD)?\s?(?P<unit>%|bps|bn|billion|mm|mn|million|m|k|thousand|x)\)?(?!\w)",
+        context,
+        re.IGNORECASE,
+    )
+    if not m or (m["unit"].isalpha() and len(m["unit"]) == 1 and "(" not in m[0] and not m["cur"]):
         return f
-    probe = figures_in(f"1{m[1]}" if m[1] != "%" else "1%")
+    probe = figures_in(f"1{m['unit']}" if m["unit"] != "%" else "1%")
     if not probe or (probe[0].kind != "amount" and f.has_currency):
         return f
     unit = probe[0]
-    return replace(f, value=f.value * unit.value, step=f.step * unit.value, kind=unit.kind, has_unit=True)
+    cur = f.currency or (_currency_code(m["cur"]) if unit.kind == "amount" else "")
+    return replace(
+        f,
+        value=f.value * unit.value,
+        step=f.step * unit.value,
+        kind=unit.kind,
+        has_unit=True,
+        has_currency=f.has_currency or bool(cur),
+        currency=cur,
+    )
 
 
 # ---------------------------------------------------------------- checking by rule
@@ -319,40 +356,284 @@ def _find(claim: Claim, part: Figure | DateMention | str, passages: Sequence[Rea
             if match_quote(part, s.text) in ("exact", "close"):
                 return ref_for(s, part)
         elif isinstance(part, DateMention):
-            hits = matching_dates(part, p.dates)
-            if hits:
-                return ref_for(s, snippet(s.text, hits[0].start, hits[0].end))
+            if s.server == "sandbox" and not _sandbox_code_provenance_ok(s.code, None):
+                continue
+            other_dates = [(d.start, d.end) for d in p.dates]
+            for hit in matching_dates(part, p.dates):
+                if _same_subject(claim, part, s.text, hit, other_spans=other_dates):
+                    return ref_for(s, snippet(s.text, hit.start, hit.end))
         else:
+            if s.server == "sandbox" and not _sandbox_code_provenance_ok(s.code, part):
+                continue  # code printed a literal or constant-folded expression rather than computing from loaded data
+            other_figs = [
+                (f.start, f.end)
+                for f in p.figures
+                if not any(d.start <= f.start and f.end <= d.end for d in p.dates)
+            ]
             for hit in matching_figures(part, p.figures):
-                if s.server == "sandbox" and matching_figures(part, figures_in(s.code)):
-                    continue  # the code printed a number that was typed into it
-                if _same_subject(claim, part, s.text, hit):
+                if _same_subject(claim, part, s.text, hit, other_spans=other_figs):
                     return ref_for(s, snippet(s.text, hit.start, hit.end))
     return None
 
 
-def _same_subject(claim: Claim, f: Figure, source: str, hit: Figure) -> bool:
-    """The words around the figure must match too: 344 as EBITDA doesn't support 344 as revenue."""
-    if claim.kind == "cell":
-        mine, near_mine = claim.context, claim.context
-    else:
-        mine = claim.text
-        near_mine = _around(claim.text, claim.text.find(f.raw), len(f.raw), 70, 45) if f.raw in claim.text else claim.text
-    near_hit = _around(source, hit.start, hit.end - hit.start, 160, 100)
-    # A name on its own ("Northwind") is in every passage about that company, so prefer the words that say what the
-    # figure is. In a cell the row and column names are all there is.
-    words = _words(near_mine)
-    names = {w.casefold() for w in re.findall(r"(?<=[a-z,;:)] )[A-Z][\w&'-]+", mine)} if claim.kind != "cell" else set()
-    topics = {_stem(w) for w in words if w not in names} or {_stem(w) for w in words}
-    theirs = {_stem(w) for w in _words(near_hit)}
-    if topics and not topics & theirs:
+def _const_eval(node: ast.AST, env: Mapping[str, Decimal | str]) -> tuple[bool, Decimal | str | None]:
+    """Evaluate a pure-constant Python AST expression (no external variables or I/O)."""
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool):
+            return False, None
+        if isinstance(node.value, (int, float)):
+            try:
+                return True, Decimal(str(node.value))
+            except InvalidOperation:
+                return False, None
+        if isinstance(node.value, str) and len(node.value) <= 400:
+            return True, node.value
+        return False, None
+    if isinstance(node, ast.Name):
+        return (True, env[node.id]) if node.id in env else (False, None)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        ok, v = _const_eval(node.operand, env)
+        if ok and isinstance(v, Decimal):
+            return True, (-v if isinstance(node.op, ast.USub) else v)
+        return False, None
+    if isinstance(node, ast.BinOp):
+        ok1, a = _const_eval(node.left, env)
+        ok2, b = _const_eval(node.right, env)
+        if not (ok1 and ok2):
+            return False, None
+        if isinstance(a, Decimal) and isinstance(b, Decimal):
+            try:
+                if isinstance(node.op, ast.Add):
+                    return True, a + b
+                if isinstance(node.op, ast.Sub):
+                    return True, a - b
+                if isinstance(node.op, ast.Mult):
+                    return True, a * b
+                if isinstance(node.op, ast.Div) and b != 0:
+                    return True, a / b
+                if isinstance(node.op, ast.FloorDiv) and b != 0:
+                    return True, a // b
+                if isinstance(node.op, ast.Pow) and abs(b) <= 20 and a >= 0:
+                    return True, a**b
+            except (DecimalException, ZeroDivisionError, OverflowError):
+                return False, None
+        if isinstance(node.op, ast.Add) and isinstance(a, str) and isinstance(b, str) and len(a) + len(b) <= 400:
+            return True, a + b
+        if isinstance(node.op, ast.Mult):
+            if isinstance(a, str) and isinstance(b, Decimal) and b == int(b) and 0 <= int(b) <= 20 and len(a) * int(b) <= 400:
+                return True, a * int(b)
+            if isinstance(b, str) and isinstance(a, Decimal) and a == int(a) and 0 <= int(a) <= 20 and len(b) * int(a) <= 400:
+                return True, b * int(a)
+        return False, None
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for item in node.values:
+            if isinstance(item, ast.FormattedValue):
+                ok, v = _const_eval(item.value, env)
+                if not ok or v is None:
+                    return False, None
+                parts.append(str(v))
+            else:
+                ok, v = _const_eval(item, env)
+                if not ok or not isinstance(v, str):
+                    return False, None
+                parts.append(v)
+        joined = "".join(parts)
+        return (True, joined) if len(joined) <= 400 else (False, None)
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in ("str", "int", "float", "round", "abs")
+        and len(node.args) == 1
+        and not node.keywords
+    ):
+        ok, v = _const_eval(node.args[0], env)
+        if not ok or v is None:
+            return False, None
+        try:
+            if node.func.id == "str":
+                return True, str(v)
+            if node.func.id == "int":
+                return True, Decimal(int(v))
+            if node.func.id == "float":
+                return True, Decimal(str(float(v)))
+            if node.func.id == "round" and isinstance(v, Decimal):
+                return True, round(v)
+            if node.func.id == "abs" and isinstance(v, Decimal):
+                return True, abs(v)
+        except (ValueError, InvalidOperation, OverflowError):
+            return False, None
+    return False, None
+
+
+def _sandbox_code_provenance_ok(code: str, part: Figure | None) -> bool:
+    """True only when sandbox code uses non-constant data and does not hardcode or constant-fold ``part``."""
+    if not code or not code.strip():
         return False
-    close_mine = set(re.findall(r"[a-z]+", _around(claim.text, max(0, claim.text.find(f.raw)), len(f.raw), 45, 25).casefold()))
-    close_hit = set(re.findall(r"[a-z]+", _around(source, hit.start, hit.end - hit.start, 45, 25).casefold()))
-    for one, other in ((_UP, _DOWN), (_BELOW, _ABOVE)):
-        for a, b in ((one, other), (other, one)):
-            if close_mine & a and not close_mine & b and close_hit & b and not close_hit & a:
+    if part is not None and matching_figures(part, figures_in(code)):
+        return False
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    const_env: dict[str, Decimal | str] = {}
+    const_strings: list[str] = []
+    const_nums: list[Decimal] = []
+    has_dynamic_output = False
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            name = stmt.targets[0].id
+            ok, val = _const_eval(stmt.value, const_env)
+            if ok and val is not None:
+                const_env[name] = val
+            else:
+                const_env.pop(name, None)
+        else:
+            for target in ast.walk(stmt):
+                if isinstance(target, ast.Name) and isinstance(target.ctx, ast.Store):
+                    const_env.pop(target.id, None)
+        for node in ast.walk(stmt):
+            if isinstance(node, (ast.BinOp, ast.UnaryOp, ast.JoinedStr, ast.Call)):
+                ok, val = _const_eval(node, const_env)
+                if ok and val is not None:
+                    if isinstance(val, str):
+                        const_strings.append(val)
+                    else:
+                        const_nums.append(val)
+            if isinstance(node, ast.Call):
+                is_print = isinstance(node.func, ast.Name) and node.func.id == "print"
+                is_write = isinstance(node.func, ast.Attribute) and node.func.attr in ("write", "display")
+                if (is_print or is_write) and any(not _const_eval(arg, const_env)[0] for arg in node.args):
+                    has_dynamic_output = True
+        if isinstance(stmt, ast.Expr) and not isinstance(stmt.value, ast.Call) and not _const_eval(stmt.value, const_env)[0]:
+            has_dynamic_output = True
+    if not has_dynamic_output:
+        return False
+    if part is not None:
+        for text in const_strings:
+            if matching_figures(part, figures_in(text)):
                 return False
+        for num in const_nums:
+            probe = Figure(num, Decimal(1), "amount", False, False, str(num))
+            if matching_figures(part, [probe]):
+                return False
+            if (
+                part.kind == "amount"
+                and part.has_unit
+                and any(abs(num.scaleb(n) - part.value) <= part.step / 2 for n in (3, 6, 9))
+            ):
+                return False
+    return True
+
+
+def _has_negation(text: str) -> bool:
+    """True when ``text`` contains a negation, breach, failure, or exclusion cue (defer to checker)."""
+    cleaned = re.sub(r"\bno\.\s*\d", " ", text.casefold())
+    cleaned = cleaned.replace("'", "").replace("’", "")
+    tokens = re.findall(r"[a-z]+", cleaned)
+    return bool(_NEGATIONS.intersection(tokens))
+
+
+def _clause(text: str, start: int, end: int, other_spans: Sequence[tuple[int, int]]) -> tuple[str, bool]:
+    """Narrow ``text`` to the clause owning ``[start:end]``; second value is False if another figure shares it ambiguously."""
+    line_lo = text.rfind("\n", 0, start) + 1
+    line_hi = text.find("\n", end)
+    line_hi = len(text) if line_hi < 0 else line_hi
+    sent_lo = line_lo + max((m.end() for m in re.finditer(r"[.!?]\s+", text[line_lo:start])), default=0)
+    stop = re.search(r"[.!?](?=\s|$)", text[end:line_hi])
+    sent_hi = end + stop.end() if stop else line_hi
+
+    lo, hi = sent_lo, sent_hi
+    ambiguous = False
+    for os_, oe in other_spans:
+        if (os_, oe) == (start, end) or oe <= sent_lo or os_ >= sent_hi:
+            continue
+        if oe <= start:
+            between = text[oe:start]
+            if _RANGE_GAP_RE.fullmatch(between):
+                continue
+            pipes = [m for m in _CLAUSE_SEP_RE.finditer(between) if m[0] == "|"]
+            seps = list(_CLAUSE_SEP_RE.finditer(between))
+            if pipes:
+                lo = max(lo, oe + pipes[0].end())
+            elif seps:
+                lo = max(lo, oe + seps[-1].end())
+            else:
+                ambiguous = True
+        elif os_ >= end:
+            between = text[end:os_]
+            if _RANGE_GAP_RE.fullmatch(between):
+                continue
+            sep = _CLAUSE_SEP_RE.search(between)
+            if sep:
+                hi = min(hi, end + sep.start())
+            else:
+                ambiguous = True
+    return text[lo:hi].strip(), not ambiguous
+
+
+def _topic_stems(text: str, *, allow_proper_nouns: bool) -> set[str]:
+    """Metric/subject stems in ``text``. Prefer non-Title-Case words (and all-caps acronyms like EBITDA) so a shared
+    company name ('Northwind') cannot make 'Northwind cash' match 'Northwind debt'."""
+    all_words = _words(text)
+    if allow_proper_nouns:
+        return {_stem(w) for w in all_words}
+    proper = {
+        w.casefold()
+        for w in re.findall(r"\b[A-Z][a-z][\w&'-]*\b", text)
+        if w.casefold() not in _STOP
+    }
+    preferred = {_stem(w) for w in all_words if w not in proper}
+    return preferred or {_stem(w) for w in all_words}
+
+
+def _same_subject(
+    claim: Claim,
+    part: Figure | DateMention,
+    source: str,
+    hit: Figure | DateMention,
+    *,
+    other_spans: Sequence[tuple[int, int]] = (),
+) -> bool:
+    """The words around the figure or date must match too: 344 as EBITDA doesn't support 344 as revenue, swapped
+    metrics in one sentence defer to the checker, and negations never auto-pass."""
+    if claim.kind == "cell":
+        near_mine = claim.context
+    else:
+        at = claim.text.find(part.raw)
+        if at >= 0:
+            claim_others = (
+                [(claim.text.find(x.raw), claim.text.find(x.raw) + len(x.raw)) for x in claim.figures if claim.text.find(x.raw) >= 0]
+                if isinstance(part, Figure)
+                else [(claim.text.find(x.raw), claim.text.find(x.raw) + len(x.raw)) for x in claim.dates if claim.text.find(x.raw) >= 0]
+            )
+            near_mine, _ = _clause(claim.text, at, at + len(part.raw), claim_others)
+        else:
+            near_mine = claim.text
+
+    near_hit, clear = _clause(source, hit.start, hit.end, other_spans)
+    if not clear:
+        return False
+
+    if _has_negation(near_mine) or _has_negation(near_hit):
+        return False
+
+    topics = _topic_stems(near_mine, allow_proper_nouns=claim.kind == "cell")
+    theirs = {_stem(w) for w in _words(near_hit)}
+    if not topics or not topics & theirs:
+        return False
+
+    if isinstance(part, Figure):
+        close_mine = set(re.findall(r"[a-z]+", near_mine.casefold()))
+        close_hit = set(re.findall(r"[a-z]+", near_hit.casefold()))
+        for one, other in ((_UP, _DOWN), (_BELOW, _ABOVE)):
+            for a, b in ((one, other), (other, one)):
+                if close_mine & a and not close_mine & b and close_hit & b and not close_hit & a:
+                    return False
     return True
 
 
@@ -461,20 +742,20 @@ def recheck(claim: Claim, proposed: dict[str, Any], locate) -> Finding:
             shown.append({"name": name, "value": str(i["value"])[:60], "evidence": ref.model_dump(exclude_none=True)})
             used.append(ref)
         else:
+            expr = str(calc.get("expression") or "")
             try:
-                result = evaluate(str(calc.get("expression") or ""), {k: v.value for k, v in inputs.items()})
+                result = evaluate(expr, {k: v.value for k, v in inputs.items()})
             except BadFormula as exc:
                 problem = f"The calculation couldn't be confirmed: {exc}."
                 continue
-            unitless = not any(v.has_unit for v in inputs.values())
-            hits = [f for f in missing if _equals(f, result, unitless)]
+            hits = [f for f in missing if _equals(f, result, inputs, expr, [r.quote for r in used])]
             if not hits:
                 problem = f"The inputs give {_show(result)}, not the figure in the answer."
                 continue
             missing = [f for f in missing if f not in hits]
             refs.extend(used)
             worked.append(
-                {"figure": hits[0].raw, "expression": str(calc["expression"])[:300], "inputs": shown, "result": _show(result)}
+                {"figure": hits[0].raw, "expression": expr[:300], "inputs": shown, "result": _show(result)}
             )
     if claim.kind == "statement" and not claim.parts:
         if not refs:
@@ -489,16 +770,40 @@ def recheck(claim: Claim, proposed: dict[str, Any], locate) -> Finding:
     return Finding("unsupported", "agent", dedupe(refs), note=problem or "No passage behind this was found in the sources.")
 
 
-def _equals(claimed: Figure, result: Decimal, unitless: bool) -> bool:
-    """Whether ``result`` rounds to the figure as written. A ratio of 0.094 is 9.4%, and tables in millions add up to
-    millions."""
+def _equals(
+    claimed: Figure,
+    result: Decimal,
+    inputs: Mapping[str, Figure],
+    expression: str = "",
+    input_quotes: Sequence[str] = (),
+) -> bool:
+    """Whether ``result`` rounds to the figure as written.
+
+    A ratio of non-percent inputs (like ``(a - b) / a`` = 0.1463) matches ``14.6%``; an input already in percent
+    (``0.5%``) is never multiplied by 100 again, and bare inputs only scale when their source header declares a scale.
+    """
+    if claimed.kind == "amount" and claimed.currency:
+        in_currencies = {v.currency for v in inputs.values() if v.currency}
+        if in_currencies and claimed.currency not in in_currencies:
+            return False
     options = [result]
     if claimed.kind == "percent":
-        options.append(result * 100)
-    elif claimed.kind == "amount" and unitless and claimed.has_unit:
-        options += [result.scaleb(n) for n in (3, 6, 9)]
-    elif claimed.kind == "amount" and not claimed.has_unit:
-        options += [result.scaleb(-n) for n in (3, 6, 9)]
+        has_percent_input = any(v.kind == "percent" for v in inputs.values())
+        try:
+            tree = ast.parse(expression.strip(), mode="eval").body
+            nodes = list(ast.walk(tree))
+            has_100 = any(isinstance(n, ast.Constant) and n.value == 100 for n in nodes)
+            has_ratio = any(isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Div, ast.Pow)) for n in nodes)
+        except SyntaxError:
+            has_100, has_ratio = True, False
+        all_fractions = all(not v.has_unit and not v.has_currency and abs(v.value) < 1 and v.step < 1 for v in inputs.values())
+        if not has_percent_input and not has_100 and (has_ratio or all_fractions):
+            options.append(result * 100)
+    elif claimed.kind == "amount" and claimed.has_unit and all(not v.has_unit and not v.has_currency for v in inputs.values()):
+        scales = {n for q in input_quotes for f in figures_in(q) for n in f.header_scales}
+        options += [result.scaleb(n) for n in sorted(scales)]
+    elif claimed.kind == "amount" and not claimed.has_unit and not claimed.has_currency and claimed.header_scales:
+        options += [result.scaleb(-n) for n in sorted(claimed.header_scales)]
     signs = (1, -1) if claimed.either_sign else (1,)
     return any(abs(o * s - claimed.value) <= claimed.step / 2 for o in options for s in signs)
 
