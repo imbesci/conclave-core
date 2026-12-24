@@ -476,3 +476,77 @@ def test_who_a_message_is_for_is_decided_here(apps, world):
     t = s.post("/v1/tasks", json={"space_id": room, "requested_by": world["ada"], "agent_role": "lead"}).json()["task_id"]
     (turn,) = [x for x in s.get(f"/v1/tasks/{t}/history").json()["turns"] if x["message_id"] == mid]
     assert turn["to_people"] is True
+
+
+def test_stored_html_and_office_reviews_run_full_document_dlp(apps, world):
+    """Applying edits to stored HTML/text files and Office files runs full-document DLP on the finished text."""
+    from session_svc.app import db
+    from session_svc.stored_files import StoredFile, save_artifact
+
+    s = apps["session"]
+    room = _room(s, world, "ada")
+    # 1) Stored HTML file: split AWS key assembled by an edit must be rejected in /apply-text.
+    with db.tx() as conn:
+        space = conn.execute("select * from space where space_id = %s", (room,)).fetchone()
+        html_art = save_artifact(
+            conn,
+            StoredFile(
+                uri=f"file:///tmp/rev_{world['tag']}.html",
+                name="memo.html",
+                kind="html",
+                size_bytes=40,
+                chunks=[{"page": 1, "heading": "Body", "text": "<p>Key: AKIA__SUFFIX__</p>"}],
+            ),
+            space=space,
+            saved_by=world["ada"],
+            title="Memo HTML",
+        )
+    cmt = _comment(s, room, html_art["artifact_id"], world["ada"], "Fill in the suffix", {}).json()
+    rev = _apply(s, room, html_art["artifact_id"], world["ada"], [cmt["comment_id"]], content="<p>Key: AKIA__SUFFIX__</p>").json()
+    _answer(
+        s,
+        rev["review_id"],
+        [{"comment": 1, "edits": [{"ref": "L1", "old": "__SUFFIX__", "new": "IOSFODNN7EXAMPLE"}]}],
+    )
+    (job,) = [j for j in s.post("/v1/reviews/claim", json={"limit": 10}).json() if j["review_id"] == rev["review_id"]]
+    applied = s.post(
+        f"/v1/reviews/{rev['review_id']}/apply-text",
+        json={"attempt": job["attempt"], "content": "<p>Key: AKIA__SUFFIX__</p>"},
+    )
+    assert applied.status_code in (400, 422)
+    assert "AKIAIOSFODNN7EXAMPLE" not in applied.text
+
+    # 2) Stored Office (.docx) file: full-document DLP on extracted chunks rejects assembled secrets in /applied.
+    doc_art = _stored(s, room, world["ada"], "brief.docx", "docx")["artifact_id"]
+    c2 = _comment(s, room, doc_art, world["ada"], "Fill key suffix", {"kind": "paragraph", "ref": "p1", "quote": "__SUFFIX__"}).json()
+    rev2 = _apply(
+        s,
+        room,
+        doc_art,
+        world["ada"],
+        [c2["comment_id"]],
+        blocks=[{"ref": "p1", "text": "Key: AKIA__SUFFIX__"}],
+    ).json()
+    _answer(
+        s,
+        rev2["review_id"],
+        [{"comment": 1, "edits": [{"ref": "p1", "old": "__SUFFIX__", "new": "IOSFODNN7EXAMPLE"}]}],
+    )
+    (job2,) = [j for j in s.post("/v1/reviews/claim", json={"limit": 10}).json() if j["review_id"] == rev2["review_id"]]
+    res2 = s.post(
+        f"/v1/reviews/{rev2['review_id']}/applied",
+        json={
+            "attempt": job2["attempt"],
+            "changes": [{"comment_id": c2["comment_id"], "status": "applied", "place": "p1", "before": "__SUFFIX__", "after": "IOSFODNN7EXAMPLE"}],
+            "file": {
+                "uri": f"file:///tmp/rev2_{world['tag']}.docx",
+                "name": "brief.docx",
+                "kind": "docx",
+                "size_bytes": 120,
+                "chunks": [{"page": 1, "heading": "Body", "text": "Key: AKIAIOSFODNN7EXAMPLE"}],
+            },
+        },
+    ).json()
+    assert res2["status"] == "failed" and res2["artifact_id"] is None
+    end2 = _review(s, room, rev2["review_id"], world["ada"])
+    assert end2["status"] == "failed" and "credential" in (end2["error"] or "").lower()

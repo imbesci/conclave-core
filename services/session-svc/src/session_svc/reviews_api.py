@@ -309,6 +309,17 @@ def _finish(conn, review: dict, changes: list[dict], *, file: StoredFile | None 
         content, sha = _sanitize_content(conn, mode, content, art.get("title") or "")
         meta = {"raw_sha256": sha, "interactive": True}
         file = StoredFile(uri="inline://", name=art["name"], kind=art["kind"], size_bytes=len(content.encode("utf-8")), meta=meta)
+    elif file is not None:
+        doc_texts = [str(ch.get("text") or "") for ch in file.chunks if isinstance(ch, dict)]
+        headings = [str(ch.get("heading") or "") for ch in file.chunks if isinstance(ch, dict)]
+        joined = "\n".join(doc_texts)
+        afters = [str(c.get("after") or "") for c in applied if c.get("after")]
+        _reject_nul(joined, file.name, art.get("title") or "", *headings, *afters)
+        if mode == "chart" and joined:
+            _sanitize_content(conn, mode, joined, art.get("title") or "")
+        blocked = _scan_inline_dlp(conn, joined, file.name, art.get("title") or "", *headings, *afters)
+        if blocked:
+            raise HTTPException(403, blocked)
     if file is None:
         raise HTTPException(400, "the changed file is missing")
     saved = save_artifact(
@@ -654,9 +665,25 @@ def build_reviews_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             r = _claimed(conn, review_id, body.attempt)
             art = conn.execute("select * from artifact where artifact_id = %s", (r["artifact_id"],)).fetchone()
-            if _mode(art) not in TEXT_MODES - {"chart"}:
+            mode = _mode(art)
+            if mode not in TEXT_MODES - {"chart"}:
                 raise HTTPException(400, "this document isn't text")
-            content, changes = _apply_text(conn, r, _mode(art), body.content)
+            content, changes = _apply_text(conn, r, mode, body.content)
+            if any(c["status"] == "applied" for c in changes):
+                try:
+                    if len(content.encode("utf-8")) <= MAX_INLINE_ARTIFACT_BYTES:
+                        content, _sha = _sanitize_content(conn, mode, content, art.get("title") or "")
+                    else:
+                        _reject_nul(content, art.get("title") or "")
+                        if not content.strip():
+                            raise HTTPException(400, "artifact content cannot be empty")
+                        blocked = _scan_inline_dlp(conn, content, art.get("title") or "")
+                        if blocked:
+                            raise HTTPException(403, blocked)
+                except HTTPException as exc:
+                    if exc.status_code == 403:
+                        raise HTTPException(422, exc.detail) from exc
+                    raise
             return {"content": content, "changes": changes}
 
     @router.post("/v1/reviews/{review_id}/applied")
