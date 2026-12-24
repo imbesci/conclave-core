@@ -30,6 +30,7 @@ from .helpers import (
 )
 from .live import hub
 from .scheduler import finalize_playbook_run, service_principal_id
+from .threads import require_thread
 
 
 class TaskIn(BaseModel):
@@ -113,12 +114,7 @@ def _create_task_in_tx(
         if purpose == "chat" and active_count >= cap:
             raise HTTPException(429, f"room concurrency limit ({cap} running tasks) reached")
         if thread_root_id:
-            troot = conn.execute(
-                "select 1 from message where message_id = %s and space_id = %s",
-                (thread_root_id, space_id),
-            ).fetchone()
-            if not troot:
-                raise HTTPException(404, "unknown thread in this space")
+            require_thread(conn, space, thread_root_id, None if requester.get("is_service") else requested_by)
         epoch = space["current_epoch"]
         scope = sorted(definition["tools"])
         if allowed_tools:

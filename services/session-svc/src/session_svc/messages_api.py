@@ -19,6 +19,9 @@ from .config_api import check_tool_policy_allowed
 from .epochs import epoch_info, members
 from .helpers import _principal, _space
 from .live import hub
+from .mentions import parse_mentions, room_people, who_can_see
+from .notify import notify
+from .threads import add_thread_summaries, require_thread
 
 
 class MessageIn(BaseModel):
@@ -86,14 +89,15 @@ def build_messages_router(db: Database) -> APIRouter:
                 raise HTTPException(409, "this session is archived; unarchive it to post messages")
             if body.kind == "chat" and body.author not in members(conn, space_id):
                 raise HTTPException(403, "not a member")
+            root = None
             if body.thread_root_id:
-                root = conn.execute(
-                    "select message_id from message where message_id = %s and space_id = %s",
-                    (body.thread_root_id, space_id),
-                ).fetchone()
-                if not root:
-                    raise HTTPException(404, "unknown thread")
+                root = require_thread(conn, space, body.thread_root_id, body.author if body.kind in ("chat", "task") else None)
             message_id = new_id("msg")
+            mentions: list[str] = []
+            if body.kind in ("chat", "task"):
+                said = str(body.body.get("text") or body.body.get("prompt") or "")
+                mentions = [p for p in parse_mentions(said, room_people(conn, space_id))[0] if p != body.author]
+                body.body = {k: v for k, v in body.body.items() if k != "mentions"} | ({"mentions": mentions} if mentions else {})
             conn.execute(
                 """insert into message (message_id, space_id, epoch, author, kind, body, task_id, thread_root_id)
                    values (%s, %s, %s, %s, %s, %s, %s, %s)""",
@@ -108,6 +112,21 @@ def build_messages_router(db: Database) -> APIRouter:
                     body.thread_root_id,
                 ),
             )
+            if mentions and root:  # a thread older than somebody's membership stays unknown to them
+                mentions = who_can_see(conn, space, mentions, epoch=root["epoch"], label_ids=root["label_ids"])
+            if mentions:
+                notify(
+                    conn,
+                    mentions,
+                    kind="mention",
+                    title=f"{_principal(conn, body.author)['display_name']} mentioned you",
+                    body=said,
+                    link=f"/spaces/{space_id}/messages/{message_id}",
+                    space_id=space_id,
+                    epoch=space["current_epoch"],
+                    source={"feature": "message", "ref": message_id},
+                    dedupe_key=f"mention:{message_id}",
+                )
             # Auto-title newly created untitled personal sessions (`ps_*`) from the user's first prompt/message.
             if (
                 space["kind"] == "personal"
@@ -139,6 +158,7 @@ def build_messages_router(db: Database) -> APIRouter:
             min_epoch, mine = _viewer_message_scope(conn, space_id, viewer)
             mine_arr = sorted(mine)
             if thread_root_id:
+                require_thread(conn, _space(conn, space_id), thread_root_id, viewer)
                 rows = conn.execute(
                     """
                     select message_id, epoch, author, kind, body, label_ids, task_id, thread_root_id, created_at, 0 as reply_count
@@ -162,6 +182,8 @@ def build_messages_router(db: Database) -> APIRouter:
                     (min_epoch, mine_arr, space_id, min_epoch, limit),
                 ).fetchall()
             viewable = [r for r in rows if label_set_readable(r["label_ids"], mine)]
+            if not thread_root_id:
+                add_thread_summaries(conn, space_id, viewable, min_epoch=min_epoch, readable=mine_arr)
         return list(reversed(viewable))
 
     @router.get("/v1/spaces/{space_id}/messages/{message_id}")

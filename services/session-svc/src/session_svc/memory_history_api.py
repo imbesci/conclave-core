@@ -696,6 +696,8 @@ def build_memory_history_router(db: Database) -> APIRouter:
                         "author_name": r["author_name"],
                         "text": clipped,
                         "created_at": r["created_at"],
+                        # Said to the people in the room, not to the agent, which should know it but not answer it.
+                        **({"to_people": True} if r["kind"] == "chat" and space["kind"] != "personal" else {}),
                     }
                 )
             return {"turns": turns, "truncated": truncated}

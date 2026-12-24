@@ -86,8 +86,8 @@ class LiveHub:
         # Ephemeral room presence (never defaultdict, so misses/leaves never allocate empty space entries — M11):
         # space_id -> { principal_id: _PresenceEntry }
         self._presence: dict[str, dict[str, _PresenceEntry]] = {}
-        # Ephemeral room typing: space_id -> { principal_id: (display_name, expires_at_monotonic) }
-        self._typing: dict[str, dict[str, tuple[str, float]]] = {}
+        # Ephemeral room typing: space_id -> { principal_id: (display_name, expires_at_monotonic, thread_root_id) }
+        self._typing: dict[str, dict[str, tuple[str, float, str | None]]] = {}
         self._last_sweep = time.monotonic()
         # space_id -> set of (loop, asyncio.Queue)
         self._subs: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]]] = defaultdict(set)
@@ -166,6 +166,7 @@ class LiveHub:
                                         str(payload.get("principal_id") or ""),
                                         str(payload.get("display_name") or ""),
                                         typing=bool(payload.get("typing")),
+                                        thread_root_id=payload.get("thread_root_id") or None,
                                     )
                                 else:
                                     self._dispatch_local(sid, payload, from_pg=True)
@@ -235,15 +236,15 @@ class LiveHub:
         tmap = self._typing.get(space_id)
         if not tmap:
             return [], False
-        expired = [pid for pid, (_, exp) in tmap.items() if now >= exp]
+        expired = [pid for pid, (_, exp, _t) in tmap.items() if now >= exp]
         for pid in expired:
             tmap.pop(pid, None)
         if not tmap:
             self._typing.pop(space_id, None)
             return [], bool(expired)
         typers = [
-            {"principal_id": pid, "display_name": name}
-            for pid, (name, _) in sorted(tmap.items(), key=lambda kv: kv[1][0].lower())
+            {"principal_id": pid, "display_name": name, **({"thread_root_id": thread} if thread else {})}
+            for pid, (name, _, thread) in sorted(tmap.items(), key=lambda kv: kv[1][0].lower())
         ]
         return typers, bool(expired)
 
@@ -360,7 +361,7 @@ class LiveHub:
         return viewers
 
     def _apply_typing_local(
-        self, space_id: str, principal_id: str, display_name: str, *, typing: bool
+        self, space_id: str, principal_id: str, display_name: str, *, typing: bool, thread_root_id: str | None = None
     ) -> list[dict[str, str]]:
         if not space_id or not principal_id:
             return []
@@ -372,7 +373,7 @@ class LiveHub:
                 if tmap is None:
                     tmap = {}
                     self._typing[space_id] = tmap
-                tmap[principal_id] = (display_name or principal_id, now + TYPING_TTL_SECONDS)
+                tmap[principal_id] = (display_name or principal_id, now + TYPING_TTL_SECONDS, thread_root_id)
             elif tmap is not None:
                 tmap.pop(principal_id, None)
                 if not tmap:
@@ -415,7 +416,14 @@ class LiveHub:
         return self._apply_presence_local(space_id, principal_id, display_name, online=online, client_id=cid)
 
     def update_typing(
-        self, space_id: str, principal_id: str, display_name: str, *, typing: bool, conn=None
+        self,
+        space_id: str,
+        principal_id: str,
+        display_name: str,
+        *,
+        typing: bool,
+        thread_root_id: str | None = None,
+        conn=None,
     ) -> list[dict[str, str]]:
         op = {
             "type": "typing_op",
@@ -423,17 +431,20 @@ class LiveHub:
             "principal_id": principal_id,
             "display_name": display_name,
             "typing": typing,
+            **({"thread_root_id": thread_root_id} if thread_root_id else {}),
         }
         self._pg_notify(conn, op)
         if conn is not None:
             after_commit(
                 conn,
-                lambda sid=space_id, pid=principal_id, dn=display_name, ty=typing: self._apply_typing_local(
-                    sid, pid, dn, typing=ty
+                lambda sid=space_id, pid=principal_id, dn=display_name, ty=typing, th=thread_root_id: self._apply_typing_local(
+                    sid, pid, dn, typing=ty, thread_root_id=th
                 ),
             )
             return self.active_typing(space_id)
-        return self._apply_typing_local(space_id, principal_id, display_name, typing=typing)
+        return self._apply_typing_local(
+            space_id, principal_id, display_name, typing=typing, thread_root_id=thread_root_id
+        )
 
     def active_presence(self, space_id: str) -> list[dict[str, str]]:
         now = time.monotonic()

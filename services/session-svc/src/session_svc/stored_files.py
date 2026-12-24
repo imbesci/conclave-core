@@ -53,13 +53,15 @@ def save_artifact(
     note: str = "",
     source: dict[str, Any] | None = None,
     message: str | None = None,
+    inline_content: str | None = None,
 ) -> dict:
     """Add ``file`` to ``space`` at its current epoch, as version 1 or as the next version of the ``revises`` row.
 
     ``label_ids`` must cover everything that went into the file. The division's own labels, and those of the file it
     revises, are added here. ``saved_by`` must be able to read the result, or this raises 403. The caller has already
     checked membership (and access to ``revises``). ``source`` records which feature made it, e.g.
-    ``{"feature": "grid", "ref": "grd_1"}``. ``message`` posts the file to the room with that text; ``{version}`` in it becomes the version number.
+    ``{"feature": "grid", "ref": "grd_1"}``. ``inline_content`` is for text kept in the database instead of a stored file; the
+    caller has already checked it. ``message`` posts the file to the room with that text; ``{version}`` in it becomes the version number.
     """
     from .artifacts_api import infer_mime_type, infer_render_mode
     from .uploads import _division_upload_labels
@@ -74,6 +76,7 @@ def save_artifact(
     render_mode = infer_render_mode(kind, name)
     mime = infer_mime_type(render_mode, name)
     artifact_id = new_id("art")
+    uri = file.uri if inline_content is None else f"inline://{space_id}/e{epoch}/{artifact_id}"
     series_id, version = artifact_id, 1
     if revises:
         series_id = revises["series_id"]
@@ -87,14 +90,14 @@ def save_artifact(
         """
         insert into artifact (
             artifact_id, space_id, epoch, task_id, label_ids, uri, kind, name, size_bytes, uploaded_by, page_count,
-            meta, series_id, version, parent_artifact_id, title, mime_type, content_sha256, render_mode
+            meta, series_id, version, parent_artifact_id, title, mime_type, content_sha256, render_mode, inline_content
         )
-        values (%s, %s, %s, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        values (%s, %s, %s, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
         (
-            artifact_id, space_id, epoch, lids, file.uri, kind, name, file.size_bytes, saved_by, file.page_count,
+            artifact_id, space_id, epoch, lids, uri, kind, name, file.size_bytes, saved_by, file.page_count,
             json.dumps(meta), series_id, version, revises["artifact_id"] if revises else None, title, mime,
-            str(file.meta.get("raw_sha256") or ""), render_mode,
+            str(file.meta.get("raw_sha256") or ""), render_mode, inline_content,
         ),
     )
     for ord_, chunk in enumerate(file.chunks):

@@ -29,9 +29,11 @@ from conclave_service import EdgeOrCoreCaller, new_id, require_caller_roles
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from .comments_api import comment_labels, for_agent, load_comments, public
 from .compliance import expire_wall_crossings
-from .config_api import check_tool_policy_allowed, has_role, latest_platform_config
+from .config_api import check_tool_policy_allowed, latest_platform_config
 from .epochs import epoch_info
+from .helpers import _space
 from .live import hub
 from .stored_files import StoredFile, clean_name, save_artifact
 from .uploads import _division_upload_labels, _room_file_min_epoch
@@ -43,7 +45,7 @@ AgentsOrCoreCaller = require_caller_roles(
 MAX_INLINE_ARTIFACT_BYTES = 200_000
 MAX_CHART_DATA_ROWS = 200
 MAX_CHART_SERIES = 8
-MAX_ANCHOR_BYTES = 1024
+MAX_AGENT_COMMENTS = 25
 
 VALID_INTERACTIVE_MODES = frozenset({"chart", "html", "svg", "mermaid", "markdown"})
 VALID_CHART_TYPES = frozenset(
@@ -493,17 +495,7 @@ class HumanArtifactVersionIn(BaseModel):
     chunks: list[dict[str, Any]] = Field(default_factory=list, max_length=250)
     note: str = Field(default="", max_length=500)
     post_message: bool = True
-
-
-class ArtifactCommentIn(BaseModel):
-    author: str = Field(min_length=1, max_length=120)
-    body: str = Field(min_length=1, max_length=2000)
-    anchor: dict[str, Any] = Field(default_factory=dict)
-
-
-class ArtifactCommentPatchIn(BaseModel):
-    actor: str = Field(min_length=1, max_length=120)
-    status: Literal["open", "resolved"]
+    only_if_latest: bool = False  # refuse with ``newer_version`` when somebody saved one after this
 
 
 class ArtifactReviseCheckIn(BaseModel):
@@ -517,33 +509,64 @@ def _default_filename(title: str, render_mode: str) -> str:
     return slug if slug.endswith(ext) else f"{slug}{ext}"
 
 
+def viewer_artifact(conn, space_id: str, artifact_id: str, viewer: str) -> tuple[dict, dict, dict, set[int]]:
+    """``(space, membership, artifact, labels the person may read)``, or 404 if they can't see this version."""
+    p = conn.execute("select active from principal where principal_id = %s", (viewer,)).fetchone()
+    if not p or not p.get("active", True):
+        raise HTTPException(403, "account is inactive")
+    expire_wall_crossings(conn, space_id=space_id)
+    space = _space(conn, space_id)
+    mem = conn.execute(
+        "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+        (space_id, viewer),
+    ).fetchone()
+    if not mem:
+        raise HTTPException(404, "unknown artifact")
+    art = conn.execute(
+        "select * from artifact where artifact_id = %s and space_id = %s",
+        (artifact_id, space_id),
+    ).fetchone()
+    if not art:
+        raise HTTPException(404, "unknown artifact")
+    if space["kind"] == "private" and art["epoch"] < mem["joined_epoch"]:
+        raise HTTPException(404, "unknown artifact")
+    mine = set(viewer_permitted(conn, viewer))
+    if not label_set_readable(art["label_ids"], mine):
+        raise HTTPException(404, "unknown artifact")
+    return space, mem, art, mine
+
+
+def latest_version(conn, space: dict, mem: dict, series_id: str, mine: set[int]) -> dict:
+    """The newest version of a document that the person can see."""
+    since = mem["joined_epoch"] if space["kind"] == "private" else 0
+    rows = conn.execute(
+        """select a.*, coalesce(p.display_name, a.uploaded_by) as saved_by_name from artifact a
+           left join principal p on p.principal_id = a.uploaded_by
+           where a.space_id = %s and a.series_id = %s and a.epoch >= %s order by a.version desc""",
+        (space["space_id"], series_id, since),
+    ).fetchall()
+    return next(r for r in rows if label_set_readable(r["label_ids"], mine))
+
+
+def newer_version(conn, space: dict, mem: dict, art: dict, mine: set[int]) -> HTTPException | None:
+    """The refusal to send when somebody saved a version after ``art``, or None. Takes the lock that saving takes."""
+    conn.execute("select artifact_id from artifact where series_id = %s for update", (art["series_id"],))
+    top = latest_version(conn, space, mem, art["series_id"], mine)
+    if top["version"] <= art["version"]:
+        return None
+    return HTTPException(
+        409,
+        {
+            "error": "newer_version",
+            "reason": f"{top['saved_by_name'] or 'The agent'} saved version {top['version']} while you were working.",
+            "artifact_id": top["artifact_id"],
+            "version": top["version"],
+        },
+    )
+
+
 def build_artifacts_router(db, _space_fn) -> APIRouter:
     router = APIRouter()
-
-    def _require_viewer_artifact(conn, space_id: str, artifact_id: str, viewer: str) -> tuple[dict, dict, dict, set[int]]:
-        p = conn.execute("select active from principal where principal_id = %s", (viewer,)).fetchone()
-        if not p or not p.get("active", True):
-            raise HTTPException(403, "account is inactive")
-        expire_wall_crossings(conn, space_id=space_id)
-        space = _space_fn(conn, space_id, for_update=False)
-        mem = conn.execute(
-            "select joined_epoch from space_member where space_id = %s and principal_id = %s",
-            (space_id, viewer),
-        ).fetchone()
-        if not mem:
-            raise HTTPException(404, "unknown artifact")
-        art = conn.execute(
-            "select * from artifact where artifact_id = %s and space_id = %s",
-            (artifact_id, space_id),
-        ).fetchone()
-        if not art:
-            raise HTTPException(404, "unknown artifact")
-        if space["kind"] == "private" and art["epoch"] < mem["joined_epoch"]:
-            raise HTTPException(404, "unknown artifact")
-        mine = set(viewer_permitted(conn, viewer))
-        if not label_set_readable(art["label_ids"], mine):
-            raise HTTPException(404, "unknown artifact")
-        return space, mem, art, mine
 
     @router.get("/v1/tasks/{task_id}/artifacts/{artifact_id}")
     def read_task_artifact(task_id: str, artifact_id: str, _=AgentsOrCoreCaller) -> dict:
@@ -583,38 +606,11 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 raise HTTPException(404, "unknown artifact")
 
             rmode = effective_render_mode(art.get("render_mode"), art["kind"], art["name"])
-            c_rows = conn.execute(
-                """
-                select c.comment_id, c.author, c.anchor, c.body, c.label_ids,
-                       pa.label_ids as parent_label_ids, coalesce(p.display_name, c.author) as author_name
-                from artifact_comment c
-                join artifact pa on pa.artifact_id = c.artifact_id
-                left join principal p on p.principal_id = c.author
-                where c.space_id = %s and c.series_id = %s and c.status = 'open'
-                  and c.epoch >= %s and pa.epoch >= %s
-                order by c.created_at asc
-                """,
-                (space["space_id"], art["series_id"], min_ep, min_ep),
-            ).fetchall()
-            open_comments: list[dict] = []
-            taint_lids = set(art["label_ids"] or [])
-            for cr in c_rows:
-                if label_set_readable(cr["label_ids"], permitted) and label_set_readable(
-                    cr["parent_label_ids"], permitted
-                ):
-                    taint_lids |= set(cr["label_ids"] or [])
-                    taint_lids |= set(cr["parent_label_ids"] or [])
-                    open_comments.append(
-                        {
-                            "comment_id": cr["comment_id"],
-                            "author": cr["author"],
-                            "author_name": cr["author_name"],
-                            "anchor": cr["anchor"],
-                            "body": cr["body"],
-                        }
-                    )
-                    if len(open_comments) >= 25:
-                        break
+            found = load_comments(
+                conn, space["space_id"], [art["series_id"]], min_epoch=min_ep, readers=[permitted], open_only=True
+            )[:MAX_AGENT_COMMENTS]
+            open_comments = [for_agent(c) for c in found]
+            taint_lids = set(art["label_ids"] or []) | comment_labels(found)
             if not taint_lids:
                 taint_lids.add(int(intern_label(conn, Label.of([], []))))
             sorted_lids = sorted(taint_lids)
@@ -976,7 +972,7 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
         Refuses pre-join private-room artifacts, filters comments strictly to current-epoch permitted rows,
         and returns exact taint_label_ids so core stamps read_log atomically on task creation."""
         with db.tx() as conn:
-            space, _mem, art, mine = _require_viewer_artifact(conn, space_id, artifact_id, body.viewer)
+            space, _mem, art, mine = viewer_artifact(conn, space_id, artifact_id, body.viewer)
             ep = epoch_info(conn, space_id, int(space["current_epoch"]))
             if not ep:
                 raise HTTPException(409, "space epoch unavailable")
@@ -993,40 +989,11 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
             open_comments: list[dict] = []
             taint_lids = set(art["label_ids"] or [])
             if body.include_open_comments:
-                c_rows = conn.execute(
-                    """
-                    select c.*, pa.epoch as parent_epoch, pa.label_ids as parent_label_ids,
-                           coalesce(p.display_name, c.author) as author_name
-                    from artifact_comment c
-                    join artifact pa on pa.artifact_id = c.artifact_id
-                    left join principal p on p.principal_id = c.author
-                    where c.space_id = %s and c.series_id = %s and c.status = 'open'
-                      and c.epoch >= %s and pa.epoch >= %s
-                    order by c.created_at asc
-                    """,
-                    (space_id, art["series_id"], min_ep, min_ep),
-                ).fetchall()
-                for c in c_rows:
-                    if not (
-                        label_set_readable(c["label_ids"], mine)
-                        and label_set_readable(c["label_ids"], permitted)
-                        and label_set_readable(c["parent_label_ids"], mine)
-                        and label_set_readable(c["parent_label_ids"], permitted)
-                    ):
-                        continue
-                    taint_lids |= set(c["label_ids"] or [])
-                    taint_lids |= set(c["parent_label_ids"] or [])
-                    open_comments.append(
-                        {
-                            "comment_id": c["comment_id"],
-                            "author": c["author"],
-                            "author_name": c["author_name"],
-                            "anchor": c["anchor"],
-                            "body": c["body"],
-                        }
-                    )
-                    if len(open_comments) >= 25:
-                        break
+                found = load_comments(
+                    conn, space_id, [art["series_id"]], min_epoch=min_ep, readers=[mine, permitted], open_only=True
+                )[:MAX_AGENT_COMMENTS]
+                open_comments = [for_agent(c) for c in found]
+                taint_lids |= comment_labels(found)
             rmode = effective_render_mode(art.get("render_mode"), art["kind"], art["name"])
             return {
                 "artifact_id": art["artifact_id"],
@@ -1045,7 +1012,7 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
     ) -> dict:
         """Full artifact inspector payload: artifact metadata + inline content + version timeline + chunks + comments."""
         with db.tx() as conn:
-            space, mem, art, mine = _require_viewer_artifact(conn, space_id, artifact_id, viewer)
+            space, mem, art, mine = viewer_artifact(conn, space_id, artifact_id, viewer)
             min_ep = mem["joined_epoch"] if space["kind"] == "private" else 0
             v_rows = conn.execute(
                 """
@@ -1093,30 +1060,11 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                     (artifact_id,),
                 ).fetchall()
 
-            # H4: Join the commented artifact and verify BOTH comment AND commented artifact satisfy epoch + labels!
-            c_rows = conn.execute(
-                """
-                select c.*, pa.epoch as parent_epoch, pa.label_ids as parent_label_ids,
-                       coalesce(p.display_name, c.author) as author_name
-                from artifact_comment c
-                join artifact pa on pa.artifact_id = c.artifact_id
-                left join principal p on p.principal_id = c.author
-                where c.space_id = %s and c.series_id = %s and c.epoch >= %s and pa.epoch >= %s
-                order by c.created_at asc
-                """,
-                (space_id, art["series_id"], min_ep, min_ep),
-            ).fetchall()
             comments = [
-                {
-                    k: v
-                    for k, v in dict(c).items()
-                    if k not in ("label_ids", "parent_epoch", "parent_label_ids")
-                }
-                for c in c_rows
+                public(c)
+                for c in load_comments(conn, space_id, [art["series_id"]], min_epoch=min_ep, readers=[mine])
                 if c["artifact_id"] in visible_ids
-                and label_set_readable(c["label_ids"], mine)
-                and label_set_readable(c["parent_label_ids"], mine)
-            ][-200:]
+            ]
             art_dict = dict(art)
             rmode = effective_render_mode(art_dict.get("render_mode"), art_dict["kind"], art_dict["name"])
             art_dict["render_mode"] = rmode
@@ -1138,7 +1086,9 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
         """Save an edited Office/binary file from the browser viewer as v(N+1) in the same artifact series."""
         _reject_nul(body.uploaded_by, body.uri, body.name, body.kind, body.note, body.meta, body.chunks)
         with db.tx() as conn:
-            space, _mem, parent, _mine = _require_viewer_artifact(conn, space_id, artifact_id, body.uploaded_by)
+            space, mem, parent, mine = viewer_artifact(conn, space_id, artifact_id, body.uploaded_by)
+            if body.only_if_latest and (newer := newer_version(conn, space, mem, parent, mine)):
+                raise newer
             name = clean_name(body.name or parent["name"], parent["name"])
             said = f"Saved v{{version}} of {name}" + (f": {body.note.strip()}" if body.note.strip() else "")
             return save_artifact(
@@ -1158,103 +1108,5 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 note=body.note,
                 message=said if body.post_message else None,
             )
-
-    @router.post("/v1/spaces/{space_id}/artifacts/{artifact_id}/comments", status_code=201)
-    def add_artifact_comment(
-        space_id: str, artifact_id: str, body: ArtifactCommentIn, _=EdgeOrCoreCaller
-    ) -> dict:
-        _reject_nul(body.author, body.body, body.anchor)
-        _validate_flat_anchor(body.anchor)
-        if not _has_visible_text(body.body):
-            raise HTTPException(400, "comment body cannot be empty")
-        anchor_json = json.dumps(body.anchor, separators=(",", ":"), allow_nan=False, ensure_ascii=False)
-        _reject_nul(anchor_json)
-        if len(anchor_json.encode("utf-8")) > MAX_ANCHOR_BYTES:
-            raise HTTPException(400, "comment anchor metadata exceeds 1 KB limit")
-        with db.tx() as conn:
-            space, _mem, art, _mine = _require_viewer_artifact(conn, space_id, artifact_id, body.author)
-            cid = new_id("cmt")
-            epoch = int(space["current_epoch"])
-            lids = list(art["label_ids"] or [])
-            conn.execute("select set_config('conclave.actor', %s, true)", (body.author,))
-            row = conn.execute(
-                """
-                insert into artifact_comment (comment_id, artifact_id, series_id, space_id, epoch, label_ids, author, anchor, body)
-                values (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                returning *
-                """,
-                (
-                    cid,
-                    artifact_id,
-                    art["series_id"],
-                    space_id,
-                    epoch,
-                    lids,
-                    body.author,
-                    anchor_json,
-                    body.body.strip(),
-                ),
-            ).fetchone()
-            p = conn.execute("select display_name from principal where principal_id = %s", (body.author,)).fetchone()
-            hub.publish_space_event(space_id, "artifact", epoch=epoch, conn=conn)
-            out = {k: v for k, v in dict(row).items() if k != "label_ids"}
-            out["author_name"] = p["display_name"] if p else body.author
-            return out
-
-    @router.patch("/v1/spaces/{space_id}/artifacts/{artifact_id}/comments/{comment_id}")
-    def patch_artifact_comment(
-        space_id: str,
-        artifact_id: str,
-        comment_id: str,
-        body: ArtifactCommentPatchIn,
-        _=EdgeOrCoreCaller,
-    ) -> dict:
-        with db.tx() as conn:
-            space, mem, art, mine = _require_viewer_artifact(conn, space_id, artifact_id, body.actor)
-            c = conn.execute(
-                """
-                select c.*, pa.epoch as parent_epoch, pa.label_ids as parent_label_ids
-                from artifact_comment c
-                join artifact pa on pa.artifact_id = c.artifact_id
-                where c.comment_id = %s and c.space_id = %s and c.series_id = %s
-                """,
-                (comment_id, space_id, art["series_id"]),
-            ).fetchone()
-            if not c:
-                raise HTTPException(404, "unknown comment")
-            if space["kind"] == "private" and (
-                c["epoch"] < mem["joined_epoch"] or c["parent_epoch"] < mem["joined_epoch"]
-            ):
-                raise HTTPException(404, "unknown comment")
-            if not (
-                label_set_readable(c["label_ids"], mine)
-                and label_set_readable(c["parent_label_ids"], mine)
-            ):
-                raise HTTPException(404, "unknown comment")
-            can_edit = (
-                c["author"] == body.actor
-                or space["kind"] == "private"
-                or has_role(conn, body.actor, "platform_admin")
-                or (space.get("division_id") and has_role(conn, body.actor, "division_admin", space["division_id"]))
-            )
-            if not can_edit:
-                raise HTTPException(403, "only the comment author or an admin can update this comment")
-            conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))
-            row = conn.execute(
-                """
-                update artifact_comment
-                set status = %s,
-                    resolved_by = case when %s = 'resolved' then %s else null end,
-                    resolved_at = case when %s = 'resolved' then now() else null end
-                where comment_id = %s
-                returning *
-                """,
-                (body.status, body.status, body.actor, body.status, comment_id),
-            ).fetchone()
-            p = conn.execute("select display_name from principal where principal_id = %s", (row["author"],)).fetchone()
-            hub.publish_space_event(space_id, "artifact", epoch=int(space["current_epoch"]), conn=conn)
-            out = {k: v for k, v in dict(row).items() if k != "label_ids"}
-            out["author_name"] = p["display_name"] if p else row["author"]
-            return out
 
     return router

@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from .helpers import _space
 from .live import hub
+from .threads import require_thread
 
 
 class PresenceIn(BaseModel):
@@ -26,6 +27,7 @@ class PresenceIn(BaseModel):
 class TypingIn(BaseModel):
     principal_id: str = Field(min_length=1, max_length=120)
     typing: bool = True
+    thread_root_id: str | None = Field(default=None, max_length=120)
 
 
 class StreamEventIn(BaseModel):
@@ -91,7 +93,11 @@ def build_realtime_router(db: Database) -> APIRouter:
             if body.typing and (not p or not p.get("active", True)):
                 raise HTTPException(403, "account is inactive")
             dname = p["display_name"] if p else body.principal_id
-            hub.update_typing(space_id, body.principal_id, dname, typing=body.typing, conn=conn)
+            if body.typing and body.thread_root_id:
+                require_thread(conn, _space(conn, space_id), body.thread_root_id, body.principal_id)
+            hub.update_typing(
+                space_id, body.principal_id, dname, typing=body.typing, thread_root_id=body.thread_root_id, conn=conn
+            )
         return {"ok": True}
 
     @router.post("/v1/tasks/{task_id}/stream")
