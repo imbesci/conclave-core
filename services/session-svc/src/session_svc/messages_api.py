@@ -14,9 +14,8 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from .artifacts_api import effective_render_mode, infer_mime_type, infer_render_mode
-from .compliance import expire_wall_crossings
 from .config_api import check_tool_policy_allowed
-from .epochs import epoch_info, members
+from .epochs import epoch_info
 from .helpers import _principal, _space
 from .live import hub
 from .mentions import parse_mentions, room_people
@@ -26,6 +25,7 @@ from .viewer_access import (
     live_thread_visibility,
     message_visible_in_scope,
     room_scope,
+    visible_artifact,
     visible_artifact_scope,
     visible_message,
 )
@@ -37,6 +37,7 @@ class MessageIn(BaseModel):
     body: dict
     task_id: str | None = None
     thread_root_id: str | None = None
+    artifact_ids: list[str] = Field(default_factory=list, max_length=20)
 
 
 class ShareIn(BaseModel):
@@ -145,32 +146,58 @@ def build_messages_router(db: Database) -> APIRouter:
     def post_message(space_id: str, body: MessageIn, _=ServiceCaller) -> dict:
         with db.tx() as conn:
             if body.kind == "chat":
-                expire_wall_crossings(conn, space_id=space_id)
-                author = _principal(conn, body.author)
-                if not author.get("active", True):
-                    raise HTTPException(403, "account is inactive")
-            space = _space(conn, space_id, for_update=False)
+                space, _min_ep, _mine = room_scope(
+                    conn, space_id, body.author, not_member_status=403, not_member_detail="not a member"
+                )
+            else:
+                space = _space(conn, space_id, for_update=False)
             if space.get("archived_at") is not None and body.kind in ("chat", "task"):
                 raise HTTPException(409, "this session is archived; unarchive it to post messages")
-            if body.kind == "chat" and body.author not in members(conn, space_id):
-                raise HTTPException(403, "not a member")
             if body.thread_root_id:
                 require_thread(conn, space, body.thread_root_id, body.author if body.kind in ("chat", "task") else None)
             message_id = new_id("msg")
+            msg_epoch = int(space["current_epoch"])
+            msg_labels: set[int] = set()
+            msg_body = dict(body.body)
             if body.kind in ("chat", "task"):
-                said = str(body.body.get("text") or body.body.get("prompt") or "")
+                # Core alone decides what an attachment exposes; never trust caller-supplied attachment metadata.
+                msg_body.pop("attachments", None)
+                msg_body.pop("mentions", None)
+                said = str(msg_body.get("text") or msg_body.get("prompt") or "")
                 mentions = [p for p in parse_mentions(said, room_people(conn, space_id))[0] if p != body.author]
-                body.body = {k: v for k, v in body.body.items() if k != "mentions"} | ({"mentions": mentions} if mentions else {})
+                if mentions:
+                    msg_body["mentions"] = mentions
+                if body.artifact_ids:
+                    attached: list[dict[str, Any]] = []
+                    for aid in dict.fromkeys(body.artifact_ids):
+                        art, _art_space, _art_mine = visible_artifact(conn, aid, body.author, space_id=space_id)
+                        attached.append(
+                            {
+                                "artifact_id": art["artifact_id"],
+                                "name": art["name"],
+                                "title": art.get("title") or art["name"],
+                                "kind": art["kind"],
+                                "size_bytes": art.get("size_bytes"),
+                                "page_count": art.get("page_count"),
+                            }
+                        )
+                        msg_labels |= set(art["label_ids"] or [])
+                        if space["kind"] == "private":
+                            msg_epoch = min(msg_epoch, int(art["epoch"]))
+                    if attached:
+                        msg_body["attachments"] = attached
+            label_ids_sorted = sorted(msg_labels)
             conn.execute(
-                """insert into message (message_id, space_id, epoch, author, kind, body, task_id, thread_root_id)
-                   values (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id, thread_root_id)
+                   values (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 (
                     message_id,
                     space_id,
-                    space["current_epoch"],
+                    msg_epoch,
                     body.author,
                     body.kind,
-                    json.dumps(body.body),
+                    json.dumps(msg_body),
+                    label_ids_sorted,
                     body.task_id,
                     body.thread_root_id,
                 ),
@@ -190,7 +217,7 @@ def build_messages_router(db: Database) -> APIRouter:
                 and not space.get("title_customized")
                 and body.kind in ("chat", "task")
             ):
-                raw_txt = str(body.body.get("text") or body.body.get("prompt") or "").strip()
+                raw_txt = str(msg_body.get("text") or msg_body.get("prompt") or "").strip()
                 first_line = raw_txt.splitlines()[0].strip() if raw_txt else ""
                 cleaned_title = re.sub(r"^(?:@[a-z0-9_-]+\s+|/[a-z0-9_-]+\s+)+", "", first_line, flags=re.IGNORECASE).strip()
                 if cleaned_title:
@@ -201,8 +228,8 @@ def build_messages_router(db: Database) -> APIRouter:
                         "update space set name = %s, title_customized = true where space_id = %s and not title_customized",
                         (auto_title, space_id),
                     )
-            eff_epoch = int(space["current_epoch"])
-            eff_labels: list[int] = []
+            eff_epoch = msg_epoch
+            eff_labels = list(label_ids_sorted)
             if body.thread_root_id:
                 r_epoch, r_labels = live_thread_visibility(conn, space_id, body.thread_root_id)
                 if r_epoch is not None:
@@ -211,14 +238,14 @@ def build_messages_router(db: Database) -> APIRouter:
             hub.publish_space_event(
                 space_id,
                 "message",
-                epoch=space["current_epoch"],
+                epoch=msg_epoch,
                 task_id=body.task_id,
                 thread_root_id=body.thread_root_id,
                 vis_epoch=eff_epoch,
                 vis_labels=eff_labels,
                 conn=conn,
             )
-        return {"message_id": message_id, "epoch": space["current_epoch"]}
+        return {"message_id": message_id, "epoch": msg_epoch, "label_ids": label_ids_sorted}
 
 
     @router.get("/v1/spaces/{space_id}/messages")
