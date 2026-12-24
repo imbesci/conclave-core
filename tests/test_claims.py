@@ -175,6 +175,44 @@ def test_notes_agent_files_and_typed_in_numbers_prove_nothing():
     assert verdicts("Revenue is $999M.", real)[0][1].verdict == "calculated"
 
 
+def test_a1_check_by_rule_does_not_reparse_tables_per_hit_and_respects_deadline():
+    import time
+
+    # 300 claims x 60 sources x 14 KB (tables + prose) must stay well under 2 s.
+    row = "| Segment {r:03d} Revenue | 120.5 | 145.2 | 168.4 | 18.2 | 350 |\n"
+    prose = "In FY2025 segment {r:03d} achieved net leverage of 4.10x, EBITDA margin of 24.5%, and revenue of $168.4M across facilities.\n"
+    sources = []
+    for s in range(60):
+        hdr = f"Consolidated Financial Summary Doc {s} ($ in millions)\n| Metric | FY2023 | FY2024 | FY2025 | Margin (%) | Spread (bps) |\n| --- | --- | --- | --- | --- | --- |\n"
+        body = []
+        r = 0
+        while len(hdr) + sum(len(x) for x in body) < 14_000:
+            body.append(row.format(r=r) if s % 2 == 0 else prose.format(r=r))
+            r += 1
+        sources.append(src(((hdr if s % 2 == 0 else "") + "".join(body))[:14_336], ref=f"doc-{s}#0"))
+
+    claims = []
+    for i in range(300):
+        if i % 3 == 0:
+            ct = f"Segment {i % 50:03d} Revenue in FY2025 was $168.4M."
+        elif i % 3 == 1:
+            ct = f"Segment {i % 50:03d} achieved net leverage of 4.10x and EBITDA margin of 24.5%."
+        else:
+            ct = f"Other metric {i} was $999.9M with leverage of 7.75x in FY2025."
+        c = split_claims(ct)[0]
+        c.n = i + 1
+        claims.append(c)
+
+    t0 = time.perf_counter()
+    known = ready(sources)
+    results = [check_by_rule(c, known) for c in claims]
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 2.0, f"rule check too slow: {elapsed:.2f}s"
+    assert sum(1 for r in results if r and r.verdict == "supported") == 100
+    # Expired deadline defers immediately (never passes).
+    assert check_by_rule(claims[0], known, deadline=time.monotonic() - 1.0) is None
+
+
 # ---------------------------------------------------------------- what the agent proposes
 
 

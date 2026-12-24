@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import secrets
+import time
 from collections.abc import Callable, Iterable
 from typing import Any, Literal
 
@@ -46,6 +47,7 @@ MODES: tuple[Mode, ...] = ("off", "on", "required")
 PURPOSE = "verify.message"
 MAX_FOR_AGENT = 60
 AGENT_MINUTES = 20
+RULE_BUDGET_SECONDS = 5.0
 _STRUCTURED = {"sql_row", "sql_aggregate", "crm_note"}
 
 _EVIDENCE_PROPS = {
@@ -337,16 +339,36 @@ def _first_pass(conn, check: dict) -> None:
     )
     for name in attached:
         claims.append(Claim(len(claims) + 1, len(text), len(text), f"Attached file: {name}", "file"))
-    known = ready(usable_sources)
+    deadline = time.monotonic() + RULE_BUDGET_SECONDS
+    timed_out = time.monotonic() >= deadline
+    known = [] if timed_out else ready(usable_sources, deadline=deadline)
+    if not timed_out and time.monotonic() >= deadline:
+        timed_out = True
     found: dict[int, Finding] = {}
     for c in claims:
-        done = check_by_rule(c, known)
+        if c.kind == "file":
+            found[c.n] = Finding("unchecked", "rule", note="Attached files aren't checked. Open the file and look.")
+            continue
+        if c.kind == "rest":
+            found[c.n] = Finding("unchecked", "rule", note="Too long to check in one go.")
+            continue
+        if not timed_out and time.monotonic() >= deadline:
+            timed_out = True
+        if timed_out:
+            continue
+        done = check_by_rule(c, known, deadline=deadline)
         if done:
             found[c.n] = done
-        elif c.kind == "file":
-            found[c.n] = Finding("unchecked", "rule", note="Attached files aren't checked. Open the file and look.")
-        elif c.kind == "rest":
-            found[c.n] = Finding("unchecked", "rule", note="Too long to check in one go.")
+        elif time.monotonic() >= deadline:
+            timed_out = True
+    if timed_out:
+        log.info(
+            "rule check for %s hit %.1fs budget; %d/%d claims left for checker",
+            check["check_id"],
+            RULE_BUDGET_SECONDS,
+            len(claims) - len(found),
+            len(claims),
+        )
     left = [c for c in claims if c.n not in found]
     for c in left[MAX_FOR_AGENT:]:
         found[c.n] = Finding("unchecked", "rule", note="Too many statements to check in one go.")

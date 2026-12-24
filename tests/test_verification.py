@@ -181,6 +181,21 @@ def test_asking_for_a_check_on_one_run(v, world):
     assert v.state(plain, world["ada"]).json()["status"] == "none"
 
 
+def test_a1_rule_budget_hands_remaining_claims_to_checker_never_passes(v, world, monkeypatch):
+    from session_svc import verification
+
+    monkeypatch.setattr(verification, "RULE_BUDGET_SECONDS", 0.0)
+    room = v.room(world["ada"])
+    mid = v.answer(room, world["ada"], GOOD)
+    assert v.check(mid, world["ada"]).status_code == 202
+    waiting = v.state(mid, world["ada"]).json()
+    assert waiting["status"] == "checking"
+    assert waiting["passed"] == 0
+    assert all(c["waiting"] and c["verdict"] == "unchecked" for c in waiting["claims"])
+    claimed = v.s.post("/v1/launches/claim", json={"limit": 20}).json()
+    assert len(claimed) == 1 and "Net leverage is 4.1x." in claimed[0]["prompt"] and "Covenant headroom is 18%." in claimed[0]["prompt"]
+
+
 def test_outsiders_late_joiners_and_people_without_a_label_see_nothing(v, world):
     room = v.room(world["ada"], world["cy"])
     mid = v.answer(room, world["ada"], MIXED)

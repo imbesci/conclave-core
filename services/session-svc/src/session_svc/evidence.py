@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from bisect import bisect_right
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
@@ -163,24 +164,27 @@ def header_context(text: str) -> HeaderContext:
     scales: set[int] = set()
     kinds: set[str] = set()
     currencies: set[str] = set()
-    for m in _HEADER_PAREN_SCALE_RE.finditer(folded):
-        raw_scale = m["scale"]
-        cur = _currency_code(m["cur"] or m["cur2"])
-        # Avoid mistaking legal clause markers like "(b)" or "(m)" for scale headers unless paired with currency/"in"/uppercase.
-        if len(raw_scale) == 1 and not cur and not (m["in1"] or m["in2"]) and raw_scale.islower():
-            continue
-        scales.add(_HEADER_SCALES[raw_scale.casefold()])
-        if cur:
-            currencies.add(cur)
-    for m in _HEADER_IN_SCALE_RE.finditer(folded):
-        raw_scale = m["scale"]
-        cur = _currency_code(m["cur"] or m["cur2"])
-        # Abbreviations after bare "in" (like "in MN" for Minnesota) require a currency ("in $mn", "in €bn").
-        if raw_scale.casefold() in ("k", "m", "b", "t", "mm", "mn", "bn", "tn") and not cur:
-            continue
-        scales.add(_HEADER_SCALES[raw_scale.casefold()])
-        if cur:
-            currencies.add(cur)
+    has_paren = "(" in folded
+    if has_paren:
+        for m in _HEADER_PAREN_SCALE_RE.finditer(folded):
+            raw_scale = m["scale"]
+            cur = _currency_code(m["cur"] or m["cur2"])
+            # Avoid mistaking legal clause markers like "(b)" or "(m)" for scale headers unless paired with currency/"in"/uppercase.
+            if len(raw_scale) == 1 and not cur and not (m["in1"] or m["in2"]) and raw_scale.islower():
+                continue
+            scales.add(_HEADER_SCALES[raw_scale.casefold()])
+            if cur:
+                currencies.add(cur)
+    if "in" in folded.casefold():
+        for m in _HEADER_IN_SCALE_RE.finditer(folded):
+            raw_scale = m["scale"]
+            cur = _currency_code(m["cur"] or m["cur2"])
+            # Abbreviations after bare "in" (like "in MN" for Minnesota) require a currency ("in $mn", "in €bn").
+            if raw_scale.casefold() in ("k", "m", "b", "t", "mm", "mn", "bn", "tn") and not cur:
+                continue
+            scales.add(_HEADER_SCALES[raw_scale.casefold()])
+            if cur:
+                currencies.add(cur)
     for m in _HEADER_CUR_SCALE_RE.finditer(folded):
         # Match standalone "$M", "$000s", "€bn" only when not immediately preceded by a digit (which is a figure, not a header).
         if m.start() > 0 and folded[m.start() - 1].isdigit():
@@ -190,14 +194,15 @@ def header_context(text: str) -> HeaderContext:
         scales.add(_HEADER_SCALES[raw_scale.casefold()])
         if cur:
             currencies.add(cur)
-    for m in _HEADER_PAREN_UNIT_RE.finditer(folded):
-        u = m["unit"].casefold()
-        if u.startswith(("bps", "basis")):
-            kinds.add("bps")
-        elif u.startswith(("%", "percent", "pct")):
-            kinds.add("percent")
-        else:
-            kinds.add("multiple")
+    if has_paren:
+        for m in _HEADER_PAREN_UNIT_RE.finditer(folded):
+            u = m["unit"].casefold()
+            if u.startswith(("bps", "basis")):
+                kinds.add("bps")
+            elif u.startswith(("%", "percent", "pct")):
+                kinds.add("percent")
+            else:
+                kinds.add("multiple")
     return HeaderContext(frozenset(scales), frozenset(kinds), frozenset(currencies))
 
 
@@ -221,7 +226,8 @@ def split_table_cells(line: str, *, markdown: bool = False) -> list[str] | None:
         return None
     if not markdown and " | " in line and not line.startswith("|") and not line.endswith("|"):
         return [c.strip() for c in line.split(" | ")]
-    parts = [c.strip() for c in re.split(r"(?<!\\)\|", line)]
+    raw_parts = line.split("|") if "\\|" not in line else re.split(r"(?<!\\)\|", line)
+    parts = [c.strip() for c in raw_parts]
     stripped = line.strip()
     if stripped.startswith("|") and parts:
         parts = parts[1:]
@@ -251,12 +257,18 @@ def _cell_spans(line: str, at: int, *, markdown: bool = False) -> list[tuple[int
             pos += len(part) + 3
         return out
     out, start = [], 0
-    bounds = [m.start() for m in re.finditer(r"(?<!\\)\|", line)] + [len(line)]
-    for b in bounds:
-        raw = line[start:b]
-        lead, tail = len(raw) - len(raw.lstrip()), len(raw.rstrip())
-        out.append((at + start + min(lead, tail), at + start + tail, raw.strip()))
-        start = b + 1
+    if "\\|" not in line:
+        for part in line.split("|"):
+            lead, tail = len(part) - len(part.lstrip()), len(part.rstrip())
+            out.append((at + start + min(lead, tail), at + start + tail, part.strip()))
+            start += len(part) + 1
+    else:
+        bounds = [m.start() for m in re.finditer(r"(?<!\\)\|", line)] + [len(line)]
+        for b in bounds:
+            raw = line[start:b]
+            lead, tail = len(raw) - len(raw.lstrip()), len(raw.rstrip())
+            out.append((at + start + min(lead, tail), at + start + tail, raw.strip()))
+            start = b + 1
     stripped = line.strip()
     if stripped.startswith("|") and out:
         out = out[1:]
@@ -415,16 +427,51 @@ def table_context_for(source: str, quote: str = "", *, extra_header: str = "") -
     return TableRowContext(header=hdr, columns=rows[0].ctx.columns, col_headers=rows[0].ctx.col_headers)
 
 
+@dataclass(frozen=True)
+class TableIndex:
+    """Parsed multi-row tables for one source text, indexed by line offset for O(log R) cell lookup."""
+
+    banner: HeaderContext
+    rows: tuple[_ParsedRow, ...]
+    line_starts: tuple[int, ...]
+
+    def cell_context(self, start: int, end: int) -> TableRowContext | None:
+        if not self.rows:
+            return None
+        idx = bisect_right(self.line_starts, start) - 1
+        if idx < 0:
+            return None
+        r = self.rows[idx]
+        if r.line_start <= start and end <= r.line_end:
+            for col_idx, (cs, ce, _) in enumerate(r.spans):
+                if cs <= start and end <= ce:
+                    return replace(r.ctx, header=r.ctx.cell_header(col_idx), col_index=col_idx)
+            return r.ctx
+        return None
+
+    def cell_header(self, start: int, end: int, fallback: HeaderContext, context: HeaderContext | None) -> HeaderContext:
+        if self.rows:
+            idx = bisect_right(self.line_starts, start) - 1
+            if idx >= 0:
+                r = self.rows[idx]
+                if r.line_start <= start and end <= r.line_end:
+                    for col_idx, (cs, ce, _) in enumerate(r.spans):
+                        if cs <= start and end <= ce:
+                            h = r.ctx.cell_header(col_idx)
+                            return h.merge(context) if context else h
+                    return r.ctx.header.merge(context) if context else r.ctx.header
+        return fallback
+
+
+def parse_tables(text: str, extra_header: str = "") -> TableIndex:
+    """Parse every multi-row table in ``text`` once for repeated cell lookups."""
+    banner, rows = _parse_tables(text, extra_header=extra_header)
+    return TableIndex(banner, tuple(rows), tuple(r.line_start for r in rows))
+
+
 def table_cell_context(source: str, start: int, end: int, *, extra_header: str = "") -> TableRowContext | None:
     """If ``[start:end]`` sits inside a table cell of ``source``, return its ``TableRowContext`` with ``col_index`` set."""
-    _, rows = _parse_tables(source, extra_header=extra_header)
-    for r in rows:
-        if r.line_start <= start and end <= r.line_end:
-            for idx, (cs, ce, _) in enumerate(r.spans):
-                if cs <= start and end <= ce:
-                    return replace(r.ctx, header=r.ctx.cell_header(idx), col_index=idx)
-            return r.ctx
-    return None
+    return parse_tables(source, extra_header=extra_header).cell_context(start, end)
 
 
 def _is_accounting_negative(text: str, m: re.Match[str], kind: str, has_unit: bool, has_cur: bool) -> bool:
@@ -493,7 +540,10 @@ def fold_width(text: str) -> str:
     return "".join(map(one, text))
 
 
-def figures_in(text: str, *, context: HeaderContext | None = None) -> list[Figure]:
+_STEPS = (Decimal(1), Decimal("0.1"), Decimal("0.01"), Decimal("0.001"), Decimal("0.0001"))
+
+
+def figures_in(text: str, *, context: HeaderContext | None = None, tables: TableIndex | None = None) -> list[Figure]:
     """Every number in ``text`` with its scale and unit applied. Basis points become percent (50 bps is 0.5%).
 
     When ``context`` is given (e.g. a table's ``HeaderContext`` travelling with a quoted row), its scale, unit and
@@ -502,26 +552,22 @@ def figures_in(text: str, *, context: HeaderContext | None = None) -> list[Figur
     out: list[Figure] = []
     text = fold_width(text)
     doc_hdr = header_context(text).merge(context)
-    _, table_rows = _parse_tables(text)
-
-    def cell_hdr_at(start: int, end: int) -> HeaderContext:
-        if table_rows:
-            for r in table_rows:
-                if r.line_start <= start and end <= r.line_end:
-                    for idx, (cs, ce, _) in enumerate(r.spans):
-                        if cs <= start and end <= ce:
-                            return r.ctx.cell_header(idx).merge(context)
-                    return r.ctx.header.merge(context)
-        return doc_hdr
+    table_idx = tables if tables is not None else parse_tables(text)
 
     for m in _NUMBER_RE.finditer(text):
-        digits = m["num"].replace(",", "")
+        raw_num = m["num"]
+        digits = raw_num.replace(",", "") if "," in raw_num else raw_num
         try:
             value = Decimal(digits)
         except InvalidOperation:
             continue
         bracketed = m["neg"] == "(" and bool(m["close"])
-        step = Decimal(1).scaleb(-len(digits.split(".")[1])) if "." in digits else Decimal(1)
+        dot = digits.find(".")
+        if dot < 0:
+            step = _STEPS[0]
+        else:
+            frac = len(digits) - dot - 1
+            step = _STEPS[frac] if frac < len(_STEPS) else Decimal(1).scaleb(-frac)
         kind, value, step, has_unit = _with_unit(value, step, m["unit"] or (m["unit2"] if bracketed else None))
         cur_code = _currency_code(m["cur"] or m["cur2"])
         has_cur = bool(cur_code)
@@ -547,7 +593,7 @@ def figures_in(text: str, *, context: HeaderContext | None = None) -> list[Figur
             if bracketed or (m["neg"] not in (None, "(") and not is_range_dash)
             else (m.start("cur") if m["cur"] else m.start("num"))
         )
-        hc = cell_hdr_at(start, end)
+        hc = table_idx.cell_header(start, end, doc_hdr, context)
         out.append(
             Figure(
                 value, step, kind, has_unit, has_cur, text[start:end].strip(), False, start, end,
@@ -575,7 +621,11 @@ def figures_in(text: str, *, context: HeaderContext | None = None) -> list[Figur
 
 
 def _with_unit(value: Decimal, step: Decimal, unit: str | None):
-    u = re.sub(r"\s", "", (unit or "").casefold())
+    if not unit:
+        return "amount", value, step, False
+    u = unit.casefold()
+    if " " in u or "\t" in u or "\n" in u:
+        u = re.sub(r"\s", "", u)
     if u in ("%", "percent", "pp", "ppt", "ppts") or u.startswith("percentagepoint"):
         return "percent", value, step, True
     if u in ("bps", "basispoint", "basispoints"):
