@@ -1228,3 +1228,127 @@ def test_prejoin_null_epoch_check_stays_hidden_after_share(w, tx):
     assert secret_err not in json.dumps(dee_mon)
     dee_list = w["s"].get("/v1/monitors", params={"viewer": w["dee"], "space_id": room}).json()["monitors"]
     assert secret_err not in json.dumps(dee_list)
+
+
+def test_store1_query_totals_confirm_exact_names_and_reject_mismatches_or_ambiguity(w, tx):
+    import json
+
+    from session_svc import monitor_readings
+
+    room = _room(w)
+    task_id = _lead(w, room)
+
+    def _add_query(ref: str, columns: list[dict], rows: list[dict]):
+        with tx() as conn:
+            conn.execute(
+                """insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
+                   values (%s, %s, %s, 'store1', %s, %s)""",
+                (
+                    task_id, task_id, w["label"], ref,
+                    json.dumps({"kind": "sql_aggregate", "columns": columns, "rows": rows}),
+                ),
+            )
+
+    # 1. Exact store1.query match (with source_id and via _totals without source_id)
+    _add_query(
+        "query:exposure:exact1",
+        [{"key": "issuer", "label": "Issuer"}, {"key": "total_exposure", "label": "Total exposure"}, {"key": "row_count", "label": "Records"}],
+        [
+            {"issuer": "Northwind Logistics", "total_exposure": 182000000, "row_count": 3},
+            {"issuer": "Northwind Europe", "total_exposure": 50000000, "row_count": 1},
+            {"issuer": "Northwind Holdings", "total_exposure": 90000000, "row_count": 2},
+        ],
+    )
+    with tx() as conn:
+        ok = monitor_readings.confirm(
+            conn, task_id, "Northwind Logistics",
+            {"status": "found", "server": "store1", "source_id": "query:exposure:exact1", "group": "Northwind Logistics", "field": "total_exposure", "value": "182000000", "unit": "$"},
+        )
+        assert ok.status == "value" and ok.typed.shown == "$182m"
+
+        # Without source_id (_totals lookup)
+        ok_no_ref = monitor_readings.confirm(
+            conn, task_id, "Northwind Logistics",
+            {"status": "found", "server": "store1", "source_id": "", "group": "Northwind Logistics", "field": "total_exposure", "value": "182000000", "unit": "$"},
+        )
+        assert ok_no_ref.status == "value" and ok_no_ref.typed.shown == "$182m"
+
+        # Without field when only one non-row_count numeric measure exists
+        ok_single_measure = monitor_readings.confirm(
+            conn, task_id, "Northwind Logistics",
+            {"status": "found", "server": "store1", "source_id": "query:exposure:exact1", "group": "Northwind Logistics", "value": "182000000", "unit": "$"},
+        )
+        assert ok_single_measure.status == "value" and ok_single_measure.typed.shown == "$182m"
+
+        # 2. Must NOT take another company's total (even with shared first word or generic suffix)
+        for wrong_group in ("Northwind Europe", "Northwind Holdings"):
+            bad = monitor_readings.confirm(
+                conn, task_id, "Northwind Logistics",
+                {"status": "found", "server": "store1", "source_id": "query:exposure:exact1", "group": wrong_group, "field": "total_exposure", "value": "50000000", "unit": "$"},
+            )
+            assert bad.status == "unverified", f"{wrong_group} should not confirm for Northwind Logistics: {bad}"
+
+        bad_short = monitor_readings.confirm(
+            conn, task_id, "Northwind",
+            {"status": "found", "server": "store1", "source_id": "query:exposure:exact1", "group": "Northwind Europe", "field": "total_exposure", "value": "50000000", "unit": "$"},
+        )
+        assert bad_short.status == "unverified"
+
+    # 3. Single-row query for a different company must ALSO be rejected
+    _add_query(
+        "query:exposure:other1",
+        [{"key": "issuer", "label": "Issuer"}, {"key": "total_exposure", "label": "Total exposure"}],
+        [{"issuer": "Harbor Utilities", "total_exposure": 95000000}],
+    )
+    with tx() as conn:
+        bad_single = monitor_readings.confirm(
+            conn, task_id, "Northwind Logistics",
+            {"status": "found", "server": "store1", "source_id": "query:exposure:other1", "group": "Harbor Utilities", "field": "total_exposure", "value": "95000000", "unit": "$"},
+        )
+        assert bad_single.status == "unverified"
+
+    # 4. Ambiguous multi-row match (e.g. grouped by issuer + currency) must stay unconfirmed
+    _add_query(
+        "query:exposure:ambig_rows",
+        [{"key": "issuer", "label": "Issuer"}, {"key": "currency", "label": "Currency"}, {"key": "total_exposure", "label": "Total exposure"}],
+        [
+            {"issuer": "Northwind Logistics", "currency": "USD", "total_exposure": 120000000},
+            {"issuer": "Northwind Logistics", "currency": "EUR", "total_exposure": 62000000},
+        ],
+    )
+    with tx() as conn:
+        ambig_rows = monitor_readings.confirm(
+            conn, task_id, "Northwind Logistics",
+            {"status": "found", "server": "store1", "source_id": "query:exposure:ambig_rows", "group": "Northwind Logistics", "field": "total_exposure", "value": "120000000", "unit": "$"},
+        )
+        assert ambig_rows.status == "unverified"
+
+    # 5. Ambiguous multi-measure row without field name must stay unconfirmed; naming the field confirms it
+    _add_query(
+        "query:exposure:ambig_cols",
+        [{"key": "issuer", "label": "Issuer"}, {"key": "total_exposure", "label": "Total exposure"}, {"key": "avg_spread", "label": "Average spread"}],
+        [{"issuer": "Northwind Logistics", "total_exposure": 182000000, "avg_spread": 350}],
+    )
+    with tx() as conn:
+        ambig_cols = monitor_readings.confirm(
+            conn, task_id, "Northwind Logistics",
+            {"status": "found", "server": "store1", "source_id": "query:exposure:ambig_cols", "group": "Northwind Logistics", "value": "182000000", "unit": "$"},
+        )
+        assert ambig_cols.status == "unverified"
+        named_col = monitor_readings.confirm(
+            conn, task_id, "Northwind Logistics",
+            {"status": "found", "server": "store1", "source_id": "query:exposure:ambig_cols", "group": "Northwind Logistics", "field": "total_exposure", "value": "182000000", "unit": "$"},
+        )
+        assert named_col.status == "value" and named_col.typed.shown == "$182m"
+        # Unknown field name must stay unconfirmed
+        missing_col = monitor_readings.confirm(
+            conn, task_id, "Northwind Logistics",
+            {"status": "found", "server": "store1", "source_id": "query:exposure:ambig_cols", "group": "Northwind Logistics", "field": "not_there", "value": "182000000", "unit": "$"},
+        )
+        assert missing_col.status == "unverified"
+        # Ambiguous _totals across two matching queries (exact1 and ambig_cols both have Northwind Logistics + total_exposure)
+        ambig_totals = monitor_readings.confirm(
+            conn, task_id, "Northwind Logistics",
+            {"status": "found", "server": "store1", "source_id": "", "group": "Northwind Logistics", "field": "total_exposure", "value": "182000000", "unit": "$"},
+        )
+        assert ambig_totals.status == "unverified"
