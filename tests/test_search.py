@@ -453,3 +453,126 @@ def test_filter_only_kinds_and_nul_rejection(w):
     assert personal_skill not in w.ids("type:skill", "joe", limit=50)
     assert w.s.post("/v1/search", params={"viewer": w.id("ivy")}, json={"q": "bad\x00query"}).status_code == 400
     assert w.s.get(f"/v1/spaces/{w.room}/messages/page", params={"viewer": w.id("ivy"), "before": "a\x00b"}).status_code == 400
+
+
+def test_older_scenarios_grids_and_monitors_are_found_behind_many_newer_rows(w):
+    room = w.make_room("Deep History", "ivy", "joe")
+    old_at = datetime(2025, 1, 1, 9, 0, tzinfo=UTC)
+    newer_base = datetime(2026, 6, 1, 9, 0, tzinfo=UTC)
+
+    # Create one old matching scenario, grid (with readable + hidden columns), and monitor;
+    # plus 130 newer non-matching rows of each kind (past best-mode 80/120 and newest-mode 14/21 windows).
+    old_sc = f"art_sc_old_{w.tag}"
+    old_grd = f"grd_old_{w.tag}"
+    old_mon = f"mon_old_{w.tag}"
+    old_sc_lbl = f"art_sc_sec_{w.tag}"
+    many_v_series = f"art_sc_many_{w.tag}"
+    with w.tx() as conn:
+        # Old matching scenario (with chunk text matching a second word too)
+        conn.execute(
+            """insert into artifact
+                 (artifact_id, space_id, epoch, label_ids, uri, kind, name, title, series_id, version,
+                  uploaded_by, render_mode, inline_content, meta, created_at)
+               values (%s, %s, 1, '{}', 'inline://old', 'scenario', 'antimony.scenario.json',
+                       'Antimony Rate Shock', %s, 1, %s, 'scenario', '{}',
+                       '{"description": "Senior facility test"}', %s)""",
+            (old_sc, room, old_sc, w.id("ivy"), old_at),
+        )
+        conn.execute(
+            """insert into space_file_chunk (chunk_id, artifact_id, space_id, epoch, page, ord, heading, text)
+               values (%s, %s, %s, 1, null, 0, 'Inputs', 'covenant headroom stress')""",
+            (f"{old_sc}#0", old_sc, room),
+        )
+        # Old labeled scenario (Joe must NOT find it)
+        conn.execute(
+            """insert into artifact
+                 (artifact_id, space_id, epoch, label_ids, uri, kind, name, title, series_id, version,
+                  uploaded_by, render_mode, inline_content, meta, created_at)
+               values (%s, %s, 1, %s, 'inline://sec', 'scenario', 'antimony-sec.scenario.json',
+                       'Antimony Secret Model', %s, 1, %s, 'scenario', '{}', '{}', %s)""",
+            (old_sc_lbl, room, [w.label], old_sc_lbl, w.id("ivy"), old_at + timedelta(seconds=1)),
+        )
+        # One newer matching scenario series with 30 versions (tests batching past duplicate versions of one series)
+        for v in range(1, 31):
+            aid = many_v_series if v == 1 else f"{many_v_series}_v{v}"
+            conn.execute(
+                """insert into artifact
+                     (artifact_id, space_id, epoch, label_ids, uri, kind, name, title, series_id, version,
+                      uploaded_by, render_mode, inline_content, meta, created_at)
+                   values (%s, %s, 1, '{}', 'inline://mv', 'scenario', 'antimony-v.scenario.json',
+                           'Antimony Many Versions', %s, %s, %s, 'scenario', '{}', '{}', %s)""",
+                (aid, room, many_v_series, v, w.id("ivy"), newer_base + timedelta(minutes=v)),
+            )
+        # 130 newer non-matching scenarios
+        for i in range(130):
+            aid = f"art_sc_noise_{w.tag}_{i:03d}"
+            conn.execute(
+                """insert into artifact
+                     (artifact_id, space_id, epoch, label_ids, uri, kind, name, title, series_id, version,
+                      uploaded_by, render_mode, inline_content, meta, created_at)
+                   values (%s, %s, 1, '{}', 'inline://n', 'scenario', 'other.scenario.json',
+                           %s, %s, 1, %s, 'scenario', '{}', '{}', %s)""",
+                (aid, room, f"Noise Calculator {i}", aid, w.id("ivy"), newer_base + timedelta(hours=2, minutes=i)),
+            )
+
+        # Old matching grid (matched by a column question, plus a labeled column Joe may not read)
+        conn.execute(
+            """insert into grid (grid_id, space_id, epoch, label_ids, title, created_by, created_at)
+               values (%s, %s, 1, '{}', 'Legacy Data Room', %s, %s)""",
+            (old_grd, room, w.id("ivy"), old_at),
+        )
+        conn.execute(
+            """insert into grid_column
+                 (column_id, grid_id, space_id, epoch, label_ids, position, title, question, answer_type, created_by)
+               values (%s, %s, %s, 1, '{}', 0, 'Antimony cap', 'What is the antimony cap?', 'text', %s),
+                      (%s, %s, %s, 1, %s, 1, 'Secret col', 'Bismuth restricted term', 'text', %s)""",
+            (f"col_a_{w.tag}", old_grd, room, w.id("ivy"), f"col_s_{w.tag}", old_grd, room, [w.label], w.id("ivy")),
+        )
+        # 130 newer non-matching grids
+        for i in range(130):
+            conn.execute(
+                """insert into grid (grid_id, space_id, epoch, label_ids, title, created_by, created_at)
+                   values (%s, %s, 1, '{}', %s, %s, %s)""",
+                (f"grd_n_{w.tag}_{i:03d}", room, f"Noise Grid {i}", w.id("ivy"), newer_base + timedelta(minutes=i)),
+            )
+
+        # Old matching monitor (matched by subject name)
+        conn.execute(
+            """insert into monitor
+                 (monitor_id, space_id, epoch, label_ids, name, created_by, run_as, subjects, figures, conditions, created_at)
+               values (%s, %s, 1, '{}', 'Old Watchlist', %s, %s, %s, %s, '[]', %s)""",
+            (
+                old_mon, room, w.id("ivy"), w.id("ivy"),
+                json.dumps([{"id": "s1", "name": "Antimony Corp"}]),
+                json.dumps([{"id": "f1", "name": "Leverage"}]),
+                old_at,
+            ),
+        )
+        # 130 newer non-matching monitors
+        for i in range(130):
+            conn.execute(
+                """insert into monitor
+                     (monitor_id, space_id, epoch, label_ids, name, created_by, run_as, subjects, figures, conditions, created_at)
+                   values (%s, %s, 1, '{}', %s, %s, %s, '[{"id":"s1","name":"Other"}]', '[]', '[]', %s)""",
+                (f"mon_n_{w.tag}_{i:03d}", room, f"Noise Monitor {i}", w.id("ivy"), w.id("ivy"), newer_base + timedelta(minutes=i)),
+            )
+
+    for sort in ("best", "newest"):
+        # Older scenario, grid, and monitor MUST all be found in both sort modes!
+        sc_ids = w.ids("antimony", "ivy", kind="scenario", sort=sort, limit=6)
+        assert old_sc in sc_ids, (sort, sc_ids)
+        assert f"{many_v_series}_v30" in sc_ids, (sort, sc_ids)
+        assert old_sc_lbl in sc_ids, (sort, sc_ids)
+        # Multi-word match across title + chunk works
+        assert w.ids("antimony headroom", "ivy", kind="scenario", sort=sort, limit=6) == [old_sc]
+        # Joe cannot see the labeled scenario
+        joe_sc = w.ids("antimony", "joe", kind="scenario", sort=sort, limit=6)
+        assert old_sc in joe_sc and old_sc_lbl not in joe_sc
+
+        assert w.ids("antimony", "ivy", kind="grid", sort=sort, limit=6) == [old_grd]
+        # Labeled column must not make the grid match for Joe
+        assert w.ids("bismuth", "ivy", kind="grid", sort=sort, limit=6) == [old_grd]
+        assert w.ids("bismuth", "joe", kind="grid", sort=sort, limit=6) == []
+
+        assert w.ids("antimony", "ivy", kind="monitor", sort=sort, limit=6) == [old_mon]
+        assert w.ids("antimony leverage", "ivy", kind="monitor", sort=sort, limit=6) == [old_mon]

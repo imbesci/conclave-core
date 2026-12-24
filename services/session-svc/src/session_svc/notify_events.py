@@ -393,12 +393,9 @@ _HANDLERS = {
 
 @periodic("notification-events", seconds=1)
 def drain_notifications(conn) -> int:
-    rows = events.drain(conn, "notifications", kinds=KINDS)
-    for e in rows:
-        try:
-            with conn.transaction():
-                _HANDLERS[e["kind"]](conn, e)
-        except Exception:
-            # One bad event must not hold up everyone else's news. Ids only: the text may be confidential.
-            log.exception("could not turn event %s (%s) into notifications", e["event_id"], e["kind"])
-    return len(rows)
+    def _one(c, e: dict) -> None:
+        fn = _HANDLERS.get(e["kind"])
+        if fn:
+            fn(c, e)
+
+    return events.consume(conn, "notifications", _one, kinds=KINDS)

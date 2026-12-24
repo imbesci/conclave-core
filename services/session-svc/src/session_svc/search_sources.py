@@ -643,40 +643,53 @@ def room_records(kind: str, label: str, link: str, rows_sql: str) -> Source:
 
     def find(conn, ask: Ask) -> Found:
         by_time = ask.newest or not ask.query
-        p: dict[str, Any] = {**ask.params(), "limit": _want(ask)}
-        where = _MAY_SEE + _limits(ask)
+        want = _want(ask)
+        batch_size = max(want * 2, BATCH)
+        base_params: dict[str, Any] = {**ask.params(), "limit": batch_size}
+        base_where = _MAY_SEE + _limits(ask)
         for i, patterns in enumerate(ask.query.name_patterns()):
-            where += f" and conclave_search_name(x.title || ' ' || x.text) like any(%(n{i})s)"
-            p[f"n{i}"] = patterns
-        if by_time and ask.key:
-            where += " and (x.created_at, x.id) < (%(k0)s, %(k1)s)"
-            p |= {"k0": ask.key[0], "k1": ask.key[2]}
-        rows = conn.execute(
-            f"""select x.*, p.display_name as author_name from ({rows_sql}) x {_IS_MEMBER}
-                left join principal p on p.principal_id = x.author
-                where {where} order by x.created_at desc, x.id desc limit %(limit)s""",
-            p,
-        ).fetchall()
-        hits = [
-            Hit(
-                kind=kind,
-                id=r["id"],
-                title=r["title"],
-                text=plain_text(r["text"] or ""),
-                link=link.format(id=r["id"], space_id=r["space_id"]),
-                space_id=r["space_id"],
-                author_id=r["author"],
-                author_name=r["author_name"],
-                created_at=r["created_at"],
-                rank=ask.query.rank(r["title"], r["text"] or ""),
-                key=(r["created_at"], "", r["id"]),
-            )
-            for r in rows
-            if ask.viewer.can_read(r["space_id"], r["epoch"], r["label_ids"]) and ask.query.in_name(f"{r['title']} {r['text']}")
-        ]
-        full = len(rows) >= p["limit"]
-        last = (rows[-1]["created_at"], "", rows[-1]["id"]) if rows and full else None
-        return _page(ask, hits, last)
+            base_where += f" and conclave_search_name(x.title || ' ' || x.text) like any(%(n{i})s)"
+            base_params[f"n{i}"] = patterns
+        cursor = ask.key if by_time else None
+        hits: list[Hit] = []
+        more: Key | None = None
+        for _ in range(MAX_BATCHES):
+            where = base_where
+            p = dict(base_params)
+            if cursor:
+                where += " and (x.created_at, x.id) < (%(k0)s, %(k1)s)"
+                p |= {"k0": cursor[0], "k1": cursor[2]}
+            rows = conn.execute(
+                f"""select x.*, p.display_name as author_name from ({rows_sql}) x {_IS_MEMBER}
+                    left join principal p on p.principal_id = x.author
+                    where {where} order by x.created_at desc, x.id desc limit %(limit)s""",
+                p,
+            ).fetchall()
+            for r in rows:
+                if ask.viewer.can_read(r["space_id"], r["epoch"], r["label_ids"]) and ask.query.in_name(f"{r['title']} {r['text']}"):
+                    hits.append(
+                        Hit(
+                            kind=kind,
+                            id=r["id"],
+                            title=r["title"],
+                            text=plain_text(r["text"] or ""),
+                            link=link.format(id=r["id"], space_id=r["space_id"]),
+                            space_id=r["space_id"],
+                            author_id=r["author"],
+                            author_name=r["author_name"],
+                            created_at=r["created_at"],
+                            rank=ask.query.rank(r["title"], r["text"] or ""),
+                            key=(r["created_at"], "", r["id"]),
+                        )
+                    )
+            if len(rows) < batch_size:
+                more = None
+                break
+            cursor = (rows[-1]["created_at"], "", rows[-1]["id"])
+            more = cursor
+            if len(hits) >= want:
+                break
+        return _page(ask, hits, more)
 
     return Source(kind, label, find)
 
@@ -685,195 +698,278 @@ def _find_scenarios(conn, ask: Ask) -> Found:
     """Versioned scenario calculators (``artifact.kind = 'scenario'``), one hit per readable series."""
     by_time = ask.newest or not ask.query
     want = _want(ask)
-    p: dict[str, Any] = {**ask.params(), "limit": want * 3}
-    where = _MAY_SEE + " and x.kind = 'scenario'" + _limits(ask, "coalesce(x.uploaded_by, 'agent')")
-    if by_time and ask.key:
-        where += " and (x.created_at, x.artifact_id) < (%(k0)s, %(k1)s)"
-        p |= {"k0": ask.key[0], "k1": ask.key[2]}
-    rows = conn.execute(
-        f"""select {_FILE_COLUMNS}, x.meta
-            from artifact x {_IS_MEMBER}
-            left join principal p on p.principal_id = x.uploaded_by
-            where {where}
-            order by x.created_at desc, x.artifact_id desc limit %(limit)s""",
-        p,
-    ).fetchall()
-    if not rows:
-        return Found()
-    readable = [a for a in rows if ask.viewer.can_read(a["space_id"], a["epoch"], a["label_ids"])]
-    chunks_by_art: dict[str, list[str]] = {}
-    if readable:
-        for c in conn.execute(
-            "select artifact_id, heading, text from space_file_chunk where artifact_id = any(%s) order by ord",
-            ([a["artifact_id"] for a in readable],),
-        ).fetchall():
-            chunks_by_art.setdefault(c["artifact_id"], []).append(f"{c['heading']} {c['text']}".strip())
+    batch_size = max(want * 2, BATCH)
+    base_params: dict[str, Any] = {**ask.params(), "limit": batch_size}
+    base_where = _MAY_SEE + " and x.kind = 'scenario'" + _limits(ask, "coalesce(x.uploaded_by, 'agent')")
+    for i, patterns in enumerate(ask.query.name_patterns()):
+        base_where += f""" and (
+            conclave_search_name(
+              x.title || ' ' || x.name || ' ' || coalesce(x.meta->>'description', '') || ' ' || coalesce(x.meta->>'headline', '')
+            ) like any(%(n{i})s)
+            or exists (
+              select 1 from space_file_chunk sc
+              where sc.artifact_id = x.artifact_id
+                and conclave_search_name(sc.heading || ' ' || sc.text) like any(%(n{i})s)
+            )
+        )"""
+        base_params[f"n{i}"] = patterns
+    cursor = ask.key if by_time else None
     best: dict[str, Hit] = {}
-    for a in readable:
-        title = a["title"] or a["name"]
-        meta = a.get("meta") if isinstance(a.get("meta"), dict) else {}
-        headline_bits = [
-            f"{h.get('label')}: {h.get('text')}" if h.get("label") and h.get("text") else str(h.get("label") or h.get("text") or "")
-            for h in (meta.get("headline") or [])
-            if isinstance(h, dict) and (h.get("label") or h.get("text"))
-        ]
-        parts = [str(meta.get("description") or ""), " · ".join(headline_bits), *chunks_by_art.get(a["artifact_id"], [])]
-        text = plain_text("\n".join(x for x in parts if x))
-        haystack = f"{title} {a['name']} {text}"
-        if ask.query and not ask.query.in_name(haystack):
-            continue
-        agent = not a["uploaded_by"]
-        hit = Hit(
-            kind="scenario",
-            id=a["artifact_id"],
-            title=title,
-            text=text,
-            link=f"/scenarios/{a['artifact_id']}",
-            space_id=a["space_id"],
-            author_id=AGENT if agent else a["uploaded_by"],
-            author_name=None if agent else a["author_name"],
-            created_at=a["created_at"],
-            rank=ask.query.rank(title, text) if ask.query else 0.0,
-            key=(a["created_at"], "", a["artifact_id"]),
-            extra={"series_id": a["series_id"], "version": a["version"]},
-        )
-        old = best.get(a["series_id"])
-        if old is None or a["version"] > old.extra["version"]:
-            best[a["series_id"]] = hit
-    full = len(rows) >= p["limit"]
-    last = (rows[-1]["created_at"], "", rows[-1]["artifact_id"]) if rows and full else None
-    return _page(ask, list(best.values()), last)
+    more: Key | None = None
+    for _ in range(MAX_BATCHES):
+        where = base_where
+        p = dict(base_params)
+        if cursor:
+            where += " and (x.created_at, x.artifact_id) < (%(k0)s, %(k1)s)"
+            p |= {"k0": cursor[0], "k1": cursor[2]}
+        rows = conn.execute(
+            f"""select {_FILE_COLUMNS}, x.meta
+                from artifact x {_IS_MEMBER}
+                left join principal p on p.principal_id = x.uploaded_by
+                where {where}
+                order by x.created_at desc, x.artifact_id desc limit %(limit)s""",
+            p,
+        ).fetchall()
+        if not rows:
+            more = None
+            break
+        readable = [a for a in rows if ask.viewer.can_read(a["space_id"], a["epoch"], a["label_ids"])]
+        chunks_by_art: dict[str, list[str]] = {}
+        if readable:
+            for c in conn.execute(
+                "select artifact_id, heading, text from space_file_chunk where artifact_id = any(%s) order by ord",
+                ([a["artifact_id"] for a in readable],),
+            ).fetchall():
+                chunks_by_art.setdefault(c["artifact_id"], []).append(f"{c['heading']} {c['text']}".strip())
+        for a in readable:
+            title = a["title"] or a["name"]
+            meta = a.get("meta") if isinstance(a.get("meta"), dict) else {}
+            headline_bits = [
+                f"{h.get('label')}: {h.get('text')}" if h.get("label") and h.get("text") else str(h.get("label") or h.get("text") or "")
+                for h in (meta.get("headline") or [])
+                if isinstance(h, dict) and (h.get("label") or h.get("text"))
+            ]
+            parts = [str(meta.get("description") or ""), " · ".join(headline_bits), *chunks_by_art.get(a["artifact_id"], [])]
+            text = plain_text("\n".join(x for x in parts if x))
+            haystack = f"{title} {a['name']} {text}"
+            if ask.query and not ask.query.in_name(haystack):
+                continue
+            agent = not a["uploaded_by"]
+            hit = Hit(
+                kind="scenario",
+                id=a["artifact_id"],
+                title=title,
+                text=text,
+                link=f"/scenarios/{a['artifact_id']}",
+                space_id=a["space_id"],
+                author_id=AGENT if agent else a["uploaded_by"],
+                author_name=None if agent else a["author_name"],
+                created_at=a["created_at"],
+                rank=ask.query.rank(title, text) if ask.query else 0.0,
+                key=(a["created_at"], "", a["artifact_id"]),
+                extra={"series_id": a["series_id"], "version": a["version"]},
+            )
+            old = best.get(a["series_id"])
+            if old is None or a["version"] > old.extra["version"]:
+                best[a["series_id"]] = hit
+        if len(rows) < batch_size:
+            more = None
+            break
+        cursor = (rows[-1]["created_at"], "", rows[-1]["artifact_id"])
+        more = cursor
+        if len(best) >= want:
+            break
+    return _page(ask, list(best.values()), more)
 
 
 def _find_grids(conn, ask: Ask) -> Found:
     """Data-room review grids: title, readable questions, and readable cell answers."""
     by_time = ask.newest or not ask.query
     want = _want(ask)
-    p: dict[str, Any] = {**ask.params(), "limit": want * 2}
-    where = _MAY_SEE + _limits(ask, "x.created_by")
-    if by_time and ask.key:
-        where += " and (x.created_at, x.grid_id) < (%(k0)s, %(k1)s)"
-        p |= {"k0": ask.key[0], "k1": ask.key[2]}
-    grids = conn.execute(
-        f"""select x.grid_id, x.space_id, x.epoch, x.label_ids, x.title, x.created_by, x.created_at,
-                   p.display_name as author_name
-            from grid x {_IS_MEMBER}
-            left join principal p on p.principal_id = x.created_by
-            where {where}
-            order by x.created_at desc, x.grid_id desc limit %(limit)s""",
-        p,
-    ).fetchall()
-    readable_grids = [g for g in grids if ask.viewer.can_read(g["space_id"], g["epoch"], g["label_ids"])]
-    if not readable_grids:
-        return Found()
-    gids = [g["grid_id"] for g in readable_grids]
-    cols_by_grid: dict[str, list[str]] = {}
-    for c in conn.execute(
-        """select grid_id, space_id, epoch, label_ids, title, question
-           from grid_column where grid_id = any(%s) order by position""",
-        (gids,),
-    ).fetchall():
-        if ask.viewer.can_read(c["space_id"], c["epoch"], c["label_ids"]):
-            cols_by_grid.setdefault(c["grid_id"], []).append(f"{c['title']}: {c['question']}")
-    ans_by_grid: dict[str, list[str]] = {}
-    for a in conn.execute(
-        """select c.grid_id, c.space_id, r.epoch as row_epoch, r.label_ids as row_labels,
-                  ans.epoch as ans_epoch, ans.label_ids as ans_labels, ans.display
-           from grid_cell c
-           join grid_row r on r.row_id = c.row_id
-           join grid_answer ans on ans.answer_id = coalesce(c.correction_id, c.answer_id)
-           where c.grid_id = any(%s) and ans.display <> ''
-           order by r.position, c.column_id limit 1500""",
-        (gids,),
-    ).fetchall():
-        if (
-            ask.viewer.can_read(a["space_id"], a["row_epoch"], a["row_labels"])
-            and ask.viewer.can_read(a["space_id"], a["ans_epoch"], a["ans_labels"])
-        ):
-            bucket = ans_by_grid.setdefault(a["grid_id"], [])
-            if len(bucket) < 30:
-                bucket.append(a["display"])
-    hits: list[Hit] = []
-    for g in readable_grids:
-        title = g["title"]
-        parts = [*cols_by_grid.get(g["grid_id"], []), *ans_by_grid.get(g["grid_id"], [])]
-        text = plain_text(" · ".join(parts))
-        if ask.query and not ask.query.in_name(f"{title} {text}"):
-            continue
-        hits.append(
-            Hit(
-                kind="grid",
-                id=g["grid_id"],
-                title=title,
-                text=text,
-                link=f"/grids/{g['grid_id']}",
-                space_id=g["space_id"],
-                author_id=g["created_by"],
-                author_name=g["author_name"],
-                created_at=g["created_at"],
-                rank=ask.query.rank(title, text) if ask.query else 0.0,
-                key=(g["created_at"], "", g["grid_id"]),
+    batch_size = max(want * 2, BATCH)
+    base_params: dict[str, Any] = {**ask.params(), "limit": batch_size}
+    base_where = _MAY_SEE + _limits(ask, "x.created_by")
+    for i, patterns in enumerate(ask.query.name_patterns()):
+        base_where += f""" and (
+            conclave_search_name(x.title) like any(%(n{i})s)
+            or exists (
+              select 1 from grid_column gc
+              where gc.grid_id = x.grid_id and gc.space_id = x.space_id
+                and (gc.space_id <> all(%(late)s::text[])
+                     or gc.epoch >= (%(since)s::int[])[array_position(%(late)s::text[], gc.space_id)])
+                and gc.label_ids <@ %(labels)s::int[]
+                and conclave_search_name(gc.title || ' ' || gc.question) like any(%(n{i})s)
             )
-        )
-    full = len(grids) >= p["limit"]
-    last = (grids[-1]["created_at"], "", grids[-1]["grid_id"]) if grids and full else None
-    return _page(ask, hits, last)
+            or exists (
+              select 1 from grid_cell c
+              join grid_row r on r.row_id = c.row_id
+              join grid_answer ans on ans.answer_id = coalesce(c.correction_id, c.answer_id)
+              where c.grid_id = x.grid_id and ans.display <> ''
+                and (c.space_id <> all(%(late)s::text[])
+                     or (r.epoch >= (%(since)s::int[])[array_position(%(late)s::text[], c.space_id)]
+                         and ans.epoch >= (%(since)s::int[])[array_position(%(late)s::text[], c.space_id)]))
+                and r.label_ids <@ %(labels)s::int[]
+                and ans.label_ids <@ %(labels)s::int[]
+                and conclave_search_name(ans.display) like any(%(n{i})s)
+            )
+        )"""
+        base_params[f"n{i}"] = patterns
+    cursor = ask.key if by_time else None
+    hits: list[Hit] = []
+    more: Key | None = None
+    for _ in range(MAX_BATCHES):
+        where = base_where
+        p = dict(base_params)
+        if cursor:
+            where += " and (x.created_at, x.grid_id) < (%(k0)s, %(k1)s)"
+            p |= {"k0": cursor[0], "k1": cursor[2]}
+        grids = conn.execute(
+            f"""select x.grid_id, x.space_id, x.epoch, x.label_ids, x.title, x.created_by, x.created_at,
+                       p.display_name as author_name
+                from grid x {_IS_MEMBER}
+                left join principal p on p.principal_id = x.created_by
+                where {where}
+                order by x.created_at desc, x.grid_id desc limit %(limit)s""",
+            p,
+        ).fetchall()
+        if not grids:
+            more = None
+            break
+        readable_grids = [g for g in grids if ask.viewer.can_read(g["space_id"], g["epoch"], g["label_ids"])]
+        if readable_grids:
+            gids = [g["grid_id"] for g in readable_grids]
+            cols_by_grid: dict[str, list[str]] = {}
+            for c in conn.execute(
+                """select grid_id, space_id, epoch, label_ids, title, question
+                   from grid_column where grid_id = any(%s) order by position""",
+                (gids,),
+            ).fetchall():
+                if ask.viewer.can_read(c["space_id"], c["epoch"], c["label_ids"]):
+                    cols_by_grid.setdefault(c["grid_id"], []).append(f"{c['title']}: {c['question']}")
+            ans_by_grid: dict[str, list[str]] = {}
+            for a in conn.execute(
+                """select c.grid_id, c.space_id, r.epoch as row_epoch, r.label_ids as row_labels,
+                          ans.epoch as ans_epoch, ans.label_ids as ans_labels, ans.display
+                   from grid_cell c
+                   join grid_row r on r.row_id = c.row_id
+                   join grid_answer ans on ans.answer_id = coalesce(c.correction_id, c.answer_id)
+                   where c.grid_id = any(%s) and ans.display <> ''
+                   order by r.position, c.column_id limit 1500""",
+                (gids,),
+            ).fetchall():
+                if (
+                    ask.viewer.can_read(a["space_id"], a["row_epoch"], a["row_labels"])
+                    and ask.viewer.can_read(a["space_id"], a["ans_epoch"], a["ans_labels"])
+                ):
+                    bucket = ans_by_grid.setdefault(a["grid_id"], [])
+                    if len(bucket) < 30:
+                        bucket.append(a["display"])
+            for g in readable_grids:
+                title = g["title"]
+                parts = [*cols_by_grid.get(g["grid_id"], []), *ans_by_grid.get(g["grid_id"], [])]
+                text = plain_text(" · ".join(parts))
+                if ask.query and not ask.query.in_name(f"{title} {text}"):
+                    continue
+                hits.append(
+                    Hit(
+                        kind="grid",
+                        id=g["grid_id"],
+                        title=title,
+                        text=text,
+                        link=f"/grids/{g['grid_id']}",
+                        space_id=g["space_id"],
+                        author_id=g["created_by"],
+                        author_name=g["author_name"],
+                        created_at=g["created_at"],
+                        rank=ask.query.rank(title, text) if ask.query else 0.0,
+                        key=(g["created_at"], "", g["grid_id"]),
+                    )
+                )
+        if len(grids) < batch_size:
+            more = None
+            break
+        cursor = (grids[-1]["created_at"], "", grids[-1]["grid_id"])
+        more = cursor
+        if len(hits) >= want:
+            break
+    return _page(ask, hits, more)
 
 
 def _find_monitors(conn, ask: Ask) -> Found:
     """Watchlists and monitors in rooms the viewer can read."""
     by_time = ask.newest or not ask.query
     want = _want(ask)
-    p: dict[str, Any] = {**ask.params(), "limit": want * 2}
-    where = _MAY_SEE + _limits(ask, "x.created_by")
-    if by_time and ask.key:
-        where += " and (x.created_at, x.monitor_id) < (%(k0)s, %(k1)s)"
-        p |= {"k0": ask.key[0], "k1": ask.key[2]}
-    rows = conn.execute(
-        f"""select x.monitor_id, x.space_id, x.epoch, x.label_ids, x.name, x.subjects, x.figures,
-                   x.state, x.state_reason, x.created_by, x.created_at, p.display_name as author_name
-            from monitor x {_IS_MEMBER}
-            left join principal p on p.principal_id = x.created_by
-            where {where}
-            order by x.created_at desc, x.monitor_id desc limit %(limit)s""",
-        p,
-    ).fetchall()
+    batch_size = max(want * 2, BATCH)
+    base_params: dict[str, Any] = {**ask.params(), "limit": batch_size}
+    base_where = _MAY_SEE + _limits(ask, "x.created_by")
+    for i, patterns in enumerate(ask.query.name_patterns()):
+        base_where += f""" and conclave_search_name(
+            x.name || ' ' || coalesce(x.state_reason, '')
+            || ' ' || coalesce((select string_agg(el->>'name', ' ') from jsonb_array_elements(coalesce(x.subjects, '[]'::jsonb)) el), '')
+            || ' ' || coalesce((select string_agg(el->>'name', ' ') from jsonb_array_elements(coalesce(x.figures, '[]'::jsonb)) el), '')
+        ) like any(%(n{i})s)"""
+        base_params[f"n{i}"] = patterns
+    cursor = ask.key if by_time else None
     hits: list[Hit] = []
-    for r in rows:
-        if not ask.viewer.can_read(r["space_id"], r["epoch"], r["label_ids"]):
-            continue
-        title = r["name"]
-        subjects = [str(s.get("name") or "") for s in (r["subjects"] or []) if isinstance(s, dict) and s.get("name")]
-        figures = [str(f.get("name") or "") for f in (r["figures"] or []) if isinstance(f, dict) and f.get("name")]
-        bits = []
-        if subjects:
-            bits.append("Watching " + ", ".join(subjects[:8]))
-        if figures:
-            bits.append(", ".join(figures[:8]))
-        if r["state_reason"]:
-            bits.append(r["state_reason"])
-        text = plain_text(" · ".join(bits))
-        if ask.query and not ask.query.in_name(f"{title} {text}"):
-            continue
-        hits.append(
-            Hit(
-                kind="monitor",
-                id=r["monitor_id"],
-                title=title,
-                text=text,
-                link=f"/monitors/{r['monitor_id']}",
-                space_id=r["space_id"],
-                author_id=r["created_by"],
-                author_name=r["author_name"],
-                created_at=r["created_at"],
-                rank=ask.query.rank(title, text) if ask.query else 0.0,
-                key=(r["created_at"], "", r["monitor_id"]),
-                extra={"state": r["state"]},
+    more: Key | None = None
+    for _ in range(MAX_BATCHES):
+        where = base_where
+        p = dict(base_params)
+        if cursor:
+            where += " and (x.created_at, x.monitor_id) < (%(k0)s, %(k1)s)"
+            p |= {"k0": cursor[0], "k1": cursor[2]}
+        rows = conn.execute(
+            f"""select x.monitor_id, x.space_id, x.epoch, x.label_ids, x.name, x.subjects, x.figures,
+                       x.state, x.state_reason, x.created_by, x.created_at, p.display_name as author_name
+                from monitor x {_IS_MEMBER}
+                left join principal p on p.principal_id = x.created_by
+                where {where}
+                order by x.created_at desc, x.monitor_id desc limit %(limit)s""",
+            p,
+        ).fetchall()
+        if not rows:
+            more = None
+            break
+        for r in rows:
+            if not ask.viewer.can_read(r["space_id"], r["epoch"], r["label_ids"]):
+                continue
+            title = r["name"]
+            subjects = [str(s.get("name") or "") for s in (r["subjects"] or []) if isinstance(s, dict) and s.get("name")]
+            figures = [str(f.get("name") or "") for f in (r["figures"] or []) if isinstance(f, dict) and f.get("name")]
+            bits = []
+            if subjects:
+                bits.append("Watching " + ", ".join(subjects[:8]))
+            if figures:
+                bits.append(", ".join(figures[:8]))
+            if r["state_reason"]:
+                bits.append(r["state_reason"])
+            text = plain_text(" · ".join(bits))
+            if ask.query and not ask.query.in_name(f"{title} {text}"):
+                continue
+            hits.append(
+                Hit(
+                    kind="monitor",
+                    id=r["monitor_id"],
+                    title=title,
+                    text=text,
+                    link=f"/monitors/{r['monitor_id']}",
+                    space_id=r["space_id"],
+                    author_id=r["created_by"],
+                    author_name=r["author_name"],
+                    created_at=r["created_at"],
+                    rank=ask.query.rank(title, text) if ask.query else 0.0,
+                    key=(r["created_at"], "", r["monitor_id"]),
+                    extra={"state": r["state"]},
+                )
             )
-        )
-    full = len(rows) >= p["limit"]
-    last = (rows[-1]["created_at"], "", rows[-1]["monitor_id"]) if rows and full else None
-    return _page(ask, hits, last)
+        if len(rows) < batch_size:
+            more = None
+            break
+        cursor = (rows[-1]["created_at"], "", rows[-1]["monitor_id"])
+        more = cursor
+        if len(hits) >= want:
+            break
+    return _page(ask, hits, more)
 
 
 register(Source("room", "Rooms", _find_rooms, by_room=False))

@@ -66,7 +66,7 @@ def _enqueue(tx, world, ref, **kw):
     with tx() as conn:
         return enqueue_run(
             conn, space_id=world["room"], requested_by=kw.pop("requested_by", world["ada"]), role="extractor_t",
-            prompt="Read the file", purpose="test", purpose_ref=ref, result_schema=SCHEMA,
+            prompt="Read the file", purpose=kw.pop("purpose", "test"), purpose_ref=ref, result_schema=SCHEMA,
             group_key=kw.pop("group_key", ref), **kw,
         )
 
@@ -449,3 +449,352 @@ def test_busy_or_locked_group_does_not_block_other_groups(apps, world, tx):
         got_r1 = _claim_all(s, limit=4)
         assert len(got_r1) == 1
         fk_holder.rollback()
+
+
+def test_raising_result_handler_does_not_block_claims_or_other_outcomes(apps, world, tx, caplog):
+    import logging
+
+    from session_svc import launches
+    from session_svc.app import db
+    from session_svc.jobs import run_job
+
+    s = apps["session"]
+    with tx() as conn:
+        conn.execute("update agent_launch set status = 'cancelled' where status in ('queued', 'claimed', 'started')")
+        conn.execute("update task set status = 'cancelled', ended_at = now() where purpose <> 'chat' and status = 'running'")
+    run_job(db, "launch-outcomes")
+
+    tag = uuid.uuid4().hex[:6]
+    ok_seen: list = []
+    done_attempts: list[str] = []
+    fallback_seen: list = []
+    flaky_calls = [0]
+    always_calls = [0]
+
+    def _ok_handler(conn, o):
+        ok_seen.append(o)
+
+    def _boom_on_done(conn, o):
+        if o.status == "done":
+            done_attempts.append(o.purpose_ref)
+            raise RuntimeError("boom on done")
+        fallback_seen.append(o)
+
+    def _flaky_handler(conn, o):
+        flaky_calls[0] += 1
+        if flaky_calls[0] == 1:
+            raise RuntimeError("transient db hiccup")
+        ok_seen.append(o)
+
+    def _always_boom(conn, o):
+        always_calls[0] += 1
+        raise RuntimeError("permanent crash")
+
+    launches.on_result(f"ok_{tag}")(_ok_handler)
+    launches.on_result(f"boom_done_{tag}")(_boom_on_done)
+    launches.on_result(f"flaky_{tag}")(_flaky_handler)
+    launches.on_result(f"always_{tag}")(_always_boom)
+    try:
+        # 1. A raising handler during /launches/claim (_fail_launch) must not roll back other claims.
+        bad_lnc = _enqueue(tx, world, f"bad_claim_{tag}", requested_by=world["cy"], purpose=f"always_{tag}")
+        good_lnc = _enqueue(tx, world, f"good_claim_{tag}", requested_by=world["ada"], purpose=f"ok_{tag}")
+        with caplog.at_level(logging.ERROR, logger="conclave.launches"):
+            claimed = _claim_all(s, limit=10)
+        assert [c["launch_id"] for c in claimed] == [good_lnc]
+        with tx() as conn:
+            bad_row = conn.execute("select status from agent_launch where launch_id = %s", (bad_lnc,)).fetchone()
+        assert bad_row["status"] == "failed"
+        assert any(bad_lnc in rec.getMessage() for rec in caplog.records)
+        _finish_all(s, claimed)
+
+        # 2. A raising handler in submit_result commits the task, retries with spaced backoff (>60s total, 4 attempts),
+        #    then marks failed and delivers a failed outcome so the feature does not stay "running" forever.
+        lid_boom = _enqueue(tx, world, f"done_fail_{tag}", purpose=f"boom_done_{tag}")
+        (c_boom,) = _claim_all(s, limit=10)
+        assert c_boom["launch_id"] == lid_boom
+        resp = s.post(f"/v1/tasks/{c_boom['task_id']}/result", json={"result": {"value": 42}})
+        assert resp.status_code == 200
+        assert len(done_attempts) == 1
+        assert fallback_seen == []
+        # Immediate run_job must NOT burn retries before next_try_at.
+        run_job(db, "launch-outcomes")
+        assert len(done_attempts) == 1
+        delays: list[float] = []
+        for expected_attempt in range(2, launches.MAX_HANDLE_ATTEMPTS + 1):
+            with tx() as conn:
+                r = conn.execute(
+                    """select f.attempts, f.status, extract(epoch from (f.next_try_at - f.updated_at)) as delay
+                       from domain_event_failure f join domain_event e using (event_id)
+                       where f.consumer = 'launch-outcomes' and e.ref_id = %s""",
+                    (c_boom["task_id"],),
+                ).fetchone()
+                assert r["attempts"] == expected_attempt - 1 and r["status"] == "retry"
+                delays.append(float(r["delay"]))
+                conn.execute(
+                    """update domain_event_failure f set next_try_at = now()
+                       from domain_event e where f.event_id = e.event_id
+                         and f.consumer = 'launch-outcomes' and e.ref_id = %s""",
+                    (c_boom["task_id"],),
+                )
+            run_job(db, "launch-outcomes")
+            assert len(done_attempts) == expected_attempt
+        assert sum(delays) >= 60.0, f"launch-outcomes gave up too fast: {delays}"
+        assert delays == sorted(delays) and delays[0] >= 5.0
+        # Extra run after giving up does not retry again.
+        run_job(db, "launch-outcomes")
+        assert len(done_attempts) == launches.MAX_HANDLE_ATTEMPTS == 4
+        assert len(fallback_seen) == 1
+        assert fallback_seen[0].status == "failed"
+        assert fallback_seen[0].purpose_ref == f"done_fail_{tag}"
+        with tx() as conn:
+            trow = conn.execute("select status from task where task_id = %s", (c_boom["task_id"],)).fetchone()
+            frow = conn.execute(
+                """select f.status, f.attempts from domain_event_failure f
+                   join domain_event e using (event_id)
+                   where f.consumer = 'launch-outcomes' and e.ref_id = %s""",
+                (c_boom["task_id"],),
+            ).fetchone()
+        assert trow["status"] == "failed"
+        assert frow["status"] == "failed" and frow["attempts"] == launches.MAX_HANDLE_ATTEMPTS
+
+        # 3. A transient failure in submit_result recovers on retry in launch-outcomes once due.
+        ok_seen.clear()
+        lid_flaky = _enqueue(tx, world, f"flaky_ref_{tag}", purpose=f"flaky_{tag}")
+        (c_flaky,) = _claim_all(s, limit=10)
+        assert c_flaky["launch_id"] == lid_flaky
+        resp = s.post(f"/v1/tasks/{c_flaky['task_id']}/result", json={"result": {"value": 7}})
+        assert resp.status_code == 200
+        assert ok_seen == []
+        with tx() as conn:
+            conn.execute(
+                """update domain_event_failure f set next_try_at = now()
+                   from domain_event e where f.event_id = e.event_id
+                     and f.consumer = 'launch-outcomes' and e.ref_id = %s""",
+                (c_flaky["task_id"],),
+            )
+        run_job(db, "launch-outcomes")
+        assert len(ok_seen) == 1 and ok_seen[0].result == {"value": 7}
+        with tx() as conn:
+            rem = conn.execute(
+                """select 1 from domain_event_failure f join domain_event e using (event_id)
+                   where f.consumer = 'launch-outcomes' and e.ref_id = %s""",
+                (c_flaky["task_id"],),
+            ).fetchone()
+        assert rem is None
+
+        # 4. In launch-outcomes, one always-raising failure handler must not block another outcome right after it.
+        ok_seen.clear()
+        always_calls[0] = 0
+        _enqueue(tx, world, f"ab_1_{tag}", purpose=f"always_{tag}")
+        _enqueue(tx, world, f"ok_2_{tag}", purpose=f"ok_{tag}")
+        pair = _claim_all(s, limit=10)
+        by_ref = {s.get(f"/v1/tasks/{c['task_id']}").json()["purpose_ref"]: c["task_id"] for c in pair}
+        s.post(f"/v1/tasks/{by_ref[f'ab_1_{tag}']}/result", json={"error": "err1"}).raise_for_status()
+        s.post(f"/v1/tasks/{by_ref[f'ok_2_{tag}']}/result", json={"error": "err2"}).raise_for_status()
+        run_job(db, "launch-outcomes")
+        assert [o.purpose_ref for o in ok_seen] == [f"ok_2_{tag}"]
+        assert always_calls[0] == 1
+        for _ in range(launches.MAX_HANDLE_ATTEMPTS + 1):
+            with tx() as conn:
+                conn.execute(
+                    """update domain_event_failure f set next_try_at = now()
+                       from domain_event e where f.event_id = e.event_id
+                         and f.consumer = 'launch-outcomes' and e.ref_id = %s""",
+                    (by_ref[f"ab_1_{tag}"],),
+                )
+            run_job(db, "launch-outcomes")
+        assert always_calls[0] == launches.MAX_HANDLE_ATTEMPTS
+
+        # 5. launch_failed setting purpose='unstarted' must not log "no result handler for purpose unstarted".
+        caplog.clear()
+        lid_un = _enqueue(tx, world, f"unstarted_{tag}", purpose=f"ok_{tag}")
+        (c_un,) = _claim_all(s, limit=10)
+        assert c_un["launch_id"] == lid_un
+        s.post(f"/v1/launches/{lid_un}/failed", json={"error": "temporal blip"}).raise_for_status()
+        with caplog.at_level(logging.ERROR, logger="conclave.launches"):
+            run_job(db, "launch-outcomes")
+        assert not any("unstarted" in rec.getMessage() for rec in caplog.records)
+
+        # 6. _give_up_outcome must lock agent_launch BEFORE task (agreed lock order: agent_launch -> task -> feature).
+        lid_lo = _enqueue(tx, world, f"lock_ord_{tag}", purpose=f"ok_{tag}")
+        (c_lo,) = _claim_all(s, limit=10)
+        assert c_lo["launch_id"] == lid_lo
+        url = os.environ["CONCLAVE_APP_DB_URL"]
+        started_give_up = threading.Event()
+        give_up_done = threading.Event()
+        give_up_err: list[BaseException] = []
+        with psycopg.connect(url, row_factory=dict_row) as hold_launch:
+            hold_launch.execute("select 1 from agent_launch where launch_id = %s for update", (lid_lo,))
+
+            def _run_give_up():
+                try:
+                    with tx() as conn:
+                        started_give_up.set()
+                        launches._give_up_outcome(
+                            conn,
+                            {"kind": "task.finished", "ref_id": c_lo["task_id"], "payload": {}},
+                            RuntimeError("boom"),
+                        )
+                except BaseException as exc:
+                    give_up_err.append(exc)
+                finally:
+                    give_up_done.set()
+
+            th = threading.Thread(target=_run_give_up)
+            th.start()
+            assert started_give_up.wait(timeout=5)
+            time.sleep(0.15)
+            assert not give_up_done.is_set(), "_give_up_outcome should be waiting on agent_launch"
+            # If _give_up_outcome had locked task first, NOWAIT on task would fail with LockNotAvailable!
+            with psycopg.connect(url, row_factory=dict_row) as check_task:
+                row_t = check_task.execute(
+                    "select task_id from task where task_id = %s for update nowait", (c_lo["task_id"],)
+                ).fetchone()
+                assert row_t["task_id"] == c_lo["task_id"]
+                check_task.rollback()
+            hold_launch.rollback()
+            th.join(timeout=5)
+        assert not give_up_err, give_up_err
+    finally:
+        for name in (f"ok_{tag}", f"boom_done_{tag}", f"flaky_{tag}", f"always_{tag}"):
+            launches._HANDLERS.pop(name, None)
+
+
+def test_drain_consumers_isolate_bad_events_and_retry(apps, world, tx, monkeypatch, caplog):
+    import logging
+
+    from session_svc import events, monitor_events, notify_events, verification
+    from session_svc.app import db
+    from session_svc.jobs import run_job
+
+    s = apps["session"]
+    tag = uuid.uuid4().hex[:6]
+
+    # 1. events.consume directly: bad event does not block next event, retries 4 times with ~10s, 60s, 300s backoff, then fails.
+    consumer = f"c_{tag}"
+    with tx() as conn:
+        events.drain(conn, consumer)
+    with tx() as conn:
+        bad_id = events.emit(conn, "data.changed", ref_id=f"bad_{tag}")
+        events.emit(conn, "data.changed", ref_id=f"good_{tag}")
+    seen: list[str] = []
+    bad_tries = [0]
+
+    def _handle(conn, e):
+        if e["ref_id"] == f"bad_{tag}":
+            bad_tries[0] += 1
+            raise RuntimeError("corrupt event")
+        seen.append(e["ref_id"])
+
+    with caplog.at_level(logging.ERROR, logger="conclave.events"):
+        with tx() as conn:
+            events.consume(conn, consumer, _handle, kinds={"data.changed"})
+        assert seen == [f"good_{tag}"]
+        assert bad_tries[0] == 1
+        # Calling again immediately does NOT retry before backoff elapses.
+        with tx() as conn:
+            assert events.consume(conn, consumer, _handle, kinds={"data.changed"}) == 0
+        assert bad_tries[0] == 1
+        observed_delays: list[float] = []
+        for attempt in range(2, events.MAX_EVENT_ATTEMPTS + 1):
+            with tx() as conn:
+                r = conn.execute(
+                    """select status, attempts, extract(epoch from (next_try_at - updated_at)) as delay
+                       from domain_event_failure where consumer = %s and event_id = %s""",
+                    (consumer, bad_id),
+                ).fetchone()
+                assert r["status"] == "retry" and r["attempts"] == attempt - 1
+                observed_delays.append(round(float(r["delay"])))
+                conn.execute(
+                    "update domain_event_failure set next_try_at = now() where consumer = %s and event_id = %s",
+                    (consumer, bad_id),
+                )
+            with tx() as conn:
+                events.consume(conn, consumer, _handle, kinds={"data.changed"})
+            assert bad_tries[0] == attempt
+        # No further retries after MAX_EVENT_ATTEMPTS (4).
+        with tx() as conn:
+            assert events.consume(conn, consumer, _handle, kinds={"data.changed"}) == 0
+    assert events.MAX_EVENT_ATTEMPTS == 4
+    assert observed_delays == [10, 60, 300]
+    assert bad_tries[0] == 4
+    assert any(str(bad_id) in rec.getMessage() for rec in caplog.records)
+    with tx() as conn:
+        row = conn.execute(
+            "select status, attempts from domain_event_failure where consumer = %s and event_id = %s",
+            (consumer, bad_id),
+        ).fetchone()
+    assert row == {"status": "failed", "attempts": 4}
+
+    # 2. monitor-events consumer: one raising event does not block the next event.
+    run_job(db, "monitor-events")
+    m_seen: list[str] = []
+    orig_data = monitor_events._data_event
+
+    def _flaky_data(conn, e):
+        if e["ref_id"] == f"mbad_{tag}":
+            raise RuntimeError("monitor event boom")
+        m_seen.append(e["ref_id"])
+        return orig_data(conn, e)
+
+    monkeypatch.setattr(monitor_events, "_data_event", _flaky_data)
+    with tx() as conn:
+        events.emit(conn, "data.changed", ref_id=f"mbad_{tag}", payload={"store": "store1"})
+        events.emit(conn, "data.changed", ref_id=f"mgood_{tag}", payload={"store": "store1"})
+    run_job(db, "monitor-events")
+    assert f"mgood_{tag}" in m_seen
+
+    # 3. verification consumer: one raising event does not block the next agent answer.
+    run_job(db, "verify-new-answers")
+    v_seen: list[str] = []
+
+    def _flaky_wants(conn, task):
+        if task["task_id"] == f"vbad_{tag}":
+            raise RuntimeError("verify boom")
+        v_seen.append(task["task_id"])
+        return False
+
+    monkeypatch.setattr(verification, "wants_check", _flaky_wants)
+    m1 = s.post(
+        f"/v1/spaces/{world['room']}/messages", json={"author": world["ada"], "body": {"text": "m1"}}
+    ).json()["message_id"]
+    m2 = s.post(
+        f"/v1/spaces/{world['room']}/messages", json={"author": world["ada"], "body": {"text": "m2"}}
+    ).json()["message_id"]
+    monkeypatch.setattr(
+        verification,
+        "message_run",
+        lambda conn, msg: {"task_id": f"vbad_{tag}" if msg["message_id"] == m1 else f"vgood_{tag}"},
+    )
+    with tx() as conn:
+        events.emit(conn, "message.posted", ref_id=m1, space_id=world["room"], payload={"kind": "agent"})
+        events.emit(conn, "message.posted", ref_id=m2, space_id=world["room"], payload={"kind": "agent"})
+    run_job(db, "verify-new-answers")
+    assert v_seen == [f"vgood_{tag}"]
+
+    # 4. notification-events consumer: transient failure waits for backoff then recovers on retry.
+    while run_job(db, "notification-events"):
+        pass
+    n_tries = [0]
+    orig_on_msg = notify_events._HANDLERS["message.posted"]
+
+    def _flaky_notify(conn, e):
+        if e["ref_id"] == m1:
+            n_tries[0] += 1
+            if n_tries[0] == 1:
+                raise RuntimeError("transient notify error")
+        return orig_on_msg(conn, e)
+
+    monkeypatch.setitem(notify_events._HANDLERS, "message.posted", _flaky_notify)
+    with tx() as conn:
+        ev_n = events.emit(conn, "message.posted", ref_id=m1, space_id=world["room"], payload={"kind": "user"})
+    run_job(db, "notification-events")
+    assert n_tries[0] == 1
+    assert run_job(db, "notification-events") == 0  # waiting for backoff
+    with tx() as conn:
+        conn.execute(
+            "update domain_event_failure set next_try_at = now() where consumer = 'notifications' and event_id = %s",
+            (ev_n,),
+        )
+    run_job(db, "notification-events")
+    assert n_tries[0] == 2

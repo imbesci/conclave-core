@@ -181,6 +181,10 @@ def _insert_scenario_version(
     post_message: bool = False,
     message_text: str | None = None,
     thread_root_id: str | None = None,
+    base_version: int | None = None,
+    overwrite_newer: bool = False,
+    viewer_min_epoch: int | None = None,
+    viewer_labels: set[int] | None = None,
 ) -> dict[str, Any]:
     raw_json = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
     raw_bytes = raw_json.encode("utf-8")
@@ -195,6 +199,47 @@ def _insert_scenario_version(
     if parent is not None:
         series_id = parent["series_id"]
         conn.execute("select artifact_id from artifact where series_id = %s for update", (series_id,))
+        if base_version is not None and not overwrite_newer:
+            min_ep = viewer_min_epoch if (viewer_min_epoch is not None and space["kind"] == "private") else 0
+            rows = conn.execute(
+                """
+                select artifact_id, version, uploaded_by, meta, label_ids, created_at
+                from artifact
+                where space_id = %s and series_id = %s and kind = %s and epoch >= %s
+                order by version desc, created_at desc
+                """,
+                (space["space_id"], series_id, SCENARIO_KIND, min_ep),
+            ).fetchall()
+            latest = next(
+                (r for r in rows if viewer_labels is None or label_set_readable(r["label_ids"], viewer_labels)),
+                None,
+            )
+            if latest is not None and int(latest["version"]) > base_version:
+                meta = latest["meta"] if isinstance(latest["meta"], dict) else {}
+                saved_by_name = str(meta.get("saved_by_name") or "").strip()
+                if not saved_by_name:
+                    who_id = meta.get("saved_by") or latest["uploaded_by"]
+                    if who_id:
+                        p_row = conn.execute(
+                            "select display_name from principal where principal_id = %s", (who_id,)
+                        ).fetchone()
+                        saved_by_name = (p_row["display_name"] if p_row else None) or str(who_id)
+                    else:
+                        saved_by_name = str(meta.get("author_role") or "Someone")
+                latest_ver = int(latest["version"])
+                created = latest["created_at"]
+                saved_at = created.isoformat() if hasattr(created, "isoformat") else str(created)
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "newer_version",
+                        "message": f"{saved_by_name} saved version {latest_ver} while you were editing.",
+                        "version": latest_ver,
+                        "saved_by": saved_by_name,
+                        "saved_at": saved_at,
+                        "scenario_id": latest["artifact_id"],
+                    },
+                )
         top = conn.execute("select max(version) as v from artifact where series_id = %s", (series_id,)).fetchone()
         version = int(top["v"] or 1) + 1
         parent_id = parent["artifact_id"]
@@ -486,8 +531,7 @@ def _check_and_enrich_agent_sources(
             if not raw_src:
                 continue
             where = f"{section_name}.{item['name']}.source"
-            if not raw_src.get("task_id"):
-                raw_src["task_id"] = root_id
+            raw_src["task_id"] = root_id
             ref = EvidenceRef.model_validate(raw_src)
 
             # Check if the citation points to an artifact directly (room file / interactive artifact).
@@ -554,12 +598,44 @@ def _require_active_task(conn, task_id: str, tool: str) -> tuple[dict, dict, int
     return dict(task), dict(space), min_ep, permitted
 
 
-def _merge_human_changes(parent_doc: dict[str, Any], body: HumanScenarioVersionIn, actor: dict[str, Any]) -> dict[str, Any]:
-    """Merge a human save onto the parent document, stamping `set_by` on changed defaults and `by` on saved cases."""
-    stamp = {"id": actor["principal_id"], "name": actor.get("display_name") or actor["principal_id"]}
-    parent_inputs = {i["name"]: i for i in parent_doc["inputs"]}
-    parent_cases = {c["name"].casefold(): c for c in parent_doc.get("cases", [])}
+def _server_stamp(actor: dict[str, Any]) -> dict[str, str]:
+    return {
+        "id": actor["principal_id"],
+        "name": actor.get("display_name") or actor["principal_id"],
+        "at": datetime.now(UTC).isoformat(),
+    }
 
+
+def _strip_client_stamps(doc: dict[str, Any], *, strip_sources: bool = False) -> None:
+    """Drop client-supplied attribution (`set_by`, `by`) and optionally unverified `source` before normalisation."""
+    for inp in doc.get("inputs") or []:
+        if isinstance(inp, dict):
+            inp.pop("set_by", None)
+            if strip_sources:
+                inp.pop("source", None)
+    if strip_sources:
+        for tbl in doc.get("tables") or []:
+            if isinstance(tbl, dict):
+                tbl.pop("source", None)
+    for case in doc.get("cases") or []:
+        if isinstance(case, dict):
+            case.pop("by", None)
+
+
+def _input_figure(inp: dict[str, Any]) -> tuple[Any, ...]:
+    return (inp.get("type"), inp.get("unit", ""), bool(inp.get("per_period")), inp.get("default"))
+
+
+def _table_figure(tbl: dict[str, Any]) -> tuple[Any, ...]:
+    return (tbl.get("type"), tbl.get("unit", ""), tbl.get("keys"), tbl.get("values"))
+
+
+def _case_content(case: dict[str, Any]) -> tuple[Any, ...]:
+    return (case.get("values") or {}, case.get("note", ""))
+
+
+def _prepare_human_candidate(parent_doc: dict[str, Any], body: HumanScenarioVersionIn) -> dict[str, Any]:
+    """Build the raw candidate document for a human save, stripping all client-supplied attribution and sources."""
     if body.document is not None:
         raw = deepcopy(body.document)
     else:
@@ -574,29 +650,95 @@ def _merge_human_changes(parent_doc: dict[str, Any], body: HumanScenarioVersionI
                     inp["default"] = body.defaults[inp["name"]]
         if body.cases is not None:
             raw["cases"] = deepcopy(body.cases)
-
-    # Track human overrides vs original sourced defaults.
-    for inp in raw.get("inputs") or []:
-        if not isinstance(inp, dict) or "name" not in inp:
-            continue
-        prev = parent_inputs.get(inp["name"])
-        if prev is None or inp.get("default") != prev.get("default"):
-            inp["set_by"] = stamp
-            # If a person overwrote a sourced default with a different number, don't misattribute the new number to the old source.
-            if prev is not None and inp.get("source") == prev.get("source"):
-                inp.pop("source", None)
-        elif prev is not None and "source" in prev and "source" not in inp:
-            inp["source"] = deepcopy(prev["source"])
-
-    for case in raw.get("cases") or []:
-        if not isinstance(case, dict) or not isinstance(case.get("name"), str):
-            continue
-        prev_c = parent_cases.get(case["name"].casefold())
-        if prev_c is None or case.get("values") != prev_c.get("values") or case.get("note") != prev_c.get("note"):
-            case["by"] = stamp
-        elif prev_c.get("by"):
-            case["by"] = prev_c["by"]
+    _strip_client_stamps(raw, strip_sources=True)
     return raw
+
+
+def _reconcile_human_stamps_and_sources(
+    doc: dict[str, Any], parent_doc: dict[str, Any], actor: dict[str, Any]
+) -> None:
+    """Stamp `set_by`/`by`/`at` from the server only and keep parent `source` only while the figure is unchanged."""
+    stamp = _server_stamp(actor)
+    parent_inputs = {i["name"]: i for i in parent_doc.get("inputs") or []}
+    parent_tables = {t["name"]: t for t in parent_doc.get("tables") or []}
+    parent_cases = {c["name"].casefold(): c for c in parent_doc.get("cases") or []}
+
+    for inp in doc.get("inputs") or []:
+        inp.pop("set_by", None)
+        inp.pop("source", None)
+        prev = parent_inputs.get(inp["name"])
+        if prev is not None and _input_figure(inp) == _input_figure(prev):
+            if prev.get("set_by"):
+                inp["set_by"] = deepcopy(prev["set_by"])
+            if prev.get("source"):
+                inp["source"] = deepcopy(prev["source"])
+        else:
+            inp["set_by"] = dict(stamp)
+
+    for tbl in doc.get("tables") or []:
+        tbl.pop("source", None)
+        prev_t = parent_tables.get(tbl["name"])
+        if prev_t is not None and _table_figure(tbl) == _table_figure(prev_t) and prev_t.get("source"):
+            tbl["source"] = deepcopy(prev_t["source"])
+
+    for case in doc.get("cases") or []:
+        case.pop("by", None)
+        prev_c = parent_cases.get(case["name"].casefold())
+        if prev_c is not None and _case_content(case) == _case_content(prev_c):
+            if prev_c.get("by"):
+                case["by"] = deepcopy(prev_c["by"])
+        else:
+            case["by"] = dict(stamp)
+
+
+def _reconcile_agent_update_stamps_and_sources(
+    doc: dict[str, Any], parent_doc: dict[str, Any]
+) -> dict[str, list[dict[str, Any]]]:
+    """Keep parent stamps/sources only for unchanged figures; drop stale sources on changed figures; return sources to verify."""
+    parent_inputs = {i["name"]: i for i in parent_doc.get("inputs") or []}
+    parent_tables = {t["name"]: t for t in parent_doc.get("tables") or []}
+    parent_cases = {c["name"].casefold(): c for c in parent_doc.get("cases") or []}
+
+    inputs_to_check: list[dict[str, Any]] = []
+    for inp in doc.get("inputs") or []:
+        inp.pop("set_by", None)
+        prev = parent_inputs.get(inp["name"])
+        same_figure = prev is not None and _input_figure(inp) == _input_figure(prev)
+        if same_figure and prev.get("set_by"):
+            inp["set_by"] = deepcopy(prev["set_by"])
+        src = inp.get("source")
+        if not src:
+            continue
+        prev_src = prev.get("source") if prev is not None else None
+        if same_figure and prev_src and src == prev_src:
+            inp["source"] = deepcopy(prev_src)
+        elif not same_figure and prev_src and src == prev_src:
+            inp.pop("source", None)
+        else:
+            inputs_to_check.append(inp)
+
+    tables_to_check: list[dict[str, Any]] = []
+    for tbl in doc.get("tables") or []:
+        prev_t = parent_tables.get(tbl["name"])
+        same_table = prev_t is not None and _table_figure(tbl) == _table_figure(prev_t)
+        src = tbl.get("source")
+        if not src:
+            continue
+        prev_src = prev_t.get("source") if prev_t is not None else None
+        if same_table and prev_src and src == prev_src:
+            tbl["source"] = deepcopy(prev_src)
+        elif not same_table and prev_src and src == prev_src:
+            tbl.pop("source", None)
+        else:
+            tables_to_check.append(tbl)
+
+    for case in doc.get("cases") or []:
+        case.pop("by", None)
+        prev_c = parent_cases.get(case["name"].casefold())
+        if prev_c is not None and _case_content(case) == _case_content(prev_c) and prev_c.get("by"):
+            case["by"] = deepcopy(prev_c["by"])
+
+    return {"inputs": inputs_to_check, "tables": tables_to_check}
 
 
 # --------------------------------------------------------------------------------------------- request models
@@ -619,6 +761,8 @@ class HumanScenarioVersionIn(BaseModel):
     cases: list[dict[str, Any]] | None = None
     note: str = Field(default="", max_length=500)
     post_message: bool = False
+    base_version: int | None = Field(default=None, ge=1)
+    overwrite_newer: bool = False
 
 
 class WorkbookPlanIn(BaseModel):
@@ -754,18 +898,25 @@ def build_scenarios_router(db: Database) -> APIRouter:
             raw_doc = deepcopy(body.document or {})
             if body.title and body.title.strip():
                 raw_doc["title"] = body.title.strip()
+            _strip_client_stamps(raw_doc, strip_sources=True)
 
         try:
             doc, warnings = sm.normalise(raw_doc)
         except sm.ScenarioProblems as exc:
             raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
-        model = sm.load(doc)
 
         with db.tx() as conn:
             space, mem, mine = _require_viewer_space(conn, space_id, body.created_by)
             if space.get("archived_at") is not None:
                 raise HTTPException(409, "this session is archived")
             actor = _principal(conn, body.created_by)
+            if body.document is not None:
+                stamp = _server_stamp(actor)
+                for inp in doc.get("inputs") or []:
+                    inp["set_by"] = dict(stamp)
+                for case in doc.get("cases") or []:
+                    case["by"] = dict(stamp)
+            model = sm.load(doc)
             _scan_doc_dlp(conn, doc)
             lids = _division_upload_labels(conn, space)
             if not label_set_readable(lids, mine):
@@ -815,11 +966,12 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 raise HTTPException(409, "This session is archived.")
             actor = _principal(conn, body.saved_by)
             parent_doc = json.loads(parent["inline_content"])
-            merged = _merge_human_changes(parent_doc, body, actor)
+            candidate = _prepare_human_candidate(parent_doc, body)
             try:
-                doc, warnings = sm.normalise(merged)
+                doc, warnings = sm.normalise(candidate)
             except sm.ScenarioProblems as exc:
                 raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
+            _reconcile_human_stamps_and_sources(doc, parent_doc, actor)
             model = sm.load(doc)
             _scan_doc_dlp(conn, doc, body.note)
 
@@ -843,6 +995,10 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 save_note=body.note,
                 template_id=parent_meta.get("template_id"),
                 post_message=body.post_message,
+                base_version=body.base_version,
+                overwrite_newer=body.overwrite_newer,
+                viewer_min_epoch=mem["joined_epoch"],
+                viewer_labels=mine,
             )
             versions = _visible_versions(conn, space, mem, art["series_id"], mine)
             return {**_serialize_scenario(conn, space, art, versions, viewer=body.saved_by), "warnings": warnings}
@@ -950,8 +1106,10 @@ def build_scenarios_router(db: Database) -> APIRouter:
         _reject_nul(task_id, body.document, body.note)
         with db.tx() as conn:
             task, space, _ep, permitted = _require_active_task(conn, task_id, "scenarios.create")
+            raw_doc = deepcopy(body.document)
+            _strip_client_stamps(raw_doc, strip_sources=False)
             try:
-                doc, warnings = sm.normalise(body.document)
+                doc, warnings = sm.normalise(raw_doc)
             except sm.ScenarioProblems as exc:
                 raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
             extra_labels, src_problems, src_warnings = _check_and_enrich_agent_sources(
@@ -1143,38 +1301,19 @@ def build_scenarios_router(db: Database) -> APIRouter:
                             existing.append(deepcopy(c))
                     candidate["cases"] = existing
 
+            _strip_client_stamps(candidate, strip_sources=False)
             try:
                 doc, warnings = sm.normalise(candidate)
             except sm.ScenarioProblems as exc:
                 raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
 
-            # Only re-check sources that are new or changed compared to parent (parent sources were verified earlier).
-            parent_sources = {
-                ("inputs", i["name"]): i.get("source") for i in parent_doc["inputs"] if i.get("source")
-            } | {
-                ("tables", t["name"]): t.get("source") for t in parent_doc.get("tables", []) if t.get("source")
-            }
-            doc_to_check = {
-                "inputs": [
-                    i if i.get("source") != parent_sources.get(("inputs", i["name"])) else {k: v for k, v in i.items() if k != "source"}
-                    for i in doc["inputs"]
-                ],
-                "tables": [
-                    t if t.get("source") != parent_sources.get(("tables", t["name"])) else {k: v for k, v in t.items() if k != "source"}
-                    for t in doc.get("tables", [])
-                ],
-            }
+            # Reconcile server-owned stamps and drop stale parent sources when figures changed; verify any new/updated sources.
+            doc_to_check = _reconcile_agent_update_stamps_and_sources(doc, parent_doc)
             extra_labels, src_problems, src_warnings = _check_and_enrich_agent_sources(
                 conn, task, space, permitted, doc_to_check
             )
             if src_problems:
                 raise HTTPException(422, {"message": "; ".join(src_problems), "problems": src_problems})
-            # Copy enriched task_id/artifact_id back onto `doc`.
-            for sec in ("inputs", "tables"):
-                by_n = {x["name"]: x for x in doc_to_check[sec]}
-                for item in doc.get(sec, []):
-                    if item["name"] in by_n and "source" in by_n[item["name"]]:
-                        item["source"] = by_n[item["name"]]["source"]
 
             warnings = [*warnings, *src_warnings]
             _scan_doc_dlp(conn, doc, body.note)

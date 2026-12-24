@@ -223,15 +223,19 @@ def check_message(conn, msg: dict, task: dict, *, requested_by: str, again: bool
 def _check_new_answers(conn) -> int:
     """Start a check for each new answer where the room, the firm or the person who asked wants one."""
     n = 0
-    for e in events.drain(conn, "verification", kinds={"message.posted"}, payload_eq={"kind": "agent"}):
+
+    def _one(c, e: dict) -> None:
+        nonlocal n
         if e["payload"].get("kind") != "agent":
-            continue
-        msg = conn.execute("select * from message where message_id = %s", (e["ref_id"],)).fetchone()
-        task = message_run(conn, msg) if msg else None
-        if not task or not wants_check(conn, task):
-            continue
-        check_message(conn, msg, task, requested_by=task["requested_by"])
+            return
+        msg = c.execute("select * from message where message_id = %s", (e["ref_id"],)).fetchone()
+        task = message_run(c, msg) if msg else None
+        if not task or not wants_check(c, task):
+            return
+        check_message(c, msg, task, requested_by=task["requested_by"])
         n += 1
+
+    events.consume(conn, "verification", _one, kinds={"message.posted"}, payload_eq={"kind": "agent"})
     return n
 
 

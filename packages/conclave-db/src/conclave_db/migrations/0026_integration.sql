@@ -54,6 +54,27 @@ do $$ begin
   end if;
 end $$;
 
+-- Per-consumer event retry and dead-letter state so one bad event never stalls a consumer or vanishes without a trace.
+create table if not exists domain_event_failure (
+  consumer     text not null,
+  event_id     bigint not null references domain_event (event_id) on delete cascade,
+  attempts     int not null default 1,
+  status       text not null default 'retry' check (status in ('retry', 'failed')),
+  next_try_at  timestamptz not null default now(),
+  last_error   text not null default '',
+  created_at   timestamptz not null default now(),
+  updated_at   timestamptz not null default now(),
+  primary key (consumer, event_id)
+);
+create index if not exists domain_event_failure_retry_idx
+  on domain_event_failure (consumer, next_try_at) where status = 'retry';
+
+do $$ begin
+  if exists (select 1 from pg_roles where rolname = 'conclave_core') then
+    grant select, insert, update, delete on domain_event_failure to conclave_core;
+  end if;
+end $$;
+
 -- ------------------------------------------------------------------ thread visibility inheritance (Findings 4 & 10)
 -- Keep domain_event and search_entry triggers consistent with effective_thread_visibility, and repair existing
 -- legacy rows (from origin/main or earlier builds) idempotently so anything produced inside a thread is at most
