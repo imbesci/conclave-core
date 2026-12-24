@@ -552,32 +552,43 @@ def _can_open_sources(conn, check: dict, viewer: str) -> bool:
 def _load(conn, kind: str, subject_id: str, viewer: str, *, lock: bool = True) -> tuple[dict, dict | None, str, str, bool]:
     """The approval or release, its task, its content hash, its space, and whether ``viewer`` may decide it now."""
     from .approval_engine import can_decide_approval_stage
+    from .viewer_access import viewer_may_read_approval
 
-    person = conn.execute("select active, is_compliance from principal where principal_id = %s", (viewer,)).fetchone()
+    person = conn.execute("select * from principal where principal_id = %s", (viewer,)).fetchone()
     if not person:
         raise HTTPException(404, f"unknown {kind}")
-    if not person["active"]:
+    if not person["active"] or person.get("is_service"):
         raise HTTPException(403, "account is inactive")
     expire_wall_crossings(conn, principal_id=viewer)
 
     held = " for update" if lock else ""
     if kind == "approval":
+        # Lock order: task -> approval, with wall-crossing expiry BEFORE taking row locks.
+        meta = conn.execute(
+            """select a.task_id, t.space_id from approval a
+               join task t using (task_id) where a.approval_id = %s""",
+            (subject_id,),
+        ).fetchone()
+        if not meta:
+            raise HTTPException(404, "unknown approval")
+        expire_wall_crossings(conn, space_id=meta["space_id"], principal_id=viewer)
+        task = conn.execute(
+            "select * from task where task_id = %s" + (" for share" if lock else ""),
+            (meta["task_id"],),
+        ).fetchone()
         row = conn.execute("select * from approval where approval_id = %s" + held, (subject_id,)).fetchone()
-        if not row:
+        if not row or not task:
             raise HTTPException(404, "unknown approval")
-        task = _task(conn, row["task_id"])
-        expire_wall_crossings(conn, space_id=task["space_id"], principal_id=viewer)
+        if not viewer_may_read_approval(
+            conn,
+            row,
+            viewer,
+            person=person,
+            include_future_stages=False,
+            allow_division_compliance=False,
+        ):
+            raise HTTPException(404, "unknown approval")
         decides = row["status"] == "pending" and can_decide_approval_stage(conn, row, viewer)[0]
-        decided = any(isinstance(s, dict) and s.get("decided_by") == viewer for s in row.get("stages") or [])
-        is_member = bool(
-            conn.execute(
-                "select 1 from space_member where space_id = %s and principal_id = %s",
-                (task["space_id"], viewer),
-            ).fetchone()
-        )
-        is_requester = row["approver"] == viewer and is_member
-        if not (decides or decided or is_requester):
-            raise HTTPException(404, "unknown approval")
         return row, task, row["args_digest"], task["space_id"], decides
     row = conn.execute("select * from release_request where release_id = %s" + held, (subject_id,)).fetchone()
     officer = has_role(conn, viewer, "compliance_admin") or bool(person.get("is_compliance"))

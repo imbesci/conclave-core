@@ -479,13 +479,19 @@ def viewer_may_read_approval(
 
 
 def cancel_member_work_in_space(conn, space_id: str, principal_id: str) -> list[str]:
-    """Cancel running tasks and pending approvals for a member who left or lost access to ``space_id``.
+    """Cancel queued launches, running tasks, and pending approvals for a member who left or lost access.
 
+    Lock order matches the rest of the service: ``agent_launch`` -> ``task`` -> ``approval``.
     Used uniformly across voluntary leaves, member removal, expired/revoked wall-crossings, entitlement/barrier
     rescoping, and admission-policy narrowing so every access loss has the exact same effect.
     """
     from .live import hub
 
+    conn.execute(
+        """update agent_launch set status = 'cancelled'
+           where space_id = %s and requested_by = %s and status in ('queued', 'claimed', 'started')""",
+        (space_id, principal_id),
+    )
     cancelled = conn.execute(
         """update task set status = 'cancelled', ended_at = now()
            where space_id = %s and status = 'running'

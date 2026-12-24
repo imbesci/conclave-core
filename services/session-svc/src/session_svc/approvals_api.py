@@ -62,22 +62,34 @@ def _mention_regex(principal_id: str, display_name: str | None) -> str:
 def _decide_approval_in_tx(
     conn, approval_id: str, principal_id: str, allow: bool, *, reason: str | None = None
 ) -> dict:
+    from .viewer_access import require_active_principal, viewer_may_read_approval
+
+    person = require_active_principal(conn, principal_id)
+    # Lock order: task -> approval (matching cancel_member_work_in_space / deliver / cancel_review).
+    # Expire wall-crossings BEFORE taking any row locks so removing a wall-crossed member can't deadlock.
+    meta = conn.execute(
+        """select a.task_id, t.space_id from approval a
+           join task t using (task_id) where a.approval_id = %s""",
+        (approval_id,),
+    ).fetchone()
+    if not meta:
+        raise HTTPException(404, "unknown approval")
+    expire_wall_crossings(conn, space_id=meta["space_id"], principal_id=principal_id)
+    task = conn.execute("select * from task where task_id = %s for share", (meta["task_id"],)).fetchone()
+    if not task:
+        raise HTTPException(404, "unknown approval")
     expire_pending_approvals(conn, approval_id=approval_id)
     row = conn.execute(
         "select * from approval where approval_id = %s for update", (approval_id,)
     ).fetchone()
     if not row:
         raise HTTPException(404, "unknown approval")
-    from .viewer_access import require_active_principal, viewer_may_read_approval
-
-    person = require_active_principal(conn, principal_id)
     if row["status"] != "pending":
         if not viewer_may_read_approval(conn, row, principal_id, person=person, include_future_stages=True):
             raise HTTPException(403, "not authorized to decide this approval stage")
         if row["status"] == "expired":
             raise HTTPException(409, "approval has expired")
         return row
-    task = _task(conn, row["task_id"])
     if task["status"] != "running":
         raise HTTPException(409, f"cannot decide approval for task in status {task['status']!r}")
     ok, deny_reason = can_decide_approval_stage(conn, row, principal_id)
