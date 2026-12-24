@@ -401,7 +401,8 @@ def test_opus56_audit_regressions_core(art_world):
         ).status_code
         == 403
     )
-    # Create v2 in epoch 2 via human save-back (anchored to v1) -> Maya can see v2, but MUST NOT see v1's comment or parent_artifact_id!
+    # Create v2 via human save-back on pre-join v1 -> keeps v1's epoch (1) so existing members (Nina/Leo) keep working
+    # without exposing v2 to late joiner Maya!
     a_v2 = s.post(
         f"/v1/spaces/{pr}/artifacts/{a_v1}/versions",
         json={
@@ -414,7 +415,24 @@ def test_opus56_audit_regressions_core(art_world):
         },
     ).json()
     assert a_v2["render_mode"] == "csv"  # M12!
-    det_maya = s.get(f"/v1/spaces/{pr}/artifacts/{a_v2['artifact_id']}/detail", params={"viewer": "art_maya"})
+    assert a_v2["epoch"] == 1
+    assert s.get(f"/v1/spaces/{pr}/artifacts/{a_v2['artifact_id']}/detail", params={"viewer": "art_maya"}).status_code == 404
+    assert s.get(f"/v1/spaces/{pr}/artifacts/{a_v2['artifact_id']}/detail", params={"viewer": "art_leo"}).status_code == 200
+    # H4 defense-in-depth: even if a legacy epoch-2 artifact references a pre-join epoch-1 parent/series,
+    # Maya MUST NOT see v1's comment or parent_artifact_id!
+    from session_svc.app import db as _db
+
+    legacy_e2_id = f"art_legacy_e2_{a_v1[-8:]}"
+    with _db.tx() as conn:
+        conn.execute(
+            """insert into artifact
+                 (artifact_id, space_id, epoch, label_ids, uri, kind, name, size_bytes,
+                  series_id, version, parent_artifact_id, title, mime_type, content_sha256, render_mode, meta)
+               values (%s, %s, 2, '{}', 'file:///tmp/legacy_e2.csv', 'csv', 'legacy_e2.csv', 42,
+                       %s, 3, %s, 'legacy_e2.csv', 'text/csv', '', 'csv', '{}'::jsonb)""",
+            (legacy_e2_id, pr, a_v1, a_v1),
+        )
+    det_maya = s.get(f"/v1/spaces/{pr}/artifacts/{legacy_e2_id}/detail", params={"viewer": "art_maya"})
     assert det_maya.status_code == 200, det_maya.text
     dm = det_maya.json()
     assert dm["artifact"]["parent_artifact_id"] is None, "H4: parent_artifact_id leaked pre-join v1!"
@@ -540,11 +558,13 @@ def test_opus56_audit_regressions_core(art_world):
         == 400
     )
 
-    # L14: list_artifacts and get_artifact null out pre-join parent_artifact_id for Maya!
+    # L14: list_artifacts and get_artifact hide pre-join-epoch a_v2 AND null out pre-join parent_artifact_id on legacy epoch-2 rows for Maya!
     maya_list = s.get(f"/v1/spaces/{pr}/artifacts", params={"viewer": "art_maya"}).json()
-    v2_in_list = next(x for x in maya_list if x["artifact_id"] == a_v2["artifact_id"])
+    assert all(x["artifact_id"] != a_v2["artifact_id"] for x in maya_list)
+    assert s.get(f"/v1/artifacts/{a_v2['artifact_id']}", params={"viewer": "art_maya"}).status_code == 404
+    v2_in_list = next(x for x in maya_list if x["artifact_id"] == legacy_e2_id)
     assert v2_in_list["parent_artifact_id"] is None
-    v2_get = s.get(f"/v1/artifacts/{a_v2['artifact_id']}", params={"viewer": "art_maya"}).json()
+    v2_get = s.get(f"/v1/artifacts/{legacy_e2_id}", params={"viewer": "art_maya"}).json()
     assert v2_get["parent_artifact_id"] is None
 
     # L16: DLP catches keys split across quoted '>' attributes (`<b title=">">`), HTML comments (`<!-- > -->`),
