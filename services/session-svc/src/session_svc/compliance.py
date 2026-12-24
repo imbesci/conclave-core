@@ -68,17 +68,9 @@ def _remove_wall_crossed_member(conn, space_id: str, principal_id: str, notice: 
         from .bridge import disable_bindings_for_removed_member
 
         disable_bindings_for_removed_member(conn, space_id, principal_id)
-    cancelled = conn.execute(
-        """update task set status = 'cancelled', ended_at = now()
-           where space_id = %s and requested_by = %s and status = 'running'
-           returning task_id""",
-        (space_id, principal_id),
-    ).fetchall()
-    if cancelled:
-        conn.execute(
-            "update approval set status = 'cancelled', decided_at = now() where task_id = any(%s) and status = 'pending'",
-            ([r["task_id"] for r in cancelled],),
-        )
+    from .viewer_access import cancel_member_work_in_space
+
+    cancel_member_work_in_space(conn, space_id, principal_id)
     if not deleted:
         return {"space_id": space_id, "removed": False}
     if space["kind"] == "division":

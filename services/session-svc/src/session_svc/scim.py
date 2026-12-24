@@ -278,11 +278,11 @@ def _deactivate_user(conn, pid: str) -> list[dict]:
         "update task set status = 'cancelled', ended_at = now() where requested_by = %s and status = 'running' returning task_id",
         (pid,),
     ).fetchall()
-    if cancelled:
-        conn.execute(
-            "update approval set status = 'cancelled', decided_at = now() where task_id = any(%s) and status = 'pending'",
-            ([r["task_id"] for r in cancelled],),
-        )
+    conn.execute(
+        """update approval set status = 'cancelled', decided_at = now()
+           where status = 'pending' and (approver = %s or task_id = any(%s))""",
+        (pid, [r["task_id"] for r in cancelled]),
+    )
     changed: list[dict] = []
     for sp in spaces:
         if sp["kind"] == "personal":

@@ -471,6 +471,7 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             ]
             if removed:
                 from .bridge import disable_bindings_for_removed_member
+                from .viewer_access import cancel_member_work_in_space
 
                 conn.execute(
                     "delete from space_member where space_id = %s and principal_id = any(%s)",
@@ -478,15 +479,7 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                 )
                 for rem_pid in removed:
                     disable_bindings_for_removed_member(conn, space_id, rem_pid)
-                cancelled = conn.execute(
-                    "update task set status = 'cancelled', ended_at = now() where space_id = %s and requested_by = any(%s) and status = 'running' returning task_id",
-                    (space_id, removed),
-                ).fetchall()
-                if cancelled:
-                    conn.execute(
-                        "update approval set status = 'cancelled', decided_at = now() where task_id = any(%s) and status = 'pending'",
-                        ([r["task_id"] for r in cancelled],),
-                    )
+                    cancel_member_work_in_space(conn, space_id, rem_pid)
             info = start_new_epoch(conn, space, "revocation" if (removed or scope_narrowed) else "policy_changed")
             conn.execute(
                 "insert into message (message_id, space_id, epoch, author, kind, body) values (%s, %s, %s, 'system', 'event', %s)",

@@ -299,6 +299,9 @@ def _personal(conn, provider: str, e: ChatEventIn, pid: str) -> list[dict]:
 
 def _channel(conn, provider: str, e: ChatEventIn, pid: str) -> list[dict]:
     """A mention in a channel is a question to the room the channel is connected to, if the person is in that room."""
+    from .compliance import expire_wall_crossings
+
+    expire_wall_crossings(conn, principal_id=pid)
     b = conn.execute(
         """select b.*, s.kind as space_kind from channel_binding b join space s using (space_id)
            join space_member m on m.space_id = b.space_id and m.principal_id = %s
@@ -371,38 +374,12 @@ def outside_block(conn, provider: str, a: dict, *, in_channel: bool, firm: dict 
 
 
 def _can_view_approval(conn, a: dict, pid: str) -> bool:
-    """True only when ``pid`` is a party to ``a`` (requester, past/current/future stage participant)."""
-    from .approval_engine import can_decide_approval_stage
-    from .compliance import expire_wall_crossings
-    from .config_common import has_role
+    """True only when ``pid`` is a live authorized party to ``a`` (via the shared ``viewer_access`` rule)."""
+    from .viewer_access import viewer_may_read_approval
 
-    expire_wall_crossings(conn, space_id=a["space_id"], principal_id=pid)
-    is_member = bool(
-        conn.execute(
-            "select 1 from space_member where space_id = %s and principal_id = %s",
-            (a["space_id"], pid),
-        ).fetchone()
+    return viewer_may_read_approval(
+        conn, a, pid, include_future_stages=True, allow_division_compliance=False
     )
-    if a["approver"] == pid and is_member:
-        return True
-    stages = a.get("stages") or []
-    if any(isinstance(st, dict) and st.get("decided_by") == pid for st in stages):
-        return True
-    if a["status"] == "pending" and can_decide_approval_stage(conn, a, pid)[0]:
-        return True
-    p_row = conn.execute("select is_compliance from principal where principal_id = %s", (pid,)).fetchone()
-    is_comp = bool(p_row and p_row["is_compliance"]) or has_role(conn, pid, "compliance_admin")
-    for st in stages:
-        if not isinstance(st, dict):
-            continue
-        role = st.get("role", "requester")
-        if role == "peer" and is_member:
-            return True
-        if role == "compliance" and is_comp:
-            return True
-        if role == "division_admin" and has_role(conn, pid, "division_admin", str(st.get("division_id") or "*")):
-            return True
-    return False
 
 
 def _decide(conn, db: Database, provider: str, e: ChatEventIn, pid: str, outbox: list) -> list[dict]:

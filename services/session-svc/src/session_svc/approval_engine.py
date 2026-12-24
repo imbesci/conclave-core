@@ -273,17 +273,23 @@ def ensure_approval_satisfies_stages(
 
 def can_decide_approval_stage(conn, approval: dict, principal_id: str) -> tuple[bool, str | None]:
     """Check whether ``principal_id`` may decide the current stage of ``approval`` (enforcing separation of duties)."""
+    from .viewer_access import is_active_compliance, visible_task
+
     p = conn.execute(
-        "select active, is_compliance from principal where principal_id = %s", (principal_id,)
+        "select active, is_compliance, is_service from principal where principal_id = %s", (principal_id,)
     ).fetchone()
-    if not p or not p.get("active", True):
+    if not p or not p.get("active", True) or p.get("is_service"):
         return False, "account is inactive"
     stages = approval.get("stages") or []
     idx = int(approval.get("current_stage") or 0)
     if not stages:
-        # Legacy single-stage approval: requester only.
+        # Legacy single-stage approval: requester only, with live room visibility.
         if approval["approver"] != principal_id:
             return False, "only the person who asked can approve this"
+        try:
+            visible_task(conn, approval["task_id"], principal_id)
+        except HTTPException:
+            return False, "requester no longer has access to this space"
         return True, None
     if idx >= len(stages):
         return False, "approval already finalized"
@@ -293,6 +299,10 @@ def can_decide_approval_stage(conn, approval: dict, principal_id: str) -> tuple[
     if role == "requester":
         if approval["approver"] != principal_id:
             return False, "stage requires the task requester's approval"
+        try:
+            visible_task(conn, approval["task_id"], principal_id)
+        except HTTPException:
+            return False, "requester no longer has access to this space"
         return True, None
     # Separation of duties for non-requester stages: cannot be a prior stage decider or the requester.
     if principal_id in prior_deciders or principal_id == approval["approver"]:
@@ -301,15 +311,13 @@ def can_decide_approval_stage(conn, approval: dict, principal_id: str) -> tuple[
             "separation of duties: second-stage approver must differ from requester and prior approvers",
         )
     if role == "peer":
-        from .viewer_access import visible_task
-
         try:
             visible_task(conn, approval["task_id"], principal_id)
         except HTTPException:
             return False, "stage requires 4-eyes approval from another member of this space"
         return True, None
     if role == "compliance":
-        if not has_role(conn, principal_id, "compliance_admin"):
+        if not is_active_compliance(conn, principal_id, person=p):
             return False, "stage requires Compliance officer authority"
         return True, None
     if role == "division_admin":
