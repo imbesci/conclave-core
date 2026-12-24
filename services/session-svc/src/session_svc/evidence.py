@@ -522,7 +522,14 @@ def figures_in(text: str, *, context: HeaderContext | None = None) -> list[Figur
         kind, value, step, has_unit = _with_unit(value, step, m["unit"] or (m["unit2"] if bracketed else None))
         cur_code = _currency_code(m["cur"] or m["cur2"])
         has_cur = bool(cur_code)
-        negative = bool(m["neg2"]) or bool(m["neg"] and m["neg"] != "(")
+        # A dash immediately following the previous figure ("14%–16%", "$340M–$350M") is a range separator, not a minus sign.
+        is_range_dash = (
+            bool(m["neg"])
+            and m["neg"] != "("
+            and bool(out)
+            and text[out[-1].end : m.start()].strip() == ""
+        )
+        negative = bool(m["neg2"]) or (bool(m["neg"] and m["neg"] != "(") and not is_range_dash)
         is_acct_neg = bracketed and _is_accounting_negative(text, m, kind, has_unit, has_cur)
         if negative or is_acct_neg:
             value = -value
@@ -532,7 +539,11 @@ def figures_in(text: str, *, context: HeaderContext | None = None) -> list[Figur
             end = m.end("unit2") if m["unit2"] else m.end("close")
         else:
             end = m.end("unit") if m["unit"] else m.end("num")
-        start = m.start() if bracketed or m["neg"] not in (None, "(") else (m.start("cur") if m["cur"] else m.start("num"))
+        start = (
+            m.start()
+            if bracketed or (m["neg"] not in (None, "(") and not is_range_dash)
+            else (m.start("cur") if m["cur"] else m.start("num"))
+        )
         hc = cell_hdr_at(start, end)
         out.append(
             Figure(
@@ -649,7 +660,7 @@ _DATE_RES = [
     for p in (
         rf"\b(?P<y>{_YEAR})-(?P<mm>0[1-9]|1[0-2])-(?P<d>0[1-9]|[12]\d|3[01])(?!\d)",
         rf"\b(?P<d>\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?(?P<m>{_MONTH})(?:,?\s+(?P<y>{_YEAR}))?(?!\w)",
-        rf"\b(?P<m>{_MONTH})\s+(?P<d>\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s+(?P<y>{_YEAR}))?(?![\w.%])",
+        rf"\b(?P<m>{_MONTH})\s+(?P<d>\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s+(?P<y>{_YEAR}))?(?![\w%]|\.\d)",
         rf"\b(?P<m>{_MONTH}),?\s+(?P<y>{_YEAR})\b",
         rf"\b(?P<a>\d{{1,2}})[/.](?P<b>\d{{1,2}})[/.](?P<y>{_YEAR})\b",
         rf"\bQ(?P<q>[1-4])(?:[\s-]*(?:of\s+)?(?:FY\s?)?['’]?(?P<y>{_YEAR}|\d\d(?![\d.,%\w])))?(?!\w)",

@@ -48,6 +48,12 @@ _BELOW = {"below", "under", "beneath", "maximum", "cap", "capped"}
 _ABOVE = {"above", "over", "exceeds", "exceeded", "exceeding", "minimum", "floor"}
 _GROSS = {"gross"}
 _NET = {"net"}
+# Words marking a covenant/limit/cap/floor vs an actual reported figure, and forward guidance/target roles.
+_HARD_LIMIT_ROLES = frozenset({
+    "covenant", "covenants", "limit", "limits", "cap", "capped", "floor", "maximum", "max", "minimum", "min",
+    "threshold", "thresholds", "requirement", "requirements", "required", "permitted", "ceiling",
+})
+_TARGET_ROLES = frozenset({"target", "targets", "targeting", "guidance", "budget"})
 _NEGATIONS = frozenset({
     "no", "not", "never", "neither", "nor", "none", "nothing", "nowhere", "without", "non",
     "cannot", "cant", "didnt", "doesnt", "dont", "isnt", "arent", "wasnt", "werent", "wont", "wouldnt",
@@ -80,6 +86,7 @@ _FINANCIAL_NOUNS = frozenset({
     "coupon", "yield", "valuation", "enterprise", "borrowing", "base", "sublimit", "availability", "balance", "ratio",
     "borrower", "lender", "collateral", "lien", "pricing", "floor", "cap", "amortization", "prepayment", "depreciation",
     "rent", "lease", "deposit", "profit", "earnings", "expense", "expenses", "cost", "costs", "opex", "fcf", "loss",
+    "yoy", "qoq", "mom",
 })
 # Modifiers/qualifiers that should not be the sole overlap matching two different metrics ("Net debt" vs "Net revenue").
 _QUALIFIERS = frozenset({
@@ -91,7 +98,7 @@ _QUALIFIERS = frozenset({
     "discontinued", "totaled", "totaling", "stood", "remained", "reached",
 })
 _CLAUSE_SEP_RE = re.compile(
-    r"[,;:|—–]|\b(?:and|but|while|whereas|versus|vs\.?|against|compared\s+to|with)\b",
+    r"[,;:|—–]|\b(?:and|but|while|whereas|versus|vs\.?|against|compared\s+to|with|when|if|where)\b",
     re.IGNORECASE,
 )
 _STOP = {
@@ -1187,8 +1194,10 @@ def _same_subject(
         clear = True
     else:
         near_hit, clear, hit_lead = _clause(source, hit.start, hit.end, other_spans)
-        if clear and hit_lead and not _topic_stems(near_hit, allow_proper_nouns=False):
-            near_hit = f"{hit_lead} {near_hit}"
+        if clear and hit_lead:
+            hit_stems = _topic_stems(near_hit, allow_proper_nouns=False)
+            if not hit_stems or hit_stems <= {"yoy", "qoq", "mom"}:
+                near_hit = f"{hit_lead} {near_hit}"
     if not clear:
         return False
 
@@ -1210,7 +1219,14 @@ def _same_subject(
             return False
         close_mine = set(re.findall(r"[a-z]+", near_mine.casefold()))
         close_hit = set(re.findall(r"[a-z]+", near_hit.casefold()))
+        # Don't confuse an actual reported metric with a covenant/limit/floor/cap or forward target/guidance.
+        if bool(close_mine & _HARD_LIMIT_ROLES) != bool(close_hit & _HARD_LIMIT_ROLES):
+            return False
+        if (close_hit & _TARGET_ROLES) and not (close_mine & (_TARGET_ROLES | _HARD_LIMIT_ROLES)):
+            return False
         for one, other in ((_UP, _DOWN), (_BELOW, _ABOVE), (_GROSS, _NET)):
+            if (close_mine & one and close_mine & other) or (close_hit & one and close_hit & other):
+                return False
             for a, b in ((one, other), (other, one)):
                 if close_mine & a and not close_mine & b and close_hit & b and not close_hit & a:
                     return False
