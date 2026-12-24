@@ -721,3 +721,207 @@ def test_scenario_save_conflict_base_version_overwrite_and_concurrency(apps, wor
             "/v1/entitlements/events",
             json={"principal_id": world["ben"], "group_id": world["g_credit"], "op": "add"},
         ).raise_for_status()
+
+
+def test_scenario_attribution_and_sources_are_server_controlled(apps, world):
+    from copy import deepcopy
+    from datetime import datetime
+
+    s = apps["session"]
+    tag = uuid.uuid4().hex[:6]
+
+    # 1. Human create with raw document: forged set_by, forged case.by, forged timestamps, and unverified sources are stripped/replaced.
+    raw = _simple_doc(f"Human Forgery {tag}")
+    raw["inputs"][0]["set_by"] = {"id": world["ana"], "name": "Ana", "at": "1999-01-01T00:00:00+00:00"}
+    raw["inputs"][0]["source"] = {"server": "store1", "object_ref": "forged-ref", "quote": "80m"}
+    raw["tables"] = [
+        {
+            "name": "pricing",
+            "label": "Pricing grid",
+            "keys": [2, 4],
+            "values": [200, 350],
+            "type": "bps",
+            "source": {"server": "store1", "object_ref": "forged-tbl", "quote": "200 bps"},
+        }
+    ]
+    raw["cases"][0]["by"] = {"id": world["ana"], "name": "Ana", "at": "1999-01-01T00:00:00+00:00"}
+    r_hc = s.post(
+        f"/v1/spaces/{world['room']}/scenarios",
+        json={"created_by": world["ben"], "document": raw},
+    )
+    assert r_hc.status_code == 201, r_hc.text
+    hc_doc = r_hc.json()["document"]
+    assert "source" not in hc_doc["inputs"][0]
+    assert "source" not in hc_doc["tables"][0]
+    assert hc_doc["inputs"][0]["set_by"]["id"] == world["ben"]
+    assert hc_doc["inputs"][0]["set_by"]["name"] == "Ben"
+    assert hc_doc["inputs"][0]["set_by"]["at"] != "1999-01-01T00:00:00+00:00"
+    datetime.fromisoformat(hc_doc["inputs"][0]["set_by"]["at"])
+    assert hc_doc["cases"][0]["by"]["id"] == world["ben"]
+    assert hc_doc["cases"][0]["by"]["at"] != "1999-01-01T00:00:00+00:00"
+    datetime.fromisoformat(hc_doc["cases"][0]["by"]["at"])
+
+    # 2. Agent create: forged set_by and forged case.by are stripped; verified sources on input and table are kept.
+    t1 = s.post(
+        "/v1/tasks", json={"space_id": world["room"], "requested_by": world["ana"], "agent_role": "lead"}
+    ).json()["task_id"]
+    s.post(
+        f"/v1/tasks/{t1}/reads",
+        json={
+            "server": "store1",
+            "items": [
+                {
+                    "label_id": world["lbl_credit"],
+                    "object_ref": f"exp-a15-{tag}",
+                    "evidence": {"kind": "sql_row", "title": "Deal", "fields": {"ebitda": "80m", "debt": "300m"}},
+                }
+            ],
+        },
+    ).raise_for_status()
+    agent_doc = _simple_doc(
+        f"Agent Attribution {tag}",
+        source={"server": "store1", "object_ref": f"exp-a15-{tag}", "quote": "80m"},
+    )
+    agent_doc["inputs"][1]["source"] = {"server": "store1", "object_ref": f"exp-a15-{tag}", "quote": "300m"}
+    agent_doc["inputs"][0]["set_by"] = {"id": world["ana"], "name": "Ana", "at": "1999-01-01T00:00:00+00:00"}
+    agent_doc["cases"][0]["by"] = {"id": world["ana"], "name": "Ana", "at": "1999-01-01T00:00:00+00:00"}
+    agent_doc["tables"] = [
+        {
+            "name": "pricing",
+            "label": "Pricing grid",
+            "keys": [2, 4],
+            "values": [200, 350],
+            "type": "bps",
+            "source": {"server": "store1", "object_ref": f"exp-a15-{tag}", "quote": "80m"},
+        }
+    ]
+    v1_r = s.post(f"/v1/tasks/{t1}/scenarios", json={"document": agent_doc})
+    assert v1_r.status_code == 201, v1_r.text
+    v1 = s.get(f"/v1/scenarios/{v1_r.json()['scenario_id']}", params={"viewer": world["ana"]}).json()
+    assert "set_by" not in v1["document"]["inputs"][0]
+    assert "by" not in v1["document"]["cases"][0]
+    assert v1["document"]["inputs"][0]["source"]["task_id"] == t1
+    assert v1["document"]["tables"][0]["source"]["task_id"] == t1
+
+    # 3. Human save (Ana): changes ebitda default and adds Ana Case -> server stamps Ana + at, drops ebitda source; debt keeps source.
+    v2 = s.post(
+        f"/v1/scenarios/{v1['scenario_id']}/versions",
+        json={
+            "saved_by": world["ana"],
+            "defaults": {"ebitda": 95},
+            "cases": [*v1["document"]["cases"], {"name": "Ana Case", "values": {"shock": 150}}],
+        },
+    ).json()
+    v2_ebitda = next(i for i in v2["document"]["inputs"] if i["name"] == "ebitda")
+    v2_debt = next(i for i in v2["document"]["inputs"] if i["name"] == "debt")
+    v2_ana_case = next(c for c in v2["document"]["cases"] if c["name"] == "Ana Case")
+    assert v2_ebitda["set_by"]["id"] == world["ana"] and "at" in v2_ebitda["set_by"]
+    assert "source" not in v2_ebitda
+    assert v2_debt["source"]["object_ref"] == f"exp-a15-{tag}"
+    assert v2_ana_case["by"]["id"] == world["ana"] and "at" in v2_ana_case["by"]
+    ana_ebitda_at = v2_ebitda["set_by"]["at"]
+    ana_case_at = v2_ana_case["by"]["at"]
+
+    # 4. Human save with full `document` (Ben): tries to forge set_by/by/source on unchanged & changed items and tables.
+    forged = deepcopy(v2["document"])
+    # Try forging set_by on unchanged `rate` (which had no set_by) and forged source on unchanged `rate`
+    rate_in = next(i for i in forged["inputs"] if i["name"] == "rate")
+    rate_in["set_by"] = {"id": world["ana"], "name": "Ana", "at": "2001-01-01T00:00:00+00:00"}
+    rate_in["source"] = {"server": "store1", "object_ref": "fake-rate", "quote": "7.5%"}
+    # Try forging set_by=Ana and new source on changed `shock`
+    shock_in = next(i for i in forged["inputs"] if i["name"] == "shock")
+    shock_in["default"] = 50
+    shock_in["set_by"] = {"id": world["ana"], "name": "Ana", "at": "2001-01-01T00:00:00+00:00"}
+    shock_in["source"] = {"server": "store1", "object_ref": "fake-shock", "quote": "50 bps"}
+    # Try forging case.by on unchanged Downside (which had no by)
+    downside = next(c for c in forged["cases"] if c["name"] == "Downside")
+    downside["by"] = {"id": world["ana"], "name": "Ana", "at": "2001-01-01T00:00:00+00:00"}
+    # Change table values while leaving parent source intact -> source must be dropped
+    forged["tables"][0]["values"] = [250, 400]
+
+    v3 = s.post(
+        f"/v1/scenarios/{v2['scenario_id']}/versions",
+        json={"saved_by": world["ben"], "document": forged},
+    ).json()
+    v3_doc = v3["document"]
+    v3_ebitda = next(i for i in v3_doc["inputs"] if i["name"] == "ebitda")
+    v3_debt = next(i for i in v3_doc["inputs"] if i["name"] == "debt")
+    v3_rate = next(i for i in v3_doc["inputs"] if i["name"] == "rate")
+    v3_shock = next(i for i in v3_doc["inputs"] if i["name"] == "shock")
+    v3_down = next(c for c in v3_doc["cases"] if c["name"] == "Downside")
+    v3_ana_c = next(c for c in v3_doc["cases"] if c["name"] == "Ana Case")
+    assert v3_ebitda["set_by"] == {"id": world["ana"], "name": "Ana", "at": ana_ebitda_at}
+    assert v3_debt["source"]["object_ref"] == f"exp-a15-{tag}"
+    assert "set_by" not in v3_rate and "source" not in v3_rate
+    assert v3_shock["set_by"]["id"] == world["ben"] and v3_shock["set_by"]["at"] != "2001-01-01T00:00:00+00:00"
+    assert "source" not in v3_shock
+    assert "by" not in v3_down
+    assert v3_ana_c["by"] == {"id": world["ana"], "name": "Ana", "at": ana_case_at}
+    assert "source" not in v3_doc["tables"][0]
+
+    # 5. Agent update in a fresh task t2:
+    #    - changing ebitda default while leaving set_by=Ana MUST strip set_by
+    #    - changing debt default while leaving parent source unchanged MUST drop source
+    #    - changing Ana Case values while leaving by=Ana MUST strip by
+    #    - leaving Ben's shock unchanged MUST keep Ben's set_by (with original at)
+    t2 = s.post(
+        "/v1/tasks", json={"space_id": world["room"], "requested_by": world["ana"], "agent_role": "lead"}
+    ).json()["task_id"]
+    upd_inputs = deepcopy(v3_doc["inputs"])
+    next(i for i in upd_inputs if i["name"] == "ebitda")["default"] = 120  # keeps set_by=Ana in payload
+    next(i for i in upd_inputs if i["name"] == "debt")["default"] = 350    # keeps parent source in payload
+    upd_cases = deepcopy(v3_doc["cases"])
+    next(c for c in upd_cases if c["name"] == "Ana Case")["values"] = {"shock": 300}  # keeps by=Ana in payload
+
+    v4_r = s.post(
+        f"/v1/tasks/{t2}/scenarios/{v3['scenario_id']}/update",
+        json={"inputs": upd_inputs, "cases": upd_cases},
+    )
+    assert v4_r.status_code == 201, v4_r.text
+    v4 = s.get(f"/v1/scenarios/{v4_r.json()['scenario_id']}", params={"viewer": world["ana"]}).json()
+    v4_doc = v4["document"]
+    v4_ebitda = next(i for i in v4_doc["inputs"] if i["name"] == "ebitda")
+    v4_debt = next(i for i in v4_doc["inputs"] if i["name"] == "debt")
+    v4_shock = next(i for i in v4_doc["inputs"] if i["name"] == "shock")
+    v4_ana_c = next(c for c in v4_doc["cases"] if c["name"] == "Ana Case")
+    assert "set_by" not in v4_ebitda
+    assert "source" not in v4_debt
+    assert v4_shock["set_by"] == v3_shock["set_by"]
+    assert "by" not in v4_ana_c
+
+    # 6. Agent update cannot smuggle another task's task_id to bypass read_log verification on a new/changed figure.
+    smuggle_inputs = deepcopy(v4_doc["inputs"])
+    d_in = next(i for i in smuggle_inputs if i["name"] == "debt")
+    d_in["default"] = 375
+    d_in["source"] = {"server": "store1", "object_ref": f"exp-a15-{tag}", "quote": "300m", "task_id": t1}
+    r_smuggle = s.post(
+        f"/v1/tasks/{t2}/scenarios/{v4['scenario_id']}/update",
+        json={"inputs": smuggle_inputs},
+    )
+    assert r_smuggle.status_code == 422
+    assert "did not read" in str(r_smuggle.json())
+
+    # 7. After t2 reads a fresh source, re-citing it on a changed figure succeeds and stamps task_id=t2.
+    s.post(
+        f"/v1/tasks/{t2}/reads",
+        json={
+            "server": "store1",
+            "items": [
+                {
+                    "label_id": world["lbl_credit"],
+                    "object_ref": f"exp-a15-new-{tag}",
+                    "evidence": {"kind": "sql_row", "title": "Deal Updated", "fields": {"debt": "375m"}},
+                }
+            ],
+        },
+    ).raise_for_status()
+    d_in["source"] = {"server": "store1", "object_ref": f"exp-a15-new-{tag}", "quote": "375m"}
+    v5_r = s.post(
+        f"/v1/tasks/{t2}/scenarios/{v4['scenario_id']}/update",
+        json={"inputs": smuggle_inputs},
+    )
+    assert v5_r.status_code == 201, v5_r.text
+    v5 = s.get(f"/v1/scenarios/{v5_r.json()['scenario_id']}", params={"viewer": world["ana"]}).json()
+    v5_debt = next(i for i in v5["document"]["inputs"] if i["name"] == "debt")
+    assert v5_debt["source"]["task_id"] == t2
+    assert v5_debt["source"]["object_ref"] == f"exp-a15-new-{tag}"
