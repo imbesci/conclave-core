@@ -962,3 +962,154 @@ def test_brief_hides_restricted_grid_columns_personal_titles_and_inactive_users(
     finally:
         with w.tx() as conn:
             conn.execute("update principal set active = true where principal_id = %s", (w.cy,))
+
+
+def test_grouped_alerts_never_swallow_second_breach_or_overwrite_first(w, mailbox):
+    """Correctness 4: distinct alerts stay readable and reach external channels; non-alert grouping never swallows updates after fan-out."""
+    from session_svc import notify as notify_mod
+    from session_svc import notify_delivery
+
+    w.prefs(w.ada, channels={"alerts": {"email": True}, "replies": {"email": True}})
+    group_key = f"monitor-alert:mon_{w.tag}"
+    with w.tx() as conn:
+        notify_mod.notify(
+            conn, [w.ada], kind="monitor.alert", title="Company A breached leverage",
+            safe_title="Monitor alert", body="Company A rose to 5.1x (limit 4.5x)",
+            link=f"/monitors/mon_{w.tag}", space_id=w.room, epoch=1, severity="alert",
+            dedupe_key=f"alert:{w.tag}:A", group_key=group_key, group_title="{n} alerts on Credit Watchlist",
+        )
+        assert notify_delivery.fan_out(conn) >= 1
+        notify_mod.notify(
+            conn, [w.ada], kind="monitor.alert", title="Company B breached headroom",
+            safe_title="Monitor alert", body="Company B fell to 6.0% (limit 10%)",
+            link=f"/monitors/mon_{w.tag}", space_id=w.room, epoch=1, severity="alert",
+            dedupe_key=f"alert:{w.tag}:B", group_key=group_key, group_title="{n} alerts on Credit Watchlist",
+        )
+        second_fanout = notify_delivery.fan_out(conn)
+        deliveries = conn.execute(
+            """select d.delivery_id, d.channel, d.status, n.title, n.body
+               from notification_delivery d join notification n using (notification_id)
+               where n.principal_id = %s and n.kind = 'monitor.alert'""",
+            (w.ada,),
+        ).fetchall()
+    assert second_fanout >= 1 and len(deliveries) >= 2
+    bodies = {n["body"] for n in w.news(w.ada) if n["kind"] == "monitor.alert"}
+    assert "Company A rose to 5.1x (limit 4.5x)" in bodies and "Company B fell to 6.0% (limit 10%)" in bodies
+
+    # Non-alert grouping folds a burst before fan-out, then starts a new row after fan-out instead of swallowing later news.
+    reply_group = f"reply:thr_{w.tag}"
+    with w.tx() as conn:
+        notify_mod.notify(
+            conn, [w.ada], kind="reply", title="First reply", safe_title="First reply", body="One",
+            space_id=w.room, epoch=1, dedupe_key=f"r1:{w.tag}", group_key=reply_group, group_title="{n} replies",
+        )
+        notify_mod.notify(
+            conn, [w.ada], kind="reply", title="Second reply", safe_title="Second reply", body="Two",
+            space_id=w.room, epoch=1, dedupe_key=f"r2:{w.tag}", group_key=reply_group, group_title="{n} replies",
+        )
+        assert notify_delivery.fan_out(conn) == 1
+        notify_mod.notify(
+            conn, [w.ada], kind="reply", title="Third reply", safe_title="Third reply", body="Three",
+            space_id=w.room, epoch=1, dedupe_key=f"r3:{w.tag}", group_key=reply_group, group_title="{n} replies",
+        )
+        assert notify_delivery.fan_out(conn) == 1
+
+
+def test_outbox_gather_recovers_after_failure_or_crash_checks_siblings_and_keeps_approval_buttons(w, mailbox):
+    """Correctness 5: gathered siblings survive transient failures and worker crashes without duplicates, pass all per-notification checks, and never fold approvals."""
+    from session_svc import notify as notify_mod
+    from session_svc import notify_delivery
+
+    w.prefs(w.ada, channels={"mentions": {"email": True}, "approvals": {"email": True}})
+
+    # 1) Transient failure + worker crash recovery with zero dropped or duplicated deliveries.
+    with w.tx() as conn:
+        for i in range(4):
+            notify_mod.notify(
+                conn, [w.ada], kind="mention", title=f"Mention #{i}", safe_title=f"Mention #{i}",
+                body=f"Message {i}", link=f"/spaces/{w.room}", space_id=w.room, epoch=1,
+                dedupe_key=f"gather:{w.tag}:{i}",
+            )
+        assert notify_delivery.fan_out(conn) == 4
+        conn.execute(
+            "update notification_delivery set next_attempt_at = now() - interval '1 second' where principal_id = %s",
+            (w.ada,),
+        )
+        first = [c for c in notify_delivery.claim(conn, ["email"], 10) if c["principal_id"] == w.ada]
+        assert len(first) == 1 and "4 new notifications" in first[0]["message"]["title"]
+
+        # Transient failure re-queues lead and all 3 siblings together.
+        notify_delivery.record_result(conn, first[0]["delivery_id"], first[0]["attempt"], ok=False, error="503 Temporary Unavailable")
+        conn.execute(
+            "update notification_delivery set next_attempt_at = now() - interval '1 second' where principal_id = %s and status = 'queued'",
+            (w.ada,),
+        )
+        retried = [c for c in notify_delivery.claim(conn, ["email"], 10) if c["principal_id"] == w.ada]
+        assert len(retried) == 1 and "4 new notifications" in retried[0]["message"]["title"]
+        statuses = conn.execute(
+            "select status from notification_delivery where principal_id = %s and channel = 'email'",
+            (w.ada,),
+        ).fetchall()
+        assert all(r["status"] == "sending" for r in statuses)
+
+        # Simulate worker dying between claiming and sending (lead lease expires).
+        conn.execute(
+            "update notification_delivery set lease_until = now() - interval '1 second' where delivery_id = %s",
+            (retried[0]["delivery_id"],),
+        )
+        recovered = [c for c in notify_delivery.claim(conn, ["email"], 10) if c["principal_id"] == w.ada]
+        assert len(recovered) == 1 and "4 new notifications" in recovered[0]["message"]["title"]
+        # Late report from dead worker is ignored and does not disturb the recovered claim.
+        assert notify_delivery.record_result(conn, retried[0]["delivery_id"], retried[0]["attempt"], ok=False, error="late") is None
+        # Once the recovered send succeeds, siblings are marked skipped ('sent with others') and nothing is sent twice.
+        assert notify_delivery.record_result(conn, recovered[0]["delivery_id"], recovered[0]["attempt"], ok=True) == "sent"
+        assert [c for c in notify_delivery.claim(conn, ["email"], 10) if c["principal_id"] == w.ada] == []
+
+    # 2) Stale or unwanted siblings are skipped and excluded from gathered summaries; approvals are never folded.
+    w.prefs(w.ben, channels={"mentions": {"email": True}, "approvals": {"email": True}, "replies": {"email": True}})
+    muted_room = w.make_room(f"Muted {w.tag}", [w.ada, w.ben])
+    w.read(w.ben, room=muted_room, muted=True)
+    with w.tx() as conn:
+        for i in range(4):
+            notify_mod.notify(
+                conn, [w.ben], kind="mention", title=f"Fresh #{i}", safe_title=f"Fresh #{i}",
+                space_id=w.room, epoch=1, dedupe_key=f"fresh:{w.tag}:{i}",
+            )
+        # 1 stale mention (> 2*STALE_HOURS old) and 1 reply in a muted room (not wanted)
+        notify_mod.notify(
+            conn, [w.ben], kind="mention", title="Ancient", safe_title="Ancient",
+            space_id=w.room, epoch=1, dedupe_key=f"old:{w.tag}",
+        )
+        notify_mod.notify(
+            conn, [w.ben], kind="reply", title="Muted reply", safe_title="Muted reply",
+            space_id=muted_room, epoch=1, dedupe_key=f"muted:{w.tag}",
+        )
+        assert notify_delivery.fan_out(conn) >= 5
+        conn.execute(
+            "update notification set created_at = now() - interval '100 hours' where principal_id = %s and dedupe_key = %s",
+            (w.ben, f"old:{w.tag}"),
+        )
+        # Queue a muted-room delivery directly as if muted after fan-out.
+        muted_nid = conn.execute(
+            "select notification_id from notification where principal_id = %s and dedupe_key = %s",
+            (w.ben, f"muted:{w.tag}"),
+        ).fetchone()["notification_id"]
+        conn.execute(
+            """insert into notification_delivery (delivery_id, kind, channel, principal_id, notification_id, target)
+               values (%s, 'notification', 'email', %s, %s, '') on conflict do nothing""",
+            (f"ndl_m_{w.tag}", w.ben, muted_nid),
+        )
+    # Plus a pending approval waiting for Ben — must NOT be folded into the summary!
+    apr_id = _approval(w, w.task(w.ben), key=f"keepbtn-{w.tag}")
+    w.settle()
+    with w.tx() as conn:
+        notify_delivery.fan_out(conn)
+        conn.execute(
+            "update notification_delivery set next_attempt_at = now() - interval '1 second' where principal_id = %s",
+            (w.ben,),
+        )
+        ben_claimed = [c for c in notify_delivery.claim(conn, ["email"], 20) if c["principal_id"] == w.ben]
+    kinds = {c["message"]["kind"]: c["message"] for c in ben_claimed}
+    assert "approval.waiting" in kinds and kinds["approval.waiting"]["source"]["approval_id"] == apr_id
+    assert "summary" in kinds and kinds["summary"]["title"] == "4 new notifications"
+    assert all("Ancient" not in item["title"] and "Muted reply" not in item["title"] for item in kinds["summary"]["items"])

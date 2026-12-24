@@ -134,6 +134,7 @@ create table if not exists notification_delivery (
   attempts         int not null default 0,
   next_attempt_at  timestamptz not null default now(),
   lease_until      timestamptz,
+  gathered_into    text,
   error            text not null default '',
   provider_ref     text not null default '',
   created_at       timestamptz not null default now(),
@@ -149,6 +150,8 @@ create index if not exists notification_delivery_due_idx
   on notification_delivery (channel, next_attempt_at) where status = 'queued';
 create index if not exists notification_delivery_lease_idx
   on notification_delivery (lease_until) where status = 'sending';
+create index if not exists notification_delivery_gathered_idx
+  on notification_delivery (gathered_into) where gathered_into is not null;
 
 -- ------------------------------------------------------------------ Teams and Slack
 create table if not exists chat_connection (
