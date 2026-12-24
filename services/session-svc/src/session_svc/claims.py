@@ -14,10 +14,12 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
+from functools import cached_property
 from typing import Any, Literal
 
 from conclave_contracts import EvidenceRef
 
+from .claim_subjects import names_in, same_metric, same_name
 from .evidence import (
     _RANGE_GAP_RE,
     DateMention,
@@ -147,6 +149,8 @@ class Claim:
     dates: list[DateMention] = field(default_factory=list)
     quotes: list[str] = field(default_factory=list)
     cited: list[str] = field(default_factory=list)
+    about: frozenset[str] = frozenset()  # whom the answer was talking about, for a claim that names nobody
+    maybe_about: frozenset[str] = frozenset()  # capitals since then that may only start a sentence
 
     @property
     def parts(self) -> int:
@@ -183,7 +187,24 @@ def split_claims(text: str, known_ids: Iterable[str] = (), *, include_fenced: bo
             break
         claim.n = len(out) + 1
         out.append(claim)
+    _carry_names(text, out)
     return out
+
+
+def _carry_names(text: str, claims: Sequence[Claim]) -> None:
+    """"Northwind had a strong year. Revenue was $344M." is a claim about Northwind."""
+    about: frozenset[str] = frozenset()
+    maybe: frozenset[str] = frozenset()
+    at = 0
+    for c in claims:
+        for part in [*re.split(r"(?<=[.!?])\s+|\n", text[at : c.start]), f"{c.context}\n{c.text}"]:
+            shown = _plain(part) if part else ""
+            if sure := names_in(shown, sure=True):
+                about, maybe = frozenset(sure), frozenset()
+            elif unsure := names_in(shown):
+                maybe = frozenset(unsure)
+        c.about, c.maybe_about = about, maybe
+        at = max(at, c.end)
 
 
 _PROSE_FENCE_TAGS = frozenset({"chart", "csv", "tsv", "table", "markdown", "md", "text", "txt", "plain"})
@@ -432,6 +453,7 @@ class _ClaimSubject:
     close_mine: frozenset[str]
     hard_limit: bool
     has_target_or_limit: bool
+    near: str = ""
 
 
 @dataclass(frozen=True)
@@ -445,6 +467,7 @@ class _HitSubject:
     hit_dates: tuple[DateMention, ...]
     close_hit: frozenset[str]
     col_dates: tuple[DateMention, ...]
+    near: str = ""
 
 
 @dataclass
@@ -473,6 +496,10 @@ class ReadySource:
     _col_dates: dict[str, tuple[DateMention, ...]] = field(default_factory=dict, repr=False, compare=False)
     _hit_cache: dict[tuple[int, int, bool], _HitSubject] = field(default_factory=dict, repr=False, compare=False)
     _indexed: bool = field(default=False, repr=False, compare=False)
+
+    @cached_property
+    def names(self) -> frozenset[str]:
+        return frozenset(names_in(self.source.text, sure=True) | names_in(self.source.title or ""))
 
     def ensure_indexed(self) -> None:
         if self._indexed:
@@ -637,6 +664,7 @@ class ReadySource:
                 tuple(dates_in(near_hit)) if is_figure else (),
                 frozenset(_WORD_ALPHA_RE.findall(near_hit.casefold())) if is_figure else frozenset(),
                 col_dates,
+                near_hit,
             )
         self._hit_cache[key] = info
         return info
@@ -694,6 +722,10 @@ def check_by_rule(
     if claim.cited:
         named = [s for s in usable if any(_names(s.source, c) for c in claim.cited)]
         usable = named or usable
+    about = claim.about
+    if claim.maybe_about:  # a sentence's first word is a name when a source uses it as one
+        known = claim.maybe_about & frozenset().union(*(s.names for s in usable))
+        about = known or about
     docs: dict[str, list[ReadySource]] = {}
     for s in usable:
         docs.setdefault(s.source.doc, []).append(s)
@@ -712,7 +744,7 @@ def check_by_rule(
         ok = True
         for fig, subj in fig_subjects:
             assert subj is not None
-            ref, hit_col_dates = _find_figure(fig, subj, passages, deadline=deadline)
+            ref, hit_col_dates = _find_figure(fig, subj, passages, about=about, deadline=deadline)
             if ref is None:
                 ok = False
                 break
@@ -726,7 +758,7 @@ def check_by_rule(
             if col_ref is not None:
                 found.append(col_ref)
                 continue
-            ref = _find_date(d, dsubj, passages, deadline=deadline) if dsubj is not None else None
+            ref = _find_date(d, dsubj, passages, about=about, deadline=deadline) if dsubj is not None else None
             if ref is None:
                 ok = False
                 break
@@ -757,6 +789,7 @@ def _find_figure(
     subj: _ClaimSubject,
     passages: Sequence[ReadySource],
     *,
+    about: frozenset[str] = frozenset(),
     deadline: float | None = None,
 ) -> tuple[EvidenceRef | None, tuple[DateMention, ...]]:
     for p in passages:
@@ -773,8 +806,11 @@ def _find_figure(
             continue
         for hit in hits:
             hit_info = p.hit_subject(hit, is_figure=True)
-            if _subjects_match(subj, hit_info):
-                return ref_for(s, snippet(s.text, hit.start, hit.end)), hit_info.col_dates
+            if _subjects_match(subj, hit_info) and _same_thing(subj, about, p, hit, hit_info):
+                dates = hit_info.col_dates
+                if p.tables is not None and p.tables.cell_context(hit.start, hit.end) is not None:
+                    dates += hit_info.hit_dates  # the row's own period: "Q3 revenue"
+                return ref_for(s, snippet(s.text, hit.start, hit.end)), dates
     return None, ()
 
 
@@ -783,6 +819,7 @@ def _find_date(
     subj: _ClaimSubject,
     passages: Sequence[ReadySource],
     *,
+    about: frozenset[str] = frozenset(),
     deadline: float | None = None,
 ) -> EvidenceRef | None:
     for p in passages:
@@ -799,7 +836,7 @@ def _find_date(
             continue
         for hit in hits:
             hit_info = p.hit_subject(hit, is_figure=False)
-            if _subjects_match(subj, hit_info):
+            if _subjects_match(subj, hit_info) and _same_thing(subj, about, p, hit, hit_info):
                 return ref_for(s, snippet(s.text, hit.start, hit.end))
     return None
 
@@ -1507,6 +1544,7 @@ def _claim_subject(claim: Claim, part: Figure | DateMention) -> _ClaimSubject | 
         close_mine=close_mine,
         hard_limit=bool(close_mine & _HARD_LIMIT_ROLES),
         has_target_or_limit=bool(close_mine & (_TARGET_ROLES | _HARD_LIMIT_ROLES)),
+        near=near_mine,
     )
 
 
@@ -1531,53 +1569,42 @@ def _subjects_match(subj: _ClaimSubject, hit: _HitSubject) -> bool:
     return True
 
 
-def _same_subject(
-    claim: Claim,
-    part: Figure | DateMention,
-    source: str,
-    hit: Figure | DateMention,
-    *,
-    other_spans: Sequence[tuple[int, int]] = (),
-    cell_ctx: TableRowContext | None = None,
+def _same_thing(
+    subj: _ClaimSubject, about: frozenset[str], p: ReadySource, hit: Figure | DateMention, info: _HitSubject
 ) -> bool:
-    """The words around the figure or date must match too: 344 as EBITDA doesn't support 344 as revenue, swapped
-    metrics in one sentence defer to the checker, multi-column table cells keep their row and column header, and
-    negations or conflicting dates never auto-pass."""
-    subj = _claim_subject(claim, part)
-    if subj is None:
-        return False
-    is_figure = isinstance(part, Figure)
-    if cell_ctx is not None:
-        col_name = (
-            cell_ctx.columns[cell_ctx.col_index]
-            if cell_ctx.col_index is not None and cell_ctx.col_index < len(cell_ctx.columns)
-            else ""
-        )
-        cell_text = (
-            cell_ctx.cells[cell_ctx.col_index]
-            if cell_ctx.col_index is not None and cell_ctx.col_index < len(cell_ctx.cells)
-            else hit.raw
-        )
-        near_hit = " ".join(p for p in (cell_ctx.row_label, col_name, cell_text) if p)
-        clear = True
+    """The same company, metric and standing. Runs only on a hit that passed the cheaper tests."""
+    text = p.source.text
+    in_table = p.tables is not None and p.tables.cell_context(hit.start, hit.end) is not None
+    lo = text.rfind("\n", 0, hit.start) + 1
+    hi = text.find("\n", hit.end)
+    hi = len(text) if hi < 0 else hi
+    more = ""
+    if not in_table:
+        lo = max((m.end() for m in _SENT_BREAK_RE.finditer(text, lo, hit.start)), default=lo)
+        stop = _SENT_STOP_RE.search(text, hit.end, hi)
+        hi = stop.end() if stop else hi
+        spans, starts = (p.other_figs, p.other_fig_starts) if subj.is_figure else (p.other_dates, p.other_date_starts)
+        inside = [x for x in spans[bisect_left(starts, lo) : bisect_left(starts, hi)] if x[1] <= hit.start or x[0] >= hit.end]
+        # What the sentence opens with is its subject for every figure in it; what stands by another figure is that one's.
+        more = text[lo : inside[0][0]] if inside and inside[0][0] < hit.start else text[lo:hit.end]
+        next_one = next((s for s, _ in inside if s >= hit.end), hi)
+        if not inside:
+            more = text[lo:hi]
+        after = text[hit.end : next_one]
     else:
-        near_hit, clear, hit_lead = _clause(source, hit.start, hit.end, other_spans)
-        if clear and hit_lead:
-            hit_stems = _topic_stems(near_hit, allow_proper_nouns=False)
-            if not hit_stems or hit_stems <= {"yoy", "qoq", "mom"}:
-                near_hit = f"{hit_lead} {near_hit}"
-    if not clear:
+        after = ""
+    mine = subj.near
+    if not same_name(
+        mine, info.near, about=about, source=text, title=p.source.title, at=lo if in_table else hit.start, after=after,
+        in_table=in_table,
+    ):  # fmt: skip
         return False
-    hit_info = _HitSubject(
-        True,
-        _has_negation(near_hit),
-        _has_exclusion(near_hit),
-        frozenset(_stem(w) for w in _words(near_hit)),
-        tuple(dates_in(near_hit)) if is_figure else (),
-        frozenset(_WORD_ALPHA_RE.findall(near_hit.casefold())) if is_figure else frozenset(),
-        (),
-    )
-    return _subjects_match(subj, hit_info)
+    earlier = text[max(0, lo - 400) : lo].rstrip()
+    earlier = earlier[max((m.end() for m in _SENT_BREAK_RE.finditer(earlier)), default=0) :]
+    return same_metric(
+        mine, info.near, more=more, earlier="" if in_table else earlier, before=text[lo : hit.start],
+        after=text[hit.end : hi], ignore=names_in(mine),
+    )  # fmt: skip
 
 
 def _around(text: str, at: int, length: int, before: int, after: int) -> str:

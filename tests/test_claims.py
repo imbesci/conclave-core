@@ -603,3 +603,63 @@ def test_w1_w2_w5_w6_parenthetical_prose_tables_headers_and_credit_terms():
     assert verdicts("An Event of Default occurs below 5.0x net leverage.", credit)[0][1] is None
     assert verdicts("An Event of Default occurred at 5.0x.", src("No Event of Default has occurred under the 5.0x covenant."))[0][1] is None
     assert verdicts("Adjusted EBITDA was $84M.", src("Excluding one-time charges, Adjusted EBITDA was $84M."))[0][1] is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "text"),
+    [
+        ("Northwind's revenue was $344M in FY2025.", "Harbor Corp revenue was $344M in FY2025. Northwind revenue was $290M in FY2025."),
+        ("Northwind's leverage is 4.5x.", "Zephyr's leverage is 4.5x. Northwind's leverage is 6.1x."),
+        ("Northwind's leverage is 4.5x.", "Northwind's leverage is 6.1x. Zephyr's leverage is 4.5x."),
+        ("Northwind's leverage is 4.5x.", "Northwind and its peers: leverage at Zephyr is 4.5x."),
+        ("Northwind had a hard year. Leverage is 4.5x.", "Zephyr's leverage is 4.5x. Northwind's leverage is 6.1x."),
+        ("Leverage is 4.5x.", "In Q4 Zephyr's leverage is 4.5x. In Q4 Northwind's leverage is 6.1x."),
+        ("Northwind's cash was $50M.", "Cash was $50M, at Harbor; Northwind held $5M."),
+        ("Northwind's Q3 revenue was $88M.", "| Company | Q3 revenue ($M) |\n|---|---|\n| Harbor | 88 |\n| Northwind | 61 |"),
+        ("Northwind's Q3 revenue was $88M.", "Peers ($ in millions)\n| Metric | Harbor | Northwind |\n|---|---|---|\n| Q3 revenue | 88 | 61 |"),
+        ("Northwind's revenue was $88M.", "Harbor results ($ in millions)\n| Metric | FY2025 |\n|---|---|\n| Revenue | 88 |"),
+        ("HCX revenue was $88M.", "THQ revenue was $88M. HCX revenue was $61M."),
+        ("Northwind EBITDA was $80M.", "Analysts had forecast Northwind EBITDA of $80M, but the company reported $52M."),
+        ("Revenue grew 12% year over year.", "Revenue is expected to grow 12% year over year next year."),
+        ("Default rate was 2.1%.", "Recovery rate was 2.1%; default rate was 4.0%."),
+        ("EBITDA margin was 16.7%.", "Gross margin was 16.7%."),
+        ("Net debt was $500M.", "Total debt was $500M and net debt was $410M."),
+        ("Cash was $50M.", "Cash interest expense was $50M."),
+        ("The leverage covenant is 5.0x.", "Leverage covenant was amended from 5.0x to 4.0x."),
+        ("Headcount is 1,200.", "Headcount fell by 1,200."),
+        ("Revenue was $310M.", "Revenue was previously reported as $310M."),
+    ],
+)
+def test_the_right_number_about_something_else_goes_to_the_checker(answer, text):
+    """The figure is in the source, but it is another company's, another metric's, a forecast, or a replaced value."""
+    assert verdicts(answer, src(text))[-1][1] is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "text"),
+    [
+        ("Northwind's leverage is 6.1x.", "Zephyr's leverage is 4.5x. Northwind's leverage is 6.1x."),
+        ("Northwind had a hard year. Leverage is 6.1x.", "Zephyr's leverage is 4.5x. Northwind's leverage is 6.1x."),
+        ("Northwind's Q3 revenue was $61M.", "| Company | Q3 revenue ($M) |\n|---|---|\n| Harbor | 88 |\n| Northwind | 61 |"),
+        ("Northwind's Q3 revenue was $61M.", "Peers ($ in millions)\n| Metric | Harbor | Northwind |\n|---|---|---|\n| Q3 revenue | 88 | 61 |"),
+        ("Northwind's revenue was $88M.", "Northwind Logistics results ($ in millions)\n| Metric | FY2025 |\n|---|---|\n| Revenue | 88 |"),
+        ("Northwind's revenue was $344M.", "Northwind had a good year. Revenue was $344M."),
+        ("Northwind EBITDA was $52M.", "Northwind EBITDA was $52M."),
+        ("The leverage covenant was amended from 5.0x to 4.0x.", "The leverage covenant was amended from 5.0x to 4.0x."),
+        ("Headcount fell by 1,200.", "Headcount fell by 1,200."),
+        ("However, Northwind's leverage is 6.1x.", "Northwind's leverage is 6.1x."),
+        ("Performance was strong. Overall, revenue was $344M.", "Revenue was $344M."),
+    ],
+)
+def test_the_right_number_about_the_right_thing_still_passes_by_rule(answer, text):
+    found = verdicts(answer, src(text))[-1][1]
+    assert found is not None and found.verdict == "supported"
+
+
+def test_a_source_that_names_the_company_only_in_its_title_counts():
+    s = src("Revenue was $344M.")
+    s.title = "Northwind_10-K_2025.pdf"
+    assert verdicts("Northwind's revenue was $344M.", s)[0][1].verdict == "supported"
+    s = src("Revenue was $344M.")
+    s.title = "Harbor_10-K_2025.pdf"
+    assert verdicts("Northwind's revenue was $344M.", s)[0][1] is None

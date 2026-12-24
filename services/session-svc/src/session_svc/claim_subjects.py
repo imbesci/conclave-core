@@ -1,0 +1,241 @@
+"""Whether a figure in a source is about the same thing as the claim: the same company, the same metric, and the same
+standing (reported, forecast, replaced). Finding the number is not enough: in a peer comparison every company has a
+leverage figure. Anything not certain here is left for the checker agent."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Collection, Iterable
+
+_NAME_RE = re.compile(r"(?<![\w$€£¥.])[A-Z][\w&’'-]*")
+_POSSESSIVE_RE = re.compile(r"[’']s?$")
+_STARTS_RE = re.compile(r"(?:^|[.!?:|·\n•]|\s[-*])[\s\"“'(*]*$")
+# Capitals that say nothing about which company or person is meant.
+_NOT_NAMES = frozenset(
+    """
+    a an and are as at be by for from has have he her his i if in into is it its no not of on or our she so some that the
+    their there these they this those to under was we were what when where which while who will with
+    january february march april may june july august september october november december jan feb mar apr jun jul aug sep
+    sept oct nov dec monday tuesday wednesday thursday friday saturday sunday
+    ebitda ebitdar ebit eps roe roa roic roce sofr libor euribor sonia usd eur gbp jpy chf cad aud cny inr sek nok dkk us uk eu
+    fy ytd ltm ntm ttm yoy qoq mom cagr capex opex fcf ffo affo noi aum nav irr moic dscr ltv arr mrr gaap ifrs gdp cpi npl
+    oid tlb tla rcf abl bps pp kpi p&l sg&a r&d cogs dso dpo dio wacc dcf ev
+    acquisition actual adj adjusted aggregate agreement amendment amortization amount analyst analysts annual approximately
+    assets asset audit autumn availability available average balance bank base board bond bonds borrower borrowing borrowings
+    business capital cash category certificate change closing coverage cold-chain committee commitment commitments company compared
+    compliance condensed consolidated core cost costs coupon covenant covenants credit current customer customers date
+    debt default deposit deposits depreciation dividend dividends during earnings employees enterprise equity equivalents
+    event excluding expenditures expense expenses exposure facility fee fees final financial first fiscal floor flow free
+    full-year goods gross group growth guidance headcount headroom historical income including interest inventory issuance
+    issuer item items key lease lender lenders leverage liabilities lien limit line liquidity loan loans loss losses lower
+    management margin market maturity maximum metric metrics minimum net net-debt non-cash non-current non-gaap
+    non-performing notes number occupancy operating operations original outstanding parent payable payables per period pre-tax
+    prepayment price pricing prior profit projected property quarter quarterly range rate ratio receivable receivables
+    recovery reported requirement results revenue revenues revolver revolving sales scheduled second secured segment senior
+    service sheet source spread springing statement statements stock sublimit subordinated summary target tax taxes term test
+    the third through total tranche unsecured upper utilization valuation value volume weighted working year yield
+    """.split()  # noqa: SIM905
+)
+# Words that carry a sentence without saying what the figure measures.
+_LIGHT = frozenset(
+    """
+    totaled totalled totaling stood reached remained reported reports ended ends came amounted equals equal carry carries bear
+    bears pays currently latest recent recorded posted achieved delivered generated ratio level levels figure amount
+    company companys full-year annum according shows showed around across below above under over versus against
+    follows following based basis approximately consolidated reported
+    however overall meanwhile additionally moreover furthermore also therefore thus hence today notably importantly finally
+    specifically similarly likewise separately together again still yet first next last then instead despite although though
+    because given please note key main summary result results performance management company group per see using within
+    """.split()  # noqa: SIM905
+)
+# A different one of these makes it a different metric: net debt is not total debt.
+_MODIFIERS = frozenset(
+    """
+    net gross adjusted total senior secured unsecured subordinated operating current non-current average median organic
+    minimum maximum pro-forma pro diluted basic cumulative undrawn drawn committed available unrestricted restricted
+    recovery first second third incremental same-store
+    """.split()  # noqa: SIM905
+)
+# A metric's noun; one of these next to the figure and not in the claim means the figure measures something else.
+_METRICS = frozenset(
+    """
+    revenue sales ebitda ebit debt cash income profit margin leverage coverage interest expense cost capex assets equity
+    liquidity headroom fee fees spread coupon yield dividend rent lease inventory receivables payables tax taxes
+    amortization depreciation valuation headcount backlog churn occupancy utilization
+    """.split()  # noqa: SIM905
+)
+_STANDING = (
+    # Not yet happened, or somebody's view of it.
+    frozenset(
+        """forecast forecasts forecasted forecasting expect expects expected expecting expectation expectations estimate
+        estimates estimated projected projection projections projects consensus guidance guided target targets targeting targeted
+        budget budgeted planned plans anticipate anticipates anticipated outlook could would might potential hypothetical assumes
+        assumed assuming scenario downside upside""".split()  # noqa: SIM905
+    ),
+    # Was so once.
+    frozenset("previously formerly originally restated superseded initially amended revised".split()),  # noqa: SIM905
+)
+_MOVES = frozenset(
+    """
+    rose rise rises rising up increase increased increases grew grow grows growing growth gain gained higher improved widened
+    expanded fell fall falls falling down decrease decreased decreases decline declined declines lower dropped drop shrank
+    narrowed contracted reduced reduction cut changed change
+    """.split()  # noqa: SIM905
+)
+_WORD_RE = re.compile(r"[a-z][a-z&-]*")
+
+
+def _tokens(text: str) -> list[str]:
+    plain = text.casefold().replace("_", " ").replace("’", "'")
+    return [w.strip("-&") for w in _WORD_RE.findall(re.sub(r"'s\b|'", "", plain))]
+
+
+def _stem(w: str) -> str:
+    for tail in ("ings", "ing", "al", "ies", "ied", "ed", "es", "s", "y", "e"):
+        if w.endswith(tail) and len(w) - len(tail) >= 4:
+            return w[: -len(tail)]
+    return w
+
+
+def _stems(words: Iterable[str]) -> set[str]:
+    return {_stem(w) for w in words}
+
+
+def names_in(text: str, *, sure: bool = False) -> set[str]:
+    """Company and people names in ``text``. ``sure`` leaves out a capital that may only start a sentence or a cell."""
+    out: set[str] = set()
+    for m in _NAME_RE.finditer(text):
+        raw = m[0]
+        owns = bool(_POSSESSIVE_RE.search(raw))
+        w = _POSSESSIVE_RE.sub("", raw).strip("-'’&")
+        low = w.casefold()
+        if len(w) < 2 or any(c.isdigit() for c in w) or low in _NOT_NAMES or low in _MODIFIERS or low in _METRICS:
+            continue
+        if low in _LIGHT or low in _MOVES or any(low in s for s in _STANDING):
+            continue
+        if low.endswith("s") and low[:-1] in _NOT_NAMES:
+            continue
+        if sure and not owns and _STARTS_RE.search(text[max(0, m.start() - 12) : m.start()]):
+            continue
+        out.add(low)
+    return out
+
+
+def _standing(words: Collection[str]) -> tuple[bool, ...]:
+    return tuple(not group.isdisjoint(words) for group in _STANDING)
+
+
+def same_metric(
+    mine: str, theirs: str, *, more: str, earlier: str, before: str, after: str, ignore: Collection[str] = ()
+) -> bool:
+    """``mine`` and ``theirs`` are the clauses the two figures stand in. ``more`` is the part of the source's sentence
+    that isn't about another figure, ``earlier`` the sentence before it; ``before`` and ``after`` are the words on
+    either side of the source's figure."""
+    my_words, their_words = _tokens(re.sub(r"\[[^\]]*\]", " ", mine)), _tokens(theirs)
+    my_stems, their_stems = _stems(my_words), _stems(their_words)
+    # "Revenue was $344M" names the measure first; "$344M of revenue" after. What follows a named measure is an aside.
+    lead = theirs[: theirs.rfind(before[-12:]) + 12] if len(before) >= 12 and before[-12:] in theirs else theirs
+    said_first = any(len(w) > 2 and w not in _GLUE and w not in _LIGHT for w in _tokens(lead))
+    measures = _METRICS & set(_tokens(lead) if said_first else their_words)
+    if any(_stem(w) not in my_stems for w in measures):
+        return False
+    more_words = _tokens(more)
+    if not measures and not (_METRICS & set(more_words)):
+        more_words += _tokens(earlier)  # "Leverage is 4.1x. Management targets 3.5x."
+    reach = their_stems | {_stem(w) for w in more_words if not measures or w not in _METRICS}
+    for w in my_words:
+        if len(w) <= 2 or w in _LIGHT or w in _MOVES or w in _GLUE or w in ignore or any(w in s for s in _STANDING):
+            continue
+        if w not in ("total", "operating") and _stem(w) not in reach:
+            return False
+    extra = set(their_words) & _MODIFIERS - {"total"} - set(my_words)
+    if "leverage" in my_words:
+        extra.discard("net")
+    if extra or ("total" in their_words and "net" in my_words):
+        return False
+    mine_is, theirs_is, sentence_is = _standing(my_words), _standing(their_words), _standing(_tokens(f"{more} {before}"))
+    if any((t and not m) or (m and not t and not s) for m, t, s in zip(mine_is, theirs_is, sentence_is, strict=True)):
+        return False
+    # "From 5.0x to 4.0x" and "fell by 1,200" say what it was or how far it moved, not what it is.
+    if re.search(r"\bfrom\s*$", before, re.IGNORECASE) and re.match(r"\s*to\b", after, re.IGNORECASE):
+        return "from" in my_words
+    last = _tokens(before)[-1:]
+    if last and (last[0] == "by" or last[0] in _MOVES):
+        return last[0] in my_words or not _MOVES.isdisjoint(my_words)
+    return True
+
+
+_GLUE = frozenset(
+    """
+    the and for from has have had its was were are been being that this these those with into onto upon than then when while
+    which who whose where will would shall should can could may might must did does not but per via out off also only just
+    now both all any each some such more less most about after before between during since until through again once here
+    there year years quarter half month months end ending week million billion thousand usd eur gbp percent pct bps times turns
+    how what our their they them his her him you your
+    """.split()  # noqa: SIM905
+)
+
+
+def same_name(mine: str, theirs: str, *, about: Collection[str], source: str, title: str, at: int, after: str, in_table: bool) -> bool:
+    """Whether the source's figure at ``at`` is about the company the claim names, or the one the answer was already
+    talking about (``about``) when the claim names nobody."""
+    named = names_in(mine)
+    their_tokens = set(_tokens(theirs))
+    named = {n for n in named if n in names_in(mine, sure=True) or n not in their_tokens}
+    here = names_in(theirs)
+    if (named or about) and names_in(after, sure=True) - (named or set(about)) - _beside(f"{theirs} {after}", named or set(about)):
+        return False  # "Cash was $50M, at Harbor"
+    if named:
+        if named <= here | their_tokens:
+            # Both named in one clause: whose figure it is needs reading, unless the other words belong to the name.
+            return not (names_in(theirs, sure=True) - named - _beside(theirs, named))
+        if here - named:
+            return False
+        return _context_names(named, source, title, at, in_table)
+    sure = names_in(theirs, sure=True)
+    if not sure:
+        return not about or _context_names(set(about), source, title, at, in_table, strict=False)
+    if about:
+        return not sure.isdisjoint(about)
+    return not _rival(sure, theirs, source)
+
+
+def _beside(text: str, names: set[str]) -> set[str]:
+    """Capitalised words in one run with a name: "Logistics" in "Northwind Logistics"."""
+    out: set[str] = set()
+    for run in re.finditer(r"[A-Z][\w&’'-]*(?:\s+(?:of\s+)?[A-Z][\w&’'-]*)*", text):
+        words = {_POSSESSIVE_RE.sub("", w).casefold() for w in run[0].split()}
+        if words & names:
+            out |= words
+    return out
+
+
+def _context_names(named: set[str], source: str, title: str, at: int, in_table: bool, *, strict: bool = True) -> bool:
+    """A figure whose own clause names nobody is about whoever was named last before it, or whom the title names."""
+    head = source[:at]
+    if in_table:  # the other rows are other things; what counts is the text above the table
+        head = "\n".join(ln for ln in head.split("\n") if "|" not in ln)
+    for sentence in reversed(re.split(r"(?<=[.!?])\s+|\n", head[-4000:])):
+        sure = names_in(sentence, sure=True)
+        low = set(_tokens(sentence))
+        if named <= low:
+            return not (sure - named - _beside(sentence, named))
+        if sure:
+            return False
+    in_title = names_in(title.replace("_", " ").replace("-", " "))
+    if named <= in_title | set(_tokens(title.replace("-", " "))):
+        return True
+    return not strict and not in_title
+
+
+def _rival(sure: set[str], theirs: str, source: str) -> bool:
+    """The claim names nobody and the source gives the same metric for someone else too."""
+    metrics = _METRICS & set(_tokens(theirs))
+    if not metrics:
+        return False
+    for part in re.split(r"(?<=[.!?;])\s+|\n", source):
+        if not metrics.isdisjoint(_tokens(part)):
+            other = names_in(part, sure=True)
+            if other and other.isdisjoint(sure):
+                return True
+    return False
