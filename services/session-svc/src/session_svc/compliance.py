@@ -445,22 +445,12 @@ def build_compliance_router(db: Database) -> APIRouter:
         if any source label references a non-declassifiable (allow_release=false) group.
         """
         with db.tx() as conn:
-            src = conn.execute(
-                "select * from message where message_id = %s", (body.source_message_id,)
-            ).fetchone()
-            if not src or src["kind"] != "agent" or src["body"].get("released"):
+            from .viewer_access import room_scope, visible_message
+
+            src, _src_space, _mine = visible_message(conn, body.source_message_id, body.requested_by)
+            if src["kind"] != "agent" or src["body"].get("released"):
                 raise HTTPException(404, "unknown message")
-            src_space = conn.execute("select * from space where space_id = %s", (src["space_id"],)).fetchone()
-            src_mem = conn.execute(
-                "select joined_epoch from space_member where space_id = %s and principal_id = %s",
-                (src["space_id"], body.requested_by),
-            ).fetchone()
-            if not src_mem or (src_space["kind"] == "private" and src["epoch"] < src_mem["joined_epoch"]):
-                raise HTTPException(404, "unknown message")
-            if not label_set_readable(src["label_ids"], viewer_permitted(conn, body.requested_by)):
-                raise HTTPException(404, "unknown message")
-            if body.requested_by not in members(conn, body.target_space_id):
-                raise HTTPException(404, "unknown space")
+            room_scope(conn, body.target_space_id, body.requested_by)
             if _forbidden_release_groups(conn, src["label_ids"]):
                 raise HTTPException(
                     403,
@@ -640,8 +630,9 @@ def build_compliance_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "unknown principal")
             if not person.get("active", True):
                 raise HTTPException(403, "account is inactive")
+            expire_wall_crossings(conn, principal_id=viewer)
             is_comp = bool(person["is_compliance"])
-            mine = viewer_permitted(conn, viewer)
+            mine = set(viewer_permitted(conn, viewer))
 
             msg = None
             art = None
@@ -649,18 +640,22 @@ def build_compliance_router(db: Database) -> APIRouter:
             space_id = None
             target_epoch = None
             target_labels: list[int] = []
+            target_thread_root_id: str | None = None
 
             if message_id:
                 msg = conn.execute("select * from message where message_id = %s", (message_id,)).fetchone()
                 if not msg:
                     raise HTTPException(404, "unknown message")
                 space_id, target_epoch, target_labels = msg["space_id"], msg["epoch"], list(msg["label_ids"])
+                target_thread_root_id = msg.get("thread_root_id")
                 if msg["task_id"]:
                     t = conn.execute(
-                        "select root_task_id, space_id from task where task_id = %s", (msg["task_id"],)
+                        "select root_task_id, space_id, thread_root_id from task where task_id = %s", (msg["task_id"],)
                     ).fetchone()
                     if t and (is_comp or t["space_id"] == space_id):
                         root_task_id = t["root_task_id"]
+                        if not target_thread_root_id and t["space_id"] == space_id:
+                            target_thread_root_id = t.get("thread_root_id")
                 # Only Compliance may traverse cross-space source_message_id / shared_from_message_id back to another space.
                 if is_comp and not root_task_id:
                     orig_id = msg["body"].get("source_message_id") or msg["body"].get(
@@ -692,6 +687,7 @@ def build_compliance_router(db: Database) -> APIRouter:
                     raise HTTPException(404, "unknown approval")
                 t = conn.execute("select * from task where task_id = %s", (apr["task_id"],)).fetchone()
                 root_task_id, space_id, target_epoch = t["root_task_id"], t["space_id"], t["epoch"]
+                target_thread_root_id = t.get("thread_root_id")
                 target_labels = [
                     r["label_id"]
                     for r in conn.execute(
@@ -703,6 +699,7 @@ def build_compliance_router(db: Database) -> APIRouter:
                 if not t:
                     raise HTTPException(404, "unknown task")
                 root_task_id, space_id, target_epoch = t["root_task_id"], t["space_id"], t["epoch"]
+                target_thread_root_id = t.get("thread_root_id")
                 target_labels = [
                     r["label_id"]
                     for r in conn.execute(
@@ -731,9 +728,14 @@ def build_compliance_router(db: Database) -> APIRouter:
                     )
                 allow_comp_lineage = has_release
             if not allow_comp_lineage:
-                if not mem or (space["kind"] == "private" and target_epoch < mem["joined_epoch"]):
+                from .viewer_access import thread_root_visible
+
+                min_ep = int(mem["joined_epoch"]) if (mem and space["kind"] == "private") else 0
+                if not mem or target_epoch < min_ep:
                     raise HTTPException(404, "not found")
                 if not label_set_readable(target_labels, mine):
+                    raise HTTPException(404, "not found")
+                if not thread_root_visible(conn, space, min_ep, mine, target_thread_root_id):
                     raise HTTPException(404, "not found")
             else:
                 # Audit every Compliance lineage inspection in the WORM audit_event stream.

@@ -5,17 +5,24 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from typing import Literal
+from typing import Any, Literal
 
 from conclave_db import Database
+from conclave_labels import label_set_readable
 from conclave_service import EdgeOrCoreCaller, ServiceCaller
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from .helpers import _space
-from .live import hub
-from .threads import require_thread
+from .live import hub, strip_internal
+from .viewer_access import (
+    hidden_thread_roots,
+    live_thread_visibility,
+    room_scope,
+    thread_root_visible,
+    visible_thread,
+)
 
 
 class PresenceIn(BaseModel):
@@ -58,45 +65,50 @@ def build_realtime_router(db: Database) -> APIRouter:
     def update_space_presence(space_id: str, body: PresenceIn, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             if body.online:
-                mem = conn.execute(
-                    "select 1 from space_member where space_id = %s and principal_id = %s",
-                    (space_id, body.principal_id),
-                ).fetchone()
-                if not mem:
-                    raise HTTPException(404, "unknown space")
+                room_scope(conn, space_id, body.principal_id)
             p = conn.execute(
-                "select display_name, active from principal where principal_id = %s", (body.principal_id,)
+                "select display_name from principal where principal_id = %s", (body.principal_id,)
             ).fetchone()
-            if body.online and (not p or not p.get("active", True)):
-                raise HTTPException(403, "account is inactive")
             dname = p["display_name"] if p else body.principal_id
             hub.update_presence(
                 space_id, body.principal_id, dname, online=body.online, client_id=body.client_id, conn=conn
             )
         return {"ok": True, "viewers": hub.active_presence(space_id)}
 
-
     @router.post("/v1/spaces/{space_id}/typing")
     def update_space_typing(space_id: str, body: TypingIn, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
-            mem = conn.execute(
-                "select 1 from space_member where space_id = %s and principal_id = %s",
-                (space_id, body.principal_id),
-            ).fetchone()
-            if not mem:
-                if body.typing:
-                    raise HTTPException(404, "unknown space")
-                return {"ok": True}
+            vis_epoch: int | None = None
+            vis_labels: list[int] = []
+            if body.typing:
+                if body.thread_root_id:
+                    root, _space_row, _min_ep, _mine = visible_thread(
+                        conn, space_id, body.thread_root_id, body.principal_id
+                    )
+                    vis_epoch = int(root["epoch"])
+                    vis_labels = list(root["label_ids"] or [])
+                else:
+                    room_scope(conn, space_id, body.principal_id)
+            else:
+                mem = conn.execute(
+                    "select 1 from space_member where space_id = %s and principal_id = %s",
+                    (space_id, body.principal_id),
+                ).fetchone()
+                if not mem:
+                    return {"ok": True}
             p = conn.execute(
-                "select display_name, active from principal where principal_id = %s", (body.principal_id,)
+                "select display_name from principal where principal_id = %s", (body.principal_id,)
             ).fetchone()
-            if body.typing and (not p or not p.get("active", True)):
-                raise HTTPException(403, "account is inactive")
             dname = p["display_name"] if p else body.principal_id
-            if body.typing and body.thread_root_id:
-                require_thread(conn, _space(conn, space_id), body.thread_root_id, body.principal_id)
             hub.update_typing(
-                space_id, body.principal_id, dname, typing=body.typing, thread_root_id=body.thread_root_id, conn=conn
+                space_id,
+                body.principal_id,
+                dname,
+                typing=body.typing,
+                thread_root_id=body.thread_root_id,
+                vis_epoch=vis_epoch,
+                vis_labels=vis_labels,
+                conn=conn,
             )
         return {"ok": True}
 
@@ -123,6 +135,14 @@ def build_realtime_router(db: Database) -> APIRouter:
             space = _space(conn, t["space_id"], for_update=False)
             if body.kind != "clear" and t["epoch"] != space["current_epoch"]:
                 return {"ignored": True, "status": "stale_epoch"}
+            tr_id = t.get("thread_root_id")
+            vis_epoch = int(t["epoch"])
+            vis_labels: list[int] = []
+            if tr_id:
+                r_epoch, r_labels = live_thread_visibility(conn, t["space_id"], tr_id)
+                if r_epoch is not None:
+                    vis_epoch = min(vis_epoch, r_epoch)
+                vis_labels = r_labels
             hub.publish_stream(
                 space_id=t["space_id"],
                 task_id=t["root_task_id"],
@@ -130,7 +150,9 @@ def build_realtime_router(db: Database) -> APIRouter:
                 kind=body.kind,
                 seq=body.seq,
                 role=body.role,
-                thread_root_id=t.get("thread_root_id"),
+                thread_root_id=tr_id,
+                vis_epoch=vis_epoch,
+                vis_labels=vis_labels,
                 text=body.text,
                 delta=body.delta,
                 thinking=body.thinking,
@@ -150,37 +172,58 @@ def build_realtime_router(db: Database) -> APIRouter:
             )
         return {"ok": True}
 
-
     @router.get("/v1/spaces/{space_id}/live-stream")
     async def space_live_stream(space_id: str, viewer: str, _=EdgeOrCoreCaller):
         """Per-viewer SSE stream of active task token/activity drafts and space refresh events."""
         with db.tx() as conn:
-            space = _space(conn, space_id, for_update=False)
-            mem = conn.execute(
-                "select joined_epoch from space_member where space_id = %s and principal_id = %s",
-                (space_id, viewer),
-            ).fetchone()
-            if not mem:
-                raise HTTPException(404, "unknown space")
-            min_epoch = int(mem["joined_epoch"]) if space["kind"] == "private" else 0
-            initial = hub.active_snapshots(space_id, min_epoch=min_epoch)
+            space, min_epoch, mine = room_scope(conn, space_id, viewer)
+            is_private = space["kind"] == "private"
+            raw_initial = hub.active_snapshots(
+                space_id, min_epoch=min_epoch, permitted=mine, private=is_private
+            )
+            hidden_init = hidden_thread_roots(
+                conn, space, min_epoch, mine, (s.get("thread_root_id") for s in raw_initial)
+            )
+            initial = [
+                s
+                for s in raw_initial
+                if not s.get("thread_root_id") or s["thread_root_id"] not in hidden_init
+            ]
             initial_presence = hub.active_presence(space_id)
 
-        def _still_member() -> tuple[bool, int]:
+        def _still_member() -> tuple[bool, int, set[int]]:
             with db.tx() as conn:
-                sp = conn.execute("select kind from space where space_id = %s", (space_id,)).fetchone()
-                m = conn.execute(
-                    "select joined_epoch from space_member where space_id = %s and principal_id = %s",
-                    (space_id, viewer),
-                ).fetchone()
-                if not sp or not m:
-                    return False, 0
-                return True, (int(m["joined_epoch"]) if sp["kind"] == "private" else 0)
+                try:
+                    _sp, floor, permitted = room_scope(conn, space_id, viewer)
+                    return True, floor, permitted
+                except HTTPException:
+                    return False, 0, set()
+
+        def _check_thread(tr_id: str, floor: int, permitted: set[int]) -> bool:
+            with db.tx() as conn:
+                return thread_root_visible(conn, space, floor, permitted, tr_id)
+
+        def _entry_visible(
+            ev: dict[str, Any], floor: int, permitted: set[int]
+        ) -> bool | None:
+            """Fast in-memory check: True/False if decisive, None if a thread_root_id DB lookup is needed."""
+            vis_ep = ev.get("_vis_epoch")
+            ev_ep = vis_ep if isinstance(vis_ep, int) else ev.get("epoch")
+            if is_private and isinstance(ev_ep, int) and ev_ep < floor:
+                return False
+            vis_labels = ev.get("_vis_labels")
+            if vis_labels and not label_set_readable(vis_labels, permitted):
+                return False
+            tr_id = ev.get("thread_root_id") or ev.get("_thread_root_id")
+            if tr_id and vis_ep is None:
+                return None
+            return True
 
         q, unsub = hub.subscribe(space_id)
 
         async def _gen():
             cur_min_epoch = min_epoch
+            cur_mine = mine
             last_check = time.monotonic()
             last_keepalive = last_check
             check_interval = 2.0
@@ -192,9 +235,9 @@ def build_realtime_router(db: Database) -> APIRouter:
                     yield f"data: {json.dumps({'type': 'presence', 'space_id': space_id, 'viewers': initial_presence}, separators=(',', ':'))}\n\n"
                 while True:
                     now = time.monotonic()
-                    # Recheck membership on a 2s wall-clock cadence even while tokens stream continuously (M7).
+                    # Recheck membership, wall-crossings, active flag, and entitlements every 2s (M7/H1/C3).
                     if now - last_check >= check_interval:
-                        ok, cur_min_epoch = await asyncio.to_thread(_still_member)
+                        ok, cur_min_epoch, cur_mine = await asyncio.to_thread(_still_member)
                         last_check = time.monotonic()
                         if not ok:
                             yield f"data: {json.dumps({'type': 'revoked', 'space_id': space_id})}\n\n"
@@ -204,7 +247,7 @@ def build_realtime_router(db: Database) -> APIRouter:
                         ev = await asyncio.wait_for(q.get(), timeout=wait_for_s)
                     except TimeoutError:
                         now = time.monotonic()
-                        ok, cur_min_epoch = await asyncio.to_thread(_still_member)
+                        ok, cur_min_epoch, cur_mine = await asyncio.to_thread(_still_member)
                         last_check = now
                         if not ok:
                             yield f"data: {json.dumps({'type': 'revoked', 'space_id': space_id})}\n\n"
@@ -214,16 +257,35 @@ def build_realtime_router(db: Database) -> APIRouter:
                             yield ": keepalive\n\n"
                         continue
                     if ev.get("type") == "space_event" and ev.get("kind") == "epoch":
-                        ok, cur_min_epoch = await asyncio.to_thread(_still_member)
+                        ok, cur_min_epoch, cur_mine = await asyncio.to_thread(_still_member)
                         last_check = time.monotonic()
                         if not ok:
                             yield f"data: {json.dumps({'type': 'revoked', 'space_id': space_id})}\n\n"
                             return
-                    ev_epoch = ev.get("epoch")
-                    if space["kind"] == "private" and isinstance(ev_epoch, int) and ev_epoch < cur_min_epoch:
+                    if ev.get("type") == "typing":
+                        filtered_typers = []
+                        for typer in ev.get("typers") or []:
+                            if not isinstance(typer, dict):
+                                continue
+                            vis = _entry_visible(typer, cur_min_epoch, cur_mine)
+                            if vis is None:
+                                vis = await asyncio.to_thread(
+                                    _check_thread, str(typer["thread_root_id"]), cur_min_epoch, cur_mine
+                                )
+                            if vis:
+                                filtered_typers.append(typer)
+                        out_ev = strip_internal({**ev, "typers": filtered_typers})
+                        last_keepalive = time.monotonic()
+                        yield f"data: {json.dumps(out_ev, separators=(',', ':'))}\n\n"
+                        continue
+                    vis = _entry_visible(ev, cur_min_epoch, cur_mine)
+                    if vis is None:
+                        tr_id = str(ev.get("thread_root_id") or ev.get("_thread_root_id"))
+                        vis = await asyncio.to_thread(_check_thread, tr_id, cur_min_epoch, cur_mine)
+                    if not vis:
                         continue
                     last_keepalive = time.monotonic()
-                    yield f"data: {json.dumps(ev, separators=(',', ':'))}\n\n"
+                    yield f"data: {json.dumps(strip_internal(ev), separators=(',', ':'))}\n\n"
             finally:
                 unsub()
 

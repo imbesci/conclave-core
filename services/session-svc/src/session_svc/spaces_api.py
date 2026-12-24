@@ -558,26 +558,67 @@ def build_spaces_router(db: Database) -> APIRouter:
             person = _principal(conn, principal_id)
             if not person.get("active", True):
                 raise HTTPException(403, "account is inactive")
+            expire_wall_crossings(conn, principal_id=principal_id)
+            readable = sorted(viewer_permitted(conn, principal_id))
             mine_rows = conn.execute(
                 """
                 select s.space_id, s.kind, s.name, s.current_epoch, s.division_id, s.archived_at, s.created_at,
                        true as member,
                        (select count(*)::int from task t
-                        where t.space_id = s.space_id and t.status = 'running' and t.parent_task_id is null and t.purpose = 'chat') as active_tasks,
+                        where t.space_id = s.space_id and t.status = 'running' and t.parent_task_id is null and t.purpose = 'chat'
+                          and (s.kind <> 'private' or t.epoch >= m.joined_epoch)
+                          and (t.thread_root_id is null or exists (
+                            select 1 from message r
+                            where r.message_id = t.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
+                              and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
+                              and r.label_ids <@ %(labels)s::int[]
+                          ))) as active_tasks,
                        (select count(*)::int from approval a join task t using (task_id)
-                        where t.space_id = s.space_id and a.status = 'pending') as pending_approvals,
+                        where t.space_id = s.space_id and a.status = 'pending' and t.status = 'running'
+                          and (s.kind <> 'private' or t.epoch >= m.joined_epoch)
+                          and (t.thread_root_id is null or exists (
+                            select 1 from message r
+                            where r.message_id = t.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
+                              and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
+                              and r.label_ids <@ %(labels)s::int[]
+                          ))) as pending_approvals,
                        greatest(
                          s.created_at,
-                         coalesce((select max(msg.created_at) from message msg where msg.space_id = s.space_id), s.created_at),
-                         coalesce((select max(t.created_at) from task t where t.space_id = s.space_id), s.created_at)
+                         coalesce((select max(msg.created_at) from message msg
+                                   where msg.space_id = s.space_id
+                                     and (s.kind <> 'private' or msg.epoch >= m.joined_epoch)
+                                     and msg.label_ids <@ %(labels)s::int[]
+                                     and (msg.thread_root_id is null or exists (
+                                       select 1 from message r
+                                       where r.message_id = msg.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
+                                         and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
+                                         and r.label_ids <@ %(labels)s::int[]
+                                     ))), s.created_at),
+                         coalesce((select max(t.created_at) from task t
+                                   where t.space_id = s.space_id
+                                     and (s.kind <> 'private' or t.epoch >= m.joined_epoch)
+                                     and (t.thread_root_id is null or exists (
+                                       select 1 from message r
+                                       where r.message_id = t.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
+                                         and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
+                                         and r.label_ids <@ %(labels)s::int[]
+                                     ))), s.created_at)
                        ) as last_activity_at,
                        (select max(msg.created_at) from message msg
-                        where msg.space_id = s.space_id and msg.kind = 'agent') as last_agent_at
+                        where msg.space_id = s.space_id and msg.kind = 'agent'
+                          and (s.kind <> 'private' or msg.epoch >= m.joined_epoch)
+                          and msg.label_ids <@ %(labels)s::int[]
+                          and (msg.thread_root_id is null or exists (
+                            select 1 from message r
+                            where r.message_id = msg.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
+                              and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
+                              and r.label_ids <@ %(labels)s::int[]
+                          ))) as last_agent_at
                 from space s join space_member m using (space_id)
-                where m.principal_id = %s and (%s or s.archived_at is null)
+                where m.principal_id = %(pid)s and (%(include_archived)s or s.archived_at is null)
                 order by s.kind, last_activity_at desc, s.name
                 """,
-                (principal_id, include_archived),
+                {"pid": principal_id, "include_archived": include_archived, "labels": readable},
             ).fetchall()
             mine = []
             for r in mine_rows:

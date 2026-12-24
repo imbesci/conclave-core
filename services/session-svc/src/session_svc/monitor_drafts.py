@@ -107,11 +107,9 @@ def _prompt(request: str, answer: str) -> str:
 
 def source_message(conn, space: dict, scope: Viewer, message_id: str) -> dict:
     """The answer a monitor is made from, or 404 when this person can't see it."""
-    msg = conn.execute(
-        "select * from message where message_id = %s and space_id = %s", (message_id, space["space_id"])
-    ).fetchone()
-    if not msg or not scope.may_read(msg):
-        raise HTTPException(404, "unknown message")
+    from .viewer_access import visible_message
+
+    msg, _space, _mine = visible_message(conn, message_id, scope.principal_id, space_id=space["space_id"])
     return msg
 
 

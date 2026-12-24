@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException
 from .compliance import expire_wall_crossings
 from .config_api import has_role
 from .helpers import _context_label_set, _principal, _space, _task
+from .viewer_access import thread_root_visible
 
 
 def _task_sources(conn, root_task_id: str) -> list[dict]:
@@ -91,6 +92,7 @@ def _load_citation_evidence(
         space_id: str | None = None
         target_epoch: int | None = None
         msg_label_ids: list[int] | None = None
+        thread_root_id: str | None = None
         if message_id:
             msg = conn.execute("select * from message where message_id = %s", (message_id,)).fetchone()
             if not msg or not msg.get("task_id"):
@@ -103,6 +105,7 @@ def _load_citation_evidence(
             space_id = msg["space_id"]
             target_epoch = msg["epoch"]
             msg_label_ids = list(msg.get("label_ids") or [])
+            thread_root_id = msg.get("thread_root_id") or t.get("thread_root_id")
         elif task_id:
             t = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
             if not t:
@@ -110,18 +113,20 @@ def _load_citation_evidence(
             root_task_id = t["root_task_id"]
             space_id = t["space_id"]
             target_epoch = t["epoch"]
+            thread_root_id = t.get("thread_root_id")
         else:
             raise HTTPException(400, "provide message_id or task_id")
 
         space = _space(conn, space_id, for_update=False)
-        mine = viewer_permitted(conn, viewer)
+        mine = set(viewer_permitted(conn, viewer))
         mem = conn.execute(
             "select joined_epoch from space_member where space_id = %s and principal_id = %s",
             (space_id, viewer),
         ).fetchone()
+        min_epoch = int(mem["joined_epoch"]) if (mem and space["kind"] == "private") else 0
         # M5: Strict zero private/personal god-mode — even compliance_admin must be an explicit member!
         if space["kind"] in ("private", "personal"):
-            if not mem or (space["kind"] == "private" and (target_epoch or 0) < mem["joined_epoch"]):
+            if not mem or (target_epoch or 0) < min_epoch:
                 raise HTTPException(404, "citation not found")
             allow_comp_override = False
         elif not mem:
@@ -137,6 +142,10 @@ def _load_citation_evidence(
             )
         else:
             allow_comp_override = False
+
+        # C3: A reply or task inside a pre-join or restricted-label thread stays hidden.
+        if not allow_comp_override and not thread_root_visible(conn, space, min_epoch, mine, thread_root_id):
+            raise HTTPException(404, "citation not found")
 
         # H2: On message_id path, viewer must ALSO be entitled to read the message's own label set!
         if msg_label_ids is not None and not allow_comp_override and not label_set_readable(msg_label_ids, mine):

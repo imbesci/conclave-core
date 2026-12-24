@@ -418,6 +418,7 @@ def build_approvals_router(db: Database) -> APIRouter:
                     (principal_id, principal_id),
                 ).fetchall()
             approvals = [a for a in all_pending if can_decide_approval_stage(conn, a, principal_id)[0]][:20]
+            readable_lids = sorted(mine)
             finished_rows = conn.execute(
                 """
                 select m.message_id, m.space_id, s.name as space_name, s.kind as space_kind,
@@ -426,9 +427,15 @@ def build_approvals_router(db: Database) -> APIRouter:
                 join space s using (space_id)
                 join space_member sm on sm.space_id = m.space_id and sm.principal_id = %s
                 where m.kind = 'agent' and (s.kind <> 'private' or m.epoch >= sm.joined_epoch)
+                  and (m.thread_root_id is null or exists (
+                    select 1 from message r
+                    where r.message_id = m.thread_root_id and r.space_id = m.space_id and r.thread_root_id is null
+                      and (s.kind <> 'private' or r.epoch >= sm.joined_epoch)
+                      and r.label_ids <@ %s::int[]
+                  ))
                 order by m.created_at desc limit 25
                 """,
-                (principal_id,),
+                (principal_id, readable_lids),
             ).fetchall()
             finished = [
                 {
@@ -457,9 +464,15 @@ def build_approvals_router(db: Database) -> APIRouter:
                 where m.kind = 'chat' and m.author <> %s
                   and (s.kind <> 'private' or m.epoch >= sm.joined_epoch)
                   and m.body->>'text' ~* %s
+                  and (m.thread_root_id is null or exists (
+                    select 1 from message r
+                    where r.message_id = m.thread_root_id and r.space_id = m.space_id and r.thread_root_id is null
+                      and (s.kind <> 'private' or r.epoch >= sm.joined_epoch)
+                      and r.label_ids <@ %s::int[]
+                  ))
                 order by m.created_at desc limit 15
                 """,
-                (principal_id, principal_id, mention_pattern),
+                (principal_id, principal_id, mention_pattern, readable_lids),
             ).fetchall()
             mentions = [
                 {

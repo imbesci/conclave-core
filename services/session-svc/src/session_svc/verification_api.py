@@ -28,7 +28,7 @@ from .verification import (
     text_digest,
     wants_check,
 )
-from .viewer_access import room_scope, visible_artifact, visible_message
+from .viewer_access import hidden_thread_roots, room_scope, visible_artifact, visible_message
 
 Gated = Literal["approval", "release"]
 
@@ -71,14 +71,18 @@ def may_change_setting(conn, space: dict, viewer: str) -> bool:
 
 def answer_states(conn, space_id: str, message_ids: list[str], viewer: str) -> dict[str, dict]:
     """Check, sign-off and reports for each of these answers that ``viewer`` may see. Others are left out."""
-    _, min_epoch, mine = room_scope(conn, space_id, viewer)
+    space, min_epoch, mine = room_scope(conn, space_id, viewer)
     out: dict[str, dict] = {}
     rows = conn.execute(
         """select * from message where message_id = any(%s) and space_id = %s and kind = 'agent' and epoch >= %s""",
         (message_ids, space_id, min_epoch),
     ).fetchall()
+    hidden = hidden_thread_roots(conn, space, min_epoch, mine, (m.get("thread_root_id") for m in rows))
     for msg in rows:
-        if label_set_readable(msg["label_ids"], mine):
+        if (
+            label_set_readable(msg["label_ids"], mine)
+            and (not msg.get("thread_root_id") or msg["thread_root_id"] not in hidden)
+        ):
             out[msg["message_id"]] = answer_state(conn, msg, viewer, mine)
     return out
 

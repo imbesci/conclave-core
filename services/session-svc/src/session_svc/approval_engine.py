@@ -301,19 +301,11 @@ def can_decide_approval_stage(conn, approval: dict, principal_id: str) -> tuple[
             "separation of duties: second-stage approver must differ from requester and prior approvers",
         )
     if role == "peer":
-        space_id = approval.get("space_id")
-        if not space_id:
-            t_row = conn.execute(
-                "select space_id from task where task_id = %s", (approval["task_id"],)
-            ).fetchone()
-            space_id = t_row["space_id"] if t_row else None
-        if not space_id:
-            return False, "stage requires a peer room member"
-        is_mem = conn.execute(
-            "select 1 from space_member where space_id = %s and principal_id = %s",
-            (space_id, principal_id),
-        ).fetchone()
-        if not is_mem:
+        from .viewer_access import visible_task
+
+        try:
+            visible_task(conn, approval["task_id"], principal_id)
+        except HTTPException:
             return False, "stage requires 4-eyes approval from another member of this space"
         return True, None
     if role == "compliance":

@@ -9,14 +9,12 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from conclave_db import Database
-from conclave_labels import label_set_readable
-from conclave_policy import viewer_permitted
 from conclave_service import EdgeOrCoreCaller
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from .helpers import _principal, _space
 from .mentions import CHAT_ROLES, decide_audience
+from .viewer_access import room_scope, visible_thread
 
 
 class AddressIn(BaseModel):
@@ -29,6 +27,9 @@ class AddressIn(BaseModel):
 
 def require_thread(conn, space: dict, root_id: str, viewer: str | None) -> dict:
     """The message a thread hangs from, or 404. ``viewer`` is None only for work a service does on its own behalf."""
+    if viewer is not None:
+        root, _space, _min_epoch, _mine = visible_thread(conn, space["space_id"], root_id, viewer)
+        return root
     root = conn.execute(
         """select message_id, epoch, author, kind, label_ids, thread_root_id from message
            where message_id = %s and space_id = %s""",
@@ -36,17 +37,6 @@ def require_thread(conn, space: dict, root_id: str, viewer: str | None) -> dict:
     ).fetchone()
     if not root or root["thread_root_id"] is not None:
         raise HTTPException(404, "unknown thread")
-    if viewer is not None:
-        member = conn.execute(
-            "select joined_epoch from space_member where space_id = %s and principal_id = %s",
-            (space["space_id"], viewer),
-        ).fetchone()
-        if (
-            not member
-            or (space["kind"] == "private" and root["epoch"] < member["joined_epoch"])
-            or not label_set_readable(root["label_ids"], viewer_permitted(conn, viewer))
-        ):
-            raise HTTPException(404, "unknown thread")
     return root
 
 
@@ -99,13 +89,7 @@ def build_threads_router(db: Database) -> APIRouter:
         if "\x00" in body.text:
             raise HTTPException(400, "NUL bytes are not permitted in text fields")
         with db.tx() as conn:
-            if not _principal(conn, body.author).get("active", True):
-                raise HTTPException(403, "account is inactive")
-            space = _space(conn, space_id)
-            if not conn.execute(
-                "select 1 from space_member where space_id = %s and principal_id = %s", (space_id, body.author)
-            ).fetchone():
-                raise HTTPException(404, "unknown space")
+            space, _min_epoch, _mine = room_scope(conn, space_id, body.author)
             if body.role is not None and body.role not in CHAT_ROLES:
                 raise HTTPException(400, "unknown agent role")
             if body.thread_root_id:
