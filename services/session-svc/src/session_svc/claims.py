@@ -122,6 +122,7 @@ _REFERENCE_WORD_RE = re.compile(
     r"|russell|nikkei|cac|dax)\.?|[#§])\s*$",
     re.IGNORECASE,
 )
+_AFTER_REF_RE = re.compile(r"[A-Za-z]|-[A-Za-z]")
 _ID_RE = re.compile(r"(?<![\w$€£¥.])[A-Za-z][A-Za-z0-9]*(?:[-_#:/][A-Za-z0-9]+)+(?:\.[a-z]{2,5})?\b")
 _URL_RE = re.compile(r"https?://\S+|(?<=\])\([^)\s]*\)")
 _ABBREV_RE = re.compile(
@@ -349,8 +350,16 @@ def _claim(
     dates = dates_in(seen)
     for i in cited:
         seen = seen.replace(i, " " * len(i))
-    for d in dates:
-        seen = seen[: d.start] + " " * (d.end - d.start) + seen[d.end :]
+    if dates:
+        parts: list[str] = []
+        cur = 0
+        for d in dates:
+            if d.start >= cur:
+                parts.append(seen[cur : d.start])
+                parts.append(" " * (d.end - d.start))
+                cur = d.end
+        parts.append(seen[cur:])
+        seen = "".join(parts)
     seen = _ID_RE.sub(lambda m: " " * len(m[0]) if re.search(r"\d", m[0]) else m[0], seen)
     figures = [f for f in figures_in(seen) if _is_claim_figure(seen, f)]
     quotes = [q for q in ((m[1] or m[2]).strip() for m in _QUOTED_RE.finditer(raw)) if len(q.split()) >= 3]
@@ -370,8 +379,9 @@ def _claim(
 def _is_claim_figure(text: str, f: Figure) -> bool:
     if f.has_unit or f.has_currency:
         return True
-    after = text[f.end :]
-    if re.match(r"[A-Za-z]|-[A-Za-z]", after) or _REFERENCE_WORD_RE.search(text[: f.start]):
+    if _AFTER_REF_RE.match(text, f.end, min(len(text), f.end + 2)):
+        return False
+    if _REFERENCE_WORD_RE.search(text[max(0, f.start - 60) : f.start]):
         return False  # 5y, 10-K, 3rd, Section 4
     return not (f.step == 1 and abs(f.value) < 10)  # "three risks" and list numbers aren't figures from a source
 

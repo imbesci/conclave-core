@@ -482,7 +482,10 @@ def _is_accounting_negative(text: str, m: re.Match[str], kind: str, has_unit: bo
         return True  # "($12.5) million" or "(3.5)%" puts the unit outside parens -> accounting negative
     if not has_unit and not has_cur:
         return True  # bare "(12.5)" / "(50.0)" without unit or currency -> accounting negative
-    before = text[: m.start()]
+    lo = max(0, m.start() - 250)
+    before = text[lo : m.start()]
+    if lo > 0 and not before.strip():
+        before = text[: m.start()]
     if not before.strip() or _LOSS_DELIM_RE.search(before):
         return True  # standalone, after ":", "=", "|", "\t", ",", ";", or start of line
     # Two or more spaces before "(" indicates a space-aligned table column ("Net Income    ($50M)").
@@ -607,8 +610,13 @@ def figures_in(text: str, *, context: HeaderContext | None = None, tables: Table
         gap = text[a.end : b.start]
         if not _RANGE_GAP_RE.fullmatch(gap):
             continue
-        if "and" in gap.casefold() and not text[: a.start].rstrip().casefold().endswith("between"):
-            continue
+        if "and" in gap.casefold():
+            lo = max(0, a.start - 40)
+            pre = text[lo : a.start]
+            if lo > 0 and not pre.strip():
+                pre = text[: a.start]
+            if not pre.rstrip().casefold().endswith("between"):
+                continue
         if not a.has_unit and b.has_unit:
             unit = re.search(rf"(?:{_UNIT})\)?$", b.raw, re.IGNORECASE | re.VERBOSE)
             if unit:

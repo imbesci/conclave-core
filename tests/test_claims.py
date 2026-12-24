@@ -213,6 +213,21 @@ def test_a1_check_by_rule_does_not_reparse_tables_per_hit_and_respects_deadline(
     assert check_by_rule(claims[0], known, deadline=time.monotonic() - 1.0) is None
 
 
+def test_a2_split_claims_is_linear_on_many_bare_numbers():
+    import time
+
+    # 75 KB of bare numbers (25,000 figures in one sentence) — quadratic prefix scan took > 40 s before fix.
+    text = "Numbers: " + " ".join(str(10 + (i % 89)) for i in range(25_000)) + "."
+    t0 = time.perf_counter()
+    cs = split_claims(text)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 1.0, f"split_claims quadratic on many numbers: {elapsed:.2f}s"
+    assert len(cs) == 1 and len(cs[0].figures) == 25_000
+    # Reference words and suffixes still excluded.
+    ref_claims = split_claims("See Section 42, Note 15, Page 99, Exhibit 12, 10-K and 5y.")
+    assert ref_claims == []
+
+
 # ---------------------------------------------------------------- what the agent proposes
 
 
