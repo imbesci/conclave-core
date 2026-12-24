@@ -35,7 +35,7 @@ from .claims import (
 )
 from .config_common import latest_platform_config
 from .epochs import epoch_info, members
-from .evidence import Source, match_quote, run_sources
+from .evidence import Source, TableRowContext, match_quote, run_sources, table_context_for
 from .jobs import periodic
 from .launches import Outcome, cancel_runs, enqueue_run, on_result
 
@@ -451,8 +451,17 @@ def _bare(text: str) -> str:
 
 
 def _locator(sources: list[Source]) -> Callable[..., EvidenceRef | None]:
-    """Find a quote in what was really read: in the source it names if it's there, else in any other one."""
+    """Find a quote in what was really read: in the source it names if it's there, else in any other one.
+
+    Also preserves each matched passage's table context (scale, currency, column headers) via ``locate.context_for``
+    so ``recheck`` sees the same table metadata as the source passage itself.
+    """
     usable = [s for s in sources if is_primary(s) and s.server != "sandbox" and s.text]
+    top_by_sheet: dict[tuple[str, str], str] = {}
+    for s in usable:
+        if s.sheet and (s.doc, s.sheet) not in top_by_sheet:
+            top_by_sheet[(s.doc, s.sheet)] = s.text
+    contexts: dict[tuple[str, str, str], TableRowContext] = {}
 
     def has(s: Source, quote: str) -> str | None:
         if match_quote(quote, s.text) in ("exact", "close"):
@@ -476,9 +485,14 @@ def _locator(sources: list[Source]) -> Callable[..., EvidenceRef | None]:
         for s in [*named, *others]:
             shown = has(s, quote)
             if shown:
-                return ref_for(s, shown)
+                out = ref_for(s, shown)
+                top = top_by_sheet.get((s.doc, s.sheet), "") if s.sheet else ""
+                extra = top if top and top != s.text else ""
+                contexts[(out.server, out.object_ref, out.quote)] = table_context_for(s.text, shown, extra_header=extra)
+                return out
         return None
 
+    locate.context_for = lambda r: contexts.get((r.server, r.object_ref, r.quote))  # type: ignore[attr-defined]
     return locate
 
 

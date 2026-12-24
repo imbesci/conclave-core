@@ -16,7 +16,15 @@ from typing import Any, Literal
 
 from conclave_contracts import EvidenceRef
 
-from .evidence import Figure, _flatten, figure_supported, match_quote, normalize
+from .evidence import (
+    Figure,
+    HeaderContext,
+    _flatten,
+    figure_supported,
+    match_quote,
+    normalize,
+    table_context_for,
+)
 from .monitor_rules import Typed, ValueProblem, parse_date, parse_value, show
 
 READABLE = ("store1", "docs", "room_files", "crm")
@@ -81,14 +89,16 @@ def names_subject(subject: str, text: str) -> bool:
     return present[0] and sum(present) * 2 >= len(present)
 
 
-def _in_quote(value: Typed, quote: str) -> bool:
+def _in_quote(value: Typed, quote: str, *, context: HeaderContext | None = None) -> bool:
     if value.kind in ("percent", "multiple", "amount", "number") and value.value is not None:
         unit = value.kind in ("percent", "multiple") or value.step >= 1000
         kind = "amount" if value.kind == "number" else value.kind
         claim = Figure(
             value.value, value.step, kind, unit, bool(value.currency), value.text, currency=value.currency or ""
         )  # type: ignore[arg-type]
-        return figure_supported(claim, re.sub(r"(\d)\s*(?:bp|basis point)\b", r"\1 bps", quote, flags=re.IGNORECASE))
+        return figure_supported(
+            claim, re.sub(r"(\d)\s*(?:bp|basis point)\b", r"\1 bps", quote, flags=re.IGNORECASE), context=context
+        )
     # Ratings keep their case, so "A" isn't found in "a review"; "BB" isn't found in "BB-".
     text, hay = value.text, unicodedata.normalize("NFKC", quote).replace("−", "-")
     if value.kind != "rating":
@@ -251,11 +261,30 @@ def confirm(conn, root_task_id: str, subject: str, entry: dict[str, Any]) -> Fou
             return _unconfirmed("The quote isn't in the source.")
         row, text = hit
         ev = row["evidence"]
-        about = "\n".join([text, str(ev.get("title") or ""), row["object_ref"]])
+        extra_header = ""
+        if server == "room_files" and isinstance(ev.get("artifact_id"), str):
+            heading = str(ev.get("heading") or "")
+            if not heading:
+                hrow = conn.execute(
+                    "select heading from space_file_chunk where chunk_id = %s", (row["object_ref"],)
+                ).fetchone()
+                heading = str(hrow["heading"] or "") if hrow else ""
+            sm = re.match(r"^Sheet:\s*(?P<sheet>.+?)(?:\s*(?:·|\()\s*rows\s+\d+(?:[-–—]\d+)?\)?)?$", heading)
+            if sm:
+                top = conn.execute(
+                    """select text from space_file_chunk
+                       where artifact_id = %s and starts_with(heading, 'Sheet: ' || %s)
+                       order by ord asc limit 1""",
+                    (ev["artifact_id"], sm["sheet"]),
+                ).fetchone()
+                if top and top["text"] and top["text"] != text:
+                    extra_header = top["text"]
+        row_ctx = table_context_for(text, quote, extra_header=extra_header)
+        about = "\n".join([text, extra_header, str(ev.get("title") or ""), row["object_ref"]])
         if not names_subject(subject, about):
             return _unconfirmed(f"The source doesn't mention {subject}.")
         value = parse_value(entry.get("value"), unit)
-        if not _in_quote(value, quote):
+        if not _in_quote(value, quote, context=row_ctx.header or None):
             return _unconfirmed(f"The quote doesn't contain {show(value)}.")
     except ValueProblem as exc:
         return _unconfirmed(f"The value couldn't be read: {exc}.")

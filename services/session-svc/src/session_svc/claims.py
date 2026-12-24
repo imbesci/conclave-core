@@ -7,10 +7,11 @@ Nothing here calls a model or the database, so the same answer and sources alway
 from __future__ import annotations
 
 import ast
+import builtins
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from decimal import Decimal, DecimalException, InvalidOperation
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from conclave_contracts import EvidenceRef
@@ -19,13 +20,17 @@ from .evidence import (
     _RANGE_GAP_RE,
     DateMention,
     Figure,
+    HeaderContext,
     Source,
-    _currency_code,
+    TableRowContext,
     dates_in,
     figures_in,
+    header_context,
     match_quote,
     matching_dates,
     matching_figures,
+    split_table_cells,
+    table_cell_context,
 )
 
 Verdict = Literal["supported", "calculated", "partial", "unsupported", "unchecked"]
@@ -41,6 +46,14 @@ _DOWN = {"fell", "fall", "falls", "falling", "down", "decrease", "decreased", "d
          "lower", "dropped", "drop", "shrank", "narrowed", "contracted", "loss", "losses", "lost"}  # fmt: skip
 _BELOW = {"below", "under", "beneath", "maximum", "cap", "capped"}
 _ABOVE = {"above", "over", "exceeds", "exceeded", "exceeding", "minimum", "floor"}
+_GROSS = {"gross"}
+_NET = {"net"}
+# Words marking a covenant/limit/cap/floor vs an actual reported figure, and forward guidance/target roles.
+_HARD_LIMIT_ROLES = frozenset({
+    "covenant", "covenants", "limit", "limits", "cap", "capped", "floor", "maximum", "max", "minimum", "min",
+    "threshold", "thresholds", "requirement", "requirements", "required", "permitted", "ceiling",
+})
+_TARGET_ROLES = frozenset({"target", "targets", "targeting", "guidance", "budget"})
 _NEGATIONS = frozenset({
     "no", "not", "never", "neither", "nor", "none", "nothing", "nowhere", "without", "non",
     "cannot", "cant", "didnt", "doesnt", "dont", "isnt", "arent", "wasnt", "werent", "wont", "wouldnt",
@@ -49,11 +62,43 @@ _NEGATIONS = frozenset({
     "breach", "breached", "breaches", "breaching",
     "default", "defaulted", "defaults", "defaulting",
     "unable", "lack", "lacks", "lacking", "absent", "unmet",
-    "exclude", "excluded", "excludes", "excluding",
     "noncompliance", "violate", "violated", "violates", "violation",
 })
+_EXCLUSIONS = frozenset({"exclude", "excluded", "excludes", "excluding"})
+# Standard credit/accounting compound terms where "default", "non-", or "no-" is a domain term rather than a negation.
+_DOMAIN_COMPOUNDS_RE = re.compile(
+    r"\b(?:"
+    r"events?\s+of\s+default"
+    r"|default\s+(?:interest|rate|spread|margin|probability|risk)"
+    r"|(?:probability|loss\s+given)\s+of\s+default"
+    r"|non[\s-](?:gaap|current|cash|operating|recurring|interest|performing|controlling|core|recourse|amortizing"
+    r"|call(?:able)?|investment|guarantor|dilutive|financial|bank|us|credit|restricted|material|binding)"
+    r"|no[\s-]call"
+    r")\b",
+    re.IGNORECASE,
+)
+# Common financial/credit nouns that are often Title-Cased in credit memos and term sheets (not company proper nouns).
+_FINANCIAL_NOUNS = frozenset({
+    "revolving", "credit", "facility", "term", "loan", "notes", "revolver", "ebitda", "ebit", "revenue", "revenues",
+    "sales", "leverage", "covenant", "margin", "liquidity", "interest", "coverage", "headroom", "commitment",
+    "commitments", "fee", "fees", "maturity", "default", "event", "income", "cash", "flow", "debt", "equity",
+    "capital", "asset", "assets", "spread", "rate", "capex", "headcount", "dividend", "tranche", "exposure", "limit",
+    "coupon", "yield", "valuation", "enterprise", "borrowing", "base", "sublimit", "availability", "balance", "ratio",
+    "borrower", "lender", "collateral", "lien", "pricing", "floor", "cap", "amortization", "prepayment", "depreciation",
+    "rent", "lease", "deposit", "profit", "earnings", "expense", "expenses", "cost", "costs", "opex", "fcf", "loss",
+    "yoy", "qoq", "mom",
+})
+# Modifiers/qualifiers that should not be the sole overlap matching two different metrics ("Net debt" vs "Net revenue").
+_QUALIFIERS = frozenset({
+    "net", "gross", "adjusted", "consolidated", "senior", "secured", "unsecured", "subordinated", "operating",
+    "current", "prior", "fiscal", "annual", "quarterly", "minimum", "maximum", "target", "average", "weighted",
+    "projected", "estimated", "reported", "actual", "trailing", "forward", "non", "gaap", "forma", "pro", "first",
+    "second", "third", "fourth", "final", "initial", "opening", "closing", "ending", "beginning", "available",
+    "aggregate", "combined", "standalone", "core", "underlying", "recurring", "diluted", "basic", "continuing",
+    "discontinued", "totaled", "totaling", "stood", "remained", "reached",
+})
 _CLAUSE_SEP_RE = re.compile(
-    r"[,;:|—–]|\b(?:and|but|while|whereas|versus|vs\.?|against|compared\s+to|with)\b",
+    r"[,;:|—–]|\b(?:and|but|while|whereas|versus|vs\.?|against|compared\s+to|with|when|if|where)\b",
     re.IGNORECASE,
 )
 _STOP = {
@@ -124,8 +169,8 @@ def split_claims(text: str, known_ids: Iterable[str] = (), *, include_fenced: bo
     """
     ids = sorted({i for i in known_ids if len(i) >= 4}, key=len, reverse=True)
     out: list[Claim] = []
-    for start, end, kind, context in _blocks(text, include_fenced=include_fenced):
-        claim = _claim(text, start, end, kind, context, ids)
+    for start, end, kind, context, cell_hdr in _blocks(text, include_fenced=include_fenced):
+        claim = _claim(text, start, end, kind, context, ids, cell_hdr=cell_hdr)
         if claim is None:
             continue
         if len(out) >= MAX_CLAIMS:
@@ -149,7 +194,7 @@ def _fence_has_claims(tag: str, body: str) -> bool:
     return any(_TABLE_RULE_RE.match(ln) for ln in body.split("\n"))
 
 
-def _blocks(text: str, *, include_fenced: bool = False) -> Iterable[tuple[int, int, str, str]]:
+def _blocks(text: str, *, include_fenced: bool = False) -> Iterable[tuple[int, int, str, str, HeaderContext | None]]:
     """Sentences, bullets, headings and table cells, in order."""
     lines: list[tuple[int, str]] = []
     pos = 0
@@ -158,11 +203,12 @@ def _blocks(text: str, *, include_fenced: bool = False) -> Iterable[tuple[int, i
         pos += len(line) + 1
     i, para = 0, None  # para: [start, end, kind] of the prose being gathered
     closing_delims: set[int] = set()
+    banner_hdr = HeaderContext()
 
     def flush():
         nonlocal para
         if para:
-            yield from ((a, b, para[2], "") for a, b in _sentences(text, para[0], para[1]))
+            yield from ((a, b, para[2], "", None) for a, b in _sentences(text, para[0], para[1]))
         para = None
 
     while i < len(lines):
@@ -195,10 +241,12 @@ def _blocks(text: str, *, include_fenced: bool = False) -> Iterable[tuple[int, i
         if "|" in line and i + 1 < len(lines) and "-" in lines[i + 1][1] and _TABLE_RULE_RE.match(lines[i + 1][1]):
             yield from flush()
             heads = [text[a:b] for a, b in _cells(line, at)]
+            head_hdrs = [header_context(_plain(h)) for h in heads]
             i += 2
             while i < len(lines) and "|" in lines[i][1] and lines[i][1].strip():
                 cells = _cells(lines[i][1], lines[i][0])
                 row = text[cells[0][0] : cells[0][1]] if cells else ""
+                row_hdr = header_context(_plain(row))
                 for c, (a, b) in enumerate(cells):
                     head = heads[c] if c < len(heads) else ""
                     if b <= a:
@@ -206,21 +254,32 @@ def _blocks(text: str, *, include_fenced: bool = False) -> Iterable[tuple[int, i
                     if c == 0 and len(cells) > 1:
                         label = next((text[oa:ob] for oa, ob in cells[1:] if ob > oa), "")
                         ctx = " · ".join(x for x in (_plain(label), _plain(head)) if x)
+                        lbl_hdr = header_context(_plain(label))
                     else:
                         ctx = " · ".join(x for x in (_plain(row), _plain(head)) if x)
-                    yield a, b, "cell", ctx
+                        lbl_hdr = row_hdr
+                    col_hdr = head_hdrs[c] if c < len(head_hdrs) else HeaderContext()
+                    # Column header unit/scale takes priority, then explicit header unit in row label, then table banner.
+                    eff_hdr = col_hdr if col_hdr else (lbl_hdr if lbl_hdr else banner_hdr)
+                    yield a, b, "cell", ctx, eff_hdr
                 i += 1
+            banner_hdr = HeaderContext()
             continue
         if not stripped or re.fullmatch(r"[-*_=\s]{3,}", stripped):
             yield from flush()
             i += 1
             continue
+        ln_hdr = header_context(stripped)
+        if ln_hdr:
+            banner_hdr = ln_hdr
+        elif not stripped.startswith("#"):
+            banner_hdr = HeaderContext()
         lead = len(line) - len(line.lstrip())
         heading = re.match(r"\s*#{1,6}\s+", line)
         bullet = _BULLET_RE.match(line)
         if heading:
             yield from flush()
-            yield at + heading.end(), at + len(line.rstrip()), "heading", ""
+            yield at + heading.end(), at + len(line.rstrip()), "heading", "", None
         elif bullet:
             yield from flush()
             para = [at + bullet.end(), at + len(line.rstrip()), "bullet"]
@@ -268,7 +327,16 @@ def _plain(text: str) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
-def _claim(text: str, start: int, end: int, kind: str, context: str, ids: Sequence[str]) -> Claim | None:
+def _claim(
+    text: str,
+    start: int,
+    end: int,
+    kind: str,
+    context: str,
+    ids: Sequence[str],
+    *,
+    cell_hdr: HeaderContext | None = None,
+) -> Claim | None:
     raw = text[start:end]
     # Same length as ``raw``, so positions still match, with everything that only looks like a figure blanked out.
     blank = lambda m: " " * len(m[0])
@@ -283,7 +351,8 @@ def _claim(text: str, start: int, end: int, kind: str, context: str, ids: Sequen
     figures = [f for f in figures_in(seen) if _is_claim_figure(seen, f)]
     quotes = [q for q in ((m[1] or m[2]).strip() for m in _QUOTED_RE.finditer(raw)) if len(q.split()) >= 3]
     if kind == "cell":
-        figures = [_with_header_unit(f, context) for f in figures]
+        hdr = cell_hdr if cell_hdr is not None else header_context(context)
+        figures = [_with_header_unit(f, hdr) for f in figures]
     if kind == "heading" and not any(f.has_unit or f.has_currency for f in figures):
         return None
     if not (figures or dates or quotes):
@@ -303,31 +372,31 @@ def _is_claim_figure(text: str, f: Figure) -> bool:
     return not (f.step == 1 and abs(f.value) < 10)  # "three risks" and list numbers aren't figures from a source
 
 
-def _with_header_unit(f: Figure, context: str) -> Figure:
-    """A bare number in a table takes the unit its row or column names."""
-    if f.has_unit:
+def _with_header_unit(f: Figure, hdr: HeaderContext) -> Figure:
+    """A bare number in a table cell takes the unit declared by its column/table header (never word suffixes)."""
+    if f.has_unit or not hdr:
         return f
-    m = re.search(
-        r"\(?(?P<cur>[$€£¥]|USD|EUR|GBP|JPY|CHF|CAD|AUD)?\s?(?P<unit>%|bps|bn|billion|mm|mn|million|m|k|thousand|x)\)?(?!\w)",
-        context,
-        re.IGNORECASE,
-    )
-    if not m or (m["unit"].isalpha() and len(m["unit"]) == 1 and "(" not in m[0] and not m["cur"]):
+    if len(hdr.scales) == 1:
+        scale = next(iter(hdr.scales))
+        cur = f.currency or (next(iter(hdr.currencies)) if len(hdr.currencies) == 1 else "")
+        return replace(
+            f,
+            value=f.value.scaleb(scale),
+            step=f.step.scaleb(scale),
+            kind="amount",
+            has_unit=True,
+            has_currency=f.has_currency or bool(cur),
+            currency=cur,
+        )
+    if f.has_currency:
         return f
-    probe = figures_in(f"1{m['unit']}" if m["unit"] != "%" else "1%")
-    if not probe or (probe[0].kind != "amount" and f.has_currency):
-        return f
-    unit = probe[0]
-    cur = f.currency or (_currency_code(m["cur"]) if unit.kind == "amount" else "")
-    return replace(
-        f,
-        value=f.value * unit.value,
-        step=f.step * unit.value,
-        kind=unit.kind,
-        has_unit=True,
-        has_currency=f.has_currency or bool(cur),
-        currency=cur,
-    )
+    if "bps" in hdr.kinds:
+        return replace(f, value=f.value / 100, step=f.step / 100, kind="percent", has_unit=True)
+    if "percent" in hdr.kinds:
+        return replace(f, kind="percent", has_unit=True)
+    if "multiple" in hdr.kinds:
+        return replace(f, kind="multiple", has_unit=True)
+    return f
 
 
 # ---------------------------------------------------------------- checking by rule
@@ -340,10 +409,22 @@ class ReadySource:
     source: Source
     figures: list[Figure]
     dates: list[DateMention]
+    extra_header: str = ""
 
 
 def ready(sources: Iterable[Source]) -> list[ReadySource]:
-    return [ReadySource(s, figures_in(s.text), dates_in(s.text)) for s in sources if s.text]
+    src_list = [s for s in sources if s.text]
+    top_by_sheet: dict[tuple[str, str], str] = {}
+    for s in src_list:
+        if s.sheet and (s.doc, s.sheet) not in top_by_sheet:
+            top_by_sheet[(s.doc, s.sheet)] = s.text
+    out: list[ReadySource] = []
+    for s in src_list:
+        top = top_by_sheet.get((s.doc, s.sheet), "") if s.sheet else ""
+        extra = top if top and top != s.text else ""
+        extra_hdr = header_context(extra) if extra else None
+        out.append(ReadySource(s, figures_in(s.text, context=extra_hdr), dates_in(s.text), extra))
+    return out
 
 
 def is_primary(s: Source) -> bool:
@@ -370,7 +451,18 @@ def check_by_rule(claim: Claim, sources: Sequence[ReadySource]) -> Finding | Non
     for passages in docs.values():
         if not all(any(matching_dates(d, p.dates) for p in passages) for d in periods):
             continue
-        found = [_find(claim, part, passages) for part in (*claim.figures, *claim.dates, *claim.quotes)]
+        found: list[EvidenceRef | None] = []
+        col_dates: list[tuple[DateMention, EvidenceRef]] = []
+        for fig in claim.figures:
+            ref, hit_col_dates = _find_figure(claim, fig, passages)
+            found.append(ref)
+            if ref and hit_col_dates:
+                col_dates.extend((d, ref) for d in hit_col_dates)
+        for d in claim.dates:
+            col_ref = next((r for cd, r in col_dates if matching_dates(d, [cd])), None)
+            found.append(col_ref or _find(claim, d, passages))
+        for q in claim.quotes:
+            found.append(_find(claim, q, passages))
         if all(found):
             by_code = any(f.server == "sandbox" for f in found if f)
             return Finding(
@@ -384,125 +476,564 @@ def _names(s: Source, cited: str) -> bool:
     return cited in (s.object_ref, s.artifact_id) or s.object_ref.startswith(f"{cited}#") or s.doc.endswith(f":{cited}")
 
 
-def _find(claim: Claim, part: Figure | DateMention | str, passages: Sequence[ReadySource]) -> EvidenceRef | None:
+def _find_figure(
+    claim: Claim, part: Figure, passages: Sequence[ReadySource]
+) -> tuple[EvidenceRef | None, list[DateMention]]:
+    for p in passages:
+        s = p.source
+        if s.server == "sandbox" and not _sandbox_code_provenance_ok(s.code, part):
+            continue
+        other_figs = [
+            (f.start, f.end)
+            for f in p.figures
+            if not any(d.start <= f.start and f.end <= d.end for d in p.dates)
+        ]
+        for hit in matching_figures(part, p.figures):
+            cell_ctx = table_cell_context(s.text, hit.start, hit.end, extra_header=p.extra_header)
+            if _same_subject(claim, part, s.text, hit, other_spans=other_figs, cell_ctx=cell_ctx):
+                col_dates: list[DateMention] = []
+                if cell_ctx and cell_ctx.col_index is not None and cell_ctx.col_index < len(cell_ctx.columns):
+                    col_dates = dates_in(cell_ctx.columns[cell_ctx.col_index])
+                return ref_for(s, snippet(s.text, hit.start, hit.end)), col_dates
+    return None, []
+
+
+def _find(claim: Claim, part: DateMention | str, passages: Sequence[ReadySource]) -> EvidenceRef | None:
     for p in passages:
         s = p.source
         if isinstance(part, str):
             if match_quote(part, s.text) in ("exact", "close"):
                 return ref_for(s, part)
-        elif isinstance(part, DateMention):
+        else:
             if s.server == "sandbox" and not _sandbox_code_provenance_ok(s.code, None):
                 continue
             other_dates = [(d.start, d.end) for d in p.dates]
             for hit in matching_dates(part, p.dates):
                 if _same_subject(claim, part, s.text, hit, other_spans=other_dates):
                     return ref_for(s, snippet(s.text, hit.start, hit.end))
-        else:
-            if s.server == "sandbox" and not _sandbox_code_provenance_ok(s.code, part):
-                continue  # code printed a literal or constant-folded expression rather than computing from loaded data
-            other_figs = [
-                (f.start, f.end)
-                for f in p.figures
-                if not any(d.start <= f.start and f.end <= d.end for d in p.dates)
-            ]
-            for hit in matching_figures(part, p.figures):
-                if _same_subject(claim, part, s.text, hit, other_spans=other_figs):
-                    return ref_for(s, snippet(s.text, hit.start, hit.end))
     return None
 
 
-def _const_eval(node: ast.AST, env: Mapping[str, Decimal | str]) -> tuple[bool, Decimal | str | None]:
-    """Evaluate a pure-constant Python AST expression (no external variables or I/O)."""
-    if isinstance(node, ast.Constant):
-        if isinstance(node.value, bool):
-            return False, None
-        if isinstance(node.value, (int, float)):
-            try:
-                return True, Decimal(str(node.value))
-            except InvalidOperation:
-                return False, None
-        if isinstance(node.value, str) and len(node.value) <= 400:
-            return True, node.value
-        return False, None
-    if isinstance(node, ast.Name):
-        return (True, env[node.id]) if node.id in env else (False, None)
+_Taint = Literal["none", "data", "ratio", "factor", "factor_pow", "rate"]
+_USABLE_TAINT = frozenset({"data", "ratio", "rate"})
+_PY_BUILTINS = frozenset(dir(builtins))
+_SANDBOX_FORBIDDEN = frozenset({"eval", "exec", "compile", "__import__", "getattr", "globals", "locals", "vars"})
+_SANDBOX_LOADERS = frozenset({
+    "open", "load", "load_workbook", "read_csv", "read_excel", "read_parquet", "read_json", "read_table",
+    "read_fwf", "read_sql", "read_sql_query", "read_html", "read_feather", "read_text", "read_bytes",
+    "loadtxt", "genfromtxt", "connect", "PdfReader", "Document", "Presentation",
+})
+_SANDBOX_STRINGIO = frozenset({"StringIO", "BytesIO"})
+_SANDBOX_SCALES = frozenset(
+    Decimal(str(n))
+    for n in (
+        1, 2, 3, 4, 5, 6, 7, 10, 12, 24, 52, 100, 252, 360, 365,
+        1_000, 10_000, 1_000_000, 1_000_000_000,
+        "0.01", "0.001", "0.0001", "0.000001", "0.000000001",
+    )
+)
+_SANDBOX_RATE_SCALES = frozenset(Decimal(str(n)) for n in (1, 2, 3, 4, 12, 100, 360, 365, 10_000))
+_SANDBOX_MUTATING_METHODS = frozenset({
+    "add", "sub", "mul", "div", "truediv", "floordiv", "radd", "rsub", "rmul", "rdiv",
+    "fillna", "clip", "replace", "assign", "where", "mask", "insert", "apply", "map", "eval", "query",
+})
+_SANDBOX_WRITE_METHODS = frozenset({"write_text", "write_bytes"})
+
+
+def _num_literal(node: ast.AST) -> Decimal | None:
+    if isinstance(node, ast.Constant) and not isinstance(node.value, bool) and isinstance(node.value, (int, float)):
+        try:
+            return Decimal(str(node.value))
+        except InvalidOperation:
+            return None
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-        ok, v = _const_eval(node.operand, env)
-        if ok and isinstance(v, Decimal):
-            return True, (-v if isinstance(node.op, ast.USub) else v)
-        return False, None
-    if isinstance(node, ast.BinOp):
-        ok1, a = _const_eval(node.left, env)
-        ok2, b = _const_eval(node.right, env)
-        if not (ok1 and ok2):
-            return False, None
-        if isinstance(a, Decimal) and isinstance(b, Decimal):
-            try:
-                if isinstance(node.op, ast.Add):
-                    return True, a + b
-                if isinstance(node.op, ast.Sub):
-                    return True, a - b
-                if isinstance(node.op, ast.Mult):
-                    return True, a * b
-                if isinstance(node.op, ast.Div) and b != 0:
-                    return True, a / b
-                if isinstance(node.op, ast.FloorDiv) and b != 0:
-                    return True, a // b
-                if isinstance(node.op, ast.Pow) and abs(b) <= 20 and a >= 0:
-                    return True, a**b
-            except (DecimalException, ZeroDivisionError, OverflowError):
-                return False, None
-        if isinstance(node.op, ast.Add) and isinstance(a, str) and isinstance(b, str) and len(a) + len(b) <= 400:
-            return True, a + b
-        if isinstance(node.op, ast.Mult):
-            if isinstance(a, str) and isinstance(b, Decimal) and b == int(b) and 0 <= int(b) <= 20 and len(a) * int(b) <= 400:
-                return True, a * int(b)
-            if isinstance(b, str) and isinstance(a, Decimal) and a == int(a) and 0 <= int(a) <= 20 and len(b) * int(a) <= 400:
-                return True, b * int(a)
-        return False, None
-    if isinstance(node, ast.JoinedStr):
-        parts: list[str] = []
-        for item in node.values:
-            if isinstance(item, ast.FormattedValue):
-                ok, v = _const_eval(item.value, env)
-                if not ok or v is None:
-                    return False, None
-                parts.append(str(v))
-            else:
-                ok, v = _const_eval(item, env)
-                if not ok or not isinstance(v, str):
-                    return False, None
-                parts.append(v)
-        joined = "".join(parts)
-        return (True, joined) if len(joined) <= 400 else (False, None)
-    if (
+        v = _num_literal(node.operand)
+        return (-v if isinstance(node.op, ast.USub) else v) if v is not None else None
+    return None
+
+
+def _is_plain_str_decoration(node: ast.AST) -> bool:
+    """Plain string literal or digit-free separator decoration like ``'=' * 40``."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return True
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        for a, b in ((node.left, node.right), (node.right, node.left)):
+            if isinstance(a, ast.Constant) and isinstance(a.value, str) and not re.search(r"\d", a.value):
+                n = _num_literal(b)
+                if n is not None and n == int(n) and 0 <= int(n) <= 200:
+                    return True
+    return False
+
+
+def _is_empty_container(node: ast.AST) -> bool:
+    if isinstance(node, (ast.List, ast.Dict, ast.Set)):
+        return not (node.elts if isinstance(node, (ast.List, ast.Set)) else node.keys)
+    return (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
-        and node.func.id in ("str", "int", "float", "round", "abs")
-        and len(node.args) == 1
+        and node.func.id in ("list", "dict", "set")
+        and not node.args
         and not node.keywords
-    ):
-        ok, v = _const_eval(node.args[0], env)
-        if not ok or v is None:
-            return False, None
-        try:
-            if node.func.id == "str":
-                return True, str(v)
-            if node.func.id == "int":
-                return True, Decimal(int(v))
-            if node.func.id == "float":
-                return True, Decimal(str(float(v)))
-            if node.func.id == "round" and isinstance(v, Decimal):
-                return True, round(v)
-            if node.func.id == "abs" and isinstance(v, Decimal):
-                return True, abs(v)
-        except (ValueError, InvalidOperation, OverflowError):
-            return False, None
-    return False, None
+    )
+
+
+def _is_open_write(node: ast.Call) -> bool:
+    name = node.func.id if isinstance(node.func, ast.Name) else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+    if name in _SANDBOX_WRITE_METHODS:
+        return True
+    if name != "open":
+        return False
+    mode_node = node.args[1] if len(node.args) >= 2 else next((kw.value for kw in node.keywords if kw.arg == "mode"), None)
+    if isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str):
+        return any(ch in mode_node.value for ch in ("w", "a", "x", "+"))
+    return False
+
+
+class _SandboxFlow:
+    """Positive data-flow tracker for sandbox Python snippets.
+
+    A figure printed by a sandbox step counts as ``calculated`` only when every computed value printed along the
+    output path traces back to loaded files/tables (or prior-cell data variables) using valid arithmetic — never
+    hardcoded numbers, ``sum([500, 499])``, in-memory ``StringIO``/``DataFrame`` literals, or control-flow laundering.
+    """
+
+    def __init__(self) -> None:
+        self.taint: dict[str, _Taint] = {}
+        self.assigned: set[str] = set()
+        self.imported: set[str] = set()
+        self.zero_vars: set[str] = set()
+        self.one_vars: set[str] = set()
+        self.empty_containers: set[str] = set()
+        self.stringio_vars: set[str] = set()
+        self.aliases: dict[str, str] = {}
+        self.helper_fns: dict[str, ast.FunctionDef] = {}
+        self.rejected = False
+        self.has_tainted_output = False
+
+    def _clone(self) -> _SandboxFlow:
+        c = _SandboxFlow()
+        c.taint = dict(self.taint)
+        c.assigned = set(self.assigned)
+        c.imported = set(self.imported)
+        c.zero_vars = set(self.zero_vars)
+        c.one_vars = set(self.one_vars)
+        c.empty_containers = set(self.empty_containers)
+        c.stringio_vars = set(self.stringio_vars)
+        c.aliases = dict(self.aliases)
+        c.helper_fns = dict(self.helper_fns)
+        return c
+
+    def _canon_key(self, node: ast.AST) -> str:
+        if isinstance(node, ast.Name):
+            cur = node.id
+            seen: set[str] = set()
+            while cur in self.aliases and cur not in seen:
+                seen.add(cur)
+                cur = self.aliases[cur]
+            return f"Name({cur})"
+        return ast.dump(node)
+
+    def _is_stringio_expr(self, node: ast.AST) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in self.stringio_vars
+        if isinstance(node, ast.Call):
+            fn = node.func.id if isinstance(node.func, ast.Name) else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+            return fn in _SANDBOX_STRINGIO
+        return False
+
+    def _set_var(self, name: str, t: _Taint, rhs: ast.AST | None = None) -> None:
+        self.assigned.add(name)
+        self.taint[name] = t
+        self.zero_vars.discard(name)
+        self.one_vars.discard(name)
+        self.empty_containers.discard(name)
+        self.stringio_vars.discard(name)
+        self.aliases.pop(name, None)
+        if rhs is not None:
+            num = _num_literal(rhs)
+            if num == 0:
+                self.zero_vars.add(name)
+            elif num == 1:
+                self.one_vars.add(name)
+            if _is_empty_container(rhs):
+                self.empty_containers.add(name)
+            if self._is_stringio_expr(rhs):
+                self.stringio_vars.add(name)
+            if isinstance(rhs, ast.Name):
+                self.aliases[name] = self.aliases.get(rhs.id, rhs.id)
+
+    def _assign_target(self, target: ast.AST, t: _Taint, rhs: ast.AST | None = None) -> None:
+        if isinstance(target, ast.Name):
+            self._set_var(target.id, t, rhs)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            if isinstance(rhs, (ast.Tuple, ast.List)) and len(rhs.elts) == len(target.elts):
+                for elt_t, elt_r in zip(target.elts, rhs.elts, strict=True):
+                    self._assign_target(elt_t, self.eval_expr(elt_r), elt_r)
+            else:
+                for elt in target.elts:
+                    self._assign_target(elt, t)
+        elif isinstance(target, ast.Starred):
+            self._assign_target(target.value, t)
+        elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+            vname = target.value.id
+            if t in _USABLE_TAINT and (vname in self.empty_containers or self.taint.get(vname) in _USABLE_TAINT):
+                self.taint[vname] = "data"
+                self.empty_containers.discard(vname)
+            else:
+                self.taint[vname] = "none"
+                self.empty_containers.discard(vname)
+
+    def eval_expr(self, node: ast.AST) -> _Taint:
+        if self.rejected:
+            return "none"
+        if isinstance(node, ast.Constant):
+            return "none"
+        if isinstance(node, ast.Name):
+            if node.id in self.assigned:
+                return self.taint.get(node.id, "none")
+            if node.id in self.imported or node.id in _PY_BUILTINS or node.id in self.helper_fns:
+                return "none"
+            # Free session variable loaded in an earlier notebook cell (is_primary already requires s.inputs).
+            return "data"
+        if isinstance(node, ast.UnaryOp):
+            if isinstance(node.op, (ast.UAdd, ast.USub)):
+                t = self.eval_expr(node.operand)
+                return t if t in _USABLE_TAINT else "none"
+            return "none"
+        if isinstance(node, ast.Attribute):
+            return "data" if self.eval_expr(node.value) in _USABLE_TAINT else "none"
+        if isinstance(node, ast.Subscript):
+            # Taint flows ONLY from the indexed collection, never from the index/slice ([999][len(df) % 1]).
+            return "data" if self.eval_expr(node.value) in _USABLE_TAINT else "none"
+        if isinstance(node, ast.IfExp):
+            # Both branches must be tainted (closes 999 if len(df) else 0).
+            bt, ot = self.eval_expr(node.body), self.eval_expr(node.orelse)
+            return "data" if (bt in _USABLE_TAINT and ot in _USABLE_TAINT) else "none"
+        if isinstance(node, ast.BoolOp):
+            # Every operand must be tainted (closes len(df) and 999).
+            vals = [self.eval_expr(v) for v in node.values]
+            return "data" if vals and all(v in _USABLE_TAINT for v in vals) else "none"
+        if isinstance(node, ast.Compare):
+            return "none"
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            if not node.elts:
+                return "none"
+            vals = [self.eval_expr(e) for e in node.elts]
+            return "data" if all(v in _USABLE_TAINT for v in vals) else "none"
+        if isinstance(node, ast.Dict):
+            if not node.values:
+                return "none"
+            vals = [self.eval_expr(v) for v in node.values]
+            return "data" if all(v in _USABLE_TAINT for v in vals) else "none"
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            return self._eval_comp(node.elt, node.generators)
+        if isinstance(node, ast.DictComp):
+            return self._eval_comp(node.value, node.generators)
+        if isinstance(node, ast.NamedExpr):
+            t = self.eval_expr(node.value)
+            self._set_var(node.target.id, t, node.value)
+            return t
+        if isinstance(node, ast.JoinedStr):
+            fvals = [v for v in node.values if isinstance(v, ast.FormattedValue)]
+            if not fvals:
+                return "none"
+            for fv in fvals:
+                if fv.format_spec and any(isinstance(x, ast.FormattedValue) for x in ast.walk(fv.format_spec)):
+                    return "none"
+                if self.eval_expr(fv.value) not in _USABLE_TAINT:
+                    return "none"
+            return "data"
+        if isinstance(node, ast.BinOp):
+            return self._eval_binop(node)
+        if isinstance(node, ast.Call):
+            return self._eval_call(node)
+        return "none"
+
+    def _eval_comp(self, elt: ast.AST, generators: list[ast.comprehension]) -> _Taint:
+        sub = self._clone()
+        any_iter_tainted = False
+        for gen in generators:
+            it = sub.eval_expr(gen.iter)
+            if it in _USABLE_TAINT:
+                any_iter_tainted = True
+            sub._assign_target(gen.target, "data" if it in _USABLE_TAINT else "none")
+        elt_t = sub.eval_expr(elt)
+        if elt_t in _USABLE_TAINT:
+            return "data"
+        # Allow row-counting generator expressions like sum(1 for r in rows if ...).
+        if any_iter_tainted and _num_literal(elt) == 1:
+            return "data"
+        return "none"
+
+    def _eval_binop(self, node: ast.BinOp) -> _Taint:
+        if isinstance(node.op, (ast.Sub, ast.Div, ast.FloorDiv)) and self._canon_key(node.left) == self._canon_key(node.right):
+            return "none"
+        lt, rt = self.eval_expr(node.left), self.eval_expr(node.right)
+        ln, rn = _num_literal(node.left), _num_literal(node.right)
+
+        # "%" string formatting: "Revenue is $%.1fM" % rev
+        if isinstance(node.op, ast.Mod) and isinstance(node.left, ast.Constant) and isinstance(node.left.value, str):
+            return "data" if rt in _USABLE_TAINT else "none"
+
+        if isinstance(node.op, (ast.Add, ast.Sub)):
+            if lt in _USABLE_TAINT and rt in _USABLE_TAINT:
+                return "data"
+            # String concatenation of plain label + tainted string.
+            if isinstance(node.op, ast.Add):
+                if _is_plain_str_decoration(node.left) and rt in _USABLE_TAINT:
+                    return "data"
+                if _is_plain_str_decoration(node.right) and lt in _USABLE_TAINT:
+                    return "data"
+            # Only literal 1 may be added/subtracted with a tainted value (a / b - 1, 1 - a / b, (1 + r) ** k - 1).
+            if isinstance(node.op, ast.Sub):
+                if lt in ("ratio", "factor_pow") and rn == 1:
+                    return "rate"
+                if ln == 1 and rt in ("ratio", "factor_pow"):
+                    return "rate"
+                if ln == 1 and rt in _USABLE_TAINT:
+                    return "factor"
+                return "none"
+            if (lt in _USABLE_TAINT and rn == 1) or (rt in _USABLE_TAINT and ln == 1):
+                return "factor"
+            return "none"
+
+        if isinstance(node.op, (ast.Mult, ast.Div, ast.FloorDiv, ast.Mod)):
+            if ln == 0 or rn == 0:
+                return "none"
+            if lt != "none" and rt != "none":
+                if isinstance(node.op, ast.Mult):
+                    return "data"
+                return "ratio" if (lt in _USABLE_TAINT and rt in _USABLE_TAINT) else "data"
+            tainted, num = (lt, rn) if lt != "none" else (rt, ln)
+            if tainted in ("none", "factor", "factor_pow") or num is None:
+                return "none"
+            if tainted == "rate":
+                return "rate" if abs(num) in _SANDBOX_RATE_SCALES else "none"
+            return "data" if abs(num) in _SANDBOX_SCALES else "none"
+
+        if isinstance(node.op, ast.Pow):
+            if lt == "none" or rn == 0:
+                return "none"
+            if lt == "factor":
+                return "factor_pow"
+            if lt == "ratio":
+                return "factor_pow"
+            return "data" if lt in _USABLE_TAINT else "none"
+
+        return "none"
+
+    def _eval_call(self, node: ast.Call) -> _Taint:
+        fn_name = (
+            node.func.id
+            if isinstance(node.func, ast.Name)
+            else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+        )
+        if fn_name in _SANDBOX_FORBIDDEN or _is_open_write(node):
+            self.rejected = True
+            return "none"
+
+        # File/table data loaders (unless reading an in-memory StringIO/BytesIO literal).
+        if fn_name in _SANDBOX_LOADERS:
+            if any(self._is_stringio_expr(a) for a in node.args):
+                return "none"
+            if isinstance(node.func, ast.Attribute) and self._is_stringio_expr(node.func.value):
+                return "none"
+            return "data"
+
+        # Method call on an object: obj.method(...)
+        if isinstance(node.func, ast.Attribute):
+            obj_t = self.eval_expr(node.func.value)
+            if fn_name == "format":
+                vals = [self.eval_expr(a) for a in node.args] + [self.eval_expr(kw.value) for kw in node.keywords]
+                return "data" if vals and all(v in _USABLE_TAINT for v in vals) else "none"
+            if obj_t in _USABLE_TAINT:
+                if fn_name in _SANDBOX_MUTATING_METHODS:
+                    all_args = [*node.args, *(kw.value for kw in node.keywords)]
+                    if fn_name == "fillna" and len(all_args) == 1 and _num_literal(all_args[0]) == 0:
+                        return "data"
+                    if fn_name in ("mul", "div", "truediv") and len(all_args) == 1:
+                        num = _num_literal(all_args[0])
+                        if num is not None and abs(num) in _SANDBOX_SCALES:
+                            return "data"
+                    if all_args and all(self.eval_expr(a) in _USABLE_TAINT for a in all_args):
+                        return "data"
+                    return "none"
+                return "data"
+            # Module function call (e.g. csv.DictReader(f), json.load(f), np.sum(arr), pd.to_numeric(s)).
+            return self._eval_func_args(fn_name, node)
+
+        # User-defined helper function in the same snippet.
+        if fn_name in self.helper_fns:
+            return self._eval_helper_call(self.helper_fns[fn_name], node)
+
+        return self._eval_func_args(fn_name, node)
+
+    def _eval_func_args(self, fn_name: str, node: ast.Call) -> _Taint:
+        if not node.args:
+            return "none"
+        arg_taints = [self.eval_expr(a) for a in node.args]
+        if fn_name == "round":
+            return arg_taints[0] if arg_taints[0] in _USABLE_TAINT else "none"
+        if fn_name == "sum":
+            if arg_taints[0] not in _USABLE_TAINT:
+                return "none"
+            if len(node.args) >= 2 and _num_literal(node.args[1]) != 0 and arg_taints[1] not in _USABLE_TAINT:
+                return "none"
+            return "data"
+        if fn_name in ("min", "max"):
+            return "data" if all(t in _USABLE_TAINT for t in arg_taints) else "none"
+        if fn_name in ("average", "weighted_average"):
+            kw_w = next((kw.value for kw in node.keywords if kw.arg == "weights"), None)
+            if arg_taints[0] not in _USABLE_TAINT:
+                return "none"
+            if kw_w is not None and self.eval_expr(kw_w) not in _USABLE_TAINT:
+                return "none"
+            return "data"
+        # General single/multi-input transform: first arg must be tainted, and no untainted arbitrary numeric args.
+        if arg_taints[0] not in _USABLE_TAINT:
+            return "none"
+        for a, t in zip(node.args[1:], arg_taints[1:], strict=True):
+            num = _num_literal(a)
+            if num is not None and t == "none" and abs(num) not in _SANDBOX_SCALES and num != 0:
+                return "none"
+        return "data"
+
+    def _eval_helper_call(self, fn_def: ast.FunctionDef, call: ast.Call) -> _Taint:
+        params = [a.arg for a in fn_def.args.args]
+        if not params or len(call.args) > len(params):
+            return "none"
+        sub = self._clone()
+        any_tainted = False
+        for pname, arg in zip(params, call.args, strict=False):
+            at = self.eval_expr(arg)
+            if at in _USABLE_TAINT:
+                any_tainted = True
+            sub._set_var(pname, at, arg)
+        for kw in call.keywords:
+            if kw.arg and kw.arg in params:
+                at = self.eval_expr(kw.value)
+                if at in _USABLE_TAINT:
+                    any_tainted = True
+                sub._set_var(kw.arg, at, kw.value)
+        if not any_tainted:
+            return "none"
+        ret_taints: list[_Taint] = []
+        for st in fn_def.body:
+            if isinstance(st, ast.Return) and st.value is not None:
+                ret_taints.append(sub.eval_expr(st.value))
+            else:
+                sub._exec_stmt(st, is_last=False)
+        if sub.rejected or not ret_taints:
+            return "none"
+        return ret_taints[0] if all(t in _USABLE_TAINT for t in ret_taints) else "none"
+
+    def _check_output_arg(self, node: ast.AST) -> bool:
+        """Validate one argument printed/written to output; sets ``has_tainted_output`` when tainted."""
+        if _is_plain_str_decoration(node):
+            return True
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return self._check_output_arg(node.left) and self._check_output_arg(node.right)
+        t = self.eval_expr(node)
+        if t in _USABLE_TAINT:
+            self.has_tainted_output = True
+            return True
+        return False
+
+    def _exec_stmt(self, stmt: ast.AST, *, is_last: bool) -> None:
+        if self.rejected:
+            return
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                self.imported.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(stmt, ast.ImportFrom):
+            for alias in stmt.names:
+                self.imported.add(alias.asname or alias.name)
+        elif isinstance(stmt, ast.FunctionDef):
+            self.helper_fns[stmt.name] = stmt
+        elif isinstance(stmt, ast.Assign):
+            t = self.eval_expr(stmt.value)
+            for target in stmt.targets:
+                self._assign_target(target, t, stmt.value)
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            t = self.eval_expr(stmt.value)
+            self._assign_target(stmt.target, t, stmt.value)
+        elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+            name = stmt.target.id
+            rt = self.eval_expr(stmt.value)
+            if isinstance(stmt.op, (ast.Add, ast.Sub)):
+                if rt in _USABLE_TAINT and (self.taint.get(name) in _USABLE_TAINT or name in self.zero_vars):
+                    self._set_var(name, "data")
+                else:
+                    self._set_var(name, "none")
+            elif isinstance(stmt.op, (ast.Mult, ast.Div)):
+                rn = _num_literal(stmt.value)
+                if (rt in _USABLE_TAINT and (self.taint.get(name) in _USABLE_TAINT or name in self.one_vars)) or (
+                    self.taint.get(name) in _USABLE_TAINT and rn is not None and abs(rn) in _SANDBOX_SCALES
+                ):
+                    self._set_var(name, "data")
+                else:
+                    self._set_var(name, "none")
+            else:
+                self._set_var(name, "none")
+        elif isinstance(stmt, ast.With):
+            for item in stmt.items:
+                ct = self.eval_expr(item.context_expr)
+                if item.optional_vars is not None:
+                    self._assign_target(item.optional_vars, ct)
+            for sub in stmt.body:
+                self._exec_stmt(sub, is_last=False)
+        elif isinstance(stmt, ast.For):
+            it = self.eval_expr(stmt.iter)
+            self._assign_target(stmt.target, "data" if it in _USABLE_TAINT else "none")
+            for sub in stmt.body:
+                self._exec_stmt(sub, is_last=False)
+        elif isinstance(stmt, ast.If):
+            for sub in stmt.body:
+                self._exec_stmt(sub, is_last=False)
+            for sub in stmt.orelse:
+                self._exec_stmt(sub, is_last=False)
+        elif isinstance(stmt, ast.Expr):
+            val = stmt.value
+            if isinstance(val, ast.Call):
+                fn = val.func.id if isinstance(val.func, ast.Name) else (val.func.attr if isinstance(val.func, ast.Attribute) else "")
+                if fn in _SANDBOX_FORBIDDEN or _is_open_write(val):
+                    self.rejected = True
+                    return
+                # List/set mutation: vals.append(x) / vals.extend(xs)
+                if isinstance(val.func, ast.Attribute) and fn in ("append", "extend") and isinstance(val.func.value, ast.Name) and val.args:
+                    vname = val.func.value.id
+                    at = self.eval_expr(val.args[0])
+                    if at in _USABLE_TAINT and (vname in self.empty_containers or self.taint.get(vname) in _USABLE_TAINT):
+                        self.taint[vname] = "data"
+                        self.empty_containers.discard(vname)
+                    else:
+                        self.taint[vname] = "none"
+                        self.empty_containers.discard(vname)
+                    return
+                is_print = isinstance(val.func, ast.Name) and val.func.id in ("print", "display")
+                is_write = isinstance(val.func, ast.Attribute) and val.func.attr in ("write", "display")
+                if is_print or is_write:
+                    for kw in val.keywords:
+                        if (
+                            kw.arg in ("sep", "end")
+                            and isinstance(kw.value, ast.Constant)
+                            and isinstance(kw.value.value, str)
+                            and re.search(r"\d", kw.value.value)
+                        ):
+                            self.rejected = True
+                            return
+                    for arg in val.args:
+                        if not self._check_output_arg(arg):
+                            self.rejected = True
+                            return
+                    return
+            t = self.eval_expr(val)
+            if is_last and t in _USABLE_TAINT:
+                self.has_tainted_output = True
 
 
 def _sandbox_code_provenance_ok(code: str, part: Figure | None) -> bool:
-    """True only when sandbox code uses non-constant data and does not hardcode or constant-fold ``part``."""
+    """True only when sandbox code shows a clean data-flow path from loaded data to every printed figure."""
     if not code or not code.strip():
         return False
     if part is not None and matching_figures(part, figures_in(code)):
@@ -511,70 +1042,50 @@ def _sandbox_code_provenance_ok(code: str, part: Figure | None) -> bool:
         tree = ast.parse(code)
     except (SyntaxError, ValueError, RecursionError):
         return False
-    const_env: dict[str, Decimal | str] = {}
-    const_strings: list[str] = []
-    const_nums: list[Decimal] = []
-    has_dynamic_output = False
-    for stmt in tree.body:
-        if (
-            isinstance(stmt, ast.Assign)
-            and len(stmt.targets) == 1
-            and isinstance(stmt.targets[0], ast.Name)
-        ):
-            name = stmt.targets[0].id
-            ok, val = _const_eval(stmt.value, const_env)
-            if ok and val is not None:
-                const_env[name] = val
-            else:
-                const_env.pop(name, None)
-        else:
-            for target in ast.walk(stmt):
-                if isinstance(target, ast.Name) and isinstance(target.ctx, ast.Store):
-                    const_env.pop(target.id, None)
-        for node in ast.walk(stmt):
-            if isinstance(node, (ast.BinOp, ast.UnaryOp, ast.JoinedStr, ast.Call)):
-                ok, val = _const_eval(node, const_env)
-                if ok and val is not None:
-                    if isinstance(val, str):
-                        const_strings.append(val)
-                    else:
-                        const_nums.append(val)
-            if isinstance(node, ast.Call):
-                is_print = isinstance(node.func, ast.Name) and node.func.id == "print"
-                is_write = isinstance(node.func, ast.Attribute) and node.func.attr in ("write", "display")
-                if (is_print or is_write) and any(not _const_eval(arg, const_env)[0] for arg in node.args):
-                    has_dynamic_output = True
-        if isinstance(stmt, ast.Expr) and not isinstance(stmt.value, ast.Call) and not _const_eval(stmt.value, const_env)[0]:
-            has_dynamic_output = True
-    if not has_dynamic_output:
+    if not tree.body:
         return False
-    if part is not None:
-        for text in const_strings:
-            if matching_figures(part, figures_in(text)):
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+            )
+            if fn in _SANDBOX_FORBIDDEN or _is_open_write(node):
                 return False
-        for num in const_nums:
-            probe = Figure(num, Decimal(1), "amount", False, False, str(num))
-            if matching_figures(part, [probe]):
-                return False
-            if (
-                part.kind == "amount"
-                and part.has_unit
-                and any(abs(num.scaleb(n) - part.value) <= part.step / 2 for n in (3, 6, 9))
-            ):
-                return False
-    return True
+    flow = _SandboxFlow()
+    for idx, stmt in enumerate(tree.body):
+        flow._exec_stmt(stmt, is_last=(idx == len(tree.body) - 1))
+        if flow.rejected:
+            return False
+    return flow.has_tainted_output
+
+
+def _strip_domain_compounds(text: str) -> str:
+    cleaned = re.sub(r"\bno\.\s*\d", " ", text.casefold())
+    cleaned = _DOMAIN_COMPOUNDS_RE.sub(" ", cleaned)
+    return cleaned.replace("'", "").replace("’", "")
 
 
 def _has_negation(text: str) -> bool:
-    """True when ``text`` contains a negation, breach, failure, or exclusion cue (defer to checker)."""
-    cleaned = re.sub(r"\bno\.\s*\d", " ", text.casefold())
-    cleaned = cleaned.replace("'", "").replace("’", "")
-    tokens = re.findall(r"[a-z]+", cleaned)
+    """True when ``text`` contains a truth-inverting negation, breach, or failure cue (defer to checker)."""
+    tokens = re.findall(r"[a-z]+", _strip_domain_compounds(text))
     return bool(_NEGATIONS.intersection(tokens))
 
 
-def _clause(text: str, start: int, end: int, other_spans: Sequence[tuple[int, int]]) -> tuple[str, bool]:
-    """Narrow ``text`` to the clause owning ``[start:end]``; second value is False if another figure shares it ambiguously."""
+def _has_exclusion(text: str) -> bool:
+    tokens = re.findall(r"[a-z]+", _strip_domain_compounds(text))
+    return bool(_EXCLUSIONS.intersection(tokens))
+
+
+def _clause(
+    text: str, start: int, end: int, other_spans: Sequence[tuple[int, int]]
+) -> tuple[str, bool, str]:
+    """Narrow ``text`` to the clause owning ``[start:end]``; returns ``(clause, clear, lead_subject)``.
+
+    ``lead_subject`` is the text before the first span in the sentence, used only when a trailing parallel clause
+    like ``"$344M in FY2025"`` carries no metric words of its own.
+    """
     line_lo = text.rfind("\n", 0, start) + 1
     line_hi = text.find("\n", end)
     line_hi = len(text) if line_hi < 0 else line_hi
@@ -584,9 +1095,11 @@ def _clause(text: str, start: int, end: int, other_spans: Sequence[tuple[int, in
 
     lo, hi = sent_lo, sent_hi
     ambiguous = False
+    first_span_lo = start
     for os_, oe in other_spans:
         if (os_, oe) == (start, end) or oe <= sent_lo or os_ >= sent_hi:
             continue
+        first_span_lo = min(first_span_lo, os_)
         if oe <= start:
             between = text[oe:start]
             if _RANGE_GAP_RE.fullmatch(between):
@@ -608,22 +1121,34 @@ def _clause(text: str, start: int, end: int, other_spans: Sequence[tuple[int, in
                 hi = min(hi, end + sep.start())
             else:
                 ambiguous = True
-    return text[lo:hi].strip(), not ambiguous
+    lead = text[sent_lo:first_span_lo].strip() if first_span_lo > sent_lo and lo > first_span_lo else ""
+    return text[lo:hi].strip(), not ambiguous, lead
 
 
 def _topic_stems(text: str, *, allow_proper_nouns: bool) -> set[str]:
-    """Metric/subject stems in ``text``. Prefer non-Title-Case words (and all-caps acronyms like EBITDA) so a shared
-    company name ('Northwind') cannot make 'Northwind cash' match 'Northwind debt'."""
+    """Substantive metric/subject stems in ``text``.
+
+    Excludes company proper nouns (unless they are financial nouns like 'Revolving Credit Facility') and avoids
+    matching solely on generic qualifiers like 'net' or 'adjusted' ('Net debt' must not match 'Net revenue').
+    """
     all_words = _words(text)
+    if not all_words:
+        return set()
     if allow_proper_nouns:
-        return {_stem(w) for w in all_words}
+        substantive = {_stem(w) for w in all_words if w not in _QUALIFIERS}
+        return substantive or {_stem(w) for w in all_words}
     proper = {
         w.casefold()
         for w in re.findall(r"\b[A-Z][a-z][\w&'-]*\b", text)
-        if w.casefold() not in _STOP
+        if w.casefold() not in _STOP and w.casefold() not in _FINANCIAL_NOUNS
     }
-    preferred = {_stem(w) for w in all_words if w not in proper}
-    return preferred or {_stem(w) for w in all_words}
+    non_proper = [w for w in all_words if w not in proper]
+    substantive = {_stem(w) for w in non_proper if w not in _QUALIFIERS}
+    if substantive:
+        return substantive
+    if non_proper:
+        return {_stem(w) for w in non_proper}
+    return {_stem(w) for w in all_words}
 
 
 def _same_subject(
@@ -633,9 +1158,11 @@ def _same_subject(
     hit: Figure | DateMention,
     *,
     other_spans: Sequence[tuple[int, int]] = (),
+    cell_ctx: TableRowContext | None = None,
 ) -> bool:
     """The words around the figure or date must match too: 344 as EBITDA doesn't support 344 as revenue, swapped
-    metrics in one sentence defer to the checker, and negations never auto-pass."""
+    metrics in one sentence defer to the checker, multi-column table cells keep their row and column header, and
+    negations or conflicting dates never auto-pass."""
     if claim.kind == "cell":
         near_mine = claim.context
     else:
@@ -646,15 +1173,37 @@ def _same_subject(
                 if isinstance(part, Figure)
                 else [(claim.text.find(x.raw), claim.text.find(x.raw) + len(x.raw)) for x in claim.dates if claim.text.find(x.raw) >= 0]
             )
-            near_mine, _ = _clause(claim.text, at, at + len(part.raw), claim_others)
+            near_mine, _, mine_lead = _clause(claim.text, at, at + len(part.raw), claim_others)
+            if mine_lead and not _topic_stems(near_mine, allow_proper_nouns=False):
+                near_mine = f"{mine_lead} {near_mine}"
         else:
             near_mine = claim.text
 
-    near_hit, clear = _clause(source, hit.start, hit.end, other_spans)
+    if cell_ctx is not None:
+        col_name = (
+            cell_ctx.columns[cell_ctx.col_index]
+            if cell_ctx.col_index is not None and cell_ctx.col_index < len(cell_ctx.columns)
+            else ""
+        )
+        cell_text = (
+            cell_ctx.cells[cell_ctx.col_index]
+            if cell_ctx.col_index is not None and cell_ctx.col_index < len(cell_ctx.cells)
+            else hit.raw
+        )
+        near_hit = " ".join(p for p in (cell_ctx.row_label, col_name, cell_text) if p)
+        clear = True
+    else:
+        near_hit, clear, hit_lead = _clause(source, hit.start, hit.end, other_spans)
+        if clear and hit_lead:
+            hit_stems = _topic_stems(near_hit, allow_proper_nouns=False)
+            if not hit_stems or hit_stems <= {"yoy", "qoq", "mom"}:
+                near_hit = f"{hit_lead} {near_hit}"
     if not clear:
         return False
 
     if _has_negation(near_mine) or _has_negation(near_hit):
+        return False
+    if _has_exclusion(near_mine) != _has_exclusion(near_hit):
         return False
 
     topics = _topic_stems(near_mine, allow_proper_nouns=claim.kind == "cell")
@@ -663,9 +1212,21 @@ def _same_subject(
         return False
 
     if isinstance(part, Figure):
+        # Conflicting period/year dates between the claim's clause and the source's clause/column reject the match.
+        mine_dates = dates_in(near_mine)
+        hit_dates = dates_in(near_hit)
+        if mine_dates and hit_dates and not any(matching_dates(md, hit_dates) for md in mine_dates):
+            return False
         close_mine = set(re.findall(r"[a-z]+", near_mine.casefold()))
         close_hit = set(re.findall(r"[a-z]+", near_hit.casefold()))
-        for one, other in ((_UP, _DOWN), (_BELOW, _ABOVE)):
+        # Don't confuse an actual reported metric with a covenant/limit/floor/cap or forward target/guidance.
+        if bool(close_mine & _HARD_LIMIT_ROLES) != bool(close_hit & _HARD_LIMIT_ROLES):
+            return False
+        if (close_hit & _TARGET_ROLES) and not (close_mine & (_TARGET_ROLES | _HARD_LIMIT_ROLES)):
+            return False
+        for one, other in ((_UP, _DOWN), (_BELOW, _ABOVE), (_GROSS, _NET)):
+            if (close_mine & one and close_mine & other) or (close_hit & one and close_hit & other):
+                return False
             for a, b in ((one, other), (other, one)):
                 if close_mine & a and not close_mine & b and close_hit & b and not close_hit & a:
                     return False
@@ -733,11 +1294,68 @@ def dedupe(refs: Iterable[EvidenceRef], limit: int = 4) -> list[EvidenceRef]:
 # ---------------------------------------------------------------- re-checking what the agent proposed
 
 
-def _covers(claim: Claim, quotes: Sequence[str]) -> tuple[list[Figure], int]:
-    """Which figures of the claim no quote has, and how many of its dates and quoted words are missing."""
-    missing = [f for f in claim.figures if not any(matching_figures(f, figures_in(q)) for q in quotes)]
-    others = sum(not any(matching_dates(d, dates_in(q)) for q in quotes) for d in claim.dates)
-    others += sum(not any(match_quote(q, s) in ("exact", "close") for s in quotes) for q in claim.quotes)
+def _quote_figures_and_cols(quote: str, row_ctx: TableRowContext | None) -> list[tuple[Figure, str]]:
+    """Figures in ``quote`` paired with their table column header (if any), preserving table scale and currency."""
+    if row_ctx and row_ctx.columns:
+        cells = split_table_cells(quote)
+        if cells and len(cells) >= 2:
+            out: list[tuple[Figure, str]] = []
+            for idx, cell in enumerate(cells):
+                col = row_ctx.columns[idx] if idx < len(row_ctx.columns) else ""
+                hdr = row_ctx.cell_header(idx)
+                for fig in figures_in(cell, context=hdr):
+                    out.append((fig, col))
+            if out:
+                return out
+    hdr = row_ctx.header if row_ctx else None
+    return [(fig, "") for fig in figures_in(quote, context=hdr)]
+
+
+def _covers(
+    claim: Claim,
+    quote_ctxs: Sequence[tuple[str, TableRowContext | None]],
+    extra_col_dates: Sequence[DateMention] = (),
+) -> tuple[list[Figure], int]:
+    """Which figures of the claim no quote has, and how many of its dates and quoted words are missing.
+
+    Table scale, currency and column headers travel with quoted table rows so re-checking a checker's row quote
+    doesn't overrule a correct answer due to a lost table banner or column header.
+    """
+    parsed = [(q, ctx, _quote_figures_and_cols(q, ctx)) for q, ctx in quote_ctxs]
+    missing: list[Figure] = []
+    matched_col_dates: list[DateMention] = list(extra_col_dates)
+    for f in claim.figures:
+        at = claim.text.find(f.raw)
+        if at >= 0:
+            claim_others = [(claim.text.find(x.raw), claim.text.find(x.raw) + len(x.raw)) for x in claim.figures if claim.text.find(x.raw) >= 0]
+            local_clause, _, _ = _clause(claim.text, at, at + len(f.raw), claim_others)
+            local_dates = dates_in(local_clause)
+        else:
+            local_dates = claim.dates
+        hit_ok = False
+        for _, _, fig_cols in parsed:
+            for cand_fig, col in fig_cols:
+                if not matching_figures(f, [cand_fig]):
+                    continue
+                col_ds = dates_in(col) if col else []
+                if local_dates and col_ds and not any(matching_dates(ld, col_ds) for ld in local_dates):
+                    continue
+                hit_ok = True
+                matched_col_dates.extend(col_ds)
+                break
+            if hit_ok:
+                break
+        if not hit_ok:
+            missing.append(f)
+
+    quote_dates = [d for q, _, _ in parsed for d in dates_in(q)]
+    if not claim.figures:
+        for _, ctx, _ in parsed:
+            if ctx and ctx.columns:
+                matched_col_dates.extend(d for col in ctx.columns for d in dates_in(col))
+    all_dates = quote_dates + matched_col_dates
+    others = sum(not matching_dates(d, all_dates) for d in claim.dates)
+    others += sum(not any(match_quote(q, s) in ("exact", "close") for s, _, _ in parsed) for q in claim.quotes)
     return missing, others
 
 
@@ -751,47 +1369,67 @@ def recheck(claim: Claim, proposed: dict[str, Any], locate) -> Finding:
 
     said = proposed.get("verdict")
     reason = " ".join(str(proposed.get("reason") or "").split())[:300]
+    ctx_fn = getattr(locate, "context_for", None)
     refs: list[EvidenceRef] = []
+    ref_ctxs: list[tuple[str, TableRowContext | None]] = []
     for s in (proposed.get("sources") or [])[:6]:
         ref = locate(s.get("server"), s.get("object_ref"), s.get("page"), s.get("quote"))
         if ref:
             refs.append(ref)
+            ref_ctxs.append((ref.quote, ctx_fn(ref) if ctx_fn else None))
     if said == "not_supported":
         return Finding("unsupported", "agent", dedupe(refs), note=reason or "The sources don't say this.")
     if said not in ("supported", "calculated", "partly_supported"):
         return Finding("unchecked", "agent", dedupe(refs), note=reason or "The checker couldn't tell.")
 
-    missing, others = _covers(claim, [r.quote for r in refs])
+    missing, others = _covers(claim, ref_ctxs)
     worked: list[dict[str, Any]] = []
+    calc_col_dates: list[DateMention] = []
     problem = ""
     for calc in (proposed.get("calculations") or [])[:4]:
-        inputs, shown, used = {}, [], []
+        inputs, shown, used, used_ctxs = {}, [], [], []
+        this_col_dates: list[DateMention] = []
         for i in (calc.get("inputs") or [])[:8]:
             ref = locate(i.get("server"), i.get("object_ref"), i.get("page"), i.get("quote"))
             value = figures_in(str(i.get("value") or ""))
-            if not ref or len(value) != 1 or not matching_figures(value[0], figures_in(ref.quote)):
+            row_ctx = ctx_fn(ref) if (ref and ctx_fn) else None
+            fig_cols = _quote_figures_and_cols(ref.quote, row_ctx) if ref else []
+            matched_pair = (
+                next(((cf, col) for cf, col in fig_cols if matching_figures(value[0], [cf])), None)
+                if (ref and len(value) == 1)
+                else None
+            )
+            if not ref or len(value) != 1 or matched_pair is None:
                 problem = "An input to this calculation isn't in its source."
                 break
+            if matched_pair[1]:
+                this_col_dates.extend(dates_in(matched_pair[1]))
             name = str(i.get("name") or "")
             inputs[name] = value[0]
             shown.append({"name": name, "value": str(i["value"])[:60], "evidence": ref.model_dump(exclude_none=True)})
             used.append(ref)
+            used_ctxs.append(row_ctx)
         else:
-            expr = str(calc.get("expression") or "")
+            expr = str(calc.get("expression") or calc.get("formula") or "")
             try:
                 result = evaluate(expr, {k: v.value for k, v in inputs.items()})
             except BadFormula as exc:
                 problem = f"The calculation couldn't be confirmed: {exc}."
                 continue
-            hits = [f for f in missing if _equals(f, result, inputs, expr, [r.quote for r in used])]
+            hits = [f for f in missing if _equals(f, result, inputs, expr, [r.quote for r in used], used_ctxs)]
             if not hits:
                 problem = f"The inputs give {_show(result)}, not the figure in the answer."
                 continue
             missing = [f for f in missing if f not in hits]
             refs.extend(used)
+            ref_ctxs.extend((r.quote, c) for r, c in zip(used, used_ctxs, strict=True))
+            calc_col_dates.extend(this_col_dates)
             worked.append(
                 {"figure": hits[0].raw, "expression": expr[:300], "inputs": shown, "result": _show(result)}
             )
+    if worked and others:
+        # Re-check date coverage now that calculation input table columns are confirmed too.
+        _, others = _covers(claim, ref_ctxs, extra_col_dates=calc_col_dates)
     if claim.kind == "statement" and not claim.parts:
         if not refs:
             return Finding("unsupported", "agent", note="No passage behind this was found in the sources.")
@@ -811,6 +1449,7 @@ def _equals(
     inputs: Mapping[str, Figure],
     expression: str = "",
     input_quotes: Sequence[str] = (),
+    input_ctxs: Sequence[TableRowContext | None] = (),
 ) -> bool:
     """Whether ``result`` rounds to the figure as written.
 
@@ -836,6 +1475,7 @@ def _equals(
             options.append(result * 100)
     elif claimed.kind == "amount" and claimed.has_unit and all(not v.has_unit and not v.has_currency for v in inputs.values()):
         scales = {n for q in input_quotes for f in figures_in(q) for n in f.header_scales}
+        scales |= {n for ctx in input_ctxs if ctx for n in ctx.header.scales}
         options += [result.scaleb(n) for n in sorted(scales)]
     elif claimed.kind == "amount" and not claimed.has_unit and not claimed.has_currency and claimed.header_scales:
         options += [result.scaleb(-n) for n in sorted(claimed.header_scales)]

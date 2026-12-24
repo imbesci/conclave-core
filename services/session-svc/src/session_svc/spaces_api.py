@@ -227,7 +227,8 @@ def build_spaces_router(db: Database) -> APIRouter:
             new_permitted = set(info["permitted_label_ids"])
 
             # Inherit the source space's verification mode so forking a required room never drops verification.
-            from .verification import current_check, room_modes
+            from .send_gate import message_provenance_summary
+            from .verification import room_modes
 
             src_vmodes = room_modes(conn, space_id)
             if src_vmodes["mode"] != "off":
@@ -337,7 +338,8 @@ def build_spaces_router(db: Database) -> APIRouter:
                 m_body = m["body"] if isinstance(m["body"], dict) else {}
                 if m_body.get("released") or m_body.get("no_reshare"):
                     continue
-                m_labels = sorted(set(m["label_ids"] or []) | set(div_labels))
+                needs_ver, check_labels = message_provenance_summary(conn, m) if m["kind"] == "agent" else (False, set())
+                m_labels = sorted(set(m["label_ids"] or []) | set(div_labels) | check_labels)
                 if not label_set_readable(m_labels, new_permitted):
                     continue
 
@@ -382,12 +384,7 @@ def build_spaces_router(db: Database) -> APIRouter:
                     new_body["forked_from_space_id"] = space_id
                     new_body["forked_from_message_id"] = m["message_id"]
                     new_body["untrusted"] = True
-                    src_chk = current_check(conn, "message", m["message_id"])
-                    if (
-                        src_vmodes["effective"] == "required"
-                        or m_body.get("verification_required")
-                        or (src_chk and src_chk["required"])
-                    ):
+                    if src_vmodes["effective"] == "required" or needs_ver:
                         new_body["verification_required"] = True
                     new_kind = "agent"
                 else:

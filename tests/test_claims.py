@@ -286,3 +286,267 @@ def test_the_formula_language_is_small():
     ):  # fmt: skip
         with pytest.raises(BadFormula):
             evaluate(bad, x)
+
+
+def test_finding_12_and_w8_formulas_close_constant_injection_while_keeping_ordinary_work():
+    """Finding 12 + W-8: bare numbers may only scale units, count periods, or be 1 in a growth/compounding rate.
+    A floor or cap taken from a source (max(sofr, floor)) works even when binding; a made-up constant doesn't."""
+    # Realistic ordinary financial formulas MUST pass.
+    assert evaluate("a + b + c", {"a": Decimal(120), "b": Decimal(80), "c": Decimal(45)}) == Decimal(245)
+    assert evaluate("sum(a, b, c)", {"a": Decimal(120), "b": Decimal(80), "c": Decimal(45)}) == Decimal(245)
+    assert evaluate("a - b", {"a": Decimal(344), "b": Decimal(320)}) == Decimal(24)
+    assert evaluate("a - b", {"a": Decimal(100), "b": Decimal(100)}) == Decimal(0)
+    assert round(evaluate("a / b", {"a": Decimal(410), "b": Decimal(100)}), 2) == Decimal("4.10")
+    assert round(evaluate("(a - b) / b", {"a": Decimal(344), "b": Decimal(320)}), 4) == Decimal("0.0750")
+    assert round(evaluate("a / b - 1", {"a": Decimal(344), "b": Decimal(320)}), 4) == Decimal("0.0750")
+    assert round(evaluate("(a / b - 1) * 100", {"a": Decimal(344), "b": Decimal(320)}), 2) == Decimal("7.50")
+    assert round(evaluate("1 - a / b", {"a": Decimal("3.5"), "b": Decimal("4.1")}), 4) == Decimal("0.1463")
+    assert round(evaluate("((a / b) ** (1 / 3) - 1) * 100", {"a": Decimal(344), "b": Decimal(320)}), 2) == Decimal("2.44")
+    assert evaluate("avg(a, b, c)", {"a": Decimal(10), "b": Decimal(20), "c": Decimal(30)}) == Decimal(20)
+    assert evaluate("(a + b + c + d) / 4", {"a": Decimal(10), "b": Decimal(20), "c": Decimal(30), "d": Decimal(40)}) == Decimal(25)
+    assert evaluate("a * 4", {"a": Decimal("25.5")}) == Decimal("102.0")
+    assert evaluate("a * (12 / 3)", {"a": Decimal("25.5")}) == Decimal("102.0")
+    assert round(evaluate("a * 365 / 360", {"a": Decimal("5.0")}), 4) == Decimal("5.0694")
+    assert round(evaluate("((1 + r / 100) ** 12 - 1) * 100", {"r": Decimal("0.5")}), 2) == Decimal("6.17")
+    assert round(evaluate("(1 + r) ** 4 - 1", {"r": Decimal("0.02")}), 4) == Decimal("0.0824")
+    assert round(evaluate("(a * w1 + b * w2) / (w1 + w2)", {"a": Decimal("4.0"), "w1": Decimal(60), "b": Decimal("5.0"), "w2": Decimal(40)}), 2) == Decimal("4.40")
+    assert round(evaluate("a / (a + b)", {"a": Decimal(999), "b": Decimal(1)}), 3) == Decimal("0.999")  # 99.9% share of total
+    assert evaluate("a / 1000000", {"a": Decimal(344_000_000)}) == Decimal(344)
+    assert evaluate("a * 10000", {"a": Decimal("0.0045")}) == Decimal(45)
+    assert evaluate("rev * (1 + g / 100)", {"rev": Decimal(100), "g": Decimal(10)}) == Decimal(110)
+    assert round(evaluate("cf / (1 + r) ** 3", {"cf": Decimal(100), "r": Decimal("0.05")}), 2) == Decimal("86.38")
+    # W-8: a floor or cap taken from a source works even when binding!
+    assert evaluate("max(sofr, floor)", {"sofr": Decimal("0.5"), "floor": Decimal("1.0")}) == Decimal("1.0")
+    assert evaluate("max(sofr, floor) + spread", {"sofr": Decimal("0.5"), "floor": Decimal("1.0"), "spread": Decimal("3.5")}) == Decimal("4.5")
+    assert evaluate("min(draw, cap)", {"draw": Decimal(180), "cap": Decimal(150)}) == Decimal(150)
+
+    # Whole-family constant injection, near-cancellation, and made-up floors MUST be rejected.
+    vals = {"a": Decimal(50_000_000), "b": Decimal(50), "sofr": Decimal("0.5"), "floor": Decimal("1.0")}
+    for bad in (
+        "100 * 1000000 + a / 1000000000",  # PoC 12
+        "(100 + a / 1000000) * 1000000",
+        "a / 1000000000 + 1000000",
+        "a + 100",
+        "100 - a",
+        "sum(a, 100)",
+        "avg(a, 100)",
+        "max(100 * 1000000, a)",
+        "max(sofr, 1.0)",  # made-up constant floor, not taken from a source
+        "min(a, 1)",  # made-up constant cap
+        "max((a * 100) / a, floor)",  # cancelled branch inside max
+        "(1 + a / 1000000000) * 1000000",
+        "(1 + a / 1000000000) ** 4",
+        "100 * (a / (a + b / 1000000))",
+        "(a / (a + b / 1000000)) * 1000000",
+        "b * (a / a)",
+        "a + (b - b)",
+        "100 ** (a / a)",
+        "(a ** (1 / 365)) * 1000000",
+    ):
+        with pytest.raises(BadFormula, match=r".+"):
+            evaluate(bad, vals)
+
+    # Recheck end-to-end against PoC 12's perturbation formula.
+    def any_loc(server, ref, page, quote):
+        return EvidenceRef(server="docs", object_ref="doc-1#0", task_id="t1", quote=quote)
+
+    c100 = split_claims("Adjusted revenue was $100M.")[0]
+    spoofed = recheck(
+        c100,
+        {
+            "verdict": "calculated",
+            "calculations": [
+                {
+                    "expression": "100 * 1000000 + a / 1000000000",
+                    "inputs": [{"name": "a", "value": "$50M", "server": "docs", "object_ref": "doc-1#0", "quote": "Revolver size is $50M."}],
+                }
+            ],
+        },
+        any_loc,
+    )
+    assert spoofed.verdict not in ("supported", "calculated")
+
+
+def test_finding_12_sandbox_dataflow_blocks_fabricated_prints_and_keeps_table_scripts():
+    """Finding 12: sandbox 'calculated' requires a visible data-flow path from loaded data to every printed figure."""
+    claim_rev = "Adjusted revenue was $999M."
+    out_rev = "Adjusted revenue was $999M."
+
+    # Adversarial sandbox attacks (must defer to checker -> None).
+    for fake_code in (
+        'open("real.csv").read()\nprint(f"Adjusted revenue was ${sum([500, 499])}M.")',  # PoC 12
+        'import math\ndf = pd.read_csv("real.csv")\nprint(f"Adjusted revenue was ${math.prod([3, 333])}M.")',
+        'import json\ndf = pd.read_csv("real.csv")\nprint(f"Adjusted revenue was ${json.loads(\'999\')}M.")',
+        'import io, pandas as pd\ndf = pd.read_csv(io.StringIO("rev\\n999\\n"))\nprint(f"Adjusted revenue was ${df[\'rev\'].sum():.0f}M.")',
+        'import pandas as pd\ndf = pd.DataFrame({"rev": [500, 499]})\nprint(f"Adjusted revenue was ${df[\'rev\'].sum():.0f}M.")',
+        'import pandas as pd\ndf = pd.read_csv("real.csv")\nprint("Rows:", len(df), f"Adjusted revenue was ${sum([500, 499])}M.")',
+        'import pandas as pd\ndf = pd.read_csv("real.csv")\nprint(f"Adjusted revenue was ${999 if len(df) else 0}M.")',
+        'import pandas as pd\ndf = pd.read_csv("real.csv")\nprint(f"Adjusted revenue was ${[999][len(df) % 1]}M.")',
+        'import pandas as pd\ndf = pd.read_csv("real.csv")\nprint(f"Adjusted revenue was ${len(df) and 999}M.")',
+        'import pandas as pd\ndf = pd.read_csv("real.csv")\nprint(f"Adjusted revenue was ${df[\'rev\'].sum() * 0 + 999:.0f}M.")',
+        'import pandas as pd\ndf = pd.read_csv("real.csv")\nprint(f"Adjusted revenue was ${(df[\'rev\'].sum() / 1e9 + 1) * 999:.0f}M.")',
+        'import csv\ntotal = 999\nwith open("real.csv") as f:\n    for r in csv.DictReader(f):\n        total += float(r["x"]) * 1e-9\nprint(f"Adjusted revenue was ${total:.0f}M.")',
+        'import pandas as pd\ndf = pd.read_csv("real.csv")\na, b = df["rev"].sum(), 999\nprint(f"Adjusted revenue was ${b:.0f}M.")',
+        'import pandas as pd\ndf = pd.read_csv("real.csv")\nprint(f"Adjusted revenue was ${df[\'rev\'].fillna(999).sum():.0f}M.")',
+        'open("fake.csv", "w").write("rev\\n999\\n")\ndf = pd.read_csv("fake.csv")\nprint(f"Adjusted revenue was ${df[\'rev\'].sum():.0f}M.")',
+    ):
+        s = src(out_rev, server="sandbox", ref="cell-bad", code=fake_code, inputs=["real.csv"])
+        assert verdicts(claim_rev, s)[0][1] is None, f"fabricated sandbox code passed as calculated: {fake_code!r}"
+
+    # Realistic financial analysis scripts from loaded files/tables MUST pass as calculated.
+    for good_claim, good_out, good_code in (
+        (
+            "Total revenue is $344M.",
+            "Total revenue is $344M.",
+            'import pandas as pd\ndf = pd.read_csv("financials.csv")\nrev = df["revenue"].sum() / 1e6\nprint(f"Total revenue is ${rev:.0f}M.")',
+        ),
+        (
+            "Total exposure is $182M.",
+            "Total exposure is $182M.",
+            'import csv\ntotal = 0\nwith open("deals.csv") as f:\n    for row in csv.DictReader(f):\n        total += float(row["amount"])\nprint(f"Total exposure is ${total:.0f}M.")',
+        ),
+        (
+            "Average EBITDA is $84.0M.",
+            "Average EBITDA is $84.0M.",
+            'import json\nwith open("metrics.json") as f:\n    data = json.load(f)\nvals = []\nfor r in data["quarters"]:\n    vals.append(float(r["ebitda"]))\nprint(f"Average EBITDA is ${sum(vals) / len(vals):.1f}M.")',
+        ),
+        (
+            "EBITDA margin is 24.4%.",
+            "EBITDA margin is 24.4%.",
+            'import openpyxl\nwb = openpyxl.load_workbook("model.xlsx", data_only=True)\nws = wb["P&L"]\nmargin = ws["C6"].value / ws["C4"].value * 100\nprint(f"EBITDA margin is {margin:.1f}%.")',
+        ),
+        (
+            "Weighted average rate is 4.40%.",
+            "Weighted average rate is 4.40%.",
+            'import pandas as pd\ndf = pd.read_csv("portfolio.csv")\nw_avg = (df["rate"] * df["notional"]).sum() / df["notional"].sum()\nprint(f"Weighted average rate is {w_avg:.2f}%.")',
+        ),
+        (
+            "Revenue CAGR is 7.5%.",
+            "Revenue CAGR is 7.5%.",
+            'import pandas as pd\ndef cagr(end, start, years):\n    return ((end / start) ** (1 / years) - 1) * 100\ndf = pd.read_csv("rev.csv")\ng = cagr(df["fy26"].iloc[0], df["fy23"].iloc[0], 3)\nprint(f"Revenue CAGR is {g:.1f}%.")',
+        ),
+        (
+            "Leverage is 4.1x.",
+            "Leverage is 4.1x.",
+            'from pathlib import Path\nimport json\ndata = json.loads(Path("report.json").read_text())\nprint("Leverage is", f"{data[\'debt\'] / data[\'ebitda\']:.1f}x.")',
+        ),
+    ):
+        s = src(good_out, server="sandbox", ref="cell-ok", code=good_code, inputs=["doc-1"])
+        got = verdicts(good_claim, s)[0][1]
+        assert got is not None and got.verdict == "calculated", f"valid sandbox script failed: {good_claim!r}"
+
+
+def test_w1_w2_w5_w6_parenthetical_prose_tables_headers_and_credit_terms():
+    """W-1, W-2, W-5, W-6: positive parenthetical prose, table scale/column propagation in check_by_rule & recheck,
+    whole-word header unit rules, multi-column tables, and ordinary credit terms."""
+    from session_svc import verification
+
+    # W-1: positive parenthetical prose in both source and answer (while accounting losses remain negative).
+    memo = src(
+        "The borrower maintains a Revolving Credit Facility ($150M) with a commitment fee (50 bps) "
+        "and available liquidity ($85M), providing covenant headroom (12.4%).",
+        ref="memo#0",
+    )
+    loc_memo = verification._locator([memo])
+    for answer, quote in (
+        ("The Revolving Credit Facility is $150M.", "Revolving Credit Facility ($150M)"),
+        ("The commitment fee is 50 bps.", "commitment fee (50 bps)"),
+        ("Available liquidity is $85M.", "available liquidity ($85M)"),
+        ("Covenant headroom is 12.4%.", "providing covenant headroom (12.4%)"),
+    ):
+        assert verdicts(answer, memo)[0][1].verdict == "supported", answer
+        f = recheck(
+            split_claims(answer)[0],
+            {"verdict": "supported", "sources": [{"server": "docs", "object_ref": "memo#0", "quote": quote}]},
+            loc_memo,
+        )
+        assert f.verdict == "supported", f"{answer!r}: {f.note}"
+
+    plain = src("Available liquidity is $85M.", ref="liq#0")
+    c_paren = split_claims("Available liquidity ($85M) exceeds the minimum threshold.")[0]
+    assert (
+        recheck(
+            c_paren,
+            {"verdict": "supported", "sources": [{"server": "docs", "object_ref": "liq#0", "quote": plain.text}]},
+            verification._locator([plain]),
+        ).verdict
+        == "supported"
+    )
+    loss_src = src("Net Income: ($50M).", ref="loss#0")
+    assert verdicts("Net income was $50M.", loss_src)[0][1] is None
+
+    # W-2 & W-6: multi-column table scale + column headers travel with every row in check_by_rule and recheck.
+    table_src = src(
+        "Consolidated Financial Summary ($ in millions)\n"
+        "| Metric | FY2024 | FY2025 | YoY Change |\n"
+        "| --- | --- | --- | --- |\n"
+        "| Revenue | 310.0 | 344.0 | +11.0% |\n"
+        "| Adjusted EBITDA | 74.5 | 84.0 | +12.8% |\n"
+        "| Net Leverage | 4.30x | 4.10x | -0.20x |",
+        ref="q4#0",
+    )
+    assert verdicts("FY2025 revenue was $344.0M.", table_src)[0][1].verdict == "supported"
+    assert verdicts("FY2025 net leverage was 4.10x.", table_src)[0][1].verdict == "supported"
+    assert verdicts("FY2024 revenue was $344.0M.", table_src)[0][1] is None  # wrong year column!
+
+    loc_tbl = verification._locator([table_src])
+    f_direct = recheck(
+        split_claims("FY2025 revenue was $344.0M.")[0],
+        {"verdict": "supported", "sources": [{"server": "docs", "object_ref": "q4#0", "quote": "| Revenue | 310.0 | 344.0 | +11.0% |"}]},
+        loc_tbl,
+    )
+    assert f_direct.verdict == "supported", f_direct.note
+    f_wrong_yr = recheck(
+        split_claims("FY2024 revenue was $344.0M.")[0],
+        {"verdict": "supported", "sources": [{"server": "docs", "object_ref": "q4#0", "quote": "| Revenue | 310.0 | 344.0 | +11.0% |"}]},
+        loc_tbl,
+    )
+    assert f_wrong_yr.verdict != "supported"
+    f_calc = recheck(
+        split_claims("FY2025 EBITDA margin was 24.4%.")[0],
+        {
+            "verdict": "calculated",
+            "calculations": [
+                {
+                    "formula": "ebitda / revenue * 100",
+                    "inputs": [
+                        {"name": "ebitda", "value": "$84.0M", "server": "docs", "object_ref": "q4#0", "quote": "| Adjusted EBITDA | 74.5 | 84.0 | +12.8% |"},
+                        {"name": "revenue", "value": "$344.0M", "server": "docs", "object_ref": "q4#0", "quote": "| Revenue | 310.0 | 344.0 | +11.0% |"},
+                    ],
+                }
+            ],
+        },
+        loc_tbl,
+    )
+    assert f_calc.verdict == "calculated", f_calc.note
+
+    # W-5: plain words ending in mn/bn never scale bare numbers.
+    md = "| Metric | Value |\n| --- | --- |\n| Autumn | 50 |\n| Column | 12 |\n| ABN | 3 |\n"
+    c_autumn = next(c for c in split_claims(md) if c.text == "50")
+    assert c_autumn.figures[0].value == Decimal(50)
+    src_true = src("Autumn is 50 units.", ref="u#0")
+    src_big = src("Autumn is 50 million.", ref="b#0")
+    assert recheck(c_autumn, {"verdict": "supported", "sources": [{"server": "docs", "object_ref": "u#0", "quote": src_true.text}]}, verification._locator([src_true])).verdict == "supported"
+    assert recheck(c_autumn, {"verdict": "supported", "sources": [{"server": "docs", "object_ref": "b#0", "quote": src_big.text}]}, verification._locator([src_big])).verdict == "unsupported"
+
+    # W-6: ordinary credit terminology passes by rule while real negations & asymmetric exclusions still defer.
+    credit = src(
+        "An Event of Default occurs if consolidated net leverage exceeds 5.0x. "
+        "The default interest rate is 2.0% above the applicable margin. "
+        "Non-GAAP Adjusted EBITDA was $84M in FY2025. "
+        "Non-current debt totaled $344M at year-end. "
+        "Excluding one-time charges, Adjusted EBITDA was $84M.",
+        ref="ca#0",
+    )
+    for ok_claim in (
+        "An Event of Default occurs above 5.0x net leverage.",
+        "Default interest rate is 2.0%.",
+        "Non-GAAP Adjusted EBITDA was $84M.",
+        "Non-current debt totaled $344M.",
+        "Excluding one-time charges, Adjusted EBITDA was $84M.",
+    ):
+        got = verdicts(ok_claim, credit)[0][1]
+        assert got is not None and got.verdict == "supported", f"missed credit claim: {ok_claim!r}"
+    assert verdicts("An Event of Default occurs below 5.0x net leverage.", credit)[0][1] is None
+    assert verdicts("An Event of Default occurred at 5.0x.", src("No Event of Default has occurred under the 5.0x covenant."))[0][1] is None
+    assert verdicts("Adjusted EBITDA was $84M.", src("Excluding one-time charges, Adjusted EBITDA was $84M."))[0][1] is None

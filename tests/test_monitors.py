@@ -929,6 +929,51 @@ def test_confirm_rejects_currency_mismatch_and_opposite_accounting_sign(w, tx):
     assert res_ok_loss.status == "value" and res_ok_jpy.status == "value"
 
 
+def test_confirm_accepts_parenthetical_prose_and_table_scale_headers(w, tx):
+    """W-1 / W-2: monitor_readings.confirm accepts positive parenthetical prose and propagates table scale headers
+    when a reading quotes an isolated row from a '($ in millions)' table."""
+    from session_svc.monitor_readings import confirm
+
+    room = _room(w)
+    task = _lead(w, room)
+    prose = "Northwind maintains a Revolving Credit Facility ($150M) with covenant headroom (12.4%)."
+    table = (
+        "Northwind Consolidated Financial Summary ($ in millions)\n"
+        "| Metric | FY2024 | FY2025 |\n"
+        "| --- | --- | --- |\n"
+        "| Revenue | 310.0 | 344.0 |"
+    )
+    w["s"].post(
+        f"/v1/tasks/{task}/reads",
+        json={
+            "server": "docs",
+            "items": [
+                {"label_id": w["label"], "object_ref": "doc-prose#0", "evidence": {"kind": "passage", "doc_id": "doc-prose", "text": prose}},
+                {"label_id": w["label"], "object_ref": "doc-tbl#0", "evidence": {"kind": "passage", "doc_id": "doc-tbl", "text": table}},
+            ],
+        },
+    ).raise_for_status()
+    with tx() as conn:
+        r_rcf = confirm(
+            conn, task, "Northwind",
+            {"status": "found", "value": "$150M", "server": "docs", "source_id": "doc-prose#0", "quote": "Revolving Credit Facility ($150M)"},
+        )
+        r_hdrm = confirm(
+            conn, task, "Northwind",
+            {"status": "found", "value": "12.4%", "server": "docs", "source_id": "doc-prose#0", "quote": "covenant headroom (12.4%)"},
+        )
+        r_tbl = confirm(
+            conn, task, "Northwind",
+            {"status": "found", "value": "$344M", "server": "docs", "source_id": "doc-tbl#0", "quote": "| Revenue | 310.0 | 344.0 |"},
+        )
+        r_wrong_cur = confirm(
+            conn, task, "Northwind",
+            {"status": "found", "value": "€344M", "server": "docs", "source_id": "doc-tbl#0", "quote": "| Revenue | 310.0 | 344.0 |"},
+        )
+    assert r_rcf.status == "value" and r_hdrm.status == "value"
+    assert r_tbl.status == "value" and r_wrong_cur.status != "value"
+
+
 def test_restricted_prior_reading_never_leaks_into_suspicious_problems_alerts_or_brief(apps, tx):
     import json
 

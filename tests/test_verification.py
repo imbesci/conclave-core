@@ -809,3 +809,202 @@ def test_share_blocks_verified_answer_whose_check_rests_on_sources_target_room_c
         json={"target_space_id": peer_room, "shared_by": world["ada"]},
     )
     assert allowed.status_code == 200, allowed.text
+
+
+def test_provenance_follows_multi_hop_shares_forks_redirects_and_old_copies(v, world):
+    """Finding 5: verification rules and check source labels follow answers across any mix of hops
+    (share -> share, share -> fork -> share, off -> required -> off, personal redirects, and old unmarked copies)."""
+    src_room = v.room(world["ada"], mode="required")
+    personal = v.s.post(
+        "/v1/spaces", json={"kind": "personal", "name": "Ada Personal", "created_by": world["ada"]}
+    ).json()["space_id"]
+    peer_room = v.room(world["ada"], mode="off")
+    target_room = v.room(world["ada"], world["bo"], mode="off")  # Bo lacks world["label"]
+
+    # 1. Verified unlabelled answer whose check rests on world["label"]: 2-hop and 3-hop shares stay blocked for Bo.
+    mid = v.answer(src_room, world["ada"], GOOD)
+    v.run("verify-new-answers", "verify-run")
+    assert v.state(mid, world["ada"]).json()["status"] == "done"
+    with v.db.tx() as conn:
+        conn.execute("update message set label_ids = '{}' where message_id = %s", (mid,))
+        conn.execute(
+            "update read_log set label_id = %s where root_task_id = (select task_id from message where message_id = %s)",
+            (world["label"], mid),
+        )
+        conn.execute(
+            "update content_check set label_ids = %s where subject_kind = 'message' and subject_id = %s and current",
+            ([world["label"]], mid),
+        )
+
+    assert v.s.post(f"/v1/messages/{mid}/share", json={"target_space_id": target_room, "shared_by": world["ada"]}).status_code == 409
+    hop1 = v.s.post(f"/v1/messages/{mid}/share", json={"target_space_id": personal, "shared_by": world["ada"]})
+    assert hop1.status_code == 200, hop1.text
+    hop1_id = hop1.json()["message_id"]
+
+    # Hop 2: personal -> Room B (with Bo) must be blocked with 409.
+    hop2_blocked = v.s.post(f"/v1/messages/{hop1_id}/share", json={"target_space_id": target_room, "shared_by": world["ada"]})
+    assert hop2_blocked.status_code == 409 and hop2_blocked.json()["detail"]["error"] == "check_required"
+
+    # Hop 2 -> Hop 3: personal -> peer_room (Ada only, allowed) -> Room B (blocked).
+    hop2_peer = v.s.post(f"/v1/messages/{hop1_id}/share", json={"target_space_id": peer_room, "shared_by": world["ada"]})
+    assert hop2_peer.status_code == 200, hop2_peer.text
+    hop3_blocked = v.s.post(
+        f"/v1/messages/{hop2_peer.json()['message_id']}/share",
+        json={"target_space_id": target_room, "shared_by": world["ada"]},
+    )
+    assert hop3_blocked.status_code == 409 and hop3_blocked.json()["detail"]["error"] == "check_required"
+
+    # Share -> fork -> share also preserves check labels (both on the forked row and via provenance).
+    forked_personal = v.s.post(
+        f"/v1/spaces/{personal}/fork", json={"actor": world["ada"], "up_to_message_id": hop1_id, "name": "Forked Personal"}
+    ).json()["space_id"]
+    forked_copy = next(
+        m for m in v.s.get(f"/v1/spaces/{forked_personal}/messages", params={"viewer": world["ada"]}).json() if m["kind"] == "agent"
+    )
+    assert world["label"] in forked_copy["label_ids"]
+    assert forked_copy["body"].get("verification_required") is True
+    assert (
+        v.s.post(
+            f"/v1/messages/{forked_copy['message_id']}/share",
+            json={"target_space_id": target_room, "shared_by": world["ada"]},
+        ).status_code
+        == 409
+    )
+
+    # Release requested from a shared copy inherits check_labels onto the release check.
+    rel = v.s.post(
+        "/v1/releases",
+        json={
+            "source_message_id": hop1_id,
+            "target_space_id": target_room,
+            "requested_by": world["ada"],
+            "redacted_text": "Net leverage is 4.1x.",
+            "justification": "Release from shared copy",
+        },
+    ).json()
+    with v.db.tx() as conn:
+        rchk = conn.execute(
+            "select label_ids, required from content_check where subject_kind = 'release' and subject_id = %s and current",
+            (rel["release_id"],),
+        ).fetchone()
+        assert rchk and rchk["required"] is True and world["label"] in rchk["label_ids"]
+
+    # 2. Check labels still follow multi-hop shares even when the origin room is mode='on' (not 'required').
+    on_room = v.room(world["ada"], mode="on")
+    on_mid = v.answer(on_room, world["ada"], GOOD)
+    v.run("verify-new-answers", "verify-run")
+    with v.db.tx() as conn:
+        conn.execute("update message set label_ids = '{}' where message_id = %s", (on_mid,))
+        conn.execute(
+            "update content_check set label_ids = %s where subject_kind = 'message' and subject_id = %s and current",
+            ([world["label"]], on_mid),
+        )
+    on_hop1 = v.s.post(f"/v1/messages/{on_mid}/share", json={"target_space_id": personal, "shared_by": world["ada"]})
+    assert on_hop1.status_code == 200, on_hop1.text
+    assert (
+        v.s.post(
+            f"/v1/messages/{on_hop1.json()['message_id']}/share",
+            json={"target_space_id": target_room, "shared_by": world["ada"]},
+        ).status_code
+        == 409
+    )
+
+    # 3. Strictest rule applies anywhere along the chain (off -> required -> fork -> off -> share).
+    off_origin = v.room(world["ada"], mode="off")
+    req_mid_room = v.room(world["ada"], mode="required")
+    orig_unverified = v.answer(off_origin, world["ada"], GOOD)
+    shared_into_req = v.s.post(
+        f"/v1/messages/{orig_unverified}/share", json={"target_space_id": req_mid_room, "shared_by": world["ada"]}
+    )
+    assert shared_into_req.status_code == 200
+    s_req_id = shared_into_req.json()["message_id"]
+    fork_from_req = v.s.post(
+        f"/v1/spaces/{req_mid_room}/fork", json={"actor": world["ada"], "up_to_message_id": s_req_id, "name": "Req Fork"}
+    ).json()["space_id"]
+    v.s.put(f"/v1/spaces/{fork_from_req}/verification-setting", json={"principal_id": world["ada"], "mode": "off"}).raise_for_status()
+    fork_req_msg = next(
+        m for m in v.s.get(f"/v1/spaces/{fork_from_req}/messages", params={"viewer": world["ada"]}).json() if m["kind"] == "agent"
+    )
+    assert (
+        v.s.post(
+            f"/v1/messages/{fork_req_msg['message_id']}/share",
+            json={"target_space_id": target_room, "shared_by": world["ada"]},
+        ).status_code
+        == 409
+    )
+    # Once the original answer is checked and passes (with readable sources), sharing clears!
+    v.check(orig_unverified, world["ada"])
+    assert (
+        v.s.post(
+            f"/v1/messages/{fork_req_msg['message_id']}/share",
+            json={"target_space_id": target_room, "shared_by": world["ada"]},
+        ).status_code
+        == 200
+    )
+
+    # 4. Personal-workspace redirect & old copies lacking verification_required / origin_space_id are still traced.
+    unchecked_in_req = v.answer(src_room, world["ada"], "Northwind leverage is 9.9x.")
+    with v.db.tx() as conn:
+        src_row = conn.execute("select * from message where message_id = %s", (unchecked_in_req,)).fetchone()
+        # Simulate an old personal-workspace redirect (only task_id, no origin_space_id or verification_required)
+        old_redirect_id = f"msg_oldred_{world['tag']}"
+        conn.execute(
+            """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id)
+               values (%s, %s, 1, %s, 'agent', %s, '{}', %s)""",
+            (old_redirect_id, personal, src_row["author"], json.dumps({"text": "Northwind leverage is 9.9x."}), src_row["task_id"]),
+        )
+        # Simulate an old fork copy (only forked_from_message_id, no verification_required or forked_from_space_id)
+        old_fork_id = f"msg_oldfrk_{world['tag']}"
+        conn.execute(
+            """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id)
+               values (%s, %s, 1, %s, 'agent', %s, '{}', null)""",
+            (
+                old_fork_id,
+                peer_room,
+                src_row["author"],
+                json.dumps({"text": "Northwind leverage is 9.9x.", "forked_from_message_id": old_redirect_id}),
+            ),
+        )
+    assert (
+        v.s.post(f"/v1/messages/{old_redirect_id}/share", json={"target_space_id": target_room, "shared_by": world["ada"]}).status_code
+        == 409
+    )
+    assert (
+        v.s.post(f"/v1/messages/{old_fork_id}/share", json={"target_space_id": target_room, "shared_by": world["ada"]}).status_code
+        == 409
+    )
+
+    # 5. Released copy provenance: approved release passes bridge egress in its room; a non-released copy pointing to
+    #    release_id/source_message_id still traces back to the origin room and check labels.
+    v.run("verify-run")
+    approved_rel = v.s.post(
+        f"/v1/releases/{rel['release_id']}/decide", json={"approver": world["lex"], "allow": True}
+    )
+    assert approved_rel.status_code == 200, approved_rel.text
+    rel_msg_id = approved_rel.json()["released_message_id"]
+    from session_svc.send_gate import message_egress_block
+
+    with v.db.tx() as conn:
+        rel_msg = conn.execute("select * from message where message_id = %s", (rel_msg_id,)).fetchone()
+        assert message_egress_block(conn, rel_msg) is None
+        # A non-released copy pointing to release_id/source_message_id cannot escape target_space_id check-label enforcement.
+        pseudo_copy = {**rel_msg, "message_id": f"msg_relcopy_{world['tag']}", "body": {"text": "Net leverage is 4.1x.", "release_id": rel["release_id"]}}
+        assert message_egress_block(conn, pseudo_copy, target_space_id=target_room) is not None
+
+    # 6. Forking a room containing an unlabelled message whose check rests on world["label"] skips that message for Bo.
+    shared_room = v.room(world["ada"], world["bo"], mode="on")
+    sec_in_shared = v.answer(shared_room, world["ada"], GOOD, label=world["free"])
+    v.run("verify-new-answers", "verify-run")
+    with v.db.tx() as conn:
+        conn.execute("update message set label_ids = '{}' where message_id = %s", (sec_in_shared,))
+        conn.execute(
+            "update content_check set label_ids = %s where subject_kind = 'message' and subject_id = %s and current",
+            ([world["label"]], sec_in_shared),
+        )
+    bo_fork = v.s.post(
+        f"/v1/spaces/{shared_room}/fork", json={"actor": world["bo"], "up_to_message_id": sec_in_shared, "name": "Bo Fork"}
+    ).json()["space_id"]
+    bo_fork_agents = [
+        m for m in v.s.get(f"/v1/spaces/{bo_fork}/messages", params={"viewer": world["bo"]}).json() if m["kind"] == "agent"
+    ]
+    assert bo_fork_agents == []

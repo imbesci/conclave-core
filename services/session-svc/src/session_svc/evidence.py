@@ -23,7 +23,7 @@ _SCALES = {
 }  # fmt: skip
 _HEADER_SCALES = {
     **_SCALES,
-    "000": 3, "000s": 3, "thousands": 3, "millions": 6, "billions": 9, "trillions": 12,
+    "000": 3, "000s": 3, "'000": 3, "'000s": 3, "thousands": 3, "millions": 6, "billions": 9, "trillions": 12,
 }
 _UNIT = r"""%|percent(?:age\spoints?)?\b|per\s?cent\b|ppts?\b|pp\b|bps\b|basis\spoints?\b|x\b|times\b|turns?\b
             |(?:thousand|million|billion|trillion|mm|mn|bn|tn|[kmbt])\b"""
@@ -55,20 +55,92 @@ _NUMBER_RE = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 _RANGE_GAP_RE = re.compile(r"\s*(?:-|–|—|−|to|and)\s*", re.IGNORECASE)
+
+# Scale/currency/unit headers written in table titles, sheet tops, or column headers. Every scale token is bounded as
+# a whole word so suffixes of ordinary words ("Autumn", "Column", "ABN") never match.
+_SCALE_TOKEN = r"thousands?|'?000s?|millions?|billions?|trillions?|mm|mn|bn|tn|[kmbt]"
 _HEADER_PAREN_SCALE_RE = re.compile(
-    rf"\(\s*(?P<in1>in\s+)?(?:(?P<cur>{_CURRENCY})\s*)?(?P<in2>in\s+)?"
-    r"(?P<scale>thousands?|000s?|millions?|billions?|trillions?|mm|mn|bn|tn|[kmbt])\s*\)",
+    rf"\(\s*(?:(?:amounts?|figures?|values?|dollars?)\s+)?(?P<in1>in\s+)?"
+    rf"(?:(?P<cur>{_CURRENCY})\s*)?(?P<in2>in\s+)?(?:(?P<cur2>{_CURRENCY})\s*)?"
+    rf"(?<![A-Za-z0-9])(?P<scale>{_SCALE_TOKEN})(?![A-Za-z0-9])\s*\)",
     re.IGNORECASE,
 )
 _HEADER_IN_SCALE_RE = re.compile(
-    rf"(?:(?P<cur>{_CURRENCY})\s+)?\bin\s+(?:(?P<cur2>{_CURRENCY})\s+)?"
-    r"(?P<scale>thousands?|millions?|billions?|trillions?)\b",
+    rf"(?:(?P<cur>{_CURRENCY})\s+)?\bin\s+(?:(?P<cur2>{_CURRENCY})\s*)?"
+    rf"(?<![A-Za-z0-9])(?P<scale>thousands?|'?000s?|millions?|billions?|trillions?|mm|mn|bn|tn|[kmbt])(?![A-Za-z0-9])",
     re.IGNORECASE,
+)
+_HEADER_CUR_SCALE_RE = re.compile(
+    rf"(?<![A-Za-z0-9])(?P<cur>{_CURRENCY})\s*(?P<scale>'?000s?|millions?|billions?|trillions?|mm|mn|bn|tn|[KMBT])(?![A-Za-z0-9])",
 )
 _HEADER_PAREN_UNIT_RE = re.compile(
     r"\(\s*(?P<unit>%|percent|pct|bps|basis\s+points?|x|times|turns?)\s*\)",
     re.IGNORECASE,
 )
+
+# Parenthetical figures: distinguish accounting losses ("Net Income: ($50M)", "Free cash flow was ($12.5M)",
+# "| Net Income | (50.0) |") from positive prose appositives ("Revolving Credit Facility ($150M)", "fee (50 bps)").
+_LOSS_DELIM_RE = re.compile(r"(?:^|[|\t:=,;—–/\n])\s*$")
+_LOSS_VERB_RE = re.compile(
+    r"\b(?:is|are|was|were|be|of|at|to|by|for|equals?|equal\s+to|total(?:s|ed|ing)?|report(?:s|ed)?|record(?:s|ed)?"
+    r"|post(?:s|ed)?|incur(?:s|red)?|generat(?:es?|ed)|suffer(?:s|ed)|fell|dropped|declined|decreased|narrowed|widened)\s*$",
+    re.IGNORECASE,
+)
+_LOSS_NOUN_RE = re.compile(
+    r"\b(?:loss(?:es)?|deficit|shortfall|burn|outflow(?:s)?|decline|decrease|reduction|variance|write-?(?:down|off)"
+    r"|impairment|charge|negative|minus)\s*$",
+    re.IGNORECASE,
+)
+_LOSS_CLAUSE_RE = re.compile(
+    r"\b(?:net\s+loss|operating\s+loss|gross\s+loss|pre-?tax\s+loss|cash\s+used|negative)\b",
+    re.IGNORECASE,
+)
+
+_TABLE_RULE_LINE_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$")
+
+
+@dataclass(frozen=True)
+class HeaderContext:
+    """Scale, unit and currency declared in a table title, sheet top, or column header."""
+
+    scales: frozenset[int] = frozenset()
+    kinds: frozenset[str] = frozenset()
+    currencies: frozenset[str] = frozenset()
+
+    def merge(self, other: HeaderContext | None) -> HeaderContext:
+        if not other:
+            return self
+        return HeaderContext(
+            self.scales | other.scales,
+            self.kinds | other.kinds,
+            self.currencies | other.currencies,
+        )
+
+    def __bool__(self) -> bool:
+        return bool(self.scales or self.kinds or self.currencies)
+
+
+@dataclass(frozen=True)
+class TableRowContext:
+    """What travels with one row or cell taken from a table: its scale/currency, column headers, and row label."""
+
+    header: HeaderContext = field(default_factory=HeaderContext)
+    columns: tuple[str, ...] = ()
+    col_headers: tuple[HeaderContext, ...] = ()
+    row_label: str = ""
+    cells: tuple[str, ...] = ()
+    col_index: int | None = None
+
+    def cell_header(self, col_index: int) -> HeaderContext:
+        """Effective HeaderContext for column ``col_index``: an explicit column unit/scale overrides the table banner."""
+        col_h = self.col_headers[col_index] if 0 <= col_index < len(self.col_headers) else HeaderContext()
+        if col_h.kinds and not col_h.scales:
+            return col_h
+        if col_h.scales:
+            return HeaderContext(col_h.scales, col_h.kinds, col_h.currencies or self.header.currencies)
+        if col_h.currencies:
+            return HeaderContext(self.header.scales, self.header.kinds, col_h.currencies)
+        return self.header
 
 
 def _currency_code(raw: str | None) -> str:
@@ -77,32 +149,301 @@ def _currency_code(raw: str | None) -> str:
     return _CURRENCY_MAP.get(raw.strip().upper(), "")
 
 
-def _header_context(text: str) -> tuple[frozenset[int], frozenset[str], frozenset[str]]:
-    """Explicit scale, unit, and currency headers written in a table or section (e.g. '($M)', 'Margin (%)', 'in millions')."""
+def header_context(text: str) -> HeaderContext:
+    """Parse explicit scale, unit, and currency declarations from a table banner, sheet title, or column header.
+
+    Unit words count only as whole words in header framing, never as suffixes of plain words ("Autumn", "Column", "ABN").
+    """
+    if not text:
+        return HeaderContext()
+    folded = text.replace("’", "'")
     scales: set[int] = set()
     kinds: set[str] = set()
     currencies: set[str] = set()
-    for m in _HEADER_PAREN_SCALE_RE.finditer(text):
+    for m in _HEADER_PAREN_SCALE_RE.finditer(folded):
         raw_scale = m["scale"]
-        cur = _currency_code(m["cur"])
+        cur = _currency_code(m["cur"] or m["cur2"])
         # Avoid mistaking legal clause markers like "(b)" or "(m)" for scale headers unless paired with currency/"in"/uppercase.
         if len(raw_scale) == 1 and not cur and not (m["in1"] or m["in2"]) and raw_scale.islower():
             continue
         scales.add(_HEADER_SCALES[raw_scale.casefold()])
         if cur:
             currencies.add(cur)
-    for m in _HEADER_IN_SCALE_RE.finditer(text):
-        scales.add(_HEADER_SCALES[m["scale"].casefold()])
+    for m in _HEADER_IN_SCALE_RE.finditer(folded):
+        raw_scale = m["scale"]
         cur = _currency_code(m["cur"] or m["cur2"])
+        # Abbreviations after bare "in" (like "in MN" for Minnesota) require a currency ("in $mn", "in €bn").
+        if raw_scale.casefold() in ("k", "m", "b", "t", "mm", "mn", "bn", "tn") and not cur:
+            continue
+        scales.add(_HEADER_SCALES[raw_scale.casefold()])
         if cur:
             currencies.add(cur)
-    for m in _HEADER_PAREN_UNIT_RE.finditer(text):
+    for m in _HEADER_CUR_SCALE_RE.finditer(folded):
+        # Match standalone "$M", "$000s", "€bn" only when not immediately preceded by a digit (which is a figure, not a header).
+        if m.start() > 0 and folded[m.start() - 1].isdigit():
+            continue
+        raw_scale = m["scale"]
+        cur = _currency_code(m["cur"])
+        scales.add(_HEADER_SCALES[raw_scale.casefold()])
+        if cur:
+            currencies.add(cur)
+    for m in _HEADER_PAREN_UNIT_RE.finditer(folded):
         u = m["unit"].casefold()
-        if u.startswith(("%", "percent", "pct", "bps", "basis")):
+        if u.startswith(("bps", "basis")):
+            kinds.add("bps")
+        elif u.startswith(("%", "percent", "pct")):
             kinds.add("percent")
         else:
             kinds.add("multiple")
-    return frozenset(scales), frozenset(kinds), frozenset(currencies)
+    return HeaderContext(frozenset(scales), frozenset(kinds), frozenset(currencies))
+
+
+def _header_context(text: str) -> tuple[frozenset[int], frozenset[str], frozenset[str]]:
+    hc = header_context(text)
+    return hc.scales, hc.kinds, hc.currencies
+
+
+# ---------------------------------------------------------------- unified table reader
+
+
+def split_table_cells(line: str, *, markdown: bool = False) -> list[str] | None:
+    """Split one table row into cells, handling both tab-delimited sheets and pipe-delimited Markdown / sheet rows.
+
+    Returns ``None`` when ``line`` is not a multi-column table row. Preserves empty leading cells in spreadsheet rows
+    such as ``" | 1,204 | "`` or ``"\\t1,204\\t"`` while stripping outer ``|`` wrappers on Markdown tables.
+    """
+    if "\t" in line:
+        return [c.strip() for c in line.split("\t")]
+    if "|" not in line:
+        return None
+    if not markdown and " | " in line and not line.startswith("|") and not line.endswith("|"):
+        return [c.strip() for c in line.split(" | ")]
+    parts = [c.strip() for c in re.split(r"(?<!\\)\|", line)]
+    stripped = line.strip()
+    if stripped.startswith("|") and parts:
+        parts = parts[1:]
+    if stripped.endswith("|") and parts:
+        parts = parts[:-1]
+    return parts if len(parts) >= 2 else None
+
+
+def _cell_spans(line: str, at: int, *, markdown: bool = False) -> list[tuple[int, int, str]]:
+    """Character ``(start, end, text)`` for every cell in one table row, pointing directly into the source string."""
+    if "\t" in line:
+        out, pos = [], 0
+        for part in line.split("\t"):
+            lead = len(part) - len(part.lstrip())
+            tail = len(part.rstrip())
+            out.append((at + pos + min(lead, tail), at + pos + tail, part.strip()))
+            pos += len(part) + 1
+        return out
+    if "|" not in line:
+        return []
+    if not markdown and " | " in line and not line.startswith("|") and not line.endswith("|"):
+        out, pos = [], 0
+        for part in line.split(" | "):
+            lead = len(part) - len(part.lstrip())
+            tail = len(part.rstrip())
+            out.append((at + pos + min(lead, tail), at + pos + tail, part.strip()))
+            pos += len(part) + 3
+        return out
+    out, start = [], 0
+    bounds = [m.start() for m in re.finditer(r"(?<!\\)\|", line)] + [len(line)]
+    for b in bounds:
+        raw = line[start:b]
+        lead, tail = len(raw) - len(raw.lstrip()), len(raw.rstrip())
+        out.append((at + start + min(lead, tail), at + start + tail, raw.strip()))
+        start = b + 1
+    stripped = line.strip()
+    if stripped.startswith("|") and out:
+        out = out[1:]
+    if stripped.endswith("|") and out:
+        out = out[:-1]
+    return out
+
+
+def _looks_like_header_row(cells: list[str]) -> bool:
+    """True when a sheet's first multi-column row looks like column headers (text/years, not data values)."""
+    non_empty = [c for c in cells if c]
+    if len(non_empty) < 2:
+        return False
+    numeric_data = 0
+    for c in non_empty:
+        # Pure year/quarter labels ("FY2025", "2024", "Q4 2026") are column headers, not numeric data cells.
+        if re.fullmatch(r"(?:(?:FY|Q[1-4]|H[12])[\s'’-]*)?(?:19|20)\d\d(?:\s*\([^)]*\))?", c, re.IGNORECASE):
+            continue
+        if re.fullmatch(r"[\s($€£¥+\-−]*\d[\d,.]*(?:\s*(?:%|bps|x|[kmb]n?))?\)?", c, re.IGNORECASE):
+            numeric_data += 1
+    return numeric_data == 0
+
+
+@dataclass(frozen=True)
+class _ParsedRow:
+    line_start: int
+    line_end: int
+    spans: tuple[tuple[int, int, str], ...]
+    ctx: TableRowContext
+
+
+def _parse_tables(text: str, extra_header: str = "") -> tuple[HeaderContext, list[_ParsedRow]]:
+    """Parse every multi-row table in ``text`` (inheriting any sheet/table header from ``extra_header``)."""
+    base_header = HeaderContext()
+    inherited_cols: tuple[str, ...] = ()
+    inherited_col_hdrs: tuple[HeaderContext, ...] = ()
+    if extra_header:
+        base_header = header_context(extra_header)
+        for ln in extra_header.split("\n"):
+            if _TABLE_RULE_LINE_RE.match(ln):
+                continue
+            cs = split_table_cells(ln)
+            if cs and _looks_like_header_row(cs):
+                inherited_cols = tuple(cs)
+                inherited_col_hdrs = tuple(header_context(c) for c in cs)
+                break
+
+    lines: list[tuple[int, int, str]] = []
+    pos = 0
+    for ln in text.split("\n"):
+        lines.append((pos, pos + len(ln), ln))
+        pos += len(ln) + 1
+
+    rows: list[_ParsedRow] = []
+    banner = base_header
+    i = 0
+    while i < len(lines):
+        _, _, ln = lines[i]
+        if _TABLE_RULE_LINE_RE.match(ln):
+            i += 1
+            continue
+        is_md = i + 1 < len(lines) and bool(_TABLE_RULE_LINE_RE.match(lines[i + 1][2]))
+        cells = split_table_cells(ln, markdown=is_md)
+        if not cells:
+            ln_hdr = header_context(ln)
+            if ln_hdr:
+                banner = ln_hdr
+            i += 1
+            continue
+
+        # Gather contiguous table block lines.
+        block_end = i
+        has_md_rule = False
+        while block_end < len(lines):
+            _, _, bln = lines[block_end]
+            if _TABLE_RULE_LINE_RE.match(bln):
+                has_md_rule = True
+                block_end += 1
+                continue
+            if split_table_cells(bln, markdown=has_md_rule or is_md) is None:
+                break
+            block_end += 1
+
+        data_lines = [k for k in range(i, block_end) if not _TABLE_RULE_LINE_RE.match(lines[k][2])]
+        if len(data_lines) == 1 and not has_md_rule and not inherited_cols:
+            # Single-line inline pipe text like "Q4 results ($M) | Revenue | 344 | Margin (%) | 16.7".
+            # Do not treat as a multi-row grid; figures_in's chunk-level header_context covers it.
+            ln_hdr = header_context(ln)
+            if ln_hdr:
+                banner = banner.merge(ln_hdr)
+            i = block_end
+            continue
+
+        cols: tuple[str, ...] = inherited_cols
+        col_hdrs: tuple[HeaderContext, ...] = inherited_col_hdrs
+        start_idx = 0
+        if has_md_rule and i + 1 < block_end and _TABLE_RULE_LINE_RE.match(lines[i + 1][2]):
+            h_cells = split_table_cells(lines[i][2], markdown=True) or []
+            cols = tuple(h_cells)
+            col_hdrs = tuple(header_context(c) for c in h_cells)
+            start_idx = 1
+        elif data_lines:
+            first_cells = split_table_cells(lines[data_lines[0]][2], markdown=has_md_rule) or []
+            if _looks_like_header_row(first_cells):
+                cols = tuple(first_cells)
+                col_hdrs = tuple(header_context(c) for c in first_cells)
+                start_idx = 1
+
+        # Also check if a preceding non-empty title line right above the table declared a header scale.
+        table_banner = banner
+        for k in data_lines[start_idx:]:
+            r_start, r_end, r_ln = lines[k]
+            spans = _cell_spans(r_ln, r_start, markdown=has_md_rule)
+            if not spans:
+                continue
+            c_texts = tuple(s[2] for s in spans)
+            row_label = next((c for c in c_texts if c and re.search(r"[A-Za-z]", c)), c_texts[0] if c_texts else "")
+            row_label_hdr = header_context(row_label)
+            eff_banner = table_banner.merge(row_label_hdr) if row_label_hdr else table_banner
+            rows.append(
+                _ParsedRow(
+                    r_start,
+                    r_end,
+                    tuple(spans),
+                    TableRowContext(eff_banner, cols, col_hdrs, row_label, c_texts),
+                )
+            )
+        i = block_end
+    return banner, rows
+
+
+def table_context_for(source: str, quote: str = "", *, extra_header: str = "") -> TableRowContext:
+    """Return the table scale, currency, column headers, and row label that travel with ``quote`` taken from ``source``.
+
+    Used by Verification, Review Grids, and Monitors so every row taken from a table keeps its table context.
+    """
+    banner, rows = _parse_tables(source, extra_header=extra_header)
+    if not rows:
+        hdr = header_context(extra_header).merge(header_context(source))
+        return TableRowContext(header=hdr)
+    nq = normalize(quote)
+    if nq:
+        for r in rows:
+            line = source[r.line_start : r.line_end]
+            if nq in normalize(line) or normalize(line) in nq:
+                return r.ctx
+        # Multi-line quote or partial cell quote: find first overlapping row.
+        first_line = normalize(quote.split("\n")[0])
+        if first_line:
+            for r in rows:
+                line = source[r.line_start : r.line_end]
+                if first_line in normalize(line) or normalize(line) in first_line:
+                    return r.ctx
+    # Fallback: table banner merged with any header in source/extra_header.
+    hdr = banner or header_context(extra_header).merge(header_context(source))
+    return TableRowContext(header=hdr, columns=rows[0].ctx.columns, col_headers=rows[0].ctx.col_headers)
+
+
+def table_cell_context(source: str, start: int, end: int, *, extra_header: str = "") -> TableRowContext | None:
+    """If ``[start:end]`` sits inside a table cell of ``source``, return its ``TableRowContext`` with ``col_index`` set."""
+    _, rows = _parse_tables(source, extra_header=extra_header)
+    for r in rows:
+        if r.line_start <= start and end <= r.line_end:
+            for idx, (cs, ce, _) in enumerate(r.spans):
+                if cs <= start and end <= ce:
+                    return replace(r.ctx, header=r.ctx.cell_header(idx), col_index=idx)
+            return r.ctx
+    return None
+
+
+def _is_accounting_negative(text: str, m: re.Match[str], kind: str, has_unit: bool, has_cur: bool) -> bool:
+    """Distinguish accounting-loss parentheses ``($50M)`` / ``(12.5)`` from positive prose appositives ``Facility ($150M)``."""
+    if kind == "multiple":
+        return False
+    if m["unit2"]:
+        return True  # "($12.5) million" or "(3.5)%" puts the unit outside parens -> accounting negative
+    if not has_unit and not has_cur:
+        return True  # bare "(12.5)" / "(50.0)" without unit or currency -> accounting negative
+    before = text[: m.start()]
+    if not before.strip() or _LOSS_DELIM_RE.search(before):
+        return True  # standalone, after ":", "=", "|", "\t", ",", ";", or start of line
+    # Two or more spaces before "(" indicates a space-aligned table column ("Net Income    ($50M)").
+    ws_match = re.search(r"[ \t]+$", before)
+    if ws_match and (len(ws_match[0]) >= 2 or "\t" in ws_match[0]):
+        return True
+    before_stripped = before.rstrip()
+    if _LOSS_VERB_RE.search(before_stripped) or _LOSS_NOUN_RE.search(before_stripped):
+        return True
+    clause = re.split(r"[,;.|:\n]", before_stripped)[-1]
+    return bool(_LOSS_CLAUSE_RE.search(clause))
 
 
 @dataclass(frozen=True)
@@ -149,11 +490,27 @@ def fold_width(text: str) -> str:
     return "".join(map(one, text))
 
 
-def figures_in(text: str) -> list[Figure]:
-    """Every number in ``text`` with its scale and unit applied. Basis points become percent (50 bps is 0.5%)."""
+def figures_in(text: str, *, context: HeaderContext | None = None) -> list[Figure]:
+    """Every number in ``text`` with its scale and unit applied. Basis points become percent (50 bps is 0.5%).
+
+    When ``context`` is given (e.g. a table's ``HeaderContext`` travelling with a quoted row), its scale, unit and
+    currency apply to bare numbers in ``text`` alongside any headers written inside ``text`` itself.
+    """
     out: list[Figure] = []
     text = fold_width(text)
-    h_scales, h_kinds, h_currencies = _header_context(text)
+    doc_hdr = header_context(text).merge(context)
+    _, table_rows = _parse_tables(text)
+
+    def cell_hdr_at(start: int, end: int) -> HeaderContext:
+        if table_rows:
+            for r in table_rows:
+                if r.line_start <= start and end <= r.line_end:
+                    for idx, (cs, ce, _) in enumerate(r.spans):
+                        if cs <= start and end <= ce:
+                            return r.ctx.cell_header(idx).merge(context)
+                    return r.ctx.header.merge(context)
+        return doc_hdr
+
     for m in _NUMBER_RE.finditer(text):
         digits = m["num"].replace(",", "")
         try:
@@ -163,23 +520,35 @@ def figures_in(text: str) -> list[Figure]:
         bracketed = m["neg"] == "(" and bool(m["close"])
         step = Decimal(1).scaleb(-len(digits.split(".")[1])) if "." in digits else Decimal(1)
         kind, value, step, has_unit = _with_unit(value, step, m["unit"] or (m["unit2"] if bracketed else None))
-        negative = bool(m["neg2"]) or bool(m["neg"] and m["neg"] != "(")
-        # Accounting parentheses "(12.5)", "($50M)", "(3.5)%" are strictly negative; "(4.10x)" is a positive multiple aside.
-        if negative or (bracketed and kind != "multiple"):
-            value = -value
         cur_code = _currency_code(m["cur"] or m["cur2"])
         has_cur = bool(cur_code)
+        # A dash immediately following the previous figure ("14%–16%", "$340M–$350M") is a range separator, not a minus sign.
+        is_range_dash = (
+            bool(m["neg"])
+            and m["neg"] != "("
+            and bool(out)
+            and text[out[-1].end : m.start()].strip() == ""
+        )
+        negative = bool(m["neg2"]) or (bool(m["neg"] and m["neg"] != "(") and not is_range_dash)
+        is_acct_neg = bracketed and _is_accounting_negative(text, m, kind, has_unit, has_cur)
+        if negative or is_acct_neg:
+            value = -value
         if m["cur2"]:
             end = m.end("cur2")
         elif bracketed:
             end = m.end("unit2") if m["unit2"] else m.end("close")
         else:
             end = m.end("unit") if m["unit"] else m.end("num")
-        start = m.start() if bracketed or m["neg"] not in (None, "(") else (m.start("cur") if m["cur"] else m.start("num"))
+        start = (
+            m.start()
+            if bracketed or (m["neg"] not in (None, "(") and not is_range_dash)
+            else (m.start("cur") if m["cur"] else m.start("num"))
+        )
+        hc = cell_hdr_at(start, end)
         out.append(
             Figure(
                 value, step, kind, has_unit, has_cur, text[start:end].strip(), False, start, end,
-                cur_code, h_scales, h_kinds, h_currencies,
+                cur_code, hc.scales, hc.kinds, hc.currencies,
             )
         )
     # "$340–350M" and "3.0 to 3.5x": the first number takes the unit written after the second,
@@ -241,6 +610,8 @@ def matching_figures(claim: Figure, figures: Iterable[Figure]) -> list[Figure]:
             if f.has_currency:
                 return False
             if claim.kind == "percent":
+                if "bps" in f.header_kinds and close(f.value / 100, f.step / 100):
+                    return True
                 if "percent" in f.header_kinds and close(f.value, f.step):
                     return True
                 return abs(f.value) < 1 and f.step < 1 and close(f.value * 100, f.step * 100)
@@ -258,6 +629,8 @@ def matching_figures(claim: Figure, figures: Iterable[Figure]) -> list[Figure]:
                 return any(close(f.value, f.step, claim.value.scaleb(n), claim.step.scaleb(n)) for n in claim.header_scales)
             if claim.has_currency:
                 return False
+            if f.kind == "percent" and "bps" in claim.header_kinds:
+                return close(f.value, f.step, claim.value / 100, claim.step / 100)
             return f.kind in claim.header_kinds and close(f.value, f.step)
         return False
 
@@ -268,9 +641,9 @@ def matching_figures(claim: Figure, figures: Iterable[Figure]) -> list[Figure]:
     return out
 
 
-def figure_supported(claim: Figure, source: str) -> bool:
+def figure_supported(claim: Figure, source: str, *, context: HeaderContext | None = None) -> bool:
     """Whether ``source`` has this figure. See ``matching_figures`` for what counts as the same."""
-    return bool(matching_figures(claim, figures_in(source)))
+    return bool(matching_figures(claim, figures_in(source, context=context)))
 
 
 # ---------------------------------------------------------------- dates
@@ -287,7 +660,7 @@ _DATE_RES = [
     for p in (
         rf"\b(?P<y>{_YEAR})-(?P<mm>0[1-9]|1[0-2])-(?P<d>0[1-9]|[12]\d|3[01])(?!\d)",
         rf"\b(?P<d>\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?(?P<m>{_MONTH})(?:,?\s+(?P<y>{_YEAR}))?(?!\w)",
-        rf"\b(?P<m>{_MONTH})\s+(?P<d>\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s+(?P<y>{_YEAR}))?(?![\w.%])",
+        rf"\b(?P<m>{_MONTH})\s+(?P<d>\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s+(?P<y>{_YEAR}))?(?![\w%]|\.\d)",
         rf"\b(?P<m>{_MONTH}),?\s+(?P<y>{_YEAR})\b",
         rf"\b(?P<a>\d{{1,2}})[/.](?P<b>\d{{1,2}})[/.](?P<y>{_YEAR})\b",
         rf"\bQ(?P<q>[1-4])(?:[\s-]*(?:of\s+)?(?:FY\s?)?['’]?(?P<y>{_YEAR}|\d\d(?![\d.,%\w])))?(?!\w)",
