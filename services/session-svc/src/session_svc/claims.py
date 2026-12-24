@@ -20,13 +20,17 @@ from .evidence import (
     _RANGE_GAP_RE,
     DateMention,
     Figure,
+    HeaderContext,
     Source,
-    _currency_code,
+    TableRowContext,
     dates_in,
     figures_in,
+    header_context,
     match_quote,
     matching_dates,
     matching_figures,
+    split_table_cells,
+    table_cell_context,
 )
 
 Verdict = Literal["supported", "calculated", "partial", "unsupported", "unchecked"]
@@ -42,6 +46,8 @@ _DOWN = {"fell", "fall", "falls", "falling", "down", "decrease", "decreased", "d
          "lower", "dropped", "drop", "shrank", "narrowed", "contracted", "loss", "losses", "lost"}  # fmt: skip
 _BELOW = {"below", "under", "beneath", "maximum", "cap", "capped"}
 _ABOVE = {"above", "over", "exceeds", "exceeded", "exceeding", "minimum", "floor"}
+_GROSS = {"gross"}
+_NET = {"net"}
 _NEGATIONS = frozenset({
     "no", "not", "never", "neither", "nor", "none", "nothing", "nowhere", "without", "non",
     "cannot", "cant", "didnt", "doesnt", "dont", "isnt", "arent", "wasnt", "werent", "wont", "wouldnt",
@@ -50,8 +56,39 @@ _NEGATIONS = frozenset({
     "breach", "breached", "breaches", "breaching",
     "default", "defaulted", "defaults", "defaulting",
     "unable", "lack", "lacks", "lacking", "absent", "unmet",
-    "exclude", "excluded", "excludes", "excluding",
     "noncompliance", "violate", "violated", "violates", "violation",
+})
+_EXCLUSIONS = frozenset({"exclude", "excluded", "excludes", "excluding"})
+# Standard credit/accounting compound terms where "default", "non-", or "no-" is a domain term rather than a negation.
+_DOMAIN_COMPOUNDS_RE = re.compile(
+    r"\b(?:"
+    r"events?\s+of\s+default"
+    r"|default\s+(?:interest|rate|spread|margin|probability|risk)"
+    r"|(?:probability|loss\s+given)\s+of\s+default"
+    r"|non[\s-](?:gaap|current|cash|operating|recurring|interest|performing|controlling|core|recourse|amortizing"
+    r"|call(?:able)?|investment|guarantor|dilutive|financial|bank|us|credit|restricted|material|binding)"
+    r"|no[\s-]call"
+    r")\b",
+    re.IGNORECASE,
+)
+# Common financial/credit nouns that are often Title-Cased in credit memos and term sheets (not company proper nouns).
+_FINANCIAL_NOUNS = frozenset({
+    "revolving", "credit", "facility", "term", "loan", "notes", "revolver", "ebitda", "ebit", "revenue", "revenues",
+    "sales", "leverage", "covenant", "margin", "liquidity", "interest", "coverage", "headroom", "commitment",
+    "commitments", "fee", "fees", "maturity", "default", "event", "income", "cash", "flow", "debt", "equity",
+    "capital", "asset", "assets", "spread", "rate", "capex", "headcount", "dividend", "tranche", "exposure", "limit",
+    "coupon", "yield", "valuation", "enterprise", "borrowing", "base", "sublimit", "availability", "balance", "ratio",
+    "borrower", "lender", "collateral", "lien", "pricing", "floor", "cap", "amortization", "prepayment", "depreciation",
+    "rent", "lease", "deposit", "profit", "earnings", "expense", "expenses", "cost", "costs", "opex", "fcf", "loss",
+})
+# Modifiers/qualifiers that should not be the sole overlap matching two different metrics ("Net debt" vs "Net revenue").
+_QUALIFIERS = frozenset({
+    "net", "gross", "adjusted", "consolidated", "senior", "secured", "unsecured", "subordinated", "operating",
+    "current", "prior", "fiscal", "annual", "quarterly", "minimum", "maximum", "target", "average", "weighted",
+    "projected", "estimated", "reported", "actual", "trailing", "forward", "non", "gaap", "forma", "pro", "first",
+    "second", "third", "fourth", "final", "initial", "opening", "closing", "ending", "beginning", "available",
+    "aggregate", "combined", "standalone", "core", "underlying", "recurring", "diluted", "basic", "continuing",
+    "discontinued", "totaled", "totaling", "stood", "remained", "reached",
 })
 _CLAUSE_SEP_RE = re.compile(
     r"[,;:|—–]|\b(?:and|but|while|whereas|versus|vs\.?|against|compared\s+to|with)\b",
@@ -125,8 +162,8 @@ def split_claims(text: str, known_ids: Iterable[str] = (), *, include_fenced: bo
     """
     ids = sorted({i for i in known_ids if len(i) >= 4}, key=len, reverse=True)
     out: list[Claim] = []
-    for start, end, kind, context in _blocks(text, include_fenced=include_fenced):
-        claim = _claim(text, start, end, kind, context, ids)
+    for start, end, kind, context, cell_hdr in _blocks(text, include_fenced=include_fenced):
+        claim = _claim(text, start, end, kind, context, ids, cell_hdr=cell_hdr)
         if claim is None:
             continue
         if len(out) >= MAX_CLAIMS:
@@ -150,7 +187,7 @@ def _fence_has_claims(tag: str, body: str) -> bool:
     return any(_TABLE_RULE_RE.match(ln) for ln in body.split("\n"))
 
 
-def _blocks(text: str, *, include_fenced: bool = False) -> Iterable[tuple[int, int, str, str]]:
+def _blocks(text: str, *, include_fenced: bool = False) -> Iterable[tuple[int, int, str, str, HeaderContext | None]]:
     """Sentences, bullets, headings and table cells, in order."""
     lines: list[tuple[int, str]] = []
     pos = 0
@@ -159,11 +196,12 @@ def _blocks(text: str, *, include_fenced: bool = False) -> Iterable[tuple[int, i
         pos += len(line) + 1
     i, para = 0, None  # para: [start, end, kind] of the prose being gathered
     closing_delims: set[int] = set()
+    banner_hdr = HeaderContext()
 
     def flush():
         nonlocal para
         if para:
-            yield from ((a, b, para[2], "") for a, b in _sentences(text, para[0], para[1]))
+            yield from ((a, b, para[2], "", None) for a, b in _sentences(text, para[0], para[1]))
         para = None
 
     while i < len(lines):
@@ -196,10 +234,12 @@ def _blocks(text: str, *, include_fenced: bool = False) -> Iterable[tuple[int, i
         if "|" in line and i + 1 < len(lines) and "-" in lines[i + 1][1] and _TABLE_RULE_RE.match(lines[i + 1][1]):
             yield from flush()
             heads = [text[a:b] for a, b in _cells(line, at)]
+            head_hdrs = [header_context(_plain(h)) for h in heads]
             i += 2
             while i < len(lines) and "|" in lines[i][1] and lines[i][1].strip():
                 cells = _cells(lines[i][1], lines[i][0])
                 row = text[cells[0][0] : cells[0][1]] if cells else ""
+                row_hdr = header_context(_plain(row))
                 for c, (a, b) in enumerate(cells):
                     head = heads[c] if c < len(heads) else ""
                     if b <= a:
@@ -207,21 +247,32 @@ def _blocks(text: str, *, include_fenced: bool = False) -> Iterable[tuple[int, i
                     if c == 0 and len(cells) > 1:
                         label = next((text[oa:ob] for oa, ob in cells[1:] if ob > oa), "")
                         ctx = " · ".join(x for x in (_plain(label), _plain(head)) if x)
+                        lbl_hdr = header_context(_plain(label))
                     else:
                         ctx = " · ".join(x for x in (_plain(row), _plain(head)) if x)
-                    yield a, b, "cell", ctx
+                        lbl_hdr = row_hdr
+                    col_hdr = head_hdrs[c] if c < len(head_hdrs) else HeaderContext()
+                    # Column header unit/scale takes priority, then explicit header unit in row label, then table banner.
+                    eff_hdr = col_hdr if col_hdr else (lbl_hdr if lbl_hdr else banner_hdr)
+                    yield a, b, "cell", ctx, eff_hdr
                 i += 1
+            banner_hdr = HeaderContext()
             continue
         if not stripped or re.fullmatch(r"[-*_=\s]{3,}", stripped):
             yield from flush()
             i += 1
             continue
+        ln_hdr = header_context(stripped)
+        if ln_hdr:
+            banner_hdr = ln_hdr
+        elif not stripped.startswith("#"):
+            banner_hdr = HeaderContext()
         lead = len(line) - len(line.lstrip())
         heading = re.match(r"\s*#{1,6}\s+", line)
         bullet = _BULLET_RE.match(line)
         if heading:
             yield from flush()
-            yield at + heading.end(), at + len(line.rstrip()), "heading", ""
+            yield at + heading.end(), at + len(line.rstrip()), "heading", "", None
         elif bullet:
             yield from flush()
             para = [at + bullet.end(), at + len(line.rstrip()), "bullet"]
@@ -269,7 +320,16 @@ def _plain(text: str) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
-def _claim(text: str, start: int, end: int, kind: str, context: str, ids: Sequence[str]) -> Claim | None:
+def _claim(
+    text: str,
+    start: int,
+    end: int,
+    kind: str,
+    context: str,
+    ids: Sequence[str],
+    *,
+    cell_hdr: HeaderContext | None = None,
+) -> Claim | None:
     raw = text[start:end]
     # Same length as ``raw``, so positions still match, with everything that only looks like a figure blanked out.
     blank = lambda m: " " * len(m[0])
@@ -284,7 +344,8 @@ def _claim(text: str, start: int, end: int, kind: str, context: str, ids: Sequen
     figures = [f for f in figures_in(seen) if _is_claim_figure(seen, f)]
     quotes = [q for q in ((m[1] or m[2]).strip() for m in _QUOTED_RE.finditer(raw)) if len(q.split()) >= 3]
     if kind == "cell":
-        figures = [_with_header_unit(f, context) for f in figures]
+        hdr = cell_hdr if cell_hdr is not None else header_context(context)
+        figures = [_with_header_unit(f, hdr) for f in figures]
     if kind == "heading" and not any(f.has_unit or f.has_currency for f in figures):
         return None
     if not (figures or dates or quotes):
@@ -304,31 +365,31 @@ def _is_claim_figure(text: str, f: Figure) -> bool:
     return not (f.step == 1 and abs(f.value) < 10)  # "three risks" and list numbers aren't figures from a source
 
 
-def _with_header_unit(f: Figure, context: str) -> Figure:
-    """A bare number in a table takes the unit its row or column names."""
-    if f.has_unit:
+def _with_header_unit(f: Figure, hdr: HeaderContext) -> Figure:
+    """A bare number in a table cell takes the unit declared by its column/table header (never word suffixes)."""
+    if f.has_unit or not hdr:
         return f
-    m = re.search(
-        r"\(?(?P<cur>[$€£¥]|USD|EUR|GBP|JPY|CHF|CAD|AUD)?\s?(?P<unit>%|bps|bn|billion|mm|mn|million|m|k|thousand|x)\)?(?!\w)",
-        context,
-        re.IGNORECASE,
-    )
-    if not m or (m["unit"].isalpha() and len(m["unit"]) == 1 and "(" not in m[0] and not m["cur"]):
+    if len(hdr.scales) == 1:
+        scale = next(iter(hdr.scales))
+        cur = f.currency or (next(iter(hdr.currencies)) if len(hdr.currencies) == 1 else "")
+        return replace(
+            f,
+            value=f.value.scaleb(scale),
+            step=f.step.scaleb(scale),
+            kind="amount",
+            has_unit=True,
+            has_currency=f.has_currency or bool(cur),
+            currency=cur,
+        )
+    if f.has_currency:
         return f
-    probe = figures_in(f"1{m['unit']}" if m["unit"] != "%" else "1%")
-    if not probe or (probe[0].kind != "amount" and f.has_currency):
-        return f
-    unit = probe[0]
-    cur = f.currency or (_currency_code(m["cur"]) if unit.kind == "amount" else "")
-    return replace(
-        f,
-        value=f.value * unit.value,
-        step=f.step * unit.value,
-        kind=unit.kind,
-        has_unit=True,
-        has_currency=f.has_currency or bool(cur),
-        currency=cur,
-    )
+    if "bps" in hdr.kinds:
+        return replace(f, value=f.value / 100, step=f.step / 100, kind="percent", has_unit=True)
+    if "percent" in hdr.kinds:
+        return replace(f, kind="percent", has_unit=True)
+    if "multiple" in hdr.kinds:
+        return replace(f, kind="multiple", has_unit=True)
+    return f
 
 
 # ---------------------------------------------------------------- checking by rule
@@ -341,10 +402,22 @@ class ReadySource:
     source: Source
     figures: list[Figure]
     dates: list[DateMention]
+    extra_header: str = ""
 
 
 def ready(sources: Iterable[Source]) -> list[ReadySource]:
-    return [ReadySource(s, figures_in(s.text), dates_in(s.text)) for s in sources if s.text]
+    src_list = [s for s in sources if s.text]
+    top_by_sheet: dict[tuple[str, str], str] = {}
+    for s in src_list:
+        if s.sheet and (s.doc, s.sheet) not in top_by_sheet:
+            top_by_sheet[(s.doc, s.sheet)] = s.text
+    out: list[ReadySource] = []
+    for s in src_list:
+        top = top_by_sheet.get((s.doc, s.sheet), "") if s.sheet else ""
+        extra = top if top and top != s.text else ""
+        extra_hdr = header_context(extra) if extra else None
+        out.append(ReadySource(s, figures_in(s.text, context=extra_hdr), dates_in(s.text), extra))
+    return out
 
 
 def is_primary(s: Source) -> bool:
@@ -371,7 +444,18 @@ def check_by_rule(claim: Claim, sources: Sequence[ReadySource]) -> Finding | Non
     for passages in docs.values():
         if not all(any(matching_dates(d, p.dates) for p in passages) for d in periods):
             continue
-        found = [_find(claim, part, passages) for part in (*claim.figures, *claim.dates, *claim.quotes)]
+        found: list[EvidenceRef | None] = []
+        col_dates: list[tuple[DateMention, EvidenceRef]] = []
+        for fig in claim.figures:
+            ref, hit_col_dates = _find_figure(claim, fig, passages)
+            found.append(ref)
+            if ref and hit_col_dates:
+                col_dates.extend((d, ref) for d in hit_col_dates)
+        for d in claim.dates:
+            col_ref = next((r for cd, r in col_dates if matching_dates(d, [cd])), None)
+            found.append(col_ref or _find(claim, d, passages))
+        for q in claim.quotes:
+            found.append(_find(claim, q, passages))
         if all(found):
             by_code = any(f.server == "sandbox" for f in found if f)
             return Finding(
@@ -385,29 +469,40 @@ def _names(s: Source, cited: str) -> bool:
     return cited in (s.object_ref, s.artifact_id) or s.object_ref.startswith(f"{cited}#") or s.doc.endswith(f":{cited}")
 
 
-def _find(claim: Claim, part: Figure | DateMention | str, passages: Sequence[ReadySource]) -> EvidenceRef | None:
+def _find_figure(
+    claim: Claim, part: Figure, passages: Sequence[ReadySource]
+) -> tuple[EvidenceRef | None, list[DateMention]]:
+    for p in passages:
+        s = p.source
+        if s.server == "sandbox" and not _sandbox_code_provenance_ok(s.code, part):
+            continue
+        other_figs = [
+            (f.start, f.end)
+            for f in p.figures
+            if not any(d.start <= f.start and f.end <= d.end for d in p.dates)
+        ]
+        for hit in matching_figures(part, p.figures):
+            cell_ctx = table_cell_context(s.text, hit.start, hit.end, extra_header=p.extra_header)
+            if _same_subject(claim, part, s.text, hit, other_spans=other_figs, cell_ctx=cell_ctx):
+                col_dates: list[DateMention] = []
+                if cell_ctx and cell_ctx.col_index is not None and cell_ctx.col_index < len(cell_ctx.columns):
+                    col_dates = dates_in(cell_ctx.columns[cell_ctx.col_index])
+                return ref_for(s, snippet(s.text, hit.start, hit.end)), col_dates
+    return None, []
+
+
+def _find(claim: Claim, part: DateMention | str, passages: Sequence[ReadySource]) -> EvidenceRef | None:
     for p in passages:
         s = p.source
         if isinstance(part, str):
             if match_quote(part, s.text) in ("exact", "close"):
                 return ref_for(s, part)
-        elif isinstance(part, DateMention):
+        else:
             if s.server == "sandbox" and not _sandbox_code_provenance_ok(s.code, None):
                 continue
             other_dates = [(d.start, d.end) for d in p.dates]
             for hit in matching_dates(part, p.dates):
                 if _same_subject(claim, part, s.text, hit, other_spans=other_dates):
-                    return ref_for(s, snippet(s.text, hit.start, hit.end))
-        else:
-            if s.server == "sandbox" and not _sandbox_code_provenance_ok(s.code, part):
-                continue  # code printed a literal or constant-folded expression rather than computing from loaded data
-            other_figs = [
-                (f.start, f.end)
-                for f in p.figures
-                if not any(d.start <= f.start and f.end <= d.end for d in p.dates)
-            ]
-            for hit in matching_figures(part, p.figures):
-                if _same_subject(claim, part, s.text, hit, other_spans=other_figs):
                     return ref_for(s, snippet(s.text, hit.start, hit.end))
     return None
 
@@ -959,16 +1054,31 @@ def _sandbox_code_provenance_ok(code: str, part: Figure | None) -> bool:
     return flow.has_tainted_output
 
 
-def _has_negation(text: str) -> bool:
-    """True when ``text`` contains a negation, breach, failure, or exclusion cue (defer to checker)."""
+def _strip_domain_compounds(text: str) -> str:
     cleaned = re.sub(r"\bno\.\s*\d", " ", text.casefold())
-    cleaned = cleaned.replace("'", "").replace("’", "")
-    tokens = re.findall(r"[a-z]+", cleaned)
+    cleaned = _DOMAIN_COMPOUNDS_RE.sub(" ", cleaned)
+    return cleaned.replace("'", "").replace("’", "")
+
+
+def _has_negation(text: str) -> bool:
+    """True when ``text`` contains a truth-inverting negation, breach, or failure cue (defer to checker)."""
+    tokens = re.findall(r"[a-z]+", _strip_domain_compounds(text))
     return bool(_NEGATIONS.intersection(tokens))
 
 
-def _clause(text: str, start: int, end: int, other_spans: Sequence[tuple[int, int]]) -> tuple[str, bool]:
-    """Narrow ``text`` to the clause owning ``[start:end]``; second value is False if another figure shares it ambiguously."""
+def _has_exclusion(text: str) -> bool:
+    tokens = re.findall(r"[a-z]+", _strip_domain_compounds(text))
+    return bool(_EXCLUSIONS.intersection(tokens))
+
+
+def _clause(
+    text: str, start: int, end: int, other_spans: Sequence[tuple[int, int]]
+) -> tuple[str, bool, str]:
+    """Narrow ``text`` to the clause owning ``[start:end]``; returns ``(clause, clear, lead_subject)``.
+
+    ``lead_subject`` is the text before the first span in the sentence, used only when a trailing parallel clause
+    like ``"$344M in FY2025"`` carries no metric words of its own.
+    """
     line_lo = text.rfind("\n", 0, start) + 1
     line_hi = text.find("\n", end)
     line_hi = len(text) if line_hi < 0 else line_hi
@@ -978,9 +1088,11 @@ def _clause(text: str, start: int, end: int, other_spans: Sequence[tuple[int, in
 
     lo, hi = sent_lo, sent_hi
     ambiguous = False
+    first_span_lo = start
     for os_, oe in other_spans:
         if (os_, oe) == (start, end) or oe <= sent_lo or os_ >= sent_hi:
             continue
+        first_span_lo = min(first_span_lo, os_)
         if oe <= start:
             between = text[oe:start]
             if _RANGE_GAP_RE.fullmatch(between):
@@ -1002,22 +1114,34 @@ def _clause(text: str, start: int, end: int, other_spans: Sequence[tuple[int, in
                 hi = min(hi, end + sep.start())
             else:
                 ambiguous = True
-    return text[lo:hi].strip(), not ambiguous
+    lead = text[sent_lo:first_span_lo].strip() if first_span_lo > sent_lo and lo > first_span_lo else ""
+    return text[lo:hi].strip(), not ambiguous, lead
 
 
 def _topic_stems(text: str, *, allow_proper_nouns: bool) -> set[str]:
-    """Metric/subject stems in ``text``. Prefer non-Title-Case words (and all-caps acronyms like EBITDA) so a shared
-    company name ('Northwind') cannot make 'Northwind cash' match 'Northwind debt'."""
+    """Substantive metric/subject stems in ``text``.
+
+    Excludes company proper nouns (unless they are financial nouns like 'Revolving Credit Facility') and avoids
+    matching solely on generic qualifiers like 'net' or 'adjusted' ('Net debt' must not match 'Net revenue').
+    """
     all_words = _words(text)
+    if not all_words:
+        return set()
     if allow_proper_nouns:
-        return {_stem(w) for w in all_words}
+        substantive = {_stem(w) for w in all_words if w not in _QUALIFIERS}
+        return substantive or {_stem(w) for w in all_words}
     proper = {
         w.casefold()
         for w in re.findall(r"\b[A-Z][a-z][\w&'-]*\b", text)
-        if w.casefold() not in _STOP
+        if w.casefold() not in _STOP and w.casefold() not in _FINANCIAL_NOUNS
     }
-    preferred = {_stem(w) for w in all_words if w not in proper}
-    return preferred or {_stem(w) for w in all_words}
+    non_proper = [w for w in all_words if w not in proper]
+    substantive = {_stem(w) for w in non_proper if w not in _QUALIFIERS}
+    if substantive:
+        return substantive
+    if non_proper:
+        return {_stem(w) for w in non_proper}
+    return {_stem(w) for w in all_words}
 
 
 def _same_subject(
@@ -1027,9 +1151,11 @@ def _same_subject(
     hit: Figure | DateMention,
     *,
     other_spans: Sequence[tuple[int, int]] = (),
+    cell_ctx: TableRowContext | None = None,
 ) -> bool:
     """The words around the figure or date must match too: 344 as EBITDA doesn't support 344 as revenue, swapped
-    metrics in one sentence defer to the checker, and negations never auto-pass."""
+    metrics in one sentence defer to the checker, multi-column table cells keep their row and column header, and
+    negations or conflicting dates never auto-pass."""
     if claim.kind == "cell":
         near_mine = claim.context
     else:
@@ -1040,15 +1166,35 @@ def _same_subject(
                 if isinstance(part, Figure)
                 else [(claim.text.find(x.raw), claim.text.find(x.raw) + len(x.raw)) for x in claim.dates if claim.text.find(x.raw) >= 0]
             )
-            near_mine, _ = _clause(claim.text, at, at + len(part.raw), claim_others)
+            near_mine, _, mine_lead = _clause(claim.text, at, at + len(part.raw), claim_others)
+            if mine_lead and not _topic_stems(near_mine, allow_proper_nouns=False):
+                near_mine = f"{mine_lead} {near_mine}"
         else:
             near_mine = claim.text
 
-    near_hit, clear = _clause(source, hit.start, hit.end, other_spans)
+    if cell_ctx is not None:
+        col_name = (
+            cell_ctx.columns[cell_ctx.col_index]
+            if cell_ctx.col_index is not None and cell_ctx.col_index < len(cell_ctx.columns)
+            else ""
+        )
+        cell_text = (
+            cell_ctx.cells[cell_ctx.col_index]
+            if cell_ctx.col_index is not None and cell_ctx.col_index < len(cell_ctx.cells)
+            else hit.raw
+        )
+        near_hit = " ".join(p for p in (cell_ctx.row_label, col_name, cell_text) if p)
+        clear = True
+    else:
+        near_hit, clear, hit_lead = _clause(source, hit.start, hit.end, other_spans)
+        if clear and hit_lead and not _topic_stems(near_hit, allow_proper_nouns=False):
+            near_hit = f"{hit_lead} {near_hit}"
     if not clear:
         return False
 
     if _has_negation(near_mine) or _has_negation(near_hit):
+        return False
+    if _has_exclusion(near_mine) != _has_exclusion(near_hit):
         return False
 
     topics = _topic_stems(near_mine, allow_proper_nouns=claim.kind == "cell")
@@ -1057,9 +1203,14 @@ def _same_subject(
         return False
 
     if isinstance(part, Figure):
+        # Conflicting period/year dates between the claim's clause and the source's clause/column reject the match.
+        mine_dates = dates_in(near_mine)
+        hit_dates = dates_in(near_hit)
+        if mine_dates and hit_dates and not any(matching_dates(md, hit_dates) for md in mine_dates):
+            return False
         close_mine = set(re.findall(r"[a-z]+", near_mine.casefold()))
         close_hit = set(re.findall(r"[a-z]+", near_hit.casefold()))
-        for one, other in ((_UP, _DOWN), (_BELOW, _ABOVE)):
+        for one, other in ((_UP, _DOWN), (_BELOW, _ABOVE), (_GROSS, _NET)):
             for a, b in ((one, other), (other, one)):
                 if close_mine & a and not close_mine & b and close_hit & b and not close_hit & a:
                     return False
@@ -1127,11 +1278,68 @@ def dedupe(refs: Iterable[EvidenceRef], limit: int = 4) -> list[EvidenceRef]:
 # ---------------------------------------------------------------- re-checking what the agent proposed
 
 
-def _covers(claim: Claim, quotes: Sequence[str]) -> tuple[list[Figure], int]:
-    """Which figures of the claim no quote has, and how many of its dates and quoted words are missing."""
-    missing = [f for f in claim.figures if not any(matching_figures(f, figures_in(q)) for q in quotes)]
-    others = sum(not any(matching_dates(d, dates_in(q)) for q in quotes) for d in claim.dates)
-    others += sum(not any(match_quote(q, s) in ("exact", "close") for s in quotes) for q in claim.quotes)
+def _quote_figures_and_cols(quote: str, row_ctx: TableRowContext | None) -> list[tuple[Figure, str]]:
+    """Figures in ``quote`` paired with their table column header (if any), preserving table scale and currency."""
+    if row_ctx and row_ctx.columns:
+        cells = split_table_cells(quote)
+        if cells and len(cells) >= 2:
+            out: list[tuple[Figure, str]] = []
+            for idx, cell in enumerate(cells):
+                col = row_ctx.columns[idx] if idx < len(row_ctx.columns) else ""
+                hdr = row_ctx.cell_header(idx)
+                for fig in figures_in(cell, context=hdr):
+                    out.append((fig, col))
+            if out:
+                return out
+    hdr = row_ctx.header if row_ctx else None
+    return [(fig, "") for fig in figures_in(quote, context=hdr)]
+
+
+def _covers(
+    claim: Claim,
+    quote_ctxs: Sequence[tuple[str, TableRowContext | None]],
+    extra_col_dates: Sequence[DateMention] = (),
+) -> tuple[list[Figure], int]:
+    """Which figures of the claim no quote has, and how many of its dates and quoted words are missing.
+
+    Table scale, currency and column headers travel with quoted table rows so re-checking a checker's row quote
+    doesn't overrule a correct answer due to a lost table banner or column header.
+    """
+    parsed = [(q, ctx, _quote_figures_and_cols(q, ctx)) for q, ctx in quote_ctxs]
+    missing: list[Figure] = []
+    matched_col_dates: list[DateMention] = list(extra_col_dates)
+    for f in claim.figures:
+        at = claim.text.find(f.raw)
+        if at >= 0:
+            claim_others = [(claim.text.find(x.raw), claim.text.find(x.raw) + len(x.raw)) for x in claim.figures if claim.text.find(x.raw) >= 0]
+            local_clause, _, _ = _clause(claim.text, at, at + len(f.raw), claim_others)
+            local_dates = dates_in(local_clause)
+        else:
+            local_dates = claim.dates
+        hit_ok = False
+        for _, _, fig_cols in parsed:
+            for cand_fig, col in fig_cols:
+                if not matching_figures(f, [cand_fig]):
+                    continue
+                col_ds = dates_in(col) if col else []
+                if local_dates and col_ds and not any(matching_dates(ld, col_ds) for ld in local_dates):
+                    continue
+                hit_ok = True
+                matched_col_dates.extend(col_ds)
+                break
+            if hit_ok:
+                break
+        if not hit_ok:
+            missing.append(f)
+
+    quote_dates = [d for q, _, _ in parsed for d in dates_in(q)]
+    if not claim.figures:
+        for _, ctx, _ in parsed:
+            if ctx and ctx.columns:
+                matched_col_dates.extend(d for col in ctx.columns for d in dates_in(col))
+    all_dates = quote_dates + matched_col_dates
+    others = sum(not matching_dates(d, all_dates) for d in claim.dates)
+    others += sum(not any(match_quote(q, s) in ("exact", "close") for s, _, _ in parsed) for q in claim.quotes)
     return missing, others
 
 
@@ -1145,47 +1353,67 @@ def recheck(claim: Claim, proposed: dict[str, Any], locate) -> Finding:
 
     said = proposed.get("verdict")
     reason = " ".join(str(proposed.get("reason") or "").split())[:300]
+    ctx_fn = getattr(locate, "context_for", None)
     refs: list[EvidenceRef] = []
+    ref_ctxs: list[tuple[str, TableRowContext | None]] = []
     for s in (proposed.get("sources") or [])[:6]:
         ref = locate(s.get("server"), s.get("object_ref"), s.get("page"), s.get("quote"))
         if ref:
             refs.append(ref)
+            ref_ctxs.append((ref.quote, ctx_fn(ref) if ctx_fn else None))
     if said == "not_supported":
         return Finding("unsupported", "agent", dedupe(refs), note=reason or "The sources don't say this.")
     if said not in ("supported", "calculated", "partly_supported"):
         return Finding("unchecked", "agent", dedupe(refs), note=reason or "The checker couldn't tell.")
 
-    missing, others = _covers(claim, [r.quote for r in refs])
+    missing, others = _covers(claim, ref_ctxs)
     worked: list[dict[str, Any]] = []
+    calc_col_dates: list[DateMention] = []
     problem = ""
     for calc in (proposed.get("calculations") or [])[:4]:
-        inputs, shown, used = {}, [], []
+        inputs, shown, used, used_ctxs = {}, [], [], []
+        this_col_dates: list[DateMention] = []
         for i in (calc.get("inputs") or [])[:8]:
             ref = locate(i.get("server"), i.get("object_ref"), i.get("page"), i.get("quote"))
             value = figures_in(str(i.get("value") or ""))
-            if not ref or len(value) != 1 or not matching_figures(value[0], figures_in(ref.quote)):
+            row_ctx = ctx_fn(ref) if (ref and ctx_fn) else None
+            fig_cols = _quote_figures_and_cols(ref.quote, row_ctx) if ref else []
+            matched_pair = (
+                next(((cf, col) for cf, col in fig_cols if matching_figures(value[0], [cf])), None)
+                if (ref and len(value) == 1)
+                else None
+            )
+            if not ref or len(value) != 1 or matched_pair is None:
                 problem = "An input to this calculation isn't in its source."
                 break
+            if matched_pair[1]:
+                this_col_dates.extend(dates_in(matched_pair[1]))
             name = str(i.get("name") or "")
             inputs[name] = value[0]
             shown.append({"name": name, "value": str(i["value"])[:60], "evidence": ref.model_dump(exclude_none=True)})
             used.append(ref)
+            used_ctxs.append(row_ctx)
         else:
-            expr = str(calc.get("expression") or "")
+            expr = str(calc.get("expression") or calc.get("formula") or "")
             try:
                 result = evaluate(expr, {k: v.value for k, v in inputs.items()})
             except BadFormula as exc:
                 problem = f"The calculation couldn't be confirmed: {exc}."
                 continue
-            hits = [f for f in missing if _equals(f, result, inputs, expr, [r.quote for r in used])]
+            hits = [f for f in missing if _equals(f, result, inputs, expr, [r.quote for r in used], used_ctxs)]
             if not hits:
                 problem = f"The inputs give {_show(result)}, not the figure in the answer."
                 continue
             missing = [f for f in missing if f not in hits]
             refs.extend(used)
+            ref_ctxs.extend((r.quote, c) for r, c in zip(used, used_ctxs, strict=True))
+            calc_col_dates.extend(this_col_dates)
             worked.append(
                 {"figure": hits[0].raw, "expression": expr[:300], "inputs": shown, "result": _show(result)}
             )
+    if worked and others:
+        # Re-check date coverage now that calculation input table columns are confirmed too.
+        _, others = _covers(claim, ref_ctxs, extra_col_dates=calc_col_dates)
     if claim.kind == "statement" and not claim.parts:
         if not refs:
             return Finding("unsupported", "agent", note="No passage behind this was found in the sources.")
@@ -1205,6 +1433,7 @@ def _equals(
     inputs: Mapping[str, Figure],
     expression: str = "",
     input_quotes: Sequence[str] = (),
+    input_ctxs: Sequence[TableRowContext | None] = (),
 ) -> bool:
     """Whether ``result`` rounds to the figure as written.
 
@@ -1230,6 +1459,7 @@ def _equals(
             options.append(result * 100)
     elif claimed.kind == "amount" and claimed.has_unit and all(not v.has_unit and not v.has_currency for v in inputs.values()):
         scales = {n for q in input_quotes for f in figures_in(q) for n in f.header_scales}
+        scales |= {n for ctx in input_ctxs if ctx for n in ctx.header.scales}
         options += [result.scaleb(n) for n in sorted(scales)]
     elif claimed.kind == "amount" and not claimed.has_unit and not claimed.has_currency and claimed.header_scales:
         options += [result.scaleb(-n) for n in sorted(claimed.header_scales)]

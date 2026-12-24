@@ -12,23 +12,33 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from .evidence import figure_supported, figures_in, match_quote, normalize
+from .evidence import (
+    HeaderContext,
+    TableRowContext,
+    figure_supported,
+    figures_in,
+    match_quote,
+    normalize,
+    split_table_cells,
+    table_context_for,
+)
 from .grid_questions import dates_in, display_value, number_claims, parse_answer, spell_out
 
 NOT_FOUND = "Couldn't find this in the document"
 CELL_SEPARATOR = " | "
-_SHEET = re.compile(r"^Sheet: (?P<sheet>.+?)(?: · rows (?P<first>\d+)(?:-\d+)?)?$")
-_ROWS = re.compile(r"\brows (?P<first>\d+)\b")
+_SHEET = re.compile(r"^Sheet:\s*(?P<sheet>.+?)(?:\s*(?:·|\()\s*rows\s+(?P<first>\d+)(?:[-–—]\d+)?\)?)?$")
+_ROWS = re.compile(r"\brows\s+(?P<first>\d+)\b")
 _LEVELS = ["low", "medium", "high"]
 
 
 @dataclass
 class Place:
-    """Where a quote was found."""
+    """Where a quote was found, with the table scale, currency and column header travelling with it."""
 
     chunk: dict
     match: str  # exact | close
     source: str  # the text it was matched in
+    table: TableRowContext = field(default_factory=TableRowContext)
 
 
 @dataclass
@@ -66,6 +76,14 @@ class FileText:
         wanted = sorted({o + d for o in ords for d in (-1, 0, 1)})
         return self._fetch("ord = any(%s)", (wanted,))
 
+    def sheet_header(self, sheet: str) -> str:
+        """The first chunk of ``sheet`` (row 1 banner and column headers), so large sheets keep their scale header."""
+        if self.conn is None:
+            hits = [c for c in self.candidates("", sheet) if _sheet_name(c) == sheet]
+            return min(hits, key=lambda c: c.get("ord", 0))["text"] if hits else ""
+        rows = self._fetch("starts_with(heading, 'Sheet: ' || %s)", (sheet,), order="ord asc", limit=1)
+        return rows[0]["text"] if rows else ""
+
     def candidates(self, quote: str, sheet: str | None) -> list[dict]:
         """The sections most likely to hold ``quote``, with their neighbours, since a quote can run over a break."""
         terms = list(dict.fromkeys(re.findall(r"[A-Za-z0-9]{2,}", quote)))
@@ -98,20 +116,54 @@ def _search(chunks: list[dict], quote: str) -> Place | None:
     return close
 
 
+def _sheet_name(chunk: dict) -> str | None:
+    m = _SHEET.match(chunk.get("heading") or "")
+    return m["sheet"] if m else None
+
+
+def _sheet_top_text(text: Any, place: Place) -> str:
+    """Row-1 banner and column headers of ``place``'s sheet when the quote sits in a later chunk."""
+    sname = _sheet_name(place.chunk)
+    if not sname:
+        return ""
+    if hasattr(text, "sheet_header"):
+        top = text.sheet_header(sname)
+        return top if top and top != place.chunk["text"] else ""
+    # Fallback for minimal FileText doubles that expose around() / candidates().
+    first_chunks: list[dict] = []
+    if hasattr(text, "around"):
+        first_chunks.extend(text.around([0]))
+    if hasattr(text, "candidates"):
+        first_chunks.extend(text.candidates("millions thousands 000s", sname))
+    matching = [c for c in first_chunks if _sheet_name(c) == sname]
+    if not matching:
+        return ""
+    earliest = min(matching, key=lambda c: c.get("ord", 0))
+    return earliest["text"] if earliest["text"] != place.chunk["text"] else ""
+
+
 def find_quote(text: FileText, quote: str, page: int | None = None, sheet: str | None = None) -> Place | None:
     """Look on the page the agent gave, then through the whole file."""
     if len(normalize(quote)) < 2:
         return None
+    place: Place | None = None
     if page is not None:
         found = _search(text.page(page), quote)
         if found and found.match == "exact":
-            return found
-        nearby = _search(text.page(page - 1) + text.page(page) + text.page(page + 1), quote)
-        if nearby and nearby.match == "exact":
-            return nearby
-        elsewhere = _search(text.candidates(quote, None), quote)
-        return elsewhere if elsewhere and elsewhere.match == "exact" else found or nearby or elsewhere
-    return (sheet and _search(text.candidates(quote, sheet), quote)) or _search(text.candidates(quote, None), quote)
+            place = found
+        else:
+            nearby = _search(text.page(page - 1) + text.page(page) + text.page(page + 1), quote)
+            if nearby and nearby.match == "exact":
+                place = nearby
+            else:
+                elsewhere = _search(text.candidates(quote, None), quote)
+                place = elsewhere if elsewhere and elsewhere.match == "exact" else found or nearby or elsewhere
+    else:
+        place = (sheet and _search(text.candidates(quote, sheet), quote)) or _search(text.candidates(quote, None), quote)
+    if place is not None:
+        extra = _sheet_top_text(text, place)
+        place.table = table_context_for(place.source, quote, extra_header=extra)
+    return place
 
 
 # ------------------------------------------------------------------ which cell of a sheet
@@ -137,12 +189,16 @@ def cell_of(place: Place, quote: str, claims: list | None = None) -> tuple[str |
     for i, line in enumerate(lines):
         if not wanted or wanted[0] not in normalize(line):
             continue
-        cells = line.split(CELL_SEPARATOR)
+        cells = split_table_cells(line) or [line]
         if len(wanted) > 1:
             return name, f"A{first + i}:{_letter(len(cells) - 1)}{first + i + len(wanted) - 1}"
         inside = [j for j, c in enumerate(cells) if c.strip() and normalize(c) in wanted[0]]
         if claims:
-            exact = [j for j in inside or range(len(cells)) if any(figure_supported(f, cells[j]) for f in claims)]
+            exact = [
+                j
+                for j in inside or range(len(cells))
+                if any(figure_supported(f, cells[j], context=place.table.cell_header(j)) for f in claims)
+            ]
             if exact:
                 return name, f"{_letter(exact[0])}{first + i}"
         if inside:
@@ -154,12 +210,12 @@ def cell_of(place: Place, quote: str, claims: list | None = None) -> tuple[str |
 
 
 # ------------------------------------------------------------------ the check itself
-def _value_in(value: Any, column: dict, source: str) -> bool | None:
+def _value_in(value: Any, column: dict, source: str, *, context: HeaderContext | None = None) -> bool | None:
     """Whether the typed value is written in ``source``. ``None`` when that can't be decided by rule."""
     kind = column["answer_type"]
     if kind == "number":
         text = spell_out(source)
-        return any(figure_supported(f, text) for f in number_claims(value, column.get("unit") or "", text))
+        return any(figure_supported(f, text, context=context) for f in number_claims(value, column.get("unit") or "", text))
     if kind == "date":
         written = dates_in(source)
         if str(value) in written or any(d.startswith(f"{value}-") for d in written):
@@ -167,7 +223,7 @@ def _value_in(value: Any, column: dict, source: str) -> bool | None:
         return len(str(value)) == 4 and re.search(rf"\b{value}\b", source) is not None
     if kind == "text":
         figures = [f for f in figures_in(str(value)) if f.has_unit or f.has_currency or abs(f.value) >= 100]
-        if figures and not all(figure_supported(f, spell_out(source)) for f in figures):
+        if figures and not all(figure_supported(f, spell_out(source), context=context) for f in figures):
             return False
     return None
 
@@ -239,11 +295,14 @@ def check_answer(text: FileText, column: dict, answer: dict[str, Any], *, task_i
         level = min(level, 1)
         out.reasons.append("One of the quotes couldn't be found and was left out.")
     noun = {"number": "number", "date": "date"}.get(kind, "figure")
-    supported = _value_in(value, column, quoted)
+    table_hdr = HeaderContext()
+    for p in places:
+        table_hdr = table_hdr.merge(p.table.header)
+    supported = _value_in(value, column, quoted, context=table_hdr or None)
     if supported:
         out.reasons.append(f"The {noun} is in the quoted words.")
     elif supported is False:
-        if _value_in(value, column, "\n".join(p.source for p in places)):
+        if _value_in(value, column, "\n".join(p.source for p in places), context=table_hdr or None):
             level = min(level, 1)
             out.reasons.append(f"The {noun} is next to the quoted words, not in them.")
         else:

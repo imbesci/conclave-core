@@ -434,3 +434,119 @@ def test_finding_12_sandbox_dataflow_blocks_fabricated_prints_and_keeps_table_sc
         s = src(good_out, server="sandbox", ref="cell-ok", code=good_code, inputs=["doc-1"])
         got = verdicts(good_claim, s)[0][1]
         assert got is not None and got.verdict == "calculated", f"valid sandbox script failed: {good_claim!r}"
+
+
+def test_w1_w2_w5_w6_parenthetical_prose_tables_headers_and_credit_terms():
+    """W-1, W-2, W-5, W-6: positive parenthetical prose, table scale/column propagation in check_by_rule & recheck,
+    whole-word header unit rules, multi-column tables, and ordinary credit terms."""
+    from session_svc import verification
+
+    # W-1: positive parenthetical prose in both source and answer (while accounting losses remain negative).
+    memo = src(
+        "The borrower maintains a Revolving Credit Facility ($150M) with a commitment fee (50 bps) "
+        "and available liquidity ($85M), providing covenant headroom (12.4%).",
+        ref="memo#0",
+    )
+    loc_memo = verification._locator([memo])
+    for answer, quote in (
+        ("The Revolving Credit Facility is $150M.", "Revolving Credit Facility ($150M)"),
+        ("The commitment fee is 50 bps.", "commitment fee (50 bps)"),
+        ("Available liquidity is $85M.", "available liquidity ($85M)"),
+        ("Covenant headroom is 12.4%.", "providing covenant headroom (12.4%)"),
+    ):
+        assert verdicts(answer, memo)[0][1].verdict == "supported", answer
+        f = recheck(
+            split_claims(answer)[0],
+            {"verdict": "supported", "sources": [{"server": "docs", "object_ref": "memo#0", "quote": quote}]},
+            loc_memo,
+        )
+        assert f.verdict == "supported", f"{answer!r}: {f.note}"
+
+    plain = src("Available liquidity is $85M.", ref="liq#0")
+    c_paren = split_claims("Available liquidity ($85M) exceeds the minimum threshold.")[0]
+    assert (
+        recheck(
+            c_paren,
+            {"verdict": "supported", "sources": [{"server": "docs", "object_ref": "liq#0", "quote": plain.text}]},
+            verification._locator([plain]),
+        ).verdict
+        == "supported"
+    )
+    loss_src = src("Net Income: ($50M).", ref="loss#0")
+    assert verdicts("Net income was $50M.", loss_src)[0][1] is None
+
+    # W-2 & W-6: multi-column table scale + column headers travel with every row in check_by_rule and recheck.
+    table_src = src(
+        "Consolidated Financial Summary ($ in millions)\n"
+        "| Metric | FY2024 | FY2025 | YoY Change |\n"
+        "| --- | --- | --- | --- |\n"
+        "| Revenue | 310.0 | 344.0 | +11.0% |\n"
+        "| Adjusted EBITDA | 74.5 | 84.0 | +12.8% |\n"
+        "| Net Leverage | 4.30x | 4.10x | -0.20x |",
+        ref="q4#0",
+    )
+    assert verdicts("FY2025 revenue was $344.0M.", table_src)[0][1].verdict == "supported"
+    assert verdicts("FY2025 net leverage was 4.10x.", table_src)[0][1].verdict == "supported"
+    assert verdicts("FY2024 revenue was $344.0M.", table_src)[0][1] is None  # wrong year column!
+
+    loc_tbl = verification._locator([table_src])
+    f_direct = recheck(
+        split_claims("FY2025 revenue was $344.0M.")[0],
+        {"verdict": "supported", "sources": [{"server": "docs", "object_ref": "q4#0", "quote": "| Revenue | 310.0 | 344.0 | +11.0% |"}]},
+        loc_tbl,
+    )
+    assert f_direct.verdict == "supported", f_direct.note
+    f_wrong_yr = recheck(
+        split_claims("FY2024 revenue was $344.0M.")[0],
+        {"verdict": "supported", "sources": [{"server": "docs", "object_ref": "q4#0", "quote": "| Revenue | 310.0 | 344.0 | +11.0% |"}]},
+        loc_tbl,
+    )
+    assert f_wrong_yr.verdict != "supported"
+    f_calc = recheck(
+        split_claims("FY2025 EBITDA margin was 24.4%.")[0],
+        {
+            "verdict": "calculated",
+            "calculations": [
+                {
+                    "formula": "ebitda / revenue * 100",
+                    "inputs": [
+                        {"name": "ebitda", "value": "$84.0M", "server": "docs", "object_ref": "q4#0", "quote": "| Adjusted EBITDA | 74.5 | 84.0 | +12.8% |"},
+                        {"name": "revenue", "value": "$344.0M", "server": "docs", "object_ref": "q4#0", "quote": "| Revenue | 310.0 | 344.0 | +11.0% |"},
+                    ],
+                }
+            ],
+        },
+        loc_tbl,
+    )
+    assert f_calc.verdict == "calculated", f_calc.note
+
+    # W-5: plain words ending in mn/bn never scale bare numbers.
+    md = "| Metric | Value |\n| --- | --- |\n| Autumn | 50 |\n| Column | 12 |\n| ABN | 3 |\n"
+    c_autumn = next(c for c in split_claims(md) if c.text == "50")
+    assert c_autumn.figures[0].value == Decimal(50)
+    src_true = src("Autumn is 50 units.", ref="u#0")
+    src_big = src("Autumn is 50 million.", ref="b#0")
+    assert recheck(c_autumn, {"verdict": "supported", "sources": [{"server": "docs", "object_ref": "u#0", "quote": src_true.text}]}, verification._locator([src_true])).verdict == "supported"
+    assert recheck(c_autumn, {"verdict": "supported", "sources": [{"server": "docs", "object_ref": "b#0", "quote": src_big.text}]}, verification._locator([src_big])).verdict == "unsupported"
+
+    # W-6: ordinary credit terminology passes by rule while real negations & asymmetric exclusions still defer.
+    credit = src(
+        "An Event of Default occurs if consolidated net leverage exceeds 5.0x. "
+        "The default interest rate is 2.0% above the applicable margin. "
+        "Non-GAAP Adjusted EBITDA was $84M in FY2025. "
+        "Non-current debt totaled $344M at year-end. "
+        "Excluding one-time charges, Adjusted EBITDA was $84M.",
+        ref="ca#0",
+    )
+    for ok_claim in (
+        "An Event of Default occurs above 5.0x net leverage.",
+        "Default interest rate is 2.0%.",
+        "Non-GAAP Adjusted EBITDA was $84M.",
+        "Non-current debt totaled $344M.",
+        "Excluding one-time charges, Adjusted EBITDA was $84M.",
+    ):
+        got = verdicts(ok_claim, credit)[0][1]
+        assert got is not None and got.verdict == "supported", f"missed credit claim: {ok_claim!r}"
+    assert verdicts("An Event of Default occurs below 5.0x net leverage.", credit)[0][1] is None
+    assert verdicts("An Event of Default occurred at 5.0x.", src("No Event of Default has occurred under the 5.0x covenant."))[0][1] is None
+    assert verdicts("Adjusted EBITDA was $84M.", src("Excluding one-time charges, Adjusted EBITDA was $84M."))[0][1] is None

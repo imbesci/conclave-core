@@ -224,3 +224,38 @@ def test_bps_table_quotes_and_fractional_year_month_conversions_confirm_while_wr
     assert bad_yr_val.check_flag == "The number isn't in the quoted words"
     bad_mo_val = check_answer(doc, col(unit="months"), ans("24", "Renewal term is 1.5 years", page=4), task_id="t")
     assert bad_mo_val.check_flag == "The number isn't in the quoted words"
+
+
+def test_grid_checks_parenthetical_prose_and_large_sheet_headers():
+    """W-1 / W-2: positive parenthetical prose confirms without flags, and sheet scale headers travel to cell_of
+    and to rows in later chunks of large sheets."""
+    prose = Pages([
+        {
+            "page": 1,
+            "text": "The borrower maintains a Revolving Credit Facility ($150M) with a commitment fee (50 bps) and covenant headroom (12.4%).",
+        }
+    ])
+    ok_rcf = check_answer(prose, col(unit="$M"), ans("150", "Revolving Credit Facility ($150M)", page=1), task_id="t")
+    assert (ok_rcf.confidence, ok_rcf.check_flag) == ("high", "")
+    ok_hdrm = check_answer(prose, col(unit="%"), ans("12.4", "covenant headroom (12.4%)", page=1), task_id="t")
+    assert (ok_hdrm.confidence, ok_hdrm.check_flag) == ("high", "")
+
+    # Single-chunk tab-delimited sheet: pinpoints C3, not row label A3.
+    one_sheet = Pages([
+        {
+            "heading": "Sheet: Income Statement (rows 1–50)",
+            "text": "Income Statement ($ in millions)\nMetric\tFY2024\tFY2025\nRevenue\t310.0\t344.0",
+        }
+    ])
+    chk_one = check_answer(one_sheet, col(unit="$M"), ans("344", "Revenue\t310.0\t344.0", sheet="Income Statement"), task_id="t")
+    assert chk_one.check_flag == "" and chk_one.evidence[0]["sheet"] == "Income Statement" and chk_one.evidence[0]["cell"] == "C3"
+
+    # Multi-chunk sheet: header in chunk 0 (rows 1-50), quoted row in chunk 3 (rows 151-200).
+    big_sheet = Pages([
+        {"heading": "Sheet: Income Statement (rows 1–50)", "text": "Income Statement ($ in millions)\nMetric\tFY2024\tFY2025\nGross Profit\t180.0\t205.0"},
+        {"heading": "Sheet: Income Statement (rows 51–100)", "text": "OpEx\t50.0\t55.0"},
+        {"heading": "Sheet: Income Statement (rows 101–150)", "text": "D&A\t20.0\t22.0"},
+        {"heading": "Sheet: Income Statement (rows 151–200)", "text": "Revenue\t310.0\t344.0\nAdjusted EBITDA\t74.5\t84.0"},
+    ])
+    chk_big = check_answer(big_sheet, col(unit="$M"), ans("344", "Revenue\t310.0\t344.0", sheet="Income Statement"), task_id="t")
+    assert chk_big.check_flag == "" and chk_big.evidence[0]["cell"] == "C151"
