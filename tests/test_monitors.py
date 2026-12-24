@@ -1534,3 +1534,88 @@ def test_stale_or_revoked_agent_task_rejected_on_monitor_endpoints_and_future_ep
     with tx() as conn:
         conn.execute("update epoch set end_reason = 'revocation' where space_id = %s and epoch = 2", (room,))
     assert w["s"].get(f"/v1/tasks/{tid2}/monitors").status_code == 409
+
+
+def test_new_events_wake_monitor_during_retry_backoff_while_respecting_burst_and_daily_limit(w, tx):
+    """W-11: A monitor in retry backoff still wakes for due event_due_at (news ends the wait),
+    while scheduled ticks remain held back, event bursts stay coalesced, and daily_limit caps repeated failures."""
+    from session_svc import events, monitor_checks
+
+    room = _room(w)
+    m = _create(w, room, on_changes=["files", "documents", "data"])
+    mid = m["monitor_id"]
+    # Finish the initial 'created' check cleanly so no check is running.
+    _check(w, m, 12.0)
+
+    # Put monitor in 24h retry backoff with a past scheduled next_check_at and no pending news.
+    with tx() as conn:
+        conn.execute(
+            """update monitor set state = 'attention', fail_count = 3,
+                      retry_at = now() + interval '24 hours',
+                      next_check_at = now() - interval '5 minutes',
+                      event_due_at = null,
+                      daily_limit = 2
+               where monitor_id = %s""",
+            (mid,),
+        )
+        # 1. Without news, scheduled check stays held back by retry_at.
+        assert monitor_checks._tick(conn) == 0
+
+    # 2. A burst of 3 fresh document events sets ONE coalesced event_due_at (+3m); _tick waits out the burst window.
+    _job("monitor-events")  # advance cursor to present
+    with tx() as conn:
+        for i in range(3):
+            events.emit(conn, "document.added", ref_id=f"doc_burst_{i}", label_ids=[w["label"]])
+    _job("monitor-events")
+    first_due = _due(tx, mid)
+    assert first_due is not None
+    with tx() as conn:
+        assert monitor_checks._tick(conn) == 0  # still inside 3m burst window
+        # Another event arriving keeps the same coalesced event_due_at
+        events.emit(conn, "document.added", ref_id="doc_burst_extra", label_ids=[w["label"]])
+    _job("monitor-events")
+    assert _due(tx, mid) == first_due
+
+    # 3. Once the burst window passes (event_due_at <= now()), _tick wakes the monitor despite 24h retry_at,
+    #    with trigger='event' (not 'retry'), and clears retry_at.
+    with tx() as conn:
+        conn.execute(
+            """update monitor set event_due_at = now() - interval '1 minute',
+                      retry_at = now() + interval '24 hours'
+               where monitor_id = %s""",
+            (mid,),
+        )
+        assert monitor_checks._tick(conn) >= 1
+        row = conn.execute(
+            "select retry_at, event_due_at from monitor where monitor_id = %s", (mid,)
+        ).fetchone()
+        chk = conn.execute(
+            "select check_id, trigger, status from monitor_check where monitor_id = %s order by created_at desc limit 1",
+            (mid,),
+        ).fetchone()
+    assert chk["trigger"] == "event" and chk["status"] == "running"
+    assert row["retry_at"] is None and row["event_due_at"] is None
+
+    # 4. If the event-driven check fails and another event arrives after hitting daily_limit,
+    #    daily_limit blocks further runs and pushes event_due_at out 1 hour (no hammering).
+    (c,) = _claim(w)
+    w["s"].post(f"/v1/tasks/{c['task_id']}/result", json={"error": "source timeout"}).raise_for_status()
+    _job("launch-outcomes")
+    with tx() as conn:
+        # Insert 1 more recent non-cancelled check so checks_today == daily_limit (2)
+        conn.execute(
+            """insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, trigger, status)
+               values ('mck_cap_1', %s, %s, 1, '{}', 'event', 'failed')""",
+            (mid, room),
+        )
+        conn.execute(
+            """update monitor set retry_at = now() + interval '24 hours',
+                      event_due_at = now() - interval '1 minute'
+               where monitor_id = %s""",
+            (mid,),
+        )
+        assert monitor_checks._tick(conn) == 0
+        after = conn.execute(
+            "select event_due_at, now() as ts from monitor where monitor_id = %s", (mid,)
+        ).fetchone()
+    assert after["event_due_at"] is not None and after["event_due_at"] > after["ts"]
