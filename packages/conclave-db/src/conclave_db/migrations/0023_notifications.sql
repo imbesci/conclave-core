@@ -248,9 +248,13 @@ do $$ begin
   if exists (select 1 from pg_roles where rolname = 'conclave_core') then
     grant select, insert, update, delete on
       space_read, message_mention, notification_preference, push_subscription, notification_unsubscribe,
-      morning_brief, chat_link_request, chat_conversation, chat_event_seen, chat_task, approval_wake
+      chat_link_request, chat_conversation, chat_event_seen, chat_task, approval_wake
       to conclave_core;
     grant select, insert, update on
       notification_channel, notification_delivery, chat_connection, chat_account to conclave_core;
+    grant select, insert on morning_brief to conclave_core;
+    revoke delete, truncate on
+      notification_channel, notification_delivery, chat_connection, chat_account from conclave_core;
+    revoke update, delete, truncate on morning_brief from conclave_core;
   end if;
 end $$;

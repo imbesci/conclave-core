@@ -545,3 +545,58 @@ def test_thread_read_state_persists_and_brief_includes_grids(apps):
     assert "Brief Credit Grid" not in json.dumps(out)
     # Also ensure notify_delivery imports cleanly with our verification guard.
     assert callable(notify_delivery.outside_message)
+
+
+def test_append_only_suite_tables_revoke_delete_for_conclave_core(apps):
+    import psycopg
+
+    s = apps["session"]
+    db = _db()
+    no_delete = (
+        "monitor_check",
+        "monitor_reading",
+        "monitor_alert",
+        "notification_channel",
+        "notification_delivery",
+        "chat_connection",
+        "chat_account",
+        "morning_brief",
+        "artifact_review",
+    )
+    no_update = ("monitor_reading", "monitor_alert", "morning_brief")
+
+    with db.tx() as conn:
+        for tbl in no_delete:
+            priv = conn.execute(
+                "select has_table_privilege('conclave_core', %s, 'DELETE') as d, "
+                "has_table_privilege('conclave_core', %s, 'TRUNCATE') as t",
+                (tbl, tbl),
+            ).fetchone()
+            assert priv["d"] is False and priv["t"] is False, f"{tbl} still grants DELETE/TRUNCATE to conclave_core"
+        for tbl in no_update:
+            upd = conn.execute("select has_table_privilege('conclave_core', %s, 'UPDATE') as u", (tbl,)).fetchone()["u"]
+            assert upd is False, f"{tbl} still grants UPDATE to conclave_core"
+
+    # Verify ON DELETE CASCADE from monitor -> monitor_check still works as conclave_core, while direct delete fails
+    alice = _uid("priv_a")
+    s.post("/v1/principals", json={"principal_id": alice, "display_name": "Alice", "groups": []}).raise_for_status()
+    room = s.post("/v1/spaces", json={"kind": "private", "name": "Priv Room", "created_by": alice, "members": [alice]}).json()["space_id"]
+    mon_id = s.post(
+        f"/v1/spaces/{room}/monitors",
+        json={
+            "created_by": alice,
+            "name": "Priv Mon",
+            "subjects": ["Acme"],
+            "figures": [{"name": "Exposure"}],
+            "conditions": [{"type": "above", "limit": "5"}],
+            "schedule": {"every": "weekday", "time": "08:00"},
+        },
+    ).json()["monitor_id"]
+
+    with db.tx() as conn:
+        conn.execute("set local role conclave_core")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+            conn.execute("delete from monitor_check where monitor_id = %s", (mon_id,))
+        conn.execute("delete from monitor where monitor_id = %s", (mon_id,))
+        left = conn.execute("select count(*)::int as n from monitor_check where monitor_id = %s", (mon_id,)).fetchone()["n"]
+        assert left == 0

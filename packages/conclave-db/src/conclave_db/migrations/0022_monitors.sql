@@ -157,5 +157,7 @@ do $$ begin
     grant select, insert, update, delete on monitor, monitor_draft to conclave_core;
     grant select, insert, update on monitor_check to conclave_core;
     grant select, insert on monitor_reading, monitor_alert to conclave_core;
+    revoke delete, truncate on monitor_check from conclave_core;
+    revoke update, delete, truncate on monitor_reading, monitor_alert from conclave_core;
   end if;
 end $$;
