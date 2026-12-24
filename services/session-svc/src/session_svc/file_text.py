@@ -183,6 +183,7 @@ def build_file_text_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             for lost in conn.execute(
                 """update file_text f set state = 'failed', claim = null, finished_at = now(),
+                          sections = 0, pages_read = 0,
                           error = 'Reading this file kept stopping part-way. It may be damaged or too complex.'
                    from artifact a
                    where a.artifact_id = f.artifact_id and f.state = 'reading' and f.attempts >= %s
@@ -190,7 +191,9 @@ def build_file_text_router(db: Database) -> APIRouter:
                    returning a.artifact_id, a.space_id, a.epoch, a.label_ids, a.kind, a.uploaded_by""",
                 (MAX_ATTEMPTS, STALE_SECONDS),
             ).fetchall():
+                conn.execute("delete from space_file_chunk where artifact_id = %s", (lost["artifact_id"],))
                 _announce(conn, lost, "failed")
+                hub.publish_space_event(lost["space_id"], "file_text", epoch=lost["epoch"], conn=conn)
             row = conn.execute(
                 """
                 select f.artifact_id from file_text f
@@ -271,7 +274,7 @@ def build_file_text_router(db: Database) -> APIRouter:
             )
             if not again:
                 conn.execute("delete from space_file_chunk where artifact_id = %s", (artifact_id,))
-                conn.execute("update file_text set sections = 0 where artifact_id = %s", (artifact_id,))
+                conn.execute("update file_text set sections = 0, pages_read = 0 where artifact_id = %s", (artifact_id,))
                 shared = conn.execute(
                     "select 1 from artifact where uri = %s and artifact_id <> %s limit 1", (art["uri"], artifact_id)
                 ).fetchone()
