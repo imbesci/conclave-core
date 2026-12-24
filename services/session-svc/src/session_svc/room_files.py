@@ -195,9 +195,20 @@ def build_room_files_router(db) -> APIRouter:
                 items.append(item)
             out: dict[str, Any] = {"items": items}
             if args["art"]:
-                status = text_status(conn, args["art"])
-                if items or status["state"] in ("waiting", "reading"):
-                    out["text_state"], out["notice"] = status["state"], status["notice"]
+                visible_art = bool(items) or bool(
+                    conn.execute(
+                        """
+                        select 1 from artifact
+                        where artifact_id = %s and space_id = %s and epoch >= %s and epoch <= %s
+                          and label_ids <@ %s::int[]
+                        """,
+                        (args["art"], space["space_id"], min_epoch, task["epoch"], sorted(permitted)),
+                    ).fetchone()
+                )
+                if visible_art:
+                    status = text_status(conn, args["art"])
+                    if items or status["state"] in ("waiting", "reading"):
+                        out["text_state"], out["notice"] = status["state"], status["notice"]
             return out
 
     @router.post("/v1/tasks/{task_id}/room-files/read")
