@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import itertools
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .evidence import (
@@ -18,11 +18,12 @@ from .evidence import (
     figure_supported,
     figures_in,
     match_quote,
+    matching_figures,
     normalize,
     split_table_cells,
     table_context_for,
 )
-from .grid_questions import dates_in, display_value, number_claims, parse_answer, spell_out
+from .grid_questions import dates_in, display_value, number_claims, parse_answer, spell_out, unit_currency
 
 NOT_FOUND = "Couldn't find this in the document"
 CELL_SEPARATOR = " | "
@@ -210,6 +211,26 @@ def cell_of(place: Place, quote: str, claims: list | None = None) -> tuple[str |
 
 
 # ------------------------------------------------------------------ the check itself
+def _other_currency_in(value: Any, column: dict, source: str, *, context: HeaderContext | None = None) -> str | None:
+    """If ``source`` holds ``value`` in a currency other than the column's unit currency, return that currency code."""
+    if column["answer_type"] != "number":
+        return None
+    unit = column.get("unit") or ""
+    ours_cur = unit_currency(unit)
+    if not ours_cur:
+        return None
+    text = spell_out(source)
+    source_figs = figures_in(text, context=context)
+    for claim in number_claims(value, unit, text):
+        bare = replace(claim, currency="", has_currency=False)
+        for matched in matching_figures(bare, source_figs):
+            if matched.currency and matched.currency != ours_cur:
+                return matched.currency
+            if not matched.currency and matched.header_currencies and ours_cur not in matched.header_currencies:
+                return min(matched.header_currencies)
+    return None
+
+
 def _value_in(value: Any, column: dict, source: str, *, context: HeaderContext | None = None) -> bool | None:
     """Whether the typed value is written in ``source``. ``None`` when that can't be decided by rule."""
     kind = column["answer_type"]
@@ -302,7 +323,13 @@ def check_answer(text: FileText, column: dict, answer: dict[str, Any], *, task_i
     if supported:
         out.reasons.append(f"The {noun} is in the quoted words.")
     elif supported is False:
-        if _value_in(value, column, "\n".join(p.source for p in places), context=table_hdr or None):
+        other_cur = _other_currency_in(value, column, quoted, context=table_hdr or None)
+        if other_cur:
+            level = 0
+            ours_cur = unit_currency(unit)
+            out.check_flag = "The number is in another currency"
+            out.reasons.append(f"The quoted words give this number in {other_cur}, not {ours_cur}.")
+        elif _value_in(value, column, "\n".join(p.source for p in places), context=table_hdr or None):
             level = min(level, 1)
             out.reasons.append(f"The {noun} is next to the quoted words, not in them.")
         else:

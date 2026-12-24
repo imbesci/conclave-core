@@ -9,6 +9,8 @@ from __future__ import annotations
 import ast
 import builtins
 import re
+import time
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
@@ -22,15 +24,17 @@ from .evidence import (
     Figure,
     HeaderContext,
     Source,
+    TableIndex,
     TableRowContext,
     dates_in,
     figures_in,
+    fold_width,
     header_context,
     match_quote,
     matching_dates,
     matching_figures,
+    parse_tables,
     split_table_cells,
-    table_cell_context,
 )
 
 Verdict = Literal["supported", "calculated", "partial", "unsupported", "unchecked"]
@@ -118,6 +122,7 @@ _REFERENCE_WORD_RE = re.compile(
     r"|russell|nikkei|cac|dax)\.?|[#§])\s*$",
     re.IGNORECASE,
 )
+_AFTER_REF_RE = re.compile(r"[A-Za-z]|-[A-Za-z]")
 _ID_RE = re.compile(r"(?<![\w$€£¥.])[A-Za-z][A-Za-z0-9]*(?:[-_#:/][A-Za-z0-9]+)+(?:\.[a-z]{2,5})?\b")
 _URL_RE = re.compile(r"https?://\S+|(?<=\])\([^)\s]*\)")
 _ABBREV_RE = re.compile(
@@ -345,8 +350,16 @@ def _claim(
     dates = dates_in(seen)
     for i in cited:
         seen = seen.replace(i, " " * len(i))
-    for d in dates:
-        seen = seen[: d.start] + " " * (d.end - d.start) + seen[d.end :]
+    if dates:
+        parts: list[str] = []
+        cur = 0
+        for d in dates:
+            if d.start >= cur:
+                parts.append(seen[cur : d.start])
+                parts.append(" " * (d.end - d.start))
+                cur = d.end
+        parts.append(seen[cur:])
+        seen = "".join(parts)
     seen = _ID_RE.sub(lambda m: " " * len(m[0]) if re.search(r"\d", m[0]) else m[0], seen)
     figures = [f for f in figures_in(seen) if _is_claim_figure(seen, f)]
     quotes = [q for q in ((m[1] or m[2]).strip() for m in _QUOTED_RE.finditer(raw)) if len(q.split()) >= 3]
@@ -366,8 +379,9 @@ def _claim(
 def _is_claim_figure(text: str, f: Figure) -> bool:
     if f.has_unit or f.has_currency:
         return True
-    after = text[f.end :]
-    if re.match(r"[A-Za-z]|-[A-Za-z]", after) or _REFERENCE_WORD_RE.search(text[: f.start]):
+    if _AFTER_REF_RE.match(text, f.end, min(len(text), f.end + 2)):
+        return False
+    if _REFERENCE_WORD_RE.search(text[max(0, f.start - 60) : f.start]):
         return False  # 5y, 10-K, 3rd, Section 4
     return not (f.step == 1 and abs(f.value) < 10)  # "three risks" and list numbers aren't figures from a source
 
@@ -401,18 +415,234 @@ def _with_header_unit(f: Figure, hdr: HeaderContext) -> Figure:
 
 # ---------------------------------------------------------------- checking by rule
 
+_INDEX_MAX = Decimal("1e290")
+_SENT_BREAK_RE = re.compile(r"[.!?]\s+")
+_SENT_STOP_RE = re.compile(r"[.!?](?=\s|$)")
+_WORD_ALPHA_RE = re.compile(r"[a-z]+")
+
+
+@dataclass(frozen=True)
+class _ClaimSubject:
+    """Claim-side subject metadata computed once per (claim, part) across all candidate sources."""
+
+    is_figure: bool
+    topics: frozenset[str]
+    has_exclusion: bool
+    mine_dates: tuple[DateMention, ...]
+    close_mine: frozenset[str]
+    hard_limit: bool
+    has_target_or_limit: bool
+
+
+@dataclass(frozen=True)
+class _HitSubject:
+    """Source-side subject metadata cached per unique hit span on a ReadySource."""
+
+    clear: bool
+    has_negation: bool
+    has_exclusion: bool
+    theirs: frozenset[str]
+    hit_dates: tuple[DateMention, ...]
+    close_hit: frozenset[str]
+    col_dates: tuple[DateMention, ...]
+
 
 @dataclass
 class ReadySource:
-    """A source with its figures and dates read once, since every claim is compared with every source."""
+    """A source with its figures, dates, and tables read once, since every claim is compared with every source."""
 
     source: Source
     figures: list[Figure]
     dates: list[DateMention]
     extra_header: str = ""
+    tables: TableIndex | None = field(default=None, repr=False, compare=False)
+    primary: bool = field(default=False, repr=False, compare=False)
+    other_figs: list[tuple[int, int]] = field(default_factory=list, repr=False, compare=False)
+    other_fig_starts: list[int] = field(default_factory=list, repr=False, compare=False)
+    other_fig_max_len: int = field(default=0, repr=False, compare=False)
+    other_dates: list[tuple[int, int]] = field(default_factory=list, repr=False, compare=False)
+    other_date_starts: list[int] = field(default_factory=list, repr=False, compare=False)
+    other_date_max_len: int = field(default=0, repr=False, compare=False)
+    _fig_abs: list[float] = field(default_factory=list, repr=False, compare=False)
+    _fig_entries: list[tuple[int, Figure]] = field(default_factory=list, repr=False, compare=False)
+    _overflow_figs: list[tuple[int, Figure]] = field(default_factory=list, repr=False, compare=False)
+    _all_header_scales: frozenset[int] = field(default_factory=frozenset, repr=False, compare=False)
+    _has_header_bps: bool = field(default=False, repr=False, compare=False)
+    _has_small_frac: bool = field(default=False, repr=False, compare=False)
+    _dates_by_year: dict[int | None, list[DateMention]] = field(default_factory=dict, repr=False, compare=False)
+    _col_dates: dict[str, tuple[DateMention, ...]] = field(default_factory=dict, repr=False, compare=False)
+    _hit_cache: dict[tuple[int, int, bool], _HitSubject] = field(default_factory=dict, repr=False, compare=False)
+    _indexed: bool = field(default=False, repr=False, compare=False)
+
+    def ensure_indexed(self) -> None:
+        if self._indexed:
+            return
+        self._indexed = True
+        self.primary = is_primary(self.source)
+        if self.tables is None:
+            self.tables = parse_tables(self.source.text, extra_header=self.extra_header)
+        # Two-pointer sweep: dates from dates_in are non-overlapping and sorted by start/end.
+        di, nd = 0, len(self.dates)
+        other_figs: list[tuple[int, int]] = []
+        for f in self.figures:
+            while di < nd and self.dates[di].end < f.start:
+                di += 1
+            if di < nd and self.dates[di].start <= f.start and f.end <= self.dates[di].end:
+                continue
+            other_figs.append((f.start, f.end))
+        other_figs.sort()
+        self.other_figs = other_figs
+        self.other_fig_starts = [s for s, _ in other_figs]
+        self.other_fig_max_len = max((e - s for s, e in other_figs), default=0)
+
+        self.other_dates = [(d.start, d.end) for d in self.dates]
+        self.other_date_starts = [s for s, _ in self.other_dates]
+        self.other_date_max_len = max((e - s for s, e in self.other_dates), default=0)
+
+        by_year: dict[int | None, list[DateMention]] = {}
+        for d in self.dates:
+            by_year.setdefault(d.year, []).append(d)
+        self._dates_by_year = by_year
+
+        indexed: list[tuple[float, int, Figure]] = []
+        overflow: list[tuple[int, Figure]] = []
+        scales: set[int] = set()
+        has_bps = False
+        has_frac = False
+        for idx, f in enumerate(self.figures):
+            if not f.has_unit:
+                if f.header_scales:
+                    scales.update(f.header_scales)
+                if not has_bps and "bps" in f.header_kinds:
+                    has_bps = True
+                if not has_frac and abs(f.value) < 1 and f.step < 1:
+                    has_frac = True
+            av = abs(f.value)
+            if av > _INDEX_MAX:
+                overflow.append((idx, f))
+            else:
+                indexed.append((float(av), idx, f))
+        indexed.sort(key=lambda t: (t[0], t[1]))
+        self._fig_abs = [t[0] for t in indexed]
+        self._fig_entries = [(t[1], t[2]) for t in indexed]
+        self._overflow_figs = overflow
+        self._all_header_scales = frozenset(scales)
+        self._has_header_bps = has_bps
+        self._has_small_frac = has_frac
+
+    def candidate_figures(self, part: Figure) -> list[Figure]:
+        """Figures in this passage whose magnitude can match ``part`` under ``matching_figures``."""
+        self.ensure_indexed()
+        base_v, base_t = abs(part.value), part.step / 2
+        if base_v > _INDEX_MAX or base_t > _INDEX_MAX:
+            return self.figures
+        targets: list[tuple[Decimal, Decimal]] = [(base_v, base_t)]
+        if part.has_unit:
+            if part.kind == "amount":
+                for n in self._all_header_scales:
+                    targets.append((base_v.scaleb(-n), base_t.scaleb(-n)))
+            elif part.kind == "percent":
+                if self._has_header_bps:
+                    targets.append((base_v * 100, base_t * 100))
+                if self._has_small_frac:
+                    targets.append((base_v / 100, base_t / 100))
+        else:
+            for n in part.header_scales:
+                targets.append((base_v.scaleb(n), base_t.scaleb(n)))
+            if "bps" in part.header_kinds:
+                targets.append((base_v / 100, base_t / 100))
+
+        if len(targets) == 1 and not self._overflow_figs:
+            cf, tf = float(base_v), float(base_t)
+            eps = max(1e-9, abs(cf) * 1e-12)
+            lo = bisect_left(self._fig_abs, cf - tf - eps)
+            hi = bisect_right(self._fig_abs, cf + tf + eps)
+            if lo >= hi:
+                return []
+            if hi - lo == 1:
+                return [self._fig_entries[lo][1]]
+            return [f for _, f in sorted(self._fig_entries[lo:hi], key=lambda t: t[0])]
+
+        picked: dict[int, Figure] = {}
+        for cv, tv in targets:
+            if cv > _INDEX_MAX or tv > _INDEX_MAX:
+                return self.figures
+            cf, tf = float(cv), float(tv)
+            eps = max(1e-9, abs(cf) * 1e-12)
+            lo = bisect_left(self._fig_abs, cf - tf - eps)
+            hi = bisect_right(self._fig_abs, cf + tf + eps)
+            for orig_idx, fig in self._fig_entries[lo:hi]:
+                picked[orig_idx] = fig
+        for orig_idx, fig in self._overflow_figs:
+            picked[orig_idx] = fig
+        if not picked:
+            return []
+        return [picked[i] for i in sorted(picked)]
+
+    def candidate_dates(self, part: DateMention) -> list[DateMention]:
+        self.ensure_indexed()
+        if part.year is None:
+            return self.dates
+        return self._dates_by_year.get(part.year, [])
+
+    def col_dates_for(self, col_name: str) -> tuple[DateMention, ...]:
+        got = self._col_dates.get(col_name)
+        if got is None:
+            got = tuple(dates_in(col_name))
+            self._col_dates[col_name] = got
+        return got
+
+    def hit_subject(self, hit: Figure | DateMention, *, is_figure: bool) -> _HitSubject:
+        self.ensure_indexed()
+        key = (hit.start, hit.end, is_figure)
+        cached = self._hit_cache.get(key)
+        if cached is not None:
+            return cached
+        cell_ctx = self.tables.cell_context(hit.start, hit.end) if (is_figure and self.tables is not None) else None
+        col_dates: tuple[DateMention, ...] = ()
+        if cell_ctx is not None:
+            col_name = (
+                cell_ctx.columns[cell_ctx.col_index]
+                if cell_ctx.col_index is not None and cell_ctx.col_index < len(cell_ctx.columns)
+                else ""
+            )
+            cell_text = (
+                cell_ctx.cells[cell_ctx.col_index]
+                if cell_ctx.col_index is not None and cell_ctx.col_index < len(cell_ctx.cells)
+                else hit.raw
+            )
+            near_hit = " ".join(p for p in (cell_ctx.row_label, col_name, cell_text) if p)
+            clear = True
+            if col_name:
+                col_dates = self.col_dates_for(col_name)
+        else:
+            spans = self.other_figs if is_figure else self.other_dates
+            starts = self.other_fig_starts if is_figure else self.other_date_starts
+            max_len = self.other_fig_max_len if is_figure else self.other_date_max_len
+            near_hit, clear, hit_lead = _clause(
+                self.source.text, hit.start, hit.end, spans, other_starts=starts, max_span_len=max_len
+            )
+            if clear and hit_lead:
+                hit_stems = _topic_stems(near_hit, allow_proper_nouns=False)
+                if not hit_stems or hit_stems <= {"yoy", "qoq", "mom"}:
+                    near_hit = f"{hit_lead} {near_hit}"
+        if not clear:
+            info = _HitSubject(False, False, False, frozenset(), (), frozenset(), col_dates)
+        else:
+            info = _HitSubject(
+                True,
+                _has_negation(near_hit),
+                _has_exclusion(near_hit),
+                frozenset(_stem(w) for w in _words(near_hit)),
+                tuple(dates_in(near_hit)) if is_figure else (),
+                frozenset(_WORD_ALPHA_RE.findall(near_hit.casefold())) if is_figure else frozenset(),
+                col_dates,
+            )
+        self._hit_cache[key] = info
+        return info
 
 
-def ready(sources: Iterable[Source]) -> list[ReadySource]:
+def ready(sources: Iterable[Source], *, deadline: float | None = None) -> list[ReadySource]:
     src_list = [s for s in sources if s.text]
     top_by_sheet: dict[tuple[str, str], str] = {}
     for s in src_list:
@@ -420,10 +650,22 @@ def ready(sources: Iterable[Source]) -> list[ReadySource]:
             top_by_sheet[(s.doc, s.sheet)] = s.text
     out: list[ReadySource] = []
     for s in src_list:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         top = top_by_sheet.get((s.doc, s.sheet), "") if s.sheet else ""
         extra = top if top and top != s.text else ""
         extra_hdr = header_context(extra) if extra else None
-        out.append(ReadySource(s, figures_in(s.text, context=extra_hdr), dates_in(s.text), extra))
+        folded = fold_width(s.text)
+        tables = parse_tables(folded, extra_header=extra)
+        rs = ReadySource(
+            s,
+            figures_in(folded, context=extra_hdr, tables=tables),
+            dates_in(folded),
+            extra,
+            tables=tables,
+        )
+        rs.ensure_indexed()
+        out.append(rs)
     return out
 
 
@@ -435,12 +677,20 @@ def is_primary(s: Source) -> bool:
     return s.server != "sandbox" or bool(s.inputs and s.code)
 
 
-def check_by_rule(claim: Claim, sources: Sequence[ReadySource]) -> Finding | None:
+def check_by_rule(
+    claim: Claim, sources: Sequence[ReadySource], *, deadline: float | None = None
+) -> Finding | None:
     """``supported`` or ``calculated`` when one document the run read has every figure, date and quote of the claim,
     each in a passage about the same thing. ``None`` when that isn't certain, and an agent should look."""
     if claim.kind in ("statement", "rest", "file") or not claim.parts:
         return None
-    usable = [s for s in sources if is_primary(s.source)]
+    if deadline is not None and time.monotonic() >= deadline:
+        return None
+    usable: list[ReadySource] = []
+    for s in sources:
+        s.ensure_indexed()
+        if s.primary:
+            usable.append(s)
     if claim.cited:
         named = [s for s in usable if any(_names(s.source, c) for c in claim.cited)]
         usable = named or usable
@@ -448,22 +698,48 @@ def check_by_rule(claim: Claim, sources: Sequence[ReadySource]) -> Finding | Non
     for s in usable:
         docs.setdefault(s.source.doc, []).append(s)
     periods = dates_in(claim.context)  # a column headed "Q4 2026" needs a source about that quarter
+    fig_subjects = [(fig, _claim_subject(claim, fig)) for fig in claim.figures]
+    if any(subj is None for _, subj in fig_subjects):
+        return None
+    date_subjects = [(d, _claim_subject(claim, d)) for d in claim.dates]
     for passages in docs.values():
-        if not all(any(matching_dates(d, p.dates) for p in passages) for d in periods):
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        if periods and not all(any(matching_dates(d, p.candidate_dates(d)) for p in passages) for d in periods):
             continue
         found: list[EvidenceRef | None] = []
         col_dates: list[tuple[DateMention, EvidenceRef]] = []
-        for fig in claim.figures:
-            ref, hit_col_dates = _find_figure(claim, fig, passages)
+        ok = True
+        for fig, subj in fig_subjects:
+            assert subj is not None
+            ref, hit_col_dates = _find_figure(fig, subj, passages, deadline=deadline)
+            if ref is None:
+                ok = False
+                break
             found.append(ref)
-            if ref and hit_col_dates:
+            if hit_col_dates:
                 col_dates.extend((d, ref) for d in hit_col_dates)
-        for d in claim.dates:
+        if not ok:
+            continue
+        for d, dsubj in date_subjects:
             col_ref = next((r for cd, r in col_dates if matching_dates(d, [cd])), None)
-            found.append(col_ref or _find(claim, d, passages))
+            if col_ref is not None:
+                found.append(col_ref)
+                continue
+            ref = _find_date(d, dsubj, passages, deadline=deadline) if dsubj is not None else None
+            if ref is None:
+                ok = False
+                break
+            found.append(ref)
+        if not ok:
+            continue
         for q in claim.quotes:
-            found.append(_find(claim, q, passages))
-        if all(found):
+            ref = _find_quote(q, passages, deadline=deadline)
+            if ref is None:
+                ok = False
+                break
+            found.append(ref)
+        if ok and all(found):
             by_code = any(f.server == "sandbox" for f in found if f)
             return Finding(
                 "calculated" if by_code else "supported", "rule", dedupe(f for f in found if f),
@@ -477,40 +753,68 @@ def _names(s: Source, cited: str) -> bool:
 
 
 def _find_figure(
-    claim: Claim, part: Figure, passages: Sequence[ReadySource]
-) -> tuple[EvidenceRef | None, list[DateMention]]:
+    part: Figure,
+    subj: _ClaimSubject,
+    passages: Sequence[ReadySource],
+    *,
+    deadline: float | None = None,
+) -> tuple[EvidenceRef | None, tuple[DateMention, ...]]:
     for p in passages:
+        if deadline is not None and time.monotonic() >= deadline:
+            return None, ()
         s = p.source
+        cands = p.candidate_figures(part)
+        if not cands:
+            continue
+        hits = matching_figures(part, cands)
+        if not hits:
+            continue
         if s.server == "sandbox" and not _sandbox_code_provenance_ok(s.code, part):
             continue
-        other_figs = [
-            (f.start, f.end)
-            for f in p.figures
-            if not any(d.start <= f.start and f.end <= d.end for d in p.dates)
-        ]
-        for hit in matching_figures(part, p.figures):
-            cell_ctx = table_cell_context(s.text, hit.start, hit.end, extra_header=p.extra_header)
-            if _same_subject(claim, part, s.text, hit, other_spans=other_figs, cell_ctx=cell_ctx):
-                col_dates: list[DateMention] = []
-                if cell_ctx and cell_ctx.col_index is not None and cell_ctx.col_index < len(cell_ctx.columns):
-                    col_dates = dates_in(cell_ctx.columns[cell_ctx.col_index])
-                return ref_for(s, snippet(s.text, hit.start, hit.end)), col_dates
-    return None, []
+        for hit in hits:
+            hit_info = p.hit_subject(hit, is_figure=True)
+            if _subjects_match(subj, hit_info):
+                return ref_for(s, snippet(s.text, hit.start, hit.end)), hit_info.col_dates
+    return None, ()
 
 
-def _find(claim: Claim, part: DateMention | str, passages: Sequence[ReadySource]) -> EvidenceRef | None:
+def _find_date(
+    part: DateMention,
+    subj: _ClaimSubject,
+    passages: Sequence[ReadySource],
+    *,
+    deadline: float | None = None,
+) -> EvidenceRef | None:
     for p in passages:
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
         s = p.source
-        if isinstance(part, str):
-            if match_quote(part, s.text) in ("exact", "close"):
-                return ref_for(s, part)
-        else:
-            if s.server == "sandbox" and not _sandbox_code_provenance_ok(s.code, None):
-                continue
-            other_dates = [(d.start, d.end) for d in p.dates]
-            for hit in matching_dates(part, p.dates):
-                if _same_subject(claim, part, s.text, hit, other_spans=other_dates):
-                    return ref_for(s, snippet(s.text, hit.start, hit.end))
+        cands = p.candidate_dates(part)
+        if not cands:
+            continue
+        hits = matching_dates(part, cands)
+        if not hits:
+            continue
+        if s.server == "sandbox" and not _sandbox_code_provenance_ok(s.code, None):
+            continue
+        for hit in hits:
+            hit_info = p.hit_subject(hit, is_figure=False)
+            if _subjects_match(subj, hit_info):
+                return ref_for(s, snippet(s.text, hit.start, hit.end))
+    return None
+
+
+def _find_quote(
+    quote: str,
+    passages: Sequence[ReadySource],
+    *,
+    deadline: float | None = None,
+) -> EvidenceRef | None:
+    for p in passages:
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        if match_quote(quote, p.source.text) in ("exact", "close"):
+            return ref_for(p.source, quote)
     return None
 
 
@@ -1079,7 +1383,13 @@ def _has_exclusion(text: str) -> bool:
 
 
 def _clause(
-    text: str, start: int, end: int, other_spans: Sequence[tuple[int, int]]
+    text: str,
+    start: int,
+    end: int,
+    other_spans: Sequence[tuple[int, int]],
+    *,
+    other_starts: Sequence[int] | None = None,
+    max_span_len: int = 0,
 ) -> tuple[str, bool, str]:
     """Narrow ``text`` to the clause owning ``[start:end]``; returns ``(clause, clear, lead_subject)``.
 
@@ -1089,15 +1399,24 @@ def _clause(
     line_lo = text.rfind("\n", 0, start) + 1
     line_hi = text.find("\n", end)
     line_hi = len(text) if line_hi < 0 else line_hi
-    sent_lo = line_lo + max((m.end() for m in re.finditer(r"[.!?]\s+", text[line_lo:start])), default=0)
-    stop = re.search(r"[.!?](?=\s|$)", text[end:line_hi])
-    sent_hi = end + stop.end() if stop else line_hi
+    sent_lo = max((m.end() for m in _SENT_BREAK_RE.finditer(text, line_lo, start)), default=line_lo)
+    stop = _SENT_STOP_RE.search(text, end, line_hi)
+    sent_hi = stop.end() if stop else line_hi
 
     lo, hi = sent_lo, sent_hi
     ambiguous = False
     first_span_lo = start
-    for os_, oe in other_spans:
-        if (os_, oe) == (start, end) or oe <= sent_lo or os_ >= sent_hi:
+    if other_starts is not None:
+        i0 = bisect_left(other_starts, sent_lo - max_span_len)
+        span_iter: Iterable[tuple[int, int]] = (other_spans[k] for k in range(i0, len(other_spans)))
+    else:
+        span_iter = other_spans
+    for os_, oe in span_iter:
+        if os_ >= sent_hi:
+            if other_starts is not None:
+                break
+            continue
+        if (os_, oe) == (start, end) or oe <= sent_lo:
             continue
         first_span_lo = min(first_span_lo, os_)
         if oe <= start:
@@ -1151,6 +1470,67 @@ def _topic_stems(text: str, *, allow_proper_nouns: bool) -> set[str]:
     return {_stem(w) for w in all_words}
 
 
+def _claim_subject(claim: Claim, part: Figure | DateMention) -> _ClaimSubject | None:
+    """Extract claim-side subject/polarity metadata once per (claim, part); returns ``None`` if it can never pass."""
+    is_figure = isinstance(part, Figure)
+    if claim.kind == "cell":
+        near_mine = claim.context
+    else:
+        at = claim.text.find(part.raw)
+        if at >= 0:
+            claim_others = (
+                [(claim.text.find(x.raw), claim.text.find(x.raw) + len(x.raw)) for x in claim.figures if claim.text.find(x.raw) >= 0]
+                if is_figure
+                else [(claim.text.find(x.raw), claim.text.find(x.raw) + len(x.raw)) for x in claim.dates if claim.text.find(x.raw) >= 0]
+            )
+            near_mine, _, mine_lead = _clause(claim.text, at, at + len(part.raw), claim_others)
+            if mine_lead and not _topic_stems(near_mine, allow_proper_nouns=False):
+                near_mine = f"{mine_lead} {near_mine}"
+        else:
+            near_mine = claim.text
+
+    if _has_negation(near_mine):
+        return None
+    topics = frozenset(_topic_stems(near_mine, allow_proper_nouns=claim.kind == "cell"))
+    if not topics:
+        return None
+    close_mine = frozenset(_WORD_ALPHA_RE.findall(near_mine.casefold())) if is_figure else frozenset()
+    if is_figure:
+        for one, other in ((_UP, _DOWN), (_BELOW, _ABOVE), (_GROSS, _NET)):
+            if (close_mine & one) and (close_mine & other):
+                return None
+    return _ClaimSubject(
+        is_figure=is_figure,
+        topics=topics,
+        has_exclusion=_has_exclusion(near_mine),
+        mine_dates=tuple(dates_in(near_mine)) if is_figure else (),
+        close_mine=close_mine,
+        hard_limit=bool(close_mine & _HARD_LIMIT_ROLES),
+        has_target_or_limit=bool(close_mine & (_TARGET_ROLES | _HARD_LIMIT_ROLES)),
+    )
+
+
+def _subjects_match(subj: _ClaimSubject, hit: _HitSubject) -> bool:
+    if not hit.clear or hit.has_negation or subj.has_exclusion != hit.has_exclusion:
+        return False
+    if not (subj.topics & hit.theirs):
+        return False
+    if subj.is_figure:
+        if subj.mine_dates and hit.hit_dates and not any(matching_dates(md, hit.hit_dates) for md in subj.mine_dates):
+            return False
+        if subj.hard_limit != bool(hit.close_hit & _HARD_LIMIT_ROLES):
+            return False
+        if (hit.close_hit & _TARGET_ROLES) and not subj.has_target_or_limit:
+            return False
+        for one, other in ((_UP, _DOWN), (_BELOW, _ABOVE), (_GROSS, _NET)):
+            if (hit.close_hit & one) and (hit.close_hit & other):
+                return False
+            for a, b in ((one, other), (other, one)):
+                if subj.close_mine & a and not subj.close_mine & b and hit.close_hit & b and not hit.close_hit & a:
+                    return False
+    return True
+
+
 def _same_subject(
     claim: Claim,
     part: Figure | DateMention,
@@ -1163,22 +1543,10 @@ def _same_subject(
     """The words around the figure or date must match too: 344 as EBITDA doesn't support 344 as revenue, swapped
     metrics in one sentence defer to the checker, multi-column table cells keep their row and column header, and
     negations or conflicting dates never auto-pass."""
-    if claim.kind == "cell":
-        near_mine = claim.context
-    else:
-        at = claim.text.find(part.raw)
-        if at >= 0:
-            claim_others = (
-                [(claim.text.find(x.raw), claim.text.find(x.raw) + len(x.raw)) for x in claim.figures if claim.text.find(x.raw) >= 0]
-                if isinstance(part, Figure)
-                else [(claim.text.find(x.raw), claim.text.find(x.raw) + len(x.raw)) for x in claim.dates if claim.text.find(x.raw) >= 0]
-            )
-            near_mine, _, mine_lead = _clause(claim.text, at, at + len(part.raw), claim_others)
-            if mine_lead and not _topic_stems(near_mine, allow_proper_nouns=False):
-                near_mine = f"{mine_lead} {near_mine}"
-        else:
-            near_mine = claim.text
-
+    subj = _claim_subject(claim, part)
+    if subj is None:
+        return False
+    is_figure = isinstance(part, Figure)
     if cell_ctx is not None:
         col_name = (
             cell_ctx.columns[cell_ctx.col_index]
@@ -1200,37 +1568,16 @@ def _same_subject(
                 near_hit = f"{hit_lead} {near_hit}"
     if not clear:
         return False
-
-    if _has_negation(near_mine) or _has_negation(near_hit):
-        return False
-    if _has_exclusion(near_mine) != _has_exclusion(near_hit):
-        return False
-
-    topics = _topic_stems(near_mine, allow_proper_nouns=claim.kind == "cell")
-    theirs = {_stem(w) for w in _words(near_hit)}
-    if not topics or not topics & theirs:
-        return False
-
-    if isinstance(part, Figure):
-        # Conflicting period/year dates between the claim's clause and the source's clause/column reject the match.
-        mine_dates = dates_in(near_mine)
-        hit_dates = dates_in(near_hit)
-        if mine_dates and hit_dates and not any(matching_dates(md, hit_dates) for md in mine_dates):
-            return False
-        close_mine = set(re.findall(r"[a-z]+", near_mine.casefold()))
-        close_hit = set(re.findall(r"[a-z]+", near_hit.casefold()))
-        # Don't confuse an actual reported metric with a covenant/limit/floor/cap or forward target/guidance.
-        if bool(close_mine & _HARD_LIMIT_ROLES) != bool(close_hit & _HARD_LIMIT_ROLES):
-            return False
-        if (close_hit & _TARGET_ROLES) and not (close_mine & (_TARGET_ROLES | _HARD_LIMIT_ROLES)):
-            return False
-        for one, other in ((_UP, _DOWN), (_BELOW, _ABOVE), (_GROSS, _NET)):
-            if (close_mine & one and close_mine & other) or (close_hit & one and close_hit & other):
-                return False
-            for a, b in ((one, other), (other, one)):
-                if close_mine & a and not close_mine & b and close_hit & b and not close_hit & a:
-                    return False
-    return True
+    hit_info = _HitSubject(
+        True,
+        _has_negation(near_hit),
+        _has_exclusion(near_hit),
+        frozenset(_stem(w) for w in _words(near_hit)),
+        tuple(dates_in(near_hit)) if is_figure else (),
+        frozenset(_WORD_ALPHA_RE.findall(near_hit.casefold())) if is_figure else frozenset(),
+        (),
+    )
+    return _subjects_match(subj, hit_info)
 
 
 def _around(text: str, at: int, length: int, before: int, after: int) -> str:

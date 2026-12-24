@@ -259,3 +259,120 @@ def test_grid_checks_parenthetical_prose_and_large_sheet_headers():
     ])
     chk_big = check_answer(big_sheet, col(unit="$M"), ans("344", "Revenue\t310.0\t344.0", sheet="Income Statement"), task_id="t")
     assert chk_big.check_flag == "" and chk_big.evidence[0]["cell"] == "C151"
+
+
+@pytest.mark.parametrize(
+    ("raw", "unit"),
+    [
+        ("€250m", "$m"),
+        ("€250 million", "$m"),
+        ("€250", "$m"),
+        ("EUR 250m", "$m"),
+        ("250 million EUR", "$m"),
+        ("£100m", "$m"),
+        ("$250m", "€m"),
+        ("USD 250m", "€m"),
+        ("C$250m", "$m"),
+        ("CA$250m", "$m"),
+        ("A$250m", "$m"),
+        ("AU$250m", "$m"),
+        ("HK$250m", "$m"),
+        ("NZ$250m", "$m"),
+        ("S$250m", "$m"),
+        ("CAD 250m", "$m"),
+        ("C$250m", "US$m"),
+        ("US$250m", "C$m"),
+        ("$250m", "C$m"),
+        ("A$250m", "C$m"),
+        ("HK$250m", "A$m"),
+    ],
+)
+def test_a4_currency_mismatch_is_refused(raw, unit):
+    with pytest.raises(ValueError, match=r"^write .*not "):
+        parse_answer(raw, "number", unit)
+    with pytest.raises(ValueError, match=r"^write .*not "):
+        parse_answer(raw, "number", unit, lenient=True)
+
+
+@pytest.mark.parametrize(
+    ("raw", "unit", "value", "shown"),
+    [
+        ("250", "$m", 250, "$250m"),
+        ("250 million", "$m", 250, "$250m"),
+        ("$250m", "$m", 250, "$250m"),
+        ("US$250m", "$m", 250, "$250m"),
+        ("USD 250 million", "$m", 250, "$250m"),
+        ("$250m", "US$m", 250, "US$250m"),
+        ("C$250m", "C$m", 250, "C$250m"),
+        ("CA$250 million", "C$m", 250, "C$250m"),
+        ("CAD 250m", "C$m", 250, "C$250m"),
+        ("250", "C$m", 250, "C$250m"),
+        ("A$500m", "A$m", 500, "A$500m"),
+        ("HK$1.2bn", "HK$m", 1200, "HK$1,200m"),
+        ("€250m", "€m", 250, "€250m"),
+        ("€250 million", "EUR m", 250, "250 EUR m"),
+    ],
+)
+def test_a4_same_currency_or_no_currency_is_accepted(raw, unit, value, shown):
+    assert parse_answer(raw, "number", unit) == value
+    assert display_value(value, "number", unit) == shown
+
+
+def test_a4_check_answer_refuses_wrong_currency_and_flags_quoted_other_currency():
+    doc = Pages([
+        {"page": 1, "text": "The aggregate Commitments are €250,000,000 (EUR 250 million)."},
+        {"page": 2, "text": "The Canadian Tranche is C$250 million and the US Tranche is US$250 million."},
+        {"page": 3, "text": "European Holdings (€ in millions)\n| Metric | FY2025 |\n| --- | --- |\n| Revenue | 250 |"},
+        {"page": 4, "text": "Summary (in millions)\n| Metric | FY2025 |\n| --- | --- |\n| Revenue | 250 |"},
+    ])
+    # Refused when the answer itself carries another currency.
+    with pytest.raises(ValueError, match=r"EUR"):
+        check_answer(doc, col(unit="$m"), ans("€250m", "Commitments are €250,000,000", page=1), task_id="t")
+    with pytest.raises(ValueError, match=r"CAD"):
+        check_answer(doc, col(unit="$m"), ans("C$250m", "Canadian Tranche is C$250 million", page=2), task_id="t")
+
+    # Stripping the currency symbol in value="250" cannot pass as high confidence when quote is in EUR or CAD.
+    eur_chk = check_answer(doc, col(unit="$m"), ans("250", "Commitments are €250,000,000", page=1), task_id="t")
+    assert eur_chk.confidence == "low"
+    assert "in another currency" in eur_chk.check_flag.casefold()
+
+    cad_chk = check_answer(doc, col(unit="$m"), ans("250", "Canadian Tranche is C$250 million", page=2), task_id="t")
+    assert cad_chk.confidence == "low"
+    assert "in another currency" in cad_chk.check_flag.casefold()
+
+    tbl_chk = check_answer(doc, col(unit="$m"), ans("250", "| Revenue | 250 |", page=3), task_id="t")
+    assert tbl_chk.confidence == "low"
+    assert "in another currency" in tbl_chk.check_flag.casefold()
+
+    # Matching currency or currency-less source still confirms cleanly.
+    usd_chk = check_answer(doc, col(unit="$m"), ans("250", "US Tranche is US$250 million", page=2), task_id="t")
+    assert (usd_chk.confidence, usd_chk.check_flag) == ("high", "")
+    cad_ok = check_answer(doc, col(unit="C$m"), ans("250", "Canadian Tranche is C$250 million", page=2), task_id="t")
+    assert (cad_ok.confidence, cad_ok.check_flag) == ("high", "")
+    cad_bad = check_answer(doc, col(unit="C$m"), ans("250", "US Tranche is US$250 million", page=2), task_id="t")
+    assert cad_bad.confidence == "low" and "in another currency" in cad_bad.check_flag.casefold()
+    bare_ok = check_answer(doc, col(unit="$m"), ans("250", "| Revenue | 250 |", page=4), task_id="t")
+    assert (bare_ok.confidence, bare_ok.check_flag) == ("high", "")
+
+
+def test_a9_grid_parses_and_checks_covenant_ratio_wording():
+    for raw in ("6.50 to 1.00", "6.50:1.00", "6.50 : 1.0", "6.50x"):
+        assert parse_answer(raw, "number", "x") == 6.5
+        assert display_value(parse_answer(raw, "number", "x"), "number", "x") == "6.5x"
+    with pytest.raises(ValueError, match=r"^write "):
+        parse_answer("6.50 to 1.00", "number", "%")
+    for bad in ("10 to 12", "5:30 pm", "1:1 meeting", "2024 to 2025"):
+        with pytest.raises(ValueError, match=r"^write "):
+            parse_answer(bad, "number", "x")
+    doc = Pages([
+        {"page": 1, "text": "Leverage Ratio shall not exceed 6.50 to 1.00."},
+        {"page": 2, "text": "Maximum Net Leverage is 6.50:1.00 and Interest Coverage is 2.50 : 1.0."},
+    ])
+    for val, quote, pg in (
+        ("6.50x", "exceed 6.50 to 1.00", 1),
+        ("6.50 to 1.00", "exceed 6.50 to 1.00", 1),
+        ("6.50 : 1.0", "Maximum Net Leverage is 6.50:1.00", 2),
+        ("2.50x", "Interest Coverage is 2.50 : 1.0", 2),
+    ):
+        chk = check_answer(doc, col(unit="x"), ans(val, quote, page=pg), task_id="t")
+        assert (chk.confidence, chk.check_flag) == ("high", ""), f"{val!r} against {quote!r}: {chk}"

@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+from dataclasses import replace
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
-from .evidence import Figure, figures_in, matching_figures
+from .evidence import _CURRENCY_CODES, _CURRENCY_MAP, Figure, figures_in, matching_figures
 
 AnswerType = Literal["text", "number", "date", "yes_no", "choice", "list"]
 Short = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
@@ -105,9 +106,26 @@ def check_rule(rule: FlagRule, title: str, answer_type: str, unit: str, options:
 
 
 # ------------------------------------------------------------------ values
+_UNIT_CUR_RE = re.compile(
+    r"(?:(?<![A-Za-z])(?:USD|CAD|AUD|HKD|NZD|SGD|US|CA|AU|HK|NZ|SG|[CAS]))?\$"
+    r"|[€£¥]"
+    rf"|(?<![A-Za-z])(?:{_CURRENCY_CODES})"
+    r"(?=(?:[^A-Za-z]|(?:k|m|mm|mn|b|bn|t|tn|thousands?|millions?|billions?|trillions?)(?![A-Za-z])|$))",
+    re.IGNORECASE,
+)
+_DISPLAY_CUR_PREFIX_RE = re.compile(r"^((?:USD|CAD|AUD|HKD|NZD|SGD|US|CA|AU|HK|NZ|SG|[CAS])?\$|[€£¥])")
+
+
+def unit_currency(unit: str) -> str:
+    """Normalized ISO currency code declared in a column's ``unit`` (e.g. ``$m`` -> ``USD``, ``C$m`` -> ``CAD``), or ``""``."""
+    m = _UNIT_CUR_RE.search(unit or "")
+    return _CURRENCY_MAP.get(m[0].upper(), "") if m else ""
+
+
 def unit_scale(unit: str) -> tuple[Literal["amount", "percent", "multiple"], Decimal]:
     """What a column's unit means: ``$m`` is an amount in millions, ``bps`` a percentage in hundredths."""
-    u = re.sub(r"[\s$€£¥.]|usd|eur|gbp", "", unit.casefold())
+    stripped = _UNIT_CUR_RE.sub(" ", unit or "")
+    u = re.sub(r"[\s.]|\bin\b", "", stripped.casefold())
     if u in ("%", "percent", "pct"):
         return "percent", Decimal(1)
     if u in ("bps", "bp", "basispoints"):
@@ -117,6 +135,11 @@ def unit_scale(unit: str) -> tuple[Literal["amount", "percent", "multiple"], Dec
     power = {"k": 3, "000": 3, "000s": 3, "thousand": 3, "thousands": 3, "m": 6, "mm": 6, "mn": 6, "million": 6,
              "millions": 6, "bn": 9, "b": 9, "billion": 9, "billions": 9}.get(u, 0)  # fmt: skip
     return "amount", Decimal(1).scaleb(power)
+
+
+def _wrong_currency_reason(unit: str, ours: str, theirs: str) -> str:
+    label = unit if ours in unit.upper() else f"{unit} ({ours})"
+    return f"write an amount in {label}, not {theirs}; don't convert between currencies"
 
 
 _PERIODS = {"day": "day", "days": "day", "month": "month", "months": "month", "mo": "month", "mos": "month",
@@ -146,7 +169,12 @@ def _parse_number(text: str, unit: str, *, first: bool = False) -> float:
         if factor is None:
             raise ValueError(f"write the number in {unit}")
         return float(f.value * factor)
+    ours_cur = unit_currency(unit)
+    if ours_cur and f.currency and f.currency != ours_cur:
+        raise ValueError(_wrong_currency_reason(unit, ours_cur, f.currency))
     kind, scale = unit_scale(unit)
+    if f.has_currency and kind != "amount" and unit:
+        raise ValueError(f"write the number in {unit}")
     if not f.has_unit:
         value = f.value
     elif f.kind != kind:
@@ -248,7 +276,8 @@ def display_value(value: Any, answer_type: str, unit: str = "") -> str:
     if answer_type == "number":
         n = f"{Decimal(str(value)):,f}"
         n = n.rstrip("0").rstrip(".") if "." in n else n
-        symbol, rest = (unit[0], unit[1:].strip()) if unit[:1] in "$€£¥" and unit else ("", unit)
+        prefix = _DISPLAY_CUR_PREFIX_RE.match(unit or "")
+        symbol, rest = (prefix[1], unit[prefix.end() :].strip()) if prefix else ("", unit)
         sign, n = ("-", n[1:]) if n.startswith("-") else ("", n)
         joined = rest if not rest or rest in ("%", "x") or (symbol and len(rest) <= 2) else f" {rest}"
         return f"{sign}{symbol}{n}{joined}"
@@ -357,12 +386,16 @@ def number_claims(value: float, unit: str, source: str = "") -> list[Figure]:
         return figures_in(f"{plain}x") + figures_in(plain)
     if scale != 1:
         word = {3: "thousand", 6: "million", 9: "billion"}[scale.adjusted()]
-        return figures_in(f"{plain} {word}")
-    out = figures_in(plain)
-    if abs(n) >= 1000:  # a table headed "$ in millions" shows 344 for 344,000,000
-        for power, word in ((3, "thousand"), (6, "million"), (9, "billion")):
-            if abs(n) >= Decimal(1).scaleb(power):
-                out += figures_in(f"{n.scaleb(-power):f} {word}")
+        out = figures_in(f"{plain} {word}")
+    else:
+        out = figures_in(plain)
+        if abs(n) >= 1000:  # a table headed "$ in millions" shows 344 for 344,000,000
+            for power, word in ((3, "thousand"), (6, "million"), (9, "billion")):
+                if abs(n) >= Decimal(1).scaleb(power):
+                    out += figures_in(f"{n.scaleb(-power):f} {word}")
+    cur = unit_currency(unit)
+    if cur:
+        out = [replace(f, currency=cur, has_currency=True) for f in out]
     return out
 
 

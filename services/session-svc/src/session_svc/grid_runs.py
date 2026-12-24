@@ -366,9 +366,11 @@ def _check_all(conn, run: dict, outcome: Outcome) -> dict[str, Checked | str]:
             continue
         try:
             out[column_id] = check_answer(text, column, answer, task_id=outcome.task_id, notice=file["notice"])
-        except ValueError:
+        except ValueError as exc:
             said = str(answer.get("value") or "").strip()[:120]
-            out[column_id] = f"The agent's answer didn't fit this column: “{said}”" if said else "The agent gave no answer."
+            out[column_id] = (
+                f"The agent's answer didn't fit this column: “{said}” ({exc})" if said else "The agent gave no answer."
+            )
     return out
 
 

@@ -101,10 +101,37 @@ def test_changes_ignore_rounding_and_respect_direction():
 
 
 def test_unlike_values_are_refused_not_compared():
-    for limit, value in (("10%", "$9m"), ("$10m", "€9m"), ("250", "$182m"), ("10%", "Stable")):
+    for limit, value in (
+        ("10%", "$9m"), ("$10m", "€9m"), ("$10m", "C$9m"), ("US$10m", "A$9m"), ("C$10m", "HK$9m"),
+        ("250", "$182m"), ("10%", "Stable"),
+    ):
         with pytest.raises(ValueProblem):
             evaluate(clean_condition({"type": "below", "limit": limit}), parse_value(value))
+    with pytest.raises(ValueProblem):
+        parse_value("C$250m", "$m")
+    with pytest.raises(ValueProblem):
+        parse_value("US$250m", "C$m")
+    assert parse_value("C$250m", "C$m").currency == "CAD"
     assert evaluate(clean_condition({"type": "below", "limit": "10"}), parse_value("9.1%")).fire  # the unit is obvious
+
+
+def test_a9_monitor_parses_covenant_ratios_and_qualified_figures():
+    from session_svc.monitor_rules import differs
+
+    forms = [parse_value(s) for s in ("6.50 to 1.00", "6.50:1.00", "6.50 : 1.0", "6.50x")]
+    for v in forms:
+        assert (v.kind, v.value, show(v)) == ("multiple", Decimal("6.50"), "6.5x")
+        assert not differs(v, forms[-1])
+    assert parse_value("4.5:1").value == Decimal("4.5") and parse_value("4.5:1").kind == "multiple"
+    assert parse_value("5.25 : 1.0").value == Decimal("5.25") and parse_value("5.25 : 1.0").kind == "multiple"
+    assert parse_value("~10%").kind == "percent" and parse_value("~10%").value == Decimal("10")
+    assert parse_value(">=4.5x").kind == "multiple" and parse_value(">=4.5x").value == Decimal("4.5")
+    assert parse_value("<= 6.50 to 1.00").kind == "multiple" and parse_value("<= 6.50 to 1.00").value == Decimal("6.50")
+    assert parse_value("4.5x (pro forma)").kind == "multiple" and parse_value("4.5x (pro forma)").value == Decimal("4.5")
+    assert parse_value("~$250m (est.)").kind == "amount" and parse_value("~$250m (est.)").currency == "USD"
+    # Non-multiples stay text, never multiples.
+    for s in ("10 to 12", "5:30 pm", "1:1 meeting", "2024 to 2025"):
+        assert parse_value(s).kind == "text", f"expected text for {s!r}, got {parse_value(s)}"
     assert describe(clean_condition({"type": "change", "by": "5%", "relative": True}), "Exposure") == (
         "Exposure changes by 5% of its value or more since the last check"
     )
