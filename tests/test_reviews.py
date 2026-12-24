@@ -652,6 +652,101 @@ def test_chart_and_text_edits_refuse_non_finite_numbers_and_bad_edits():
     assert "4.8x at close." in new_text
 
 
+def test_apply_comments_succeeds_for_all_inline_text_and_chart_modes_and_stored_chart(apps, world):
+    """Every inline text/chart mode and stored .chart.json completes all the way to v2, while damaged charts/JSON fail with 400."""
+    s = apps["session"]
+    room = _room(s, world, "ada", "bo")
+
+    # 1. Every inline text/chart mode reaches status='done' and produces v2 with the applied edit.
+    inline_cases = [
+        ("markdown", "memo.md", "# Memo\n\nLeverage is 4.2x.\n", "L3", "4.2x", "4.8x", "4.8x"),
+        ("text", "notes.txt", "Line one\nLeverage is 4.2x.\n", "L2", "4.2x", "4.8x", "4.8x"),
+        ("html", "page.html", "<div><h1>Memo</h1><p>Leverage is 4.2x.</p></div>", "L1", "4.2x", "4.8x", "4.8x"),
+        ("svg", "chart.svg", '<svg xmlns="http://www.w3.org/2000/svg"><text>4.2x</text></svg>', "L1", "4.2x", "4.8x", "4.8x"),
+        ("mermaid", "flow.mmd", "flowchart LR\n  A[4.2x] --> B[Done]\n", "L2", "4.2x", "4.8x", "4.8x"),
+        ("csv", "data.csv", "metric,value\nleverage,4.2\n", "L2", "4.2", "4.8", "4.8"),
+        ("json", "config.json", '{\n  "leverage": 4.2\n}\n', "L2", "4.2", "4.8", "4.8"),
+        ("chart", "lev.chart.json", json.dumps(CHART), "data:1:lev", "3.9", "4.4", "4.4"),
+    ]
+    for mode, fname, content, ref, old, new, expected in inline_cases:
+        art = _make(s, room, world["ada"], content, mode, fname)["artifact_id"]
+        cid = _comment(s, room, art, world["bo"], f"Update {mode}").json()["comment_id"]
+        rv = _apply(s, room, art, world["ada"], [cid])
+        assert rv.status_code == 201, (mode, rv.status_code, rv.text)
+        rid = rv.json()["review_id"]
+        _answer(s, rid, [{"comment": 1, "edits": [{"ref": ref, "old": old, "new": new}]}])
+        done = _review(s, room, rid, world["ada"])
+        assert done["status"] == "done" and done["new_version"] == 2, (mode, done)
+        detail = s.get(f"/v1/spaces/{room}/artifacts/{done['new_artifact_id']}/detail", params={"viewer": world["ada"]}).json()
+        assert expected in detail["artifact"]["inline_content"], (mode, detail["artifact"]["inline_content"])
+        assert detail["artifact"]["render_mode"] == mode
+
+    # 2. Stored .chart.json succeeds through /apply-text AND /applied (including >2,000-char multi-chunk chart JSON).
+    big_chart = {
+        "type": "bar",
+        "title": "Revenue by Period",
+        "xKey": "q",
+        "series": [{"key": "y", "label": "Revenue ($M)"}],
+        "data": [{"q": f"Q{i:02d} 2026 Segment Performance", "y": 10 + i} for i in range(60)],
+    }
+    chart_raw = json.dumps(big_chart)
+    stored_art = _stored(s, room, world["ada"], "rev.chart.json", "chart")["artifact_id"]
+    scid = _comment(s, room, stored_art, world["ada"], "Change Q00 to 99").json()["comment_id"]
+    srid = _apply(s, room, stored_art, world["ada"], [scid], content=chart_raw).json()["review_id"]
+    _answer(s, srid, [{"comment": 1, "edits": [{"ref": "data:0:y", "old": "10", "new": "99"}]}])
+    (job,) = [j for j in s.post("/v1/reviews/claim", json={"limit": 10}).json() if j["review_id"] == srid]
+    at_resp = s.post(f"/v1/reviews/{srid}/apply-text", json={"attempt": job["attempt"], "content": chart_raw})
+    assert at_resp.status_code == 200, at_resp.text
+    updated_chart = at_resp.json()["content"]
+    assert json.loads(updated_chart)["data"][0]["y"] == 99
+    # Simulate multi-chunk split at 2,000 chars (as uploads._pack_chunks does) and save via /applied.
+    pretty = json.dumps(json.loads(updated_chart), indent=2)
+    chunks = [{"page": 1, "heading": "JSON", "text": pretty[i : i + 2000]} for i in range(0, len(pretty), 2000)]
+    assert len(chunks) >= 2
+    fin = s.post(
+        f"/v1/reviews/{srid}/applied",
+        json={
+            "attempt": job["attempt"],
+            "changes": at_resp.json()["changes"],
+            "file": {"uri": "file:///nowhere/rev_v2.chart.json", "name": "rev.chart.json", "kind": "chart", "size_bytes": len(updated_chart), "chunks": chunks},
+        },
+    )
+    assert fin.status_code == 200 and fin.json()["status"] == "done", fin.text
+    v2_id = fin.json()["artifact_id"]
+    v2_detail = s.get(f"/v1/spaces/{room}/artifacts/{v2_id}/detail", params={"viewer": world["ada"]}).json()
+    assert v2_detail["artifact"]["render_mode"] == "chart" and v2_detail["artifact"]["version"] == 2
+
+    # 3. Damaged charts and invalid JSON fail cleanly with HTTP 400 (never 500 KeyError/JSONDecodeError).
+    damaged_charts = [
+        "{not json",
+        "[1, 2, 3]",
+        json.dumps({"type": "bar", "title": "No series", "xKey": "q", "data": [{"q": "Q1", "y": 10}]}),
+        json.dumps({"type": "bar", "xKey": "q", "series": [{"label": "Missing key"}], "data": [{"q": "Q1", "y": 10}]}),
+        json.dumps({"type": "bar", "xKey": "q", "series": [{"key": "y", "label": "Y"}], "data": []}),
+        json.dumps({"type": "bar", "xKey": "q", "series": [{"key": "y", "label": "Y"}], "data": ["not-a-dict"]}),
+        json.dumps({"type": "bar", "series": [{"key": "y", "label": "Y"}], "data": [{"y": 10}]}),
+        '{"type": "bar", "xKey": "q", "series": [{"key": "y", "label": "Y"}], "data": [{"q": "Q1", "y": NaN}]}',
+    ]
+    open_cid = _comment(s, room, v2_id, world["ada"], "Check damaged").json()["comment_id"]
+    for bad in damaged_charts:
+        resp = _apply(s, room, v2_id, world["ada"], [open_cid], content=bad)
+        assert resp.status_code == 400, (bad, resp.status_code, resp.text)
+        assert resp.json().get("detail"), bad
+
+    # Damaged plain JSON fails cleanly with HTTP 400 too.
+    bad_json_art = _stored(s, room, world["ada"], "broken.json", "json")["artifact_id"]
+    jcid = _comment(s, room, bad_json_art, world["ada"], "Fix it").json()["comment_id"]
+    jresp = _apply(s, room, bad_json_art, world["ada"], [jcid], content="{broken json")
+    assert jresp.status_code == 400 and "JSON" in jresp.json()["detail"]
+
+    # Damaged chart bytes arriving at /apply-text return 400 (never 500).
+    srid2 = _apply(s, room, v2_id, world["ada"], [open_cid], content=json.dumps(CHART)).json()["review_id"]
+    _answer(s, srid2, [{"comment": 1, "edits": [{"ref": "data:0:lev", "old": "4.2", "new": "4.9"}]}])
+    (job2,) = [j for j in s.post("/v1/reviews/claim", json={"limit": 10}).json() if j["review_id"] == srid2]
+    bad_at = s.post(f"/v1/reviews/{srid2}/apply-text", json={"attempt": job2["attempt"], "content": '{"type":"bar","data":[]}'})
+    assert bad_at.status_code == 400 and bad_at.json().get("detail")
+
+
 def test_pdf_comments_go_to_the_document_it_was_made_from(apps, world):
     s = apps["session"]
     room = _room(s, world, "ada", "bo")
