@@ -33,6 +33,7 @@ from .compliance import expire_wall_crossings
 from .config_api import check_tool_policy_allowed, has_role, latest_platform_config
 from .epochs import epoch_info
 from .live import hub
+from .stored_files import StoredFile, clean_name, save_artifact
 from .uploads import _division_upload_labels, _room_file_min_epoch
 
 AgentsOrCoreCaller = require_caller_roles(
@@ -1137,127 +1138,26 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
         """Save an edited Office/binary file from the browser viewer as v(N+1) in the same artifact series."""
         _reject_nul(body.uploaded_by, body.uri, body.name, body.kind, body.note, body.meta, body.chunks)
         with db.tx() as conn:
-            space, _mem, parent, mine = _require_viewer_artifact(conn, space_id, artifact_id, body.uploaded_by)
-            lids = sorted(set(parent["label_ids"] or []) | set(_division_upload_labels(conn, space)))
-            if not label_set_readable(lids, mine):
-                raise HTTPException(403, "uploader lacks entitlements for parent artifact labels")
-
-            series_id = parent["series_id"]
-            conn.execute("select artifact_id from artifact where series_id = %s for update", (series_id,))
-            max_row = conn.execute(
-                "select max(version) as mv from artifact where series_id = %s", (series_id,)
-            ).fetchone()
-            next_version = int(max_row["mv"] or 1) + 1
-            new_art_id = new_id("art")
-            epoch = int(space["current_epoch"])
-            clean_name = _SAFE_NAME_RE.sub("_", body.name or parent["name"]).strip(" .")[:180] or parent["name"]
-            kind = (body.kind or parent["kind"]).strip().lower()
-            rmode = infer_render_mode(kind, clean_name)
-            mime = infer_mime_type(rmode, clean_name)
-            sha = str(body.meta.get("raw_sha256") or "")
-            meta = {
-                **body.meta,
-                **({"save_note": body.note.strip()} if body.note.strip() else {}),
-            }
-            conn.execute("select set_config('conclave.actor', %s, true)", (body.uploaded_by,))
-            conn.execute(
-                """
-                insert into artifact (
-                    artifact_id, space_id, epoch, task_id, label_ids, uri, kind, name, size_bytes,
-                    uploaded_by, page_count, meta, series_id, version, parent_artifact_id,
-                    title, mime_type, content_sha256, render_mode
-                )
-                values (%s, %s, %s, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                (
-                    new_art_id,
-                    space_id,
-                    epoch,
-                    lids,
-                    body.uri,
-                    kind,
-                    clean_name,
-                    body.size_bytes,
-                    body.uploaded_by,
-                    body.page_count,
-                    json.dumps(meta),
-                    series_id,
-                    next_version,
-                    artifact_id,
-                    parent["title"] or clean_name,
-                    mime,
-                    sha,
-                    rmode,
+            space, _mem, parent, _mine = _require_viewer_artifact(conn, space_id, artifact_id, body.uploaded_by)
+            name = clean_name(body.name or parent["name"], parent["name"])
+            said = f"Saved v{{version}} of {name}" + (f": {body.note.strip()}" if body.note.strip() else "")
+            return save_artifact(
+                conn,
+                StoredFile(
+                    uri=body.uri,
+                    name=name,
+                    kind=body.kind or parent["kind"],
+                    size_bytes=body.size_bytes,
+                    page_count=body.page_count,
+                    meta=body.meta,
+                    chunks=body.chunks,
                 ),
+                space=space,
+                saved_by=body.uploaded_by,
+                revises=parent,
+                note=body.note,
+                message=said if body.post_message else None,
             )
-            for idx, ch in enumerate(body.chunks[:250]):
-                txt = str(ch.get("text") or "").replace("\x00", "").strip()
-                if not txt:
-                    continue
-                conn.execute(
-                    """
-                    insert into space_file_chunk (chunk_id, artifact_id, space_id, epoch, page, ord, heading, text)
-                    values (%s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    (
-                        new_id("chk"),
-                        new_art_id,
-                        space_id,
-                        epoch,
-                        ch.get("page"),
-                        int(ch.get("ord", idx)),
-                        str(ch.get("heading") or "").replace("\x00", "")[:240],
-                        txt[:8000],
-                    ),
-                )
-            message_id: str | None = None
-            if body.post_message:
-                message_id = new_id("msg")
-                att = {
-                    "artifact_id": new_art_id,
-                    "series_id": series_id,
-                    "version": next_version,
-                    "name": clean_name,
-                    "title": parent["title"] or clean_name,
-                    "kind": kind,
-                    "render_mode": rmode,
-                    "size_bytes": body.size_bytes,
-                    "page_count": body.page_count,
-                }
-                note_txt = body.note.strip()
-                msg_text = (
-                    f"Saved v{next_version} of {clean_name}: {note_txt}"
-                    if note_txt
-                    else f"Saved v{next_version} of {clean_name}"
-                )
-                conn.execute(
-                    """
-                    insert into message (message_id, space_id, epoch, author, kind, body, label_ids)
-                    values (%s, %s, %s, %s, 'chat', %s, %s)
-                    """,
-                    (
-                        message_id,
-                        space_id,
-                        epoch,
-                        body.uploaded_by,
-                        json.dumps({"text": msg_text, "attachments": [att]}),
-                        lids,
-                    ),
-                )
-            hub.publish_space_event(space_id, "artifact", epoch=epoch, conn=conn)
-            return {
-                "artifact_id": new_art_id,
-                "series_id": series_id,
-                "version": next_version,
-                "parent_artifact_id": artifact_id,
-                "name": clean_name,
-                "kind": kind,
-                "render_mode": rmode,
-                "mime_type": mime,
-                "epoch": epoch,
-                "size_bytes": body.size_bytes,
-                "message_id": message_id,
-            }
 
     @router.post("/v1/spaces/{space_id}/artifacts/{artifact_id}/comments", status_code=201)
     def add_artifact_comment(

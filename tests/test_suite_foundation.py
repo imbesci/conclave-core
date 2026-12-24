@@ -204,3 +204,42 @@ def test_a_run_that_could_not_start_is_retried_then_given_up(apps, world, tx, ha
         out = s.post(f"/v1/launches/{launch}/failed", json={"error": "temporal is down"}).json()
         assert out["retry"] is (attempt < 2)
     assert [o.error for o in handled if o.purpose_ref == "flaky"] == ["temporal is down"]
+
+
+def test_a_generated_file_keeps_its_sources_labels_and_becomes_the_next_version(apps, tx, world):
+    from conclave_labels import Label
+    from conclave_policy import intern_label
+    from fastapi import HTTPException
+    from session_svc.stored_files import StoredFile, save_artifact
+
+    file = StoredFile(
+        uri="file:///tmp/grid.xlsx",
+        name="Grid export.xlsx",
+        kind="xlsx",
+        size_bytes=10,
+        meta={"raw_sha256": "abc"},
+        chunks=[{"text": "Leverage 4.2x", "page": 1, "heading": "Sheet1"}, {"text": " "}],
+    )
+    with tx() as conn:
+        space = conn.execute("select * from space where space_id = %s", (world["room"],)).fetchone()
+        label = int(intern_label(conn, Label.of([f"g_{world['tag']}"], [])))
+        first = save_artifact(
+            conn, file, space=space, saved_by=world["ada"], label_ids=[label], source={"feature": "grid", "ref": "grd_1"}
+        )
+        assert (first["version"], first["label_ids"], first["message_id"]) == (1, [label], None)
+        with pytest.raises(HTTPException) as refused:
+            save_artifact(conn, file, space=space, saved_by=world["bo"], label_ids=[label])
+        assert refused.value.status_code == 403
+
+        parent = conn.execute("select * from artifact where artifact_id = %s", (first["artifact_id"],)).fetchone()
+        assert parent["meta"]["source"]["ref"] == "grd_1"
+        second = save_artifact(
+            conn, file, space=space, saved_by=world["ada"], revises=parent, note="Q4", message="Saved v{version}"
+        )
+        assert (second["version"], second["series_id"], second["label_ids"]) == (2, first["series_id"], [label])
+        said = conn.execute("select body, label_ids from message where message_id = %s", (second["message_id"],)).fetchone()
+        assert (said["body"]["text"], said["label_ids"]) == ("Saved v2", [label])
+        chunks = conn.execute(
+            "select chunk_id from space_file_chunk where artifact_id = %s", (second["artifact_id"],)
+        ).fetchall()
+        assert [c["chunk_id"] for c in chunks] == [f"{second['artifact_id']}#0"]
