@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 from .compliance import expire_wall_crossings, has_active_wall_crossing
 from .config_api import check_tool_policy_allowed, has_role
 from .config_common import barrier_conflicts
-from .epochs import epoch_info
+from .room_files import active_task
 
 AgentsOrCoreCaller = require_caller_roles(
     "agents:conclave-agents-worker", "agents:conclave-agents-api", "core:conclave-core"
@@ -588,19 +588,7 @@ def build_skills_router(db, _space_fn) -> APIRouter:
             }
 
     def _active_task_and_space(conn, task_id: str) -> tuple[dict, dict]:
-        task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
-        if not task:
-            raise HTTPException(404, "unknown task")
-        if expire_wall_crossings(conn, space_id=task["space_id"]):
-            task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
-        space = _space_fn(conn, task["space_id"], for_update=False)
-        info = epoch_info(conn, space["space_id"], task["epoch"])
-        if (
-            task["status"] != "running"
-            or task["epoch"] != space["current_epoch"]
-            or (info and info["end_reason"] == "revocation")
-        ):
-            raise HTTPException(409, "task is no longer active in the current epoch")
+        task, space, _min_ep, _permitted = active_task(conn, task_id)
         return task, space
 
     def _task_visible_skills(conn, task: dict, space: dict) -> list[dict]:

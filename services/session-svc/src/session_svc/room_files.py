@@ -121,10 +121,11 @@ def active_task(conn, task_id: str) -> tuple[dict, dict, int, set[int]]:
     if (
         task["status"] != "running"
         or task["epoch"] != space["current_epoch"]
-        or (info and info["end_reason"] == "revocation")
+        or not info
+        or info["end_reason"] == "revocation"
     ):
         raise HTTPException(409, "task is no longer active in the current epoch")
-    permitted = set(info["permitted_label_ids"]) if info else set()
+    permitted = set(info["permitted_label_ids"])
     return task, space, _room_file_min_epoch(conn, space), permitted
 
 

@@ -34,6 +34,7 @@ from .config_api import check_tool_policy_allowed, latest_platform_config
 from .epochs import epoch_info
 from .file_text import MAX_FILE_BYTES, MAX_INLINE_SECTIONS, MAX_PAGES
 from .live import hub
+from .room_files import active_task
 from .stored_files import StoredFile, clean_name, save_artifact
 from .uploads import _division_upload_labels, _room_file_min_epoch
 
@@ -558,18 +559,7 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
         """
         _reject_nul(artifact_id)
         with db.tx() as conn:
-            task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
-            if not task:
-                raise HTTPException(404, "unknown task")
-            space = _space_fn(conn, task["space_id"], for_update=False)
-            ep = epoch_info(conn, space["space_id"], task["epoch"])
-            if (
-                task["status"] != "running"
-                or task["epoch"] != space["current_epoch"]
-                or not ep
-                or ep["end_reason"] == "revocation"
-            ):
-                raise HTTPException(409, "task is no longer active in the current epoch")
+            task, space, min_ep, permitted = active_task(conn, task_id)
             blocked_pol = check_tool_policy_allowed(conn, task, space, "artifacts.read")
             if blocked_pol:
                 raise HTTPException(403, blocked_pol)
@@ -580,10 +570,8 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
             ).fetchone()
             if not art:
                 raise HTTPException(404, "unknown artifact")
-            min_ep = _room_file_min_epoch(conn, space)
             if space["kind"] == "private" and (art["epoch"] < min_ep or art["epoch"] > task["epoch"]):
                 raise HTTPException(404, "unknown artifact")
-            permitted = set(ep["permitted_label_ids"])
             if not label_set_readable(art["label_ids"], permitted):
                 raise HTTPException(404, "unknown artifact")
 
@@ -639,18 +627,7 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
         if not _has_visible_text(body.title):
             raise HTTPException(400, "artifact title cannot be empty")
         with db.tx() as conn:
-            task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
-            if not task:
-                raise HTTPException(404, "unknown task")
-            space = _space_fn(conn, task["space_id"], for_update=False)
-            ep = epoch_info(conn, space["space_id"], task["epoch"])
-            if (
-                task["status"] != "running"
-                or task["epoch"] != space["current_epoch"]
-                or not ep
-                or ep["end_reason"] == "revocation"
-            ):
-                raise HTTPException(409, "task is no longer active in the current epoch")
+            task, space, min_ep, permitted = active_task(conn, task_id)
             blocked_pol = check_tool_policy_allowed(conn, task, space, "artifacts.create")
             if blocked_pol:
                 raise HTTPException(403, blocked_pol)
@@ -665,7 +642,6 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 body.summary,
             )
             lids = _task_taint_labels(conn, task, space)
-            permitted = set(ep["permitted_label_ids"])
             if not label_set_readable(lids, permitted):
                 raise HTTPException(403, "task taint labels exceed current room epoch")
 
@@ -695,7 +671,6 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                     raise HTTPException(404, "unknown artifact series")
 
             if parent is not None:
-                min_ep = _room_file_min_epoch(conn, space)
                 if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > task["epoch"]):
                     raise HTTPException(404, "unknown parent artifact")
                 if not label_set_readable(parent["label_ids"], permitted):
@@ -788,18 +763,7 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
         # M3: Phase 1 — validate access AND durably commit parent `read_log` taint BEFORE testing surgical edits
         # so failed find/replace calls can NEVER probe artifact content without tainting the task!
         with db.tx() as conn:
-            task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
-            if not task:
-                raise HTTPException(404, "unknown task")
-            space = _space_fn(conn, task["space_id"], for_update=False)
-            ep = epoch_info(conn, space["space_id"], task["epoch"])
-            if (
-                task["status"] != "running"
-                or task["epoch"] != space["current_epoch"]
-                or not ep
-                or ep["end_reason"] == "revocation"
-            ):
-                raise HTTPException(409, "task is no longer active in the current epoch")
+            task, space, min_ep, permitted = active_task(conn, task_id)
             blocked_pol = check_tool_policy_allowed(conn, task, space, "artifacts.revise")
             if blocked_pol:
                 raise HTTPException(403, blocked_pol)
@@ -810,10 +774,8 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
             ).fetchone()
             if not parent:
                 raise HTTPException(404, "unknown artifact")
-            min_ep = _room_file_min_epoch(conn, space)
             if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > task["epoch"]):
                 raise HTTPException(404, "unknown artifact")
-            permitted = set(ep["permitted_label_ids"])
             if not label_set_readable(parent["label_ids"], permitted):
                 raise HTTPException(404, "unknown artifact")
             render_mode = effective_render_mode(parent.get("render_mode"), parent["kind"], parent["name"])
@@ -844,26 +806,18 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
 
         # Phase 2 — apply edits, run DLP, lock series, and insert v(N+1) (re-checking task/epoch atomically).
         with db.tx() as conn:
-            task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
-            if not task:
-                raise HTTPException(404, "unknown task")
-            space = _space_fn(conn, task["space_id"], for_update=False)
-            ep = epoch_info(conn, space["space_id"], task["epoch"])
-            if (
-                task["status"] != "running"
-                or task["epoch"] != space["current_epoch"]
-                or not ep
-                or ep["end_reason"] == "revocation"
-            ):
-                raise HTTPException(409, "task is no longer active in the current epoch")
+            task, space, min_ep, permitted = active_task(conn, task_id)
             parent = conn.execute(
                 "select * from artifact where artifact_id = %s and space_id = %s",
                 (artifact_id, space["space_id"]),
             ).fetchone()
             if not parent or parent.get("inline_content") is None:
                 raise HTTPException(404, "unknown artifact")
+            if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > task["epoch"]):
+                raise HTTPException(404, "unknown artifact")
+            if not label_set_readable(parent["label_ids"], permitted):
+                raise HTTPException(404, "unknown artifact")
             render_mode = effective_render_mode(parent.get("render_mode"), parent["kind"], parent["name"])
-            permitted = set(ep["permitted_label_ids"])
 
             updated = parent["inline_content"]
             if body.content is not None:
