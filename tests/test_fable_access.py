@@ -494,3 +494,27 @@ def test_open_rooms_hear_of_approvals_and_notices_at_once(apps, w, monkeypatch):
     heard.clear()
     w.ok(s.post(f"/v1/spaces/{room}/members", json={"principal_id": ben, "added_by": ann}))
     assert (room, "message") in heard
+
+
+def test_an_approved_email_that_did_not_go_out_is_reported_once(apps, w):
+    from session_svc.app import db
+
+    s, deal = apps["session"], w.group("deal")
+    ann, ben = w.person("ann", deal), w.person("ben", deal)
+    room, label = w.room(ann, ben), w.label(deal)
+    t = w.task(room, ann)
+    w.read(t, label)
+    a = w.ok(s.post("/v1/approvals", json={
+        "task_id": t["task_id"], "tool": "actions.email_send", "args_digest": "sha256:q",
+        "summary": {"to": ["x@corp.example"], "subject": "s", "body": "b"}}))
+    path, report = f"/v1/approvals/{a['approval_id']}/delivery", {"status": "failed", "outbox_id": w.id("ob"), "reason": "The mail server was down."}
+    assert s.post(path, json=report).status_code == 409  # nobody has approved it
+    with db.tx() as conn:
+        conn.execute("update approval set status = 'approved' where approval_id = %s", (a["approval_id"],))
+    for _ in range(2):
+        w.ok(s.post(path, json=report))
+    said = [m for m in db.all("select * from message where space_id = %s and kind = 'event'", room) if "not sent" in m["body"]["text"]]
+    assert len(said) == 1 and said[0]["label_ids"] == [label] and "mail server" in said[0]["body"]["text"]
+    told = db.all("select principal_id, severity from notification where kind = 'approval.not_delivered' and space_id = %s", room)
+    assert told == [{"principal_id": ann, "severity": "alert"}]
+    assert s.post("/v1/approvals/apr_none/delivery", json=report).status_code == 404

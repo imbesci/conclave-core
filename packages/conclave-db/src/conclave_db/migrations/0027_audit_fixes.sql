@@ -32,3 +32,17 @@ alter table notification_delivery add constraint notification_delivery_channel_c
 -- "What can this person read" is asked on every read of a room, so it must not scan the whole label catalog.
 create index if not exists label_any_of_idx on label using gin (any_of);
 create index if not exists label_open_idx on label (label_id) where any_of = '{}';
+
+-- Approved emails that did not go out, as the outbound relay reported them: one row per email, so people are told once.
+create table if not exists approval_delivery_report (
+  outbox_id   text primary key,
+  approval_id text not null references approval (approval_id) on delete cascade,
+  status      text not null check (status in ('failed', 'blocked', 'unconfirmed')),
+  reason      text not null default '',
+  created_at  timestamptz not null default now()
+);
+do $$ begin
+  if exists (select 1 from pg_roles where rolname = 'conclave_core') then
+    grant select, insert on approval_delivery_report to conclave_core;
+  end if;
+end $$;

@@ -226,6 +226,7 @@ EXEMPT_ROUTES: dict[tuple[str, str], str] = {
     # Internal service / agent-task endpoints (no human viewer parameter; scoped by service caller or active task)
     ("POST", "/v1/approvals"): "agent runtime approval request creation",
     ("GET", "/v1/approvals/{approval_id}/send-check"): "outbound relay send gate verification",
+    ("POST", "/v1/approvals/{approval_id}/delivery"): "outbound relay reports an email that was not sent",
     ("POST", "/v1/artifacts"): "internal service artifact registration",
     ("POST", "/v1/audit/export"): "internal/compliance WORM bundle export trigger",
     ("GET", "/v1/audit/exports"): "internal/compliance WORM bundle listing",

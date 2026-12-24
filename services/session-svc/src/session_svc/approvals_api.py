@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 from conclave_db import Database
 from conclave_policy import viewer_permitted
@@ -146,6 +147,12 @@ def _decide_approval_in_tx(
         task["space_id"], "approval", epoch=int(task["epoch"]), thread_root_id=task.get("thread_root_id"), conn=conn
     )
     return updated
+
+
+class DeliveryIn(BaseModel):
+    status: Literal["failed", "blocked", "unconfirmed"]
+    outbox_id: str = Field(min_length=1, max_length=120)
+    reason: str = ""
 
 
 def build_approvals_router(db: Database) -> APIRouter:
@@ -292,6 +299,64 @@ def build_approvals_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             allowed, reason = may_send(conn, approval_id, args_digest)
         return {"allowed": allowed, "reason": reason}
+
+    @router.post("/v1/approvals/{approval_id}/delivery")
+    def not_delivered(approval_id: str, body: DeliveryIn, _=ServiceCaller) -> dict:
+        """The outbound relay reports an approved email that did not go out, or may not have. Told once per email."""
+        from .notify import notify
+
+        why = body.reason.replace("\x00", "").strip()[:500]
+        with db.tx() as conn:
+            a = conn.execute(
+                """select a.*, t.space_id, t.epoch, t.thread_root_id, s.kind as space_kind, s.name as space_name
+                   from approval a join task t using (task_id) join space s using (space_id)
+                   where a.approval_id = %s""",
+                (approval_id,),
+            ).fetchone()
+            if not a:
+                raise HTTPException(404, "unknown approval")
+            if a["status"] != "approved" or not a["tool"].startswith("actions."):
+                raise HTTPException(409, "nothing was sent for this approval")
+            new = conn.execute(
+                """insert into approval_delivery_report (outbox_id, approval_id, status, reason) values (%s, %s, %s, %s)
+                   on conflict (outbox_id) do nothing returning outbox_id""",
+                (body.outbox_id, approval_id, body.status, why),
+            ).fetchone()
+            if not new:
+                return {"ok": True}
+            text = {
+                "failed": "The approved email was not sent.",
+                "blocked": "The approved email was stopped before it was sent.",
+                "unconfirmed": "The approved email may not have been sent. Check with the recipient before you send it again.",
+            }[body.status]
+            full = f"{text} {why}".strip()
+            # Whoever sees the approval in the room sees this, and nobody else.
+            card = conn.execute(
+                """select epoch, label_ids, thread_root_id from message
+                   where kind = 'approval' and task_id = %s and body->>'approval_id' = %s order by created_at desc limit 1""",
+                (a["task_id"], approval_id),
+            ).fetchone() or {
+                "epoch": a["epoch"], "thread_root_id": a["thread_root_id"],
+                "label_ids": _context_label_set(conn, _task(conn, a["task_id"])),
+            }
+            conn.execute(
+                """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, thread_root_id)
+                   values (%s, %s, %s, 'system', 'event', %s, %s, %s)""",
+                (new_id("msg"), a["space_id"], card["epoch"], json.dumps({"text": full, "approval_id": approval_id}),
+                 card["label_ids"], card["thread_root_id"]),
+            )  # fmt: skip
+            hub.publish_space_event(
+                a["space_id"], "message", epoch=card["epoch"], thread_root_id=card["thread_root_id"],
+                vis_epoch=card["epoch"], vis_labels=card["label_ids"], conn=conn,
+            )  # fmt: skip
+            room = "" if a["space_kind"] == "personal" else f" ({a['space_name']})"
+            notify(
+                conn, [a["approver"]], kind="approval.not_delivered", severity="alert",
+                title=text.partition(".")[0] + room, body=full, link=f"/spaces/{a['space_id']}", space_id=a["space_id"],
+                epoch=card["epoch"], label_ids=card["label_ids"], dedupe_key=f"undelivered:{body.outbox_id}",
+                source={"approval_id": approval_id},
+            )  # fmt: skip
+        return {"ok": True}
 
     @router.get("/v1/approvals")
     def list_approvals(principal_id: str, status: str = "pending", _=EdgeOrCoreCaller) -> list[dict]:
