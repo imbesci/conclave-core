@@ -642,11 +642,15 @@ _MANY_RATES = "more than one rate makes these cash flows balance, so none of the
 def _solve(f: Callable[[float], float], grid: list[float], unique: bool) -> float:
     """The one point on ``grid``'s range where ``f`` crosses zero. Refuses when there is none, or several."""
     points = [grid[0], grid[-1]] if unique else grid
-    brackets = []
+    brackets: list[tuple[float, float, float]] = []
     last_x, last_y = points[0], f(points[0])
+    if last_y == 0:
+        brackets.append((last_x, last_x, 0.0))
     for x in points[1:]:
         y = f(x)
-        if last_y == 0 or (last_y < 0) != (y < 0):
+        if y == 0:
+            brackets.append((x, x, 0.0))
+        elif last_y != 0 and (last_y < 0) != (y < 0):
             brackets.append((last_x, x, last_y))
         last_x, last_y = x, y
     if not brackets:
@@ -670,30 +674,40 @@ def _solve(f: Callable[[float], float], grid: list[float], unique: bool) -> floa
     return (lo + hi) / 2
 
 
-def _discount_grid() -> list[float]:
-    out = [1e-4]
-    for _ in range(400):
-        out.append(out[-1] * 1.0351421666793441)  # 400 steps from 0.0001 to 100, i.e. from +999,900% to -99%
-    return out
+_MIN_LOG_RATE = -math.log(100.0)  # rate = -99%
+_MAX_LOG_RATE = math.log(10_000.0)  # rate = +999,900%
+_FACTORS = [10.0 ** (-4.0 + 6.0 * i / 400) for i in range(401)]  # 0.0001 to 100 (+999,900% to -99%)
+_LOG_RATES = [_MIN_LOG_RATE + (_MAX_LOG_RATE - _MIN_LOG_RATE) * i / 400 for i in range(401)]
 
 
-_FACTORS = _discount_grid()
-_LOG_RATES = [-4.6 + i * 0.0345 for i in range(401)]  # ln(1 + rate) from -99% to +990,000%
+def _scale_flows(flows: list[float]) -> list[float]:
+    peak = max(abs(v) for v in flows)
+    scale = math.ldexp(1.0, math.frexp(peak)[1] - 1) if peak > 0 else 1.0
+    return [v / scale for v in flows] if scale > 0 and math.isfinite(scale) else flows
 
 
 def irr(flows: list[float]) -> float:
     """The rate at which ``flows``, one period apart starting now, are worth nothing. Excel's IRR, without a guess."""
     start = next((i for i, v in enumerate(flows) if v != 0), len(flows))
-    flows = flows[start:]
+    end = len(flows)
+    while end > start and flows[end - 1] == 0:
+        end -= 1
+    flows = flows[start:end]
     changes = _signs(flows)
     if not changes:
         raise _fail("a return needs money going out and money coming back")
-    back = flows[::-1]
+    scaled = _scale_flows(flows)
+    back = scaled[::-1]
 
     def worth(x: float) -> float:
         total = 0.0
-        for v in back:
-            total = total * x + v
+        if x <= 1.0:
+            for v in back:
+                total = total * x + v
+        else:
+            inv = 1.0 / x
+            for v in scaled:
+                total = total * inv + v
         return total
 
     return 1 / _solve(worth, _FACTORS, changes == 1) - 1
@@ -703,20 +717,30 @@ def xirr(flows: list[float], days: list[float]) -> float:
     """Like ``irr`` with a date for each flow and a 365-day year. Excel's XIRR, without a guess."""
     for d in days:
         _date_value(d)
-    if any(d < days[0] for d in days):
+    whole = [math.floor(d) for d in days]
+    if any(d < whole[0] for d in whole):
         raise _fail("the first date must be the earliest")
-    years = [(d - days[0]) / 365 for d in days]
-    longest = max(years)
-    ordered = [v for _, v in sorted(zip(years, flows, strict=True), key=lambda p: p[0])]
-    changes = _signs(ordered)
+    net: dict[int, float] = {}
+    mag: dict[int, float] = {}
+    for d, v in zip(whole, flows, strict=True):
+        net[d] = _finite(net.get(d, 0.0) + v)
+        mag[d] = _finite(mag.get(d, 0.0) + abs(v))
+    pairs = sorted((d, v) for d, v in net.items() if abs(v) > 1e-12 * mag[d])
+    if len(pairs) < 2:
+        raise _fail("a return needs cash flows on more than one date")
+    ordered_flows = _scale_flows([v for _, v in pairs])
+    changes = _signs(ordered_flows)
     if not changes:
         raise _fail("a return needs money going out and money coming back")
+    first_day = pairs[0][0]
+    years = [(d - first_day) / 365 for d, _ in pairs]
+    longest = years[-1]
 
     def worth(u: float) -> float:
         # Only the sign matters. Measuring from the far end when the rate is negative keeps every power below 1.
         origin = longest if u < 0 else 0.0
         total = 0.0
-        for v, y in zip(flows, years, strict=True):
+        for v, y in zip(ordered_flows, years, strict=True):
             total += v * math.exp(-u * (y - origin))
         return total
 
@@ -880,10 +904,14 @@ class Run:
             total, factor = 0.0, 1.0
             for a in args[1:]:
                 for v in self.every(a, t):
-                    factor = _finite(factor * (1 + rate))
+                    factor *= 1 + rate
                     if factor == 0:
-                        raise _fail("the result is too large")
-                    total += v / factor
+                        if v != 0:
+                            raise _fail("the result is too large")
+                        continue
+                    if math.isinf(factor):
+                        continue
+                    total = _finite(total + v / factor)
             return _finite(total)
         if fn == "lookup":
             return self._lookup(self.tables[args[0][1]], self._walk(args[1], t))
@@ -923,7 +951,10 @@ def _date(y: float, m: float, d: float) -> float:
     year = _whole_number(y, "the year")
     if not 1900 <= year <= 2199:
         raise _fail("the date is outside 1900 to 2199")
-    first = dt.date(*_month(year * 12 + _whole_number(m, "the month") - 1), 1)
+    month_idx = year * 12 + _whole_number(m, "the month") - 1
+    if month_idx < 1900 * 12 + 2:
+        raise _fail("the date is outside 1900 to 2199")
+    first = dt.date(*_month(month_idx), 1)
     return _in_calendar(to_day(first) + _whole_number(d, "the day") - 1)
 
 
@@ -934,9 +965,10 @@ def _edate(day: float, months: float) -> float:
 
 
 def _exp(x: float) -> float:
-    if x > 709:
-        raise _fail("the result is too large")
-    return math.exp(x)
+    try:
+        return _finite(math.exp(x))
+    except OverflowError:
+        raise _fail("the result is too large") from None
 
 
 def _ln(x: float) -> float:
