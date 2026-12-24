@@ -152,19 +152,29 @@ def frozen(conn) -> bool:
 
 def claim(conn, channels: list[str], limit: int, prepare_room=None) -> list[dict]:
     """Take due rows and work out exactly what each may say now. The caller sends them after this commits."""
-    # A sender that died mid-send: a notification goes out again (push and mail clients fold the repeat by its id), a
-    # brief does not, because "never twice" matters more there and it is on the Notifications page anyway.
+    # A sender that died mid-send: release the lead and any siblings gathered under it atomically so a recovered
+    # worker sends everything once and never drops or duplicates gathered siblings. A brief is not retried automatically.
     conn.execute(
-        """update notification_delivery set lease_until = null, error = 'interrupted',
-                  status = case when kind = 'brief' or attempts >= %s then 'failed' else 'queued' end
-           where status = 'sending' and lease_until < now()""",
-        (MAX_ATTEMPTS,),
+        """with expired_leads as (
+             update notification_delivery
+             set lease_until = null, error = 'interrupted',
+                 status = case when kind = 'brief' or attempts >= %s then 'failed' else 'queued' end
+             where status = 'sending' and gathered_into is null and lease_until < now()
+             returning delivery_id
+           )
+           update notification_delivery
+           set lease_until = null, gathered_into = null, error = 'interrupted',
+               attempts = attempts + 1,
+               status = case when attempts + 1 >= %s then 'failed' else 'queued' end
+           where status = 'sending' and gathered_into is not null
+             and (gathered_into in (select delivery_id from expired_leads) or lease_until < now())""",
+        (MAX_ATTEMPTS, MAX_ATTEMPTS),
     )
     if limit <= 0 or frozen(conn):
         return []
     rows = conn.execute(
         """select * from notification_delivery
-           where status = 'queued' and channel = any(%s) and next_attempt_at <= now()
+           where status = 'queued' and gathered_into is null and channel = any(%s) and next_attempt_at <= now()
            order by next_attempt_at limit %s for update skip locked""",
         (channels, limit),
     ).fetchall()
@@ -192,6 +202,19 @@ def claim(conn, channels: list[str], limit: int, prepare_room=None) -> list[dict
     return out
 
 
+def _skip_reason(conn, n: dict | None, pref: dict, ch: str) -> str | None:
+    """Why a notification should not be delivered now, or ``None`` if it may go out."""
+    if not n or n["read_at"] or n["cleared_at"]:
+        return "read"
+    if n["created_at"] < datetime.now(UTC) - timedelta(hours=STALE_HOURS * 2):
+        return "too old"
+    if not _chosen(conn, n, pref, ch):
+        return "not wanted"
+    if not visible(conn, n):
+        return "no access"
+    return None
+
+
 def _prepare(conn, r: dict, firm: dict, gathered: set[str]) -> tuple[dict | None, str]:
     pid, ch = r["principal_id"], r["channel"]
     person = conn.execute("select * from principal where principal_id = %s", (pid,)).fetchone()
@@ -207,20 +230,51 @@ def _prepare(conn, r: dict, firm: dict, gathered: set[str]) -> tuple[dict | None
         message = outside_brief(conn, build_brief(conn, pid), firm[ch]["allow_body"])
         return {**message, "id": r["brief_id"], "to": _address(conn, person, r)}, ""
     n = conn.execute("select * from notification where notification_id = %s", (r["notification_id"],)).fetchone()
-    if not n or n["read_at"] or n["cleared_at"]:
-        return None, "read"
-    if n["created_at"] < datetime.now(UTC) - timedelta(hours=STALE_HOURS * 2):
-        return None, "too old"
-    if not _chosen(conn, n, preferences(conn, pid), ch):
-        return None, "not wanted"
-    if not visible(conn, n):
-        return None, "no access"
-    message = _gather(conn, r, gathered) or outside_message(conn, n, firm[ch]["allow_body"])
+    pref = preferences(conn, pid)
+    why = _skip_reason(conn, n, pref, ch)
+    if why is not None:
+        return None, why
+    can_gather = (
+        n["severity"] != "alert"
+        and n["kind"] != "approval.waiting"
+        and not (isinstance(n.get("source"), dict) and "chat" in n["source"])
+    )
+    message = (_gather(conn, r, pref, gathered) if can_gather else None) or outside_message(conn, n, firm[ch]["allow_body"])
     return {**message, "id": n["notification_id"], "to": _address(conn, person, r)}, ""
 
 
+def approval_notification_visible(conn, n: dict, *, for_delivery: bool = False) -> bool:
+    """An ``approval.waiting`` notification is shown and sent only while the person can still decide it
+    (or, once settled in-app, only if they requested or decided a stage)."""
+    if n["kind"] != "approval.waiting":
+        return True
+    source = n.get("source") if isinstance(n.get("source"), dict) else {}
+    approval_id = str(source.get("approval_id") or "")
+    if not approval_id:
+        return True
+    from .approval_engine import can_decide_approval_stage
+    from .notify_events import load_approval
+
+    a = load_approval(conn, approval_id)
+    if not a:
+        return False
+    pid = n["principal_id"]
+    settled = bool(n.get("settled"))
+    if for_delivery or not settled:
+        return (
+            not settled
+            and a["status"] == "pending"
+            and a["task_status"] == "running"
+            and can_decide_approval_stage(conn, a, pid)[0]
+        )
+    stages = a.get("stages") or []
+    if any(isinstance(s, dict) and s.get("decided_by") == pid for s in stages):
+        return True
+    return a["approver"] == pid
+
+
 def visible(conn, n: dict) -> bool:
-    """The same rule as ``read_state.VISIBLE_SQL``, for one row."""
+    """The same rule as ``read_state.VISIBLE_SQL``, for one row right before external delivery."""
     if n["space_id"]:
         from .compliance import expire_wall_crossings
 
@@ -232,7 +286,25 @@ def visible(conn, n: dict) -> bool:
         ).fetchone()
         if not m or (m["kind"] == "private" and n["epoch"] is not None and n["epoch"] < m["joined_epoch"]):
             return False
-    return not n["safe_title"] or label_set_readable(n["label_ids"], viewer_permitted(conn, n["principal_id"]))
+    if not label_set_readable(n["label_ids"], viewer_permitted(conn, n["principal_id"])):
+        return False
+    return approval_notification_visible(conn, n, for_delivery=True)
+
+
+def safe_outside_title(conn, n: dict) -> str:
+    """Title allowed to leave the app when message bodies are off: never exposes a personal workspace's auto-title."""
+    raw = str(n.get("safe_title") or n.get("title") or "")
+    space_id = n.get("space_id")
+    if space_id and raw:
+        s = conn.execute("select kind, name from space where space_id = %s", (space_id,)).fetchone()
+        if s and s["kind"] == "personal" and s["name"] and s["name"] in raw:
+            name = s["name"]
+            for needle in (f" in {name}", f" ({name})", f": {name}"):
+                if needle in raw:
+                    raw = raw.replace(needle, "")
+            if name in raw:
+                raw = raw.replace(name, "your workspace")
+    return raw.strip() or "New Conclave notification"
 
 
 def _restricted(conn, label_ids: list[int]) -> bool:
@@ -261,7 +333,7 @@ def outside_message(conn, n: dict, allow_body: bool) -> dict[str, Any]:
         if msg and message_egress_block(conn, msg):
             full = False
     return {
-        "title": n["title"] if full else (n["safe_title"] or n["title"]),
+        "title": n["title"] if full else safe_outside_title(conn, n),
         "body": n["body"][:600] if full else "",
         "label": _NAMES[category_of(n["kind"], n["severity"])],
         "path": n["link"] or "/notifications",
@@ -273,32 +345,53 @@ def outside_message(conn, n: dict, allow_body: bool) -> dict[str, Any]:
     }
 
 
-def _gather(conn, r: dict, gathered: set[str]) -> dict | None:
-    """After quiet hours or a busy minute, send one "12 new notifications" instead of twelve messages."""
+def _gather(conn, r: dict, pref: dict, gathered: set[str]) -> dict | None:
+    """After quiet hours or a busy minute, send one "12 new notifications" instead of twelve messages.
+
+    Alerts, chat replies, and pending approvals are never folded (approvals keep their buttons). Every candidate
+    sibling goes through the same staleness, preference, and visibility checks as the lead, and siblings stay leased
+    under ``gathered_into`` until the send actually succeeds so failures or crashes never drop them.
+    """
     rows = conn.execute(
         """select d.delivery_id, n.* from notification_delivery d join notification n using (notification_id)
-           where d.principal_id = %s and d.channel = %s and d.target = %s and d.status = 'queued' and d.kind = 'notification'
-             and d.next_attempt_at <= now() and n.read_at is null and n.cleared_at is null and n.severity <> 'alert'
-             and not n.source ? 'chat'
+           where d.principal_id = %s and d.channel = %s and d.target = %s and d.status = 'queued'
+             and d.gathered_into is null and d.kind = 'notification' and d.next_attempt_at <= now()
+             and n.read_at is null and n.cleared_at is null and n.severity <> 'alert'
+             and n.kind <> 'approval.waiting' and not n.source ? 'chat'
            order by n.created_at desc limit 200 for update of d skip locked""",
         (r["principal_id"], r["channel"], r["target"]),
     ).fetchall()
-    ids = {x["delivery_id"] for x in rows}
-    if len(rows) < GATHER_AT or r["delivery_id"] not in ids:
+    if len(rows) < GATHER_AT:
         return None
-    shown = [n for n in rows if visible(conn, n)]
-    others = [i for i in ids if i != r["delivery_id"]]
+    shown: list[dict] = []
+    for row in rows:
+        reason = _skip_reason(conn, row, pref, r["channel"])
+        if reason is not None:
+            if row["delivery_id"] != r["delivery_id"]:
+                conn.execute(
+                    "update notification_delivery set status = 'skipped', error = %s where delivery_id = %s",
+                    (reason, row["delivery_id"]),
+                )
+                gathered.add(row["delivery_id"])
+            continue
+        shown.append(row)
+    shown_ids = {x["delivery_id"] for x in shown}
+    if len(shown) < GATHER_AT or r["delivery_id"] not in shown_ids:
+        return None
+    siblings = [x["delivery_id"] for x in shown if x["delivery_id"] != r["delivery_id"]]
     conn.execute(
-        "update notification_delivery set status = 'skipped', error = 'sent with others' where delivery_id = any(%s)", (others,)
+        """update notification_delivery
+           set status = 'sending', gathered_into = %s,
+               lease_until = now() + make_interval(secs => %s), error = ''
+           where delivery_id = any(%s)""",
+        (r["delivery_id"], LEASE_SECONDS, siblings),
     )
-    gathered.update(others)
-    if len(shown) == 1:
-        return outside_message(conn, shown[0], False)
+    gathered.update(siblings)
     return {
         "title": f"{len(shown)} new notifications", "body": "", "label": "", "path": "/notifications",
         "link": public_url("/notifications"), "urgent": False, "kind": "summary", "source": {},
         "items": [
-            {"title": n["safe_title"] or n["title"], "link": public_url(n["link"] or "/notifications")} for n in shown[:8]
+            {"title": safe_outside_title(conn, n), "link": public_url(n["link"] or "/notifications")} for n in shown[:8]
         ],
     }
 
@@ -330,7 +423,9 @@ def record_result(
 ) -> str | None:
     """Close or reschedule one attempt. A late answer for an attempt somebody else took over is ignored."""
     r = conn.execute(
-        "select * from notification_delivery where delivery_id = %s and status = 'sending' and attempts = %s for update",
+        """select * from notification_delivery
+           where delivery_id = %s and status = 'sending' and gathered_into is null and attempts = %s
+           for update""",
         (delivery_id, attempt),
     ).fetchone()
     if not r:
@@ -348,6 +443,30 @@ def record_result(
            where delivery_id = %s""",
         (status, "" if ok else error[:200], provider_ref[:200], at, ok, delivery_id),
     )
+    if ok:
+        conn.execute(
+            """update notification_delivery
+               set status = 'skipped', error = 'sent with others', lease_until = null, sent_at = now()
+               where gathered_into = %s and status = 'sending'""",
+            (delivery_id,),
+        )
+    elif gone:
+        conn.execute(
+            """update notification_delivery
+               set status = 'failed', error = %s, gathered_into = null, lease_until = null
+               where gathered_into = %s and status = 'sending'""",
+            (error[:200], delivery_id),
+        )
+    else:
+        conn.execute(
+            """update notification_delivery
+               set gathered_into = null, lease_until = null, attempts = attempts + 1,
+                   status = case when attempts + 1 >= %s then 'failed' else 'queued' end,
+                   next_attempt_at = coalesce(%s, next_attempt_at),
+                   error = case when attempts + 1 >= %s then %s else '' end
+               where gathered_into = %s and status = 'sending'""",
+            (MAX_ATTEMPTS, at, MAX_ATTEMPTS, error[:200], delivery_id),
+        )
     if r["channel"] == "push":
         if gone:
             conn.execute("delete from push_subscription where subscription_id = %s", (r["target"],))

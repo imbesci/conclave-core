@@ -19,12 +19,12 @@ from .notify import user_channel
 CAP = 100  # shown as "99+"
 FEED_KINDS = ("chat", "task", "agent")
 
-# The person must still be in the room and, where the notification names content, able to read it.
+# The person must still be in the room and able to read every label on the notification, regardless of text.
 VISIBLE_SQL = """(n.space_id is null or exists (
   select 1 from space_member vm join space vs using (space_id)
   where vm.space_id = n.space_id and vm.principal_id = n.principal_id
     and (vs.kind <> 'private' or n.epoch is null or n.epoch >= vm.joined_epoch)))
-  and (n.safe_title = '' or n.label_ids <@ %(permitted)s::int[])"""
+  and n.label_ids <@ %(permitted)s::int[]"""
 
 
 def member_floor(conn, space_id: str, principal_id: str) -> int:
@@ -74,19 +74,22 @@ def room_counts(conn, principal_id: str, permitted: frozenset[int], space_id: st
 
 def summary(conn, principal_id: str) -> dict[str, Any]:
     """Everything the badges need: unread per room, and unread notifications."""
+    from .notify_delivery import approval_notification_visible
+
     expire_wall_crossings(conn, principal_id=principal_id)
     permitted = viewer_permitted(conn, principal_id)
     rooms = [
         r for r in room_counts(conn, principal_id, permitted)
         if r["unread"] or r["mentions"] or r["muted"] or r["marked_unread"]
     ]
-    n = conn.execute(
-        f"""select count(*)::int as n from (
-              select 1 from notification n where n.principal_id = %(pid)s and n.cleared_at is null and n.read_at is null
-                and {VISIBLE_SQL} limit {CAP}) x""",
-        {"pid": principal_id, "permitted": sorted(permitted)},
-    ).fetchone()["n"]
-    return {"rooms": rooms, "notifications": n}
+    rows = conn.execute(
+        f"""select n.notification_id, n.principal_id, n.kind, n.settled, n.source from notification n
+            where n.principal_id = %(pid)s and n.cleared_at is null and n.read_at is null
+              and {VISIBLE_SQL} order by n.updated_at desc limit %(lim)s""",
+        {"pid": principal_id, "permitted": sorted(permitted), "lim": CAP * 2},
+    ).fetchall()
+    n = sum(1 for r in rows if approval_notification_visible(conn, r, for_delivery=False))
+    return {"rooms": rooms, "notifications": min(n, CAP)}
 
 
 def mark_room(

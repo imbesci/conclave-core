@@ -125,12 +125,15 @@ def test_notify_respects_membership_labels_and_dedupe(apps, world, tx):
             conn, everyone, kind="test", title="New figure", body="Headroom is 9%", space_id=world["room"],
             label_ids=[lbl], dedupe_key="k1",
         )
-        again = notify(conn, everyone, kind="test", title="New figure", space_id=world["room"], dedupe_key="k1")
+        again = notify(
+            conn, everyone, kind="test", title="New figure", space_id=world["room"],
+            label_ids=[lbl], dedupe_key="k1",
+        )
         rows = conn.execute(
             "select principal_id, body from notification where dedupe_key = 'k1' and principal_id = any(%s)", (everyone,)
         ).fetchall()
-    assert set(told) == {world["ada"], world["bo"]} and again == []  # cy isn't in the room
-    assert {r["principal_id"]: r["body"] for r in rows} == {world["ada"]: "Headroom is 9%", world["bo"]: ""}
+    assert set(told) == {world["ada"]} and again == []  # bo lacks lbl and cy isn't in the room
+    assert {r["principal_id"]: r["body"] for r in rows} == {world["ada"]: "Headroom is 9%"}
 
 
 def test_background_run_returns_a_checked_result_to_its_feature(apps, world, tx, handled):

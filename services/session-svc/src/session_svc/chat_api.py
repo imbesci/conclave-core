@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import secrets
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from conclave_db import Database
 from conclave_service import EdgeOrCoreCaller, new_id, require_caller_roles
@@ -52,6 +54,40 @@ NAMES = {"slack": "Slack", "teams": "Teams"}
 LINK_MINUTES = 10
 MAX_TRIES = 5
 MAX_ASK = 4000
+_TEAMS_SERVICE_HOSTS = frozenset(
+    {
+        "smba.trafficmanager.net",
+        "smba.infra.gcc.teams.microsoft.com",
+        "smba.infra.gov.teams.microsoft.us",
+        "smba.infra.dod.teams.microsoft.us",
+    }
+)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def teams_service_url_ok(url: str) -> bool:
+    """True only for Microsoft's documented Teams Bot Framework connector hosts over https on port 443."""
+    cleaned = (url or "").strip()
+    if not cleaned or any(ord(c) < 32 or c.isspace() for c in cleaned):
+        return False
+    try:
+        u = urlparse(cleaned)
+        port = u.port
+    except ValueError:
+        return False
+    if u.username or u.password or not u.hostname or u.query or u.fragment:
+        return False
+    host = u.hostname.lower().rstrip(".")
+    extra = {
+        h.strip().lower().rstrip(".")
+        for h in os.environ.get("CONCLAVE_TEAMS_ALLOWED_SERVICE_HOSTS", "").split(",")
+        if h.strip()
+    }
+    if host in extra:
+        if host in _LOOPBACK_HOSTS:
+            return u.scheme in ("http", "https")
+        return u.scheme == "https" and port in (None, 443)
+    return u.scheme == "https" and port in (None, 443) and host in _TEAMS_SERVICE_HOSTS
 
 
 def _hash(text: str) -> str:
@@ -77,6 +113,7 @@ class ChatEventIn(BaseModel):
     conversation_id: str = Field(min_length=1, max_length=400)
     thread_ref: str = Field(default="", max_length=400)
     service_url: str = Field(default="", max_length=300)
+    service_url_verified: bool | None = None
     text: str = Field(default="", max_length=12_000)
     approval_id: str = Field(default="", max_length=100)
     allow: bool | None = None
@@ -285,24 +322,87 @@ def _channel(conn, provider: str, e: ChatEventIn, pid: str) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------------------------- approvals
+def outside_block_reason(
+    conn, provider: str, a: dict, *, in_channel: bool, firm: dict | None = None
+) -> tuple[int, Any] | None:
+    """Why this approval must be decided in Conclave, or ``None`` if it may be decided from ``provider``.
+
+    Shared by the chat adapter and the legacy bridge callback; fails closed unless the channel is enabled,
+    outside decisions are turned on, verification does not require in-app review, and every governing policy
+    explicitly opted in.
+    """
+    ch = (firm or firm_channels(conn)).get(provider) or {}
+    if not ch.get("enabled") or frozen(conn):
+        return 403, "outside-app decisions are switched off for this channel"
+    if approval_requires_in_app_check(conn, a, a["space_id"]):
+        return 409, {
+            "error": "check_required",
+            "reason": "This must be checked in Conclave before it can be approved.",
+        }
+    if not ch.get("allow_decisions"):
+        return 403, "outside-app decisions are not enabled for this channel"
+    stages, i = a.get("stages") or [], int(a.get("current_stage") or 0)
+    role = stages[i].get("role", "requester") if i < len(stages) else "requester"
+    if in_channel and a.get("space_kind") == "private" and role != "requester":
+        return 403, "non-requester policy stages on private rooms must be decided in Conclave"
+    names = [str(n) for n in (a.get("summary") or {}).get("matched_policies") or []]
+    policy_id = a.get("policy_id")
+    if not policy_id and not names:
+        return 403, "approvals without an opted-in policy must be decided in Conclave"
+    rows = conn.execute(
+        "select policy_id, name, enabled, decide_outside_app from approval_policy where policy_id = %s or name = any(%s)",
+        (policy_id, names),
+    ).fetchall()
+    # A policy that was disabled, renamed, or removed since can't say yes.
+    if not rows:
+        return 403, "governing approval policy no longer permits outside-app decisions"
+    if policy_id and not any(r["policy_id"] == policy_id for r in rows):
+        return 403, "governing approval policy no longer permits outside-app decisions"
+    if not set(names) <= {r["name"] for r in rows}:
+        return 403, "governing approval policy no longer permits outside-app decisions"
+    if not all(r["enabled"] and r["decide_outside_app"] for r in rows):
+        return 403, "governing approval policy requires deciding in Conclave"
+    return None
+
+
 def outside_block(conn, provider: str, a: dict, *, in_channel: bool, firm: dict | None = None) -> bool:
     """True when this approval has to be decided in the app."""
-    if not (firm or firm_channels(conn))[provider]["allow_decisions"] or frozen(conn):
+    return outside_block_reason(conn, provider, a, in_channel=in_channel, firm=firm) is not None
+
+
+def _can_view_approval(conn, a: dict, pid: str) -> bool:
+    """True only when ``pid`` is a party to ``a`` (requester, past/current/future stage participant)."""
+    from .approval_engine import can_decide_approval_stage
+    from .compliance import expire_wall_crossings
+    from .config_common import has_role
+
+    expire_wall_crossings(conn, space_id=a["space_id"], principal_id=pid)
+    is_member = bool(
+        conn.execute(
+            "select 1 from space_member where space_id = %s and principal_id = %s",
+            (a["space_id"], pid),
+        ).fetchone()
+    )
+    if a["approver"] == pid and is_member:
         return True
-    if approval_requires_in_app_check(conn, a, a["space_id"]):
+    stages = a.get("stages") or []
+    if any(isinstance(st, dict) and st.get("decided_by") == pid for st in stages):
         return True
-    stages, i = a["stages"] or [], int(a["current_stage"] or 0)
-    role = stages[i].get("role", "requester") if i < len(stages) else "requester"
-    if in_channel and a["space_kind"] == "private" and role != "requester":
+    if a["status"] == "pending" and can_decide_approval_stage(conn, a, pid)[0]:
         return True
-    names = [str(n) for n in (a["summary"] or {}).get("matched_policies") or []]
-    if not a["policy_id"] and not names:
-        return False
-    rows = conn.execute(
-        "select name, decide_outside_app from approval_policy where policy_id = %s or name = any(%s)", (a["policy_id"], names)
-    ).fetchall()
-    # A policy that was renamed or removed since can't say yes.
-    return not rows or not set(names) <= {r["name"] for r in rows} or not all(r["decide_outside_app"] for r in rows)
+    p_row = conn.execute("select is_compliance from principal where principal_id = %s", (pid,)).fetchone()
+    is_comp = bool(p_row and p_row["is_compliance"]) or has_role(conn, pid, "compliance_admin")
+    for st in stages:
+        if not isinstance(st, dict):
+            continue
+        role = st.get("role", "requester")
+        if role == "peer" and is_member:
+            return True
+        if role == "compliance" and is_comp:
+            return True
+        if role == "division_admin" and has_role(conn, pid, "division_admin", str(st.get("division_id") or "*")):
+            return True
+    return False
 
 
 def _decide(conn, db: Database, provider: str, e: ChatEventIn, pid: str, outbox: list) -> list[dict]:
@@ -311,6 +411,8 @@ def _decide(conn, db: Database, provider: str, e: ChatEventIn, pid: str, outbox:
     if not a:
         return gone
     if e.scope == "channel" and not reply_binding(conn, provider, e.conversation_id, a["space_id"]):
+        return gone
+    if not _can_view_approval(conn, a, pid):
         return gone
     if a["status"] != "pending":
         return [_reply(approval_outcome(conn, a), replace=True, links=_open(f"/inbox/{a['approval_id']}"))]
@@ -395,9 +497,12 @@ def _prepare_room(conn, r: dict) -> tuple[dict | None, str]:
     where = conn.execute(
         "select service_url from chat_conversation where provider = %s and conversation_id = %s", (d["provider"], b["external_channel_id"])
     ).fetchone()
+    service_url = where["service_url"] if where else ""
+    if d["provider"] == "teams" and service_url and not teams_service_url_ok(service_url):
+        return stop("disallowed Teams service address")
     return {
         "card": card, "title": fallback,
-        "to": {"conversation_id": b["external_channel_id"], "service_url": where["service_url"] if where else "",
+        "to": {"conversation_id": b["external_channel_id"], "service_url": service_url,
                "thread_ref": thread_ref, "update_ref": update_ref, "scope": "channel"},
     }, ""
 
@@ -413,11 +518,14 @@ def _personal_target(conn, provider: str, c: dict) -> dict | None:
              and scope = 'personal' order by updated_at desc limit 1""",
         (provider, acc["workspace_id"], acc["external_user_id"]),
     ).fetchone()
+    service_url = conv["service_url"] if conv else ""
+    if provider == "teams" and (not service_url or not teams_service_url_ok(service_url)):
+        return None
     came_from = (c["message"].get("source") or {}).get("chat") or {}
     same = conv and came_from.get("conversation_id") == conv["conversation_id"]
     return {
         "user_id": acc["external_user_id"], "conversation_id": conv["conversation_id"] if conv else "",
-        "service_url": conv["service_url"] if conv else "", "thread_ref": came_from.get("thread_ref", "") if same else "",
+        "service_url": service_url, "thread_ref": came_from.get("thread_ref", "") if same else "",
         "update_ref": "", "scope": "personal",
     }
 
@@ -454,20 +562,56 @@ def build_chat_router(db: Database) -> APIRouter:
         """One message or button press, already proven to come from the provider. Repeats do nothing."""
         outbox: list = []
         with db.tx() as conn:
+            conn_row = conn.execute(
+                "select workspace_id from chat_connection where provider = %s", (provider,)
+            ).fetchone()
+            if conn_row and conn_row["workspace_id"] and e.workspace_id != conn_row["workspace_id"]:
+                raise HTTPException(403, "event workspace does not match connected workspace")
             if not conn.execute(
                 "insert into chat_event_seen (provider, event_id) values (%s, %s) on conflict do nothing returning 1",
                 (provider, e.event_id),
             ).fetchone():
                 return {"duplicate": True, "replies": []}
-            conn.execute(
-                """insert into chat_conversation (provider, conversation_id, workspace_id, scope, external_user_id, service_url)
-                   values (%s, %s, %s, %s, %s, %s)
-                   on conflict (provider, conversation_id) do update
-                     set service_url = excluded.service_url, updated_at = now(),
-                         external_user_id = excluded.external_user_id
-                   where chat_conversation.scope = excluded.scope and chat_conversation.workspace_id = excluded.workspace_id""",
-                (provider, e.conversation_id, e.workspace_id, e.scope, e.user_id if e.scope == "personal" else "", e.service_url),
+            safe_service_url = (
+                e.service_url.strip()
+                if provider == "teams" and e.service_url_verified is not False and teams_service_url_ok(e.service_url)
+                else ""
             )
+            pid = linked_person(conn, provider, e.workspace_id, e.user_id) if e.user_id else None
+            # An existing channel's address is never overwritten by an unlinked user, an untrusted URL, or a repeat
+            # install event; only a verified event from a linked user (or the first verified address) may set it.
+            can_update_channel_url = bool(
+                safe_service_url and e.type != "installed" and pid is not None and e.service_url_verified is not False
+            )
+            if e.scope == "channel":
+                conn.execute(
+                    """insert into chat_conversation (provider, conversation_id, workspace_id, scope, external_user_id, service_url)
+                       values (%s, %s, %s, 'channel', '', %s)
+                       on conflict (provider, conversation_id) do update
+                         set service_url = case
+                               when chat_conversation.service_url = '' and excluded.service_url <> '' then excluded.service_url
+                               when %s and excluded.service_url <> '' then excluded.service_url
+                               else chat_conversation.service_url
+                             end,
+                             updated_at = now()
+                       where chat_conversation.scope = 'channel' and chat_conversation.workspace_id = excluded.workspace_id""",
+                    (provider, e.conversation_id, e.workspace_id, safe_service_url, can_update_channel_url),
+                )
+            else:
+                conn.execute(
+                    """insert into chat_conversation (provider, conversation_id, workspace_id, scope, external_user_id, service_url)
+                       values (%s, %s, %s, 'personal', %s, %s)
+                       on conflict (provider, conversation_id) do update
+                         set service_url = case
+                               when excluded.service_url <> '' then excluded.service_url
+                               else chat_conversation.service_url
+                             end,
+                             updated_at = now(),
+                             external_user_id = excluded.external_user_id
+                       where chat_conversation.scope = 'personal' and chat_conversation.workspace_id = excluded.workspace_id
+                         and chat_conversation.external_user_id in ('', excluded.external_user_id)""",
+                    (provider, e.conversation_id, e.workspace_id, e.user_id, safe_service_url),
+                )
             if e.type == "installed":
                 return {"replies": []}
             if not e.user_id:
@@ -479,7 +623,6 @@ def build_chat_router(db: Database) -> APIRouter:
             done = _finish_link(conn, provider, e) if e.type == "message" else None
             if done:
                 return {"replies": [done]}
-            pid = linked_person(conn, provider, e.workspace_id, e.user_id)
             if not pid:
                 return {"replies": [_invite(conn, provider, e)]}
             if e.type == "decide":

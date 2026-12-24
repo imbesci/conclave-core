@@ -42,13 +42,12 @@ def notify(
 ) -> list[str]:
     """Write one notification per person who may see it. Returns the people notified.
 
-    Inactive people and service accounts are skipped, and so is anyone outside the space or, in a private room, anyone
-    who joined after ``epoch``. ``title`` must be safe for any member of the space to read. ``body`` may quote content:
-    it is kept only for people who can read every label in ``label_ids``. Readers must be checked again on display.
+    Inactive people and service accounts are skipped, and so is anyone outside the space, anyone in a private room who
+    joined after ``epoch``, or anyone who cannot read every label in ``label_ids``. Readers are checked again on display
+    and right before external delivery.
 
-    To name something that not every member may see (a labelled file, say), put the name in ``title`` and give a
-    ``safe_title`` without it. Then only people who can read every label are told at all, now and on display, and
-    email, push, Slack and Teams get the safe one.
+    To name something that should not leave the app when message bodies are off (a labelled file or room item), put the
+    full text in ``title`` and give a ``safe_title`` without it so email, push, Slack and Teams get the safe one.
 
     To gather a burst into one line, give a ``group_key`` and a ``group_title`` with ``{n}``, e.g. "{n} new comments on
     Q4 memo". While the person hasn't read it, later ones add to the count instead of adding a row.
@@ -70,10 +69,10 @@ def notify(
             if not member or (member["kind"] == "private" and epoch is not None and epoch < member["joined_epoch"]):
                 continue
         readable = not labels or set(labels) <= viewer_permitted(conn, pid)
-        if safe_title and not readable:
+        if not readable:
             continue
         kept_body = body[:2000] if readable else ""
-        if group_key and _add_to_group(
+        if group_key and severity != "alert" and _add_to_group(
             conn, pid, group_key, group_title, title=title, safe_title=safe_title, body=kept_body, link=link,
             epoch=epoch, labels=labels, source=source or {}, dedupe_key=dedupe_key,
         ):
@@ -114,11 +113,12 @@ def _add_to_group(
     conn, pid: str, group_key: str, group_title: str, *, title: str, safe_title: str, body: str, link: str,
     epoch: int | None, labels: list[int], source: dict[str, Any], dedupe_key: str | None,
 ) -> bool:
-    """Count one more thing on the person's unread notification for this group. False when there is none to add to."""
+    """Count one more thing on the person's unread notification for this group while it hasn't been fanned out yet.
+    False when there is none to add to, so grouping folds bursts before delivery without swallowing later news."""
     row = conn.execute(
         """select notification_id, group_count, label_ids, source, dedupe_key from notification
            where principal_id = %s and group_key = %s and read_at is null and cleared_at is null
-             and created_at > now() - make_interval(hours => %s)
+             and fanned_out_at is null and created_at > now() - make_interval(hours => %s)
            order by created_at desc limit 1 for update""",
         (pid, group_key, GROUP_HOURS),
     ).fetchone()

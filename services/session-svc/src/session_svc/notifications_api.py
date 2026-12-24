@@ -31,7 +31,7 @@ from .chat_api import build_chat_router, connection_summary
 from .config_common import _require_active, _require_platform_admin, _require_platform_or_compliance, has_role
 from .live import hub
 from .notify import user_channel
-from .notify_delivery import use_database
+from .notify_delivery import approval_notification_visible, use_database
 from .notify_events import load_approval, settle_approval
 from .notify_prefs import (
     CATEGORIES,
@@ -180,7 +180,12 @@ def build_notifications_router(db: Database) -> APIRouter:
                         "limit": limit + 1,
                     },
                 ).fetchall()
-                out += [r for r in rows if not category or category_of(r["kind"], r["severity"]) == category]
+                out += [
+                    r
+                    for r in rows
+                    if (not category or category_of(r["kind"], r["severity"]) == category)
+                    and approval_notification_visible(conn, r, for_delivery=False)
+                ]
                 more = len(rows) > limit
                 if not more or len(out) > limit:
                     break

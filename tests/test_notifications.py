@@ -811,3 +811,308 @@ def test_the_personal_stream_says_what_changed_and_never_what_it_says(w):
 
     got = asyncio.run(run())
     assert got[0]["what"] == ["all"] and "confidential" not in str(got) and w.room not in str(got)
+
+
+def test_notifications_always_enforce_labels_and_hide_revoked_approval_deciders(w):
+    """Access H8: labels are enforced regardless of safe_title, and approval.waiting is hidden & not sent once the person can no longer decide it."""
+    from session_svc import notify_delivery as nd
+    from session_svc import notify_events as ne
+    from session_svc.notify import notify
+
+    # 1) Revoked compliance_admin stops seeing, counting, and delivering pending approval.waiting notifications.
+    comp = f"comp_{w.tag}"
+    _ok(w.s.post("/v1/principals", json={"principal_id": comp, "display_name": "ExComp", "is_compliance": True, "groups": []}))
+    _ok(w.s.post("/v1/roles", json={"principal_id": comp, "role": "compliance_admin", "scope_id": "*"}))
+    ps_ada = _ok(w.s.post("/v1/spaces", json={"kind": "personal", "name": f"PS {w.tag}", "created_by": w.ada}))["space_id"]
+    tid = w.task(w.ada, ps_ada)
+    appr_id = f"apr_ex_{w.tag}"
+    with w.tx() as conn:
+        conn.execute(
+            """insert into approval (approval_id, task_id, approver, tool, args_digest, summary, status, stages, current_stage)
+               values (%s, %s, %s, 'actions.email_send', %s, '{}', 'pending', %s, 0)""",
+            (appr_id, tid, w.ada, f"dig_ex_{w.tag}", json.dumps([{"stage": 1, "role": "compliance", "status": "pending"}])),
+        )
+        ne._on_approval(conn, {"kind": "approval.requested", "ref_id": appr_id})
+        row_before = conn.execute(
+            "select * from notification where principal_id = %s and source->>'approval_id' = %s",
+            (comp, appr_id),
+        ).fetchone()
+        assert row_before is not None and nd.visible(conn, row_before)
+        conn.execute("delete from principal_role where principal_id = %s and role = 'compliance_admin'", (comp,))
+        conn.execute("update principal set is_compliance = false where principal_id = %s", (comp,))
+        assert not nd.visible(conn, row_before)
+    assert not any(appr_id in (n.get("link") or "") for n in w.news(comp))
+    assert _ok(w.s.get("/v1/unread", params={"principal_id": comp}))["notifications"] == 0
+
+    # 2) Notification with safe_title='' and restricted label_ids is hidden at creation, listing, counting, and delivery (including after losing a label).
+    with w.tx() as conn:
+        notify(
+            conn, [w.ben], kind="approval.waiting", severity="action",
+            title=f"Approve action on SECRET_DEAL_{w.tag}", safe_title="",
+            space_id=w.room, epoch=1, label_ids=[w.deal], dedupe_key=f"st_bob_{w.tag}",
+        )
+        row_ben = conn.execute(
+            "select * from notification where principal_id = %s and dedupe_key = %s", (w.ben, f"st_bob_{w.tag}")
+        ).fetchone()
+        assert not (row_ben and nd.visible(conn, row_ben))
+        # Even if a row already existed (Ada had the label when created) and the label is later removed:
+        notify(
+            conn, [w.ada], kind="monitor.alert", severity="alert",
+            title=f"Alert SECRET_DEAL_{w.tag}", safe_title="",
+            space_id=w.room, epoch=1, label_ids=[w.deal], dedupe_key=f"st_ada_{w.tag}",
+        )
+    assert any(f"SECRET_DEAL_{w.tag}" in n["title"] for n in w.news(w.ada))
+    _ok(w.s.post("/v1/entitlements/events", json={"principal_id": w.ada, "group_id": f"deal_{w.tag}", "op": "remove"}))
+    with w.tx() as conn:
+        row_ada = conn.execute(
+            "select * from notification where principal_id = %s and dedupe_key = %s", (w.ada, f"st_ada_{w.tag}")
+        ).fetchone()
+        assert row_ada is not None and not nd.visible(conn, row_ada)
+    assert not any(f"SECRET_DEAL_{w.tag}" in n["title"] for n in w.news(w.ada))
+    assert not any(f"SECRET_DEAL_{w.tag}" in n["title"] for n in w.news(w.ben))
+
+
+def test_brief_hides_restricted_grid_columns_personal_titles_and_inactive_users(w):
+    """Access H5.4, M2, L2: brief._grids enforces grid_column & artifact labels, personal workspace auto-titles never leave the app, and send_briefs skips inactive users."""
+    from session_svc.brief import build_brief, outside_brief
+    from session_svc.notify import notify
+    from session_svc.notify_delivery import outside_message
+
+    # 1) H5.4: brief._grids must not count answered/flagged cells in columns or artifacts the viewer cannot read.
+    art_pub = _ok(
+        w.s.post(
+            f"/v1/spaces/{w.room}/uploads",
+            json={
+                "uploaded_by": w.ada, "uri": f"file:///tmp/gp_{w.tag}.txt", "name": f"gp_{w.tag}.txt", "kind": "text",
+                "size_bytes": 10, "chunks": [{"ord": 0, "page": 1, "text": "Public"}],
+            },
+        )
+    )["artifact_id"]
+    grid_id = _ok(
+        w.s.post(
+            f"/v1/spaces/{w.room}/grids",
+            json={
+                "created_by": w.ada,
+                "title": f"Mixed Grid {w.tag}",
+                "questions": [
+                    {"title": "PublicQ", "question": "Public?", "answer_type": "text"},
+                    {"title": "SecretQ", "question": "Secret?", "answer_type": "text"},
+                ],
+                "artifact_ids": [art_pub],
+            },
+        )
+    )["grid_id"]
+    g_ada = _ok(w.s.get(f"/v1/grids/{grid_id}", params={"viewer": w.ada}))
+    col_sec = g_ada["columns"][1]["column_id"]
+    row_pub = _ok(w.s.get(f"/v1/grids/{grid_id}/rows", params={"viewer": w.ada}))["rows"][0]["row_id"]
+    with w.tx() as conn:
+        conn.execute("update grid_column set label_ids = %s where column_id = %s", ([w.deal], col_sec))
+        conn.execute(
+            "update grid_cell set state = 'answered', flag = 'agent', flag_reason = 'secret' where row_id = %s and column_id = %s",
+            (row_pub, col_sec),
+        )
+        conn.execute("update grid set updated_at = now() where grid_id = %s", (grid_id,))
+        br_ben = build_brief(conn, w.ben)
+    grid_sec = next((sec for sec in br_ben["sections"] if sec["id"] == "grids"), None)
+    assert not [ln for ln in (grid_sec["lines"] if grid_sec else []) if grid_id in (ln.get("link") or "")]
+
+    # 2) M2: Personal session auto-titled from first prompt never leaks into outside_brief or allow_body=False notifications.
+    secret_prompt = f"Acquisition bid for Project Zeus {w.tag}"
+    ps_titled = _ok(w.s.post("/v1/spaces", json={"kind": "personal", "name": "New chat", "created_by": w.ada}))["space_id"]
+    with w.tx() as conn:
+        conn.execute("update space set title_customized = false where space_id = %s", (ps_titled,))
+    _ok(w.s.post(f"/v1/spaces/{ps_titled}/messages", json={"author": w.ada, "kind": "chat", "body": {"text": secret_prompt}}))
+    art_p = _ok(
+        w.s.post(
+            f"/v1/spaces/{ps_titled}/uploads",
+            json={"uploaded_by": w.ada, "uri": f"file:///tmp/pt_{w.tag}.txt", "name": "p.txt", "kind": "text", "size_bytes": 10, "chunks": [{"ord": 0, "text": "x"}]},
+        )
+    )["artifact_id"]
+    g_p = _ok(
+        w.s.post(
+            f"/v1/spaces/{ps_titled}/grids",
+            json={"created_by": w.ada, "title": "SecretGridTitle", "questions": [{"title": "Q", "question": "Q?", "answer_type": "text"}], "artifact_ids": [art_p]},
+        )
+    )["grid_id"]
+    with w.tx() as conn:
+        conn.execute("update grid_cell set state = 'answered' where grid_id = %s", (g_p,))
+        conn.execute("update grid set updated_at = now() where grid_id = %s", (g_p,))
+        notify(
+            conn, [w.ada], kind="monitor.alert", severity="alert",
+            title=f"Monitor alert in {secret_prompt}", safe_title=f"Monitor alert in {secret_prompt}",
+            space_id=ps_titled, epoch=1, dedupe_key=f"m2_{w.tag}",
+        )
+        n_row = conn.execute("select * from notification where principal_id = %s and dedupe_key = %s", (w.ada, f"m2_{w.tag}")).fetchone()
+        out_msg = outside_message(conn, n_row, allow_body=False)
+        br_ada = build_brief(conn, w.ada)
+        ob_ada = outside_brief(conn, br_ada, allow_body=False)
+    assert "Project Zeus" not in json.dumps(ob_ada)
+    assert "SecretGridTitle" not in json.dumps(ob_ada)
+    assert "Project Zeus" not in out_msg["title"]
+    # Clean up test grids so their queued extraction launches don't leak into later tests in the shared DB.
+    _ok(w.s.delete(f"/v1/grids/{grid_id}", params={"actor": w.ada}))
+    _ok(w.s.delete(f"/v1/grids/{g_p}", params={"actor": w.ada}))
+
+    # 3) L2: Deactivated users do not get morning briefs generated by send_briefs.
+    w.prefs(w.cy, brief_enabled=True, brief_days=[1, 2, 3, 4, 5, 6, 7], time_zone="UTC", brief_channels=["email"], brief_when_empty="short")
+    _brief_due(w, w.cy)
+    with w.tx() as conn:
+        conn.execute("update principal set active = false where principal_id = %s", (w.cy,))
+    try:
+        w.job("morning-brief")
+        with w.tx() as conn:
+            assert conn.execute("select 1 from morning_brief where principal_id = %s", (w.cy,)).fetchone() is None
+    finally:
+        with w.tx() as conn:
+            conn.execute("update principal set active = true where principal_id = %s", (w.cy,))
+
+
+def test_grouped_alerts_never_swallow_second_breach_or_overwrite_first(w, mailbox):
+    """Correctness 4: distinct alerts stay readable and reach external channels; non-alert grouping never swallows updates after fan-out."""
+    from session_svc import notify as notify_mod
+    from session_svc import notify_delivery
+
+    w.prefs(w.ada, channels={"alerts": {"email": True}, "replies": {"email": True}})
+    group_key = f"monitor-alert:mon_{w.tag}"
+    with w.tx() as conn:
+        notify_mod.notify(
+            conn, [w.ada], kind="monitor.alert", title="Company A breached leverage",
+            safe_title="Monitor alert", body="Company A rose to 5.1x (limit 4.5x)",
+            link=f"/monitors/mon_{w.tag}", space_id=w.room, epoch=1, severity="alert",
+            dedupe_key=f"alert:{w.tag}:A", group_key=group_key, group_title="{n} alerts on Credit Watchlist",
+        )
+        assert notify_delivery.fan_out(conn) >= 1
+        notify_mod.notify(
+            conn, [w.ada], kind="monitor.alert", title="Company B breached headroom",
+            safe_title="Monitor alert", body="Company B fell to 6.0% (limit 10%)",
+            link=f"/monitors/mon_{w.tag}", space_id=w.room, epoch=1, severity="alert",
+            dedupe_key=f"alert:{w.tag}:B", group_key=group_key, group_title="{n} alerts on Credit Watchlist",
+        )
+        second_fanout = notify_delivery.fan_out(conn)
+        deliveries = conn.execute(
+            """select d.delivery_id, d.channel, d.status, n.title, n.body
+               from notification_delivery d join notification n using (notification_id)
+               where n.principal_id = %s and n.kind = 'monitor.alert'""",
+            (w.ada,),
+        ).fetchall()
+    assert second_fanout >= 1 and len(deliveries) >= 2
+    bodies = {n["body"] for n in w.news(w.ada) if n["kind"] == "monitor.alert"}
+    assert "Company A rose to 5.1x (limit 4.5x)" in bodies and "Company B fell to 6.0% (limit 10%)" in bodies
+
+    # Non-alert grouping folds a burst before fan-out, then starts a new row after fan-out instead of swallowing later news.
+    reply_group = f"reply:thr_{w.tag}"
+    with w.tx() as conn:
+        notify_mod.notify(
+            conn, [w.ada], kind="reply", title="First reply", safe_title="First reply", body="One",
+            space_id=w.room, epoch=1, dedupe_key=f"r1:{w.tag}", group_key=reply_group, group_title="{n} replies",
+        )
+        notify_mod.notify(
+            conn, [w.ada], kind="reply", title="Second reply", safe_title="Second reply", body="Two",
+            space_id=w.room, epoch=1, dedupe_key=f"r2:{w.tag}", group_key=reply_group, group_title="{n} replies",
+        )
+        assert notify_delivery.fan_out(conn) == 1
+        notify_mod.notify(
+            conn, [w.ada], kind="reply", title="Third reply", safe_title="Third reply", body="Three",
+            space_id=w.room, epoch=1, dedupe_key=f"r3:{w.tag}", group_key=reply_group, group_title="{n} replies",
+        )
+        assert notify_delivery.fan_out(conn) == 1
+
+
+def test_outbox_gather_recovers_after_failure_or_crash_checks_siblings_and_keeps_approval_buttons(w, mailbox):
+    """Correctness 5: gathered siblings survive transient failures and worker crashes without duplicates, pass all per-notification checks, and never fold approvals."""
+    from session_svc import notify as notify_mod
+    from session_svc import notify_delivery
+
+    w.prefs(w.ada, channels={"mentions": {"email": True}, "approvals": {"email": True}})
+
+    # 1) Transient failure + worker crash recovery with zero dropped or duplicated deliveries.
+    with w.tx() as conn:
+        for i in range(4):
+            notify_mod.notify(
+                conn, [w.ada], kind="mention", title=f"Mention #{i}", safe_title=f"Mention #{i}",
+                body=f"Message {i}", link=f"/spaces/{w.room}", space_id=w.room, epoch=1,
+                dedupe_key=f"gather:{w.tag}:{i}",
+            )
+        assert notify_delivery.fan_out(conn) == 4
+        conn.execute(
+            "update notification_delivery set next_attempt_at = now() - interval '1 second' where principal_id = %s",
+            (w.ada,),
+        )
+        first = [c for c in notify_delivery.claim(conn, ["email"], 10) if c["principal_id"] == w.ada]
+        assert len(first) == 1 and "4 new notifications" in first[0]["message"]["title"]
+
+        # Transient failure re-queues lead and all 3 siblings together.
+        notify_delivery.record_result(conn, first[0]["delivery_id"], first[0]["attempt"], ok=False, error="503 Temporary Unavailable")
+        conn.execute(
+            "update notification_delivery set next_attempt_at = now() - interval '1 second' where principal_id = %s and status = 'queued'",
+            (w.ada,),
+        )
+        retried = [c for c in notify_delivery.claim(conn, ["email"], 10) if c["principal_id"] == w.ada]
+        assert len(retried) == 1 and "4 new notifications" in retried[0]["message"]["title"]
+        statuses = conn.execute(
+            "select status from notification_delivery where principal_id = %s and channel = 'email'",
+            (w.ada,),
+        ).fetchall()
+        assert all(r["status"] == "sending" for r in statuses)
+
+        # Simulate worker dying between claiming and sending (lead lease expires).
+        conn.execute(
+            "update notification_delivery set lease_until = now() - interval '1 second' where delivery_id = %s",
+            (retried[0]["delivery_id"],),
+        )
+        recovered = [c for c in notify_delivery.claim(conn, ["email"], 10) if c["principal_id"] == w.ada]
+        assert len(recovered) == 1 and "4 new notifications" in recovered[0]["message"]["title"]
+        # Late report from dead worker is ignored and does not disturb the recovered claim.
+        assert notify_delivery.record_result(conn, retried[0]["delivery_id"], retried[0]["attempt"], ok=False, error="late") is None
+        # Once the recovered send succeeds, siblings are marked skipped ('sent with others') and nothing is sent twice.
+        assert notify_delivery.record_result(conn, recovered[0]["delivery_id"], recovered[0]["attempt"], ok=True) == "sent"
+        assert [c for c in notify_delivery.claim(conn, ["email"], 10) if c["principal_id"] == w.ada] == []
+
+    # 2) Stale or unwanted siblings are skipped and excluded from gathered summaries; approvals are never folded.
+    w.prefs(w.ben, channels={"mentions": {"email": True}, "approvals": {"email": True}, "replies": {"email": True}})
+    muted_room = w.make_room(f"Muted {w.tag}", [w.ada, w.ben])
+    w.read(w.ben, room=muted_room, muted=True)
+    with w.tx() as conn:
+        for i in range(4):
+            notify_mod.notify(
+                conn, [w.ben], kind="mention", title=f"Fresh #{i}", safe_title=f"Fresh #{i}",
+                space_id=w.room, epoch=1, dedupe_key=f"fresh:{w.tag}:{i}",
+            )
+        # 1 stale mention (> 2*STALE_HOURS old) and 1 reply in a muted room (not wanted)
+        notify_mod.notify(
+            conn, [w.ben], kind="mention", title="Ancient", safe_title="Ancient",
+            space_id=w.room, epoch=1, dedupe_key=f"old:{w.tag}",
+        )
+        notify_mod.notify(
+            conn, [w.ben], kind="reply", title="Muted reply", safe_title="Muted reply",
+            space_id=muted_room, epoch=1, dedupe_key=f"muted:{w.tag}",
+        )
+        assert notify_delivery.fan_out(conn) >= 5
+        conn.execute(
+            "update notification set created_at = now() - interval '100 hours' where principal_id = %s and dedupe_key = %s",
+            (w.ben, f"old:{w.tag}"),
+        )
+        # Queue a muted-room delivery directly as if muted after fan-out.
+        muted_nid = conn.execute(
+            "select notification_id from notification where principal_id = %s and dedupe_key = %s",
+            (w.ben, f"muted:{w.tag}"),
+        ).fetchone()["notification_id"]
+        conn.execute(
+            """insert into notification_delivery (delivery_id, kind, channel, principal_id, notification_id, target)
+               values (%s, 'notification', 'email', %s, %s, '') on conflict do nothing""",
+            (f"ndl_m_{w.tag}", w.ben, muted_nid),
+        )
+    # Plus a pending approval waiting for Ben — must NOT be folded into the summary!
+    apr_id = _approval(w, w.task(w.ben), key=f"keepbtn-{w.tag}")
+    w.settle()
+    with w.tx() as conn:
+        notify_delivery.fan_out(conn)
+        conn.execute(
+            "update notification_delivery set next_attempt_at = now() - interval '1 second' where principal_id = %s",
+            (w.ben,),
+        )
+        ben_claimed = [c for c in notify_delivery.claim(conn, ["email"], 20) if c["principal_id"] == w.ben]
+    kinds = {c["message"]["kind"]: c["message"] for c in ben_claimed}
+    assert "approval.waiting" in kinds and kinds["approval.waiting"]["source"]["approval_id"] == apr_id
+    assert "summary" in kinds and kinds["summary"]["title"] == "4 new notifications"
+    assert all("Ancient" not in item["title"] and "Muted reply" not in item["title"] for item in kinds["summary"]["items"])
