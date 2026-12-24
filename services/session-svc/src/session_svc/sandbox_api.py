@@ -28,6 +28,7 @@ from .epochs import epoch_info
 from .events import emit
 from .helpers import _principal, _space, _task
 from .live import hub
+from .threads import require_thread
 
 RESET_KIND = "sandbox.reset"
 _SandboxCaller = require_caller_roles("sandbox:conclave-sandbox-mcp")
@@ -161,6 +162,8 @@ def build_sandbox_router(db: Database) -> APIRouter:
     @router.post("/v1/spaces/{space_id}/python-session/reset")
     def reset_python(space_id: str, body: ResetIn, _=EdgeOrCoreCaller) -> dict:
         """A person asks for a clean Python in this chat or thread. The sandbox wipes the old one before its next use."""
+        if "\x00" in body.actor or (body.thread_root_id and "\x00" in body.thread_root_id):
+            raise HTTPException(400, "NUL bytes are not permitted in text fields")
         with db.tx() as conn:
             member = conn.execute(
                 """select m.joined_epoch, s.kind, s.current_epoch from space_member m join space s using (space_id)
@@ -169,13 +172,10 @@ def build_sandbox_router(db: Database) -> APIRouter:
             ).fetchone()
             if not member:
                 raise HTTPException(404, "unknown space")
+            space = _space(conn, space_id)
             thread = None if member["kind"] == "personal" else body.thread_root_id
             if thread:
-                root = conn.execute(
-                    "select epoch from message where message_id = %s and space_id = %s", (thread, space_id)
-                ).fetchone()
-                if not root or (member["kind"] == "private" and root["epoch"] < member["joined_epoch"]):
-                    raise HTTPException(404, "unknown thread")
+                require_thread(conn, space, thread, body.actor)
             emit(conn, RESET_KIND, ref_id=thread or "", space_id=space_id, epoch=member["current_epoch"], actor=body.actor)
             conn.execute(
                 """insert into message (message_id, space_id, epoch, author, kind, body, thread_root_id)

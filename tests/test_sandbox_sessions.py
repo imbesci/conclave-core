@@ -224,3 +224,63 @@ def test_the_marker_survives_other_events(apps, world, room):
     with psycopg.connect(os.environ["CONCLAVE_APP_DB_URL"]) as conn:
         row = conn.execute("select actor, label_ids, payload from domain_event where event_id = %s", (first,)).fetchone()
     assert row == (world["ada"], [], {})
+
+
+def test_reset_rejects_unreadable_labeled_thread_and_non_root_reply(apps):
+    """A member lacking a label on a thread root (or passing a reply id) gets the exact same 404 as a missing id."""
+    s, p = apps["session"], apps["policy"]
+    tag = uuid.uuid4().hex[:6]
+    ada, bo = f"ada_{tag}", f"bo_{tag}"
+    for g in (f"credit_{tag}", f"deal_{tag}"):
+        s.post("/v1/groups", json={"group_id": g, "display_name": g}).raise_for_status()
+    s.post(
+        "/v1/principals", json={"principal_id": ada, "display_name": "Ada", "groups": [f"credit_{tag}", f"deal_{tag}"]}
+    ).raise_for_status()
+    s.post(
+        "/v1/principals", json={"principal_id": bo, "display_name": "Bo", "groups": [f"credit_{tag}", f"deal_{tag}"]}
+    ).raise_for_status()
+    s.post(
+        "/v1/agent-definitions", json={"role": f"lead_{tag}", "version": 1, "tools": ["sandbox.*"], "description": "t"}
+    ).raise_for_status()
+
+    deal_label = p.post("/v1/labels:intern", json={"all_of": [f"deal_{tag}"]}).json()["label_id"]
+    room = s.post(
+        "/v1/spaces", json={"kind": "private", "name": "Labeled Thread Room", "created_by": ada, "members": [bo]}
+    ).json()["space_id"]
+
+    # Post a labeled root message in epoch 1 (both Ada and Bo joined at epoch 1).
+    tid = s.post(
+        "/v1/tasks", json={"space_id": room, "requested_by": ada, "agent_role": f"lead_{tag}"}
+    ).json()["task_id"]
+    s.post(
+        f"/v1/tasks/{tid}/reads",
+        json={"server": "store1", "items": [{"label_id": deal_label, "object_ref": "deal-1"}]},
+    ).raise_for_status()
+    deliv = s.post(f"/v1/tasks/{tid}/deliver", json={"body": {"text": "Confidential deal finding"}})
+    deliv.raise_for_status()
+    msg_id = deliv.json()["message_id"]
+    assert deal_label in deliv.json()["label_ids"]
+
+    # Also post a public root + reply to verify replies are rejected as thread roots.
+    pub_root = _post(apps, room, ada)
+    reply = s.post(
+        f"/v1/spaces/{room}/messages", json={"author": ada, "body": {"text": "reply"}, "thread_root_id": pub_root}
+    ).json()["message_id"]
+
+    # Revoke deal_label from Bo: Bo stays in the room (joined_epoch=1) but can no longer see msg_id.
+    s.post(
+        "/v1/entitlements/events", json={"principal_id": bo, "group_id": f"deal_{tag}", "op": "remove"}
+    ).raise_for_status()
+
+    visible_msgs = s.get(f"/v1/spaces/{room}/messages", params={"viewer": bo}).json()
+    assert not any(m["message_id"] == msg_id for m in visible_msgs)
+    assert s.get(f"/v1/spaces/{room}/threads/{msg_id}", params={"viewer": bo}).status_code == 404
+
+    reset_hidden = s.post(f"/v1/spaces/{room}/python-session/reset", json={"actor": bo, "thread_root_id": msg_id})
+    reset_reply = s.post(f"/v1/spaces/{room}/python-session/reset", json={"actor": ada, "thread_root_id": reply})
+    reset_missing = s.post(
+        f"/v1/spaces/{room}/python-session/reset", json={"actor": bo, "thread_root_id": "msg_does_not_exist"}
+    )
+    assert reset_hidden.status_code == 404 and reset_hidden.json() == reset_missing.json()
+    assert reset_reply.status_code == 404 and reset_reply.json() == reset_missing.json()
+
