@@ -297,15 +297,23 @@ def build_tasks_router(db: Database) -> APIRouter:
                 expired = expire_wall_crossings(conn, space_id=t["space_id"])
                 if expired:
                     t = _task(conn, task_id)
+            space = _space(conn, t["space_id"], for_update=False)
             if viewer:
-                space = _space(conn, t["space_id"], for_update=False)
                 mem = conn.execute(
                     "select joined_epoch from space_member where space_id = %s and principal_id = %s",
                     (t["space_id"], viewer),
                 ).fetchone()
                 if not mem or (space["kind"] == "private" and t["epoch"] < mem["joined_epoch"]):
                     raise HTTPException(404, "unknown task")
-            return t
+            token_budget: int | None = None
+            if space.get("division_id"):
+                div = conn.execute(
+                    "select token_budget_per_task from division where division_id = %s",
+                    (space["division_id"],),
+                ).fetchone()
+                if div and div.get("token_budget_per_task") is not None:
+                    token_budget = int(div["token_budget_per_task"])
+            return {**t, "token_budget": token_budget}
 
     @router.get("/v1/tasks/{task_id}/details")
     def get_task_details(task_id: str, viewer: str, _=ServiceCaller) -> dict:

@@ -52,6 +52,24 @@ class ArtifactIn(BaseModel):
     meta: dict[str, Any] = Field(default_factory=dict)
 
 
+def _viewer_message_scope(conn, space_id: str, viewer: str) -> tuple[int, set[int]]:
+    """Verify viewer access to a space and return ``(min_epoch, permitted_label_ids)``."""
+    # Expire any overdue wall-crossings in this space before checking membership (M9).
+    expire_wall_crossings(conn, space_id=space_id)
+    viewer_row = _principal(conn, viewer)
+    if not viewer_row.get("active", True):
+        raise HTTPException(403, "account is inactive")
+    space = _space(conn, space_id, for_update=False)
+    member = conn.execute(
+        "select joined_epoch, joined_at from space_member where space_id = %s and principal_id = %s",
+        (space_id, viewer),
+    ).fetchone()
+    if not member:
+        raise HTTPException(403, "not a member")
+    min_epoch = member["joined_epoch"] if space["kind"] == "private" else 0
+    return min_epoch, viewer_permitted(conn, viewer)
+
+
 def build_messages_router(db: Database) -> APIRouter:
     router = APIRouter()
 
@@ -118,20 +136,7 @@ def build_messages_router(db: Database) -> APIRouter:
     ) -> list[dict]:
         """Messages a viewer may see: from when they joined (private rooms), and only content they could read alone."""
         with db.tx() as conn:
-            # Expire any overdue wall-crossings in this space before checking membership (M9).
-            expire_wall_crossings(conn, space_id=space_id)
-            viewer_row = _principal(conn, viewer)
-            if not viewer_row.get("active", True):
-                raise HTTPException(403, "account is inactive")
-            space = _space(conn, space_id, for_update=False)
-            member = conn.execute(
-                "select joined_epoch, joined_at from space_member where space_id = %s and principal_id = %s",
-                (space_id, viewer),
-            ).fetchone()
-            if not member:
-                raise HTTPException(403, "not a member")
-            min_epoch = member["joined_epoch"] if space["kind"] == "private" else 0
-            mine = viewer_permitted(conn, viewer)
+            min_epoch, mine = _viewer_message_scope(conn, space_id, viewer)
             mine_arr = sorted(mine)
             if thread_root_id:
                 rows = conn.execute(
@@ -158,6 +163,23 @@ def build_messages_router(db: Database) -> APIRouter:
                 ).fetchall()
             viewable = [r for r in rows if label_set_readable(r["label_ids"], mine)]
         return list(reversed(viewable))
+
+    @router.get("/v1/spaces/{space_id}/messages/{message_id}")
+    def get_message(space_id: str, message_id: str, viewer: str, _=ServiceCaller) -> dict:
+        """Read one message if the viewer is allowed to see it (same visibility rules as list_messages)."""
+        with db.tx() as conn:
+            min_epoch, mine = _viewer_message_scope(conn, space_id, viewer)
+            row = conn.execute(
+                """
+                select message_id, space_id, epoch, author, kind, body, label_ids, task_id, thread_root_id, created_at
+                from message
+                where space_id = %s and message_id = %s
+                """,
+                (space_id, message_id),
+            ).fetchone()
+            if not row or row["epoch"] < min_epoch or not label_set_readable(row["label_ids"], mine):
+                raise HTTPException(404, "unknown message")
+            return row
 
     @router.post("/v1/messages/{message_id}/share")
     def share_message(message_id: str, body: ShareIn, _=EdgeOrCoreCaller) -> dict:

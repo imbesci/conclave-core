@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from conclave_db import Database
@@ -33,6 +34,25 @@ class ApprovalIn(BaseModel):
 class DecisionIn(BaseModel):
     principal_id: str
     allow: bool
+
+
+_PG_REGEX_META_RE = re.compile(r"([\\.^$|?*+()\[\]{}])")
+
+
+def _escape_pg_regex(value: str) -> str:
+    """Escape POSIX ARE regex metacharacters so principal IDs and names match literally in Postgres."""
+    return _PG_REGEX_META_RE.sub(r"\\\1", value)
+
+
+def _mention_regex(principal_id: str, display_name: str | None) -> str:
+    """Whole-token, case-insensitive explicit @mention pattern for `@<principal_id>` or `@<display_name>`."""
+    targets: list[str] = [principal_id]
+    cleaned_name = (display_name or "").strip()
+    if cleaned_name and cleaned_name.lower() != principal_id.lower():
+        targets.append(cleaned_name)
+    targets.sort(key=len, reverse=True)
+    alt = "|".join(_escape_pg_regex(t) for t in targets)
+    return rf"(?:^|[^[:alnum:]_.+@-])@(?:{alt})(?![[:alnum:]_@]|[.+@-][[:alnum:]_])"
 
 
 def _decide_approval_in_tx(conn, approval_id: str, principal_id: str, allow: bool) -> dict:
@@ -356,8 +376,7 @@ def build_approvals_router(db: Database) -> APIRouter:
                 for r in finished_rows
                 if label_set_readable(r["label_ids"], mine)
             ][:10]
-            name_parts = (person["display_name"] or "").split()
-            first_name = name_parts[0] if name_parts else principal_id
+            mention_pattern = _mention_regex(principal_id, person.get("display_name"))
             mention_rows = conn.execute(
                 """
                 select m.message_id, m.space_id, s.name as space_name, s.kind as space_kind,
@@ -368,10 +387,10 @@ def build_approvals_router(db: Database) -> APIRouter:
                 left join principal p on p.principal_id = m.author
                 where m.kind = 'chat' and m.author <> %s
                   and (s.kind <> 'private' or m.epoch >= sm.joined_epoch)
-                  and (m.body->>'text' ilike %s or m.body->>'text' ilike %s)
+                  and m.body->>'text' ~* %s
                 order by m.created_at desc limit 15
                 """,
-                (principal_id, principal_id, f"%{first_name}%", f"%@{principal_id}%"),
+                (principal_id, principal_id, mention_pattern),
             ).fetchall()
             mentions = [
                 {

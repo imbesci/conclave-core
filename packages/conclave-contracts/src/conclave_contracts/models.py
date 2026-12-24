@@ -62,6 +62,7 @@ class TaskRecord(BaseModel):
     scope: list[str]
     status: str
     created_at: datetime | None = None
+    token_budget: int | None = None
 
 
 class TaskTokenRequest(BaseModel):
