@@ -21,7 +21,6 @@ from .config_api import (
     can_decide_approval_stage,
     ensure_approval_satisfies_stages,
     evaluate_approval_policies,
-    has_role,
 )
 from .helpers import _context_label_set, _space, _task
 from .send_gate import approval_requested, may_send, require_passed_approval
@@ -338,14 +337,14 @@ def build_approvals_router(db: Database) -> APIRouter:
     def inbox(principal_id: str, _=ServiceCaller) -> dict:
         """Cross-space inbox: pending approvals (including multi-stage & peer 4-eyes), recently finished tasks, and mentions."""
         with db.tx() as conn:
-            from .viewer_access import require_active_principal
+            from .viewer_access import is_active_compliance, require_active_principal
 
             person = require_active_principal(conn, principal_id)
             expire_wall_crossings(conn, principal_id=principal_id)
             expire_pending_approvals(conn)
             mine = viewer_permitted(conn, principal_id)
             # Pass2-#27: Filter candidate approvals BEFORE limiting so >50 firmwide approvals never hide mine!
-            is_comp_approver = bool(person.get("is_compliance")) or has_role(conn, principal_id, "compliance_admin")
+            is_comp_approver = is_active_compliance(conn, principal_id, person=person)
             div_admin_scopes = [
                 r["scope_id"]
                 for r in conn.execute(
