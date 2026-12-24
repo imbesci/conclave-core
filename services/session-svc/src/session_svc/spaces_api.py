@@ -17,6 +17,7 @@ from .bridge import disable_bindings_for_removed_member
 from .compliance import expire_wall_crossings, has_active_wall_crossing
 from .config_common import barrier_conflicts, is_valid_barrier
 from .epochs import epoch_info, members, start_new_epoch
+from .file_text import copy_text
 from .helpers import (
     _admit,
     _advisory_lock_key,
@@ -288,31 +289,7 @@ def build_spaces_router(db: Database) -> APIRouter:
                         art["created_at"],
                     ),
                 )
-                chunks = conn.execute(
-                    """
-                    select page, ord, heading, text
-                    from space_file_chunk
-                    where artifact_id = %s
-                    order by ord asc
-                    """,
-                    (art["artifact_id"],),
-                ).fetchall()
-                for ch in chunks:
-                    conn.execute(
-                        """
-                        insert into space_file_chunk (chunk_id, artifact_id, space_id, epoch, page, ord, heading, text)
-                        values (%s, %s, %s, 1, %s, %s, %s, %s)
-                        """,
-                        (
-                            f"{new_art_id}#{int(ch['ord'])}",
-                            new_art_id,
-                            new_space_id,
-                            ch["page"],
-                            int(ch["ord"]),
-                            ch["heading"],
-                            ch["text"],
-                        ),
-                    )
+                copy_text(conn, art["artifact_id"], new_art_id, new_space_id, 1)
 
             def _rewrite_artifact_refs(raw_list: Any) -> list[dict[str, Any]]:
                 if not isinstance(raw_list, list):

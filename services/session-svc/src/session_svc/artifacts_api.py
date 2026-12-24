@@ -32,6 +32,7 @@ from pydantic import BaseModel, Field
 from .compliance import expire_wall_crossings
 from .config_api import check_tool_policy_allowed, has_role, latest_platform_config
 from .epochs import epoch_info
+from .file_text import MAX_FILE_BYTES, MAX_INLINE_SECTIONS, MAX_PAGES
 from .live import hub
 from .stored_files import StoredFile, clean_name, save_artifact
 from .uploads import _division_upload_labels, _room_file_min_epoch
@@ -487,10 +488,12 @@ class HumanArtifactVersionIn(BaseModel):
     uri: str = Field(min_length=1, max_length=1024)
     name: str | None = Field(default=None, max_length=240)
     kind: str | None = Field(default=None, max_length=40)
-    size_bytes: int = Field(ge=0, le=50 * 1024 * 1024)
-    page_count: int | None = Field(default=None, ge=0, le=5000)
+    size_bytes: int = Field(ge=0, le=MAX_FILE_BYTES)
+    page_count: int | None = Field(default=None, ge=0, le=MAX_PAGES)
     meta: dict[str, Any] = Field(default_factory=dict)
-    chunks: list[dict[str, Any]] = Field(default_factory=list, max_length=250)
+    chunks: list[dict[str, Any]] = Field(default_factory=list, max_length=MAX_INLINE_SECTIONS)
+    text_pending: bool = False
+    notice: str = Field(default="", max_length=600)
     note: str = Field(default="", max_length=500)
     post_message: bool = True
 
@@ -1151,6 +1154,8 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                     page_count=body.page_count,
                     meta=body.meta,
                     chunks=body.chunks,
+                    text_pending=body.text_pending,
+                    notice=body.notice,
                 ),
                 space=space,
                 saved_by=body.uploaded_by,

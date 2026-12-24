@@ -49,7 +49,7 @@ def _task_sources(conn, root_task_id: str) -> list[dict]:
     return out
 
 
-_ALLOWED_CITATION_SERVERS = frozenset({"store1", "docs", "room_files", "memory", "crm", "sandbox", "artifacts"})
+_ALLOWED_CITATION_SERVERS = frozenset({"store1", "docs", "room_files", "memory", "crm", "sandbox", "artifacts", "grids"})
 
 
 def _validate_citation_params(server: str, object_ref: str) -> tuple[str, str]:

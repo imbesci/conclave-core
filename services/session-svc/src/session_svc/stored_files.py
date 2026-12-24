@@ -18,23 +18,27 @@ from conclave_service import new_id
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
+from .file_text import MAX_FILE_BYTES, MAX_INLINE_SECTIONS, MAX_PAGES, store_text
 from .live import hub
 
-MAX_CHUNKS_PER_FILE = 250
-MAX_CHUNK_CHARS = 8_000
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._ -]+")
 
 
 class StoredFile(BaseModel):
-    """What the edge knows about a file it stored: where it is and the text it extracted from it."""
+    """What the edge knows about a file it stored: where it is and the text it extracted from it.
+
+    With ``text_pending`` the text is read in the background instead (see ``file_text``).
+    """
 
     uri: str = Field(min_length=1, max_length=1024)
     name: str = Field(min_length=1, max_length=240)
     kind: str = Field(min_length=1, max_length=40)
-    size_bytes: int = Field(ge=0, le=50 * 1024 * 1024)
-    page_count: int | None = Field(default=None, ge=0, le=5000)
+    size_bytes: int = Field(ge=0, le=MAX_FILE_BYTES)
+    page_count: int | None = Field(default=None, ge=0, le=MAX_PAGES)
     meta: dict[str, Any] = Field(default_factory=dict)
-    chunks: list[dict[str, Any]] = Field(default_factory=list, max_length=MAX_CHUNKS_PER_FILE)
+    chunks: list[dict[str, Any]] = Field(default_factory=list, max_length=MAX_INLINE_SECTIONS)
+    text_pending: bool = False
+    notice: str = Field(default="", max_length=600)
 
 
 def clean_name(name: str, fallback: str = "file") -> str:
@@ -97,17 +101,16 @@ def save_artifact(
             str(file.meta.get("raw_sha256") or ""), render_mode,
         ),
     )
-    for ord_, chunk in enumerate(file.chunks):
-        text = str(chunk.get("text") or "").replace("\x00", "").strip()
-        if text:
-            conn.execute(
-                """insert into space_file_chunk (chunk_id, artifact_id, space_id, epoch, page, ord, heading, text)
-                   values (%s, %s, %s, %s, %s, %s, %s, %s)""",
-                (
-                    f"{artifact_id}#{ord_}", artifact_id, space_id, epoch, chunk.get("page"), ord_,
-                    str(chunk.get("heading") or "").replace("\x00", "")[:240], text[:MAX_CHUNK_CHARS],
-                ),
-            )
+    store_text(
+        conn,
+        {
+            "artifact_id": artifact_id, "space_id": space_id, "epoch": epoch, "label_ids": lids, "kind": kind,
+            "uploaded_by": saved_by,
+        },
+        file.chunks,
+        pending=file.text_pending,
+        notice=file.notice,
+    )
     saved = {
         "artifact_id": artifact_id,
         "series_id": series_id,
