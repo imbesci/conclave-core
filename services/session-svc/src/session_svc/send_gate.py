@@ -17,6 +17,7 @@ from conclave_service import new_id
 from fastapi import HTTPException
 
 from .claims import split_claims
+from .compliance import expire_wall_crossings
 from .config_common import canonical_tool_args, has_role
 from .helpers import _context_label_set, _task
 from .jobs import periodic
@@ -361,9 +362,32 @@ def may_send(conn, approval_id: str, args_digest: str) -> tuple[bool, str]:
 # ---------------------------------------------------------------- what an approver sees and does
 
 
+def _can_open_sources(conn, check: dict, viewer: str) -> bool:
+    """True only if ``viewer`` could open the check's sources in its room themselves (member, epoch, and labels)."""
+    space = conn.execute("select kind from space where space_id = %s", (check["space_id"],)).fetchone()
+    if not space:
+        return False
+    mem = conn.execute(
+        "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+        (check["space_id"], viewer),
+    ).fetchone()
+    if not mem:
+        return False
+    if space["kind"] == "private" and check["epoch"] < mem["joined_epoch"]:
+        return False
+    return label_set_readable(check["label_ids"], viewer_permitted(conn, viewer))
+
+
 def _load(conn, kind: str, subject_id: str, viewer: str, *, lock: bool = True) -> tuple[dict, dict | None, str, str, bool]:
     """The approval or release, its task, its content hash, its space, and whether ``viewer`` may decide it now."""
     from .approval_engine import can_decide_approval_stage
+
+    person = conn.execute("select active, is_compliance from principal where principal_id = %s", (viewer,)).fetchone()
+    if not person:
+        raise HTTPException(404, f"unknown {kind}")
+    if not person["active"]:
+        raise HTTPException(403, "account is inactive")
+    expire_wall_crossings(conn, principal_id=viewer)
 
     held = " for update" if lock else ""
     if kind == "approval":
@@ -371,13 +395,21 @@ def _load(conn, kind: str, subject_id: str, viewer: str, *, lock: bool = True) -
         if not row:
             raise HTTPException(404, "unknown approval")
         task = _task(conn, row["task_id"])
+        expire_wall_crossings(conn, space_id=task["space_id"], principal_id=viewer)
         decides = row["status"] == "pending" and can_decide_approval_stage(conn, row, viewer)[0]
         decided = any(isinstance(s, dict) and s.get("decided_by") == viewer for s in row.get("stages") or [])
-        if not (decides or decided or row["approver"] == viewer or has_role(conn, viewer, "compliance_admin")):
+        is_member = bool(
+            conn.execute(
+                "select 1 from space_member where space_id = %s and principal_id = %s",
+                (task["space_id"], viewer),
+            ).fetchone()
+        )
+        is_requester = row["approver"] == viewer and is_member
+        if not (decides or decided or is_requester):
             raise HTTPException(404, "unknown approval")
         return row, task, row["args_digest"], task["space_id"], decides
     row = conn.execute("select * from release_request where release_id = %s" + held, (subject_id,)).fetchone()
-    officer = has_role(conn, viewer, "compliance_admin")
+    officer = has_role(conn, viewer, "compliance_admin") or bool(person.get("is_compliance"))
     if not row or not (officer or row["requested_by"] == viewer):
         raise HTTPException(404, "unknown release request")
     decides = row["status"] == "pending" and officer and row["requested_by"] != viewer
@@ -398,7 +430,7 @@ def gate_view(conn, kind: str, subject_id: str, viewer: str) -> dict:
     check = current_check(conn, kind, subject_id)
     claims = []
     if check and check["content_sha256"] == sha:
-        readable = label_set_readable(check["label_ids"], viewer_permitted(conn, viewer))
+        readable = _can_open_sources(conn, check, viewer)
         claims = claims_of(conn, check["check_id"], with_sources=readable)
     return {
         "required": True,

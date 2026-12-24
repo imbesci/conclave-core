@@ -7,6 +7,7 @@ from typing import Literal
 from conclave_contracts import EvidenceRef
 from conclave_db import Database
 from conclave_labels import label_set_readable
+from conclave_policy import viewer_permitted
 from conclave_service import EdgeOrCoreCaller, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -51,7 +52,19 @@ def _subject(conn, kind: Kind, subject_id: str, viewer: str) -> tuple[dict, dict
     return row, space, mine, str(row.get("content_sha256") or "")
 
 
-def why_not_approve(conn, kind: Kind, row: dict, viewer: str) -> str | None:
+def _min_epoch(conn, space: dict, viewer: str) -> int:
+    if space["kind"] != "private":
+        return 0
+    mem = conn.execute(
+        "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+        (space["space_id"], viewer),
+    ).fetchone()
+    return int(mem["joined_epoch"]) if mem else 0
+
+
+def why_not_approve(
+    conn, kind: Kind, row: dict, viewer: str, *, space: dict | None = None, mine: set[int] | None = None
+) -> str | None:
     """Why ``viewer`` can't sign this off, or ``None``. Nobody signs off their own work; asking an agent for something
     doesn't make it yours."""
     if kind == "message":
@@ -60,16 +73,25 @@ def why_not_approve(conn, kind: Kind, row: dict, viewer: str) -> str | None:
         if viewer in (row["author"], row["body"].get("edited_by")):
             return "You edited this answer, so someone else has to approve it."
         return None
+    permitted = sorted(mine if mine is not None else viewer_permitted(conn, viewer))
+    if space is None:
+        space = conn.execute("select * from space where space_id = %s", (row["space_id"],)).fetchone()
+    min_ep = _min_epoch(conn, space, viewer) if space else 0
+    # Only consider newer versions this viewer can actually see, so restricted/pre-join versions are never disclosed.
     newer = conn.execute(
-        "select 1 from artifact where series_id = %s and version > %s limit 1", (row["series_id"], row["version"])
+        """select 1 from artifact
+           where series_id = %s and space_id = %s and version > %s
+             and epoch >= %s and label_ids <@ %s::int[]
+           limit 1""",
+        (row["series_id"], row["space_id"], row["version"], min_ep, permitted),
     ).fetchone()
     if newer:
         return "There is a newer version of this file."
-    mine = conn.execute(
+    mine_edit = conn.execute(
         "select 1 from artifact where series_id = %s and version <= %s and uploaded_by = %s limit 1",
         (row["series_id"], row["version"], viewer),
     ).fetchone()
-    return "You added or edited this file, so someone else has to approve it." if mine else None
+    return "You added or edited this file, so someone else has to approve it." if mine_edit else None
 
 
 def approvals_of(conn, kind: Kind, subject_id: str, sha: str, viewer: str, mine: set[int]) -> list[dict]:
@@ -87,15 +109,43 @@ def approvals_of(conn, kind: Kind, subject_id: str, sha: str, viewer: str, mine:
     ]
 
 
-def reports_of(conn, message_id: str) -> list[dict]:
-    """Reports on an answer. They carry the answer's own labels, so whoever may see it may see these."""
-    return conn.execute(
+def reports_of(conn, message_id: str, mine: set[int] | None = None) -> list[dict]:
+    """Reports on an answer that ``mine`` may read. Any report tied to a check keeps the check's labels."""
+    rows = conn.execute(
         """select r.report_id, r.claim_n, r.server, r.object_ref, r.quote, r.reason, r.reported_by,
-                  p.display_name as reported_by_name, r.created_at
+                  p.display_name as reported_by_name, r.created_at, r.label_ids
            from citation_report r join principal p on p.principal_id = r.reported_by
            where r.message_id = %s order by r.created_at limit 100""",
         (message_id,),
     ).fetchall()
+    if mine is None:
+        return [{k: v for k, v in r.items() if k != "label_ids"} for r in rows]
+    chk = current_check(conn, "message", message_id)
+    chk_readable = chk is None or label_set_readable(chk["label_ids"], mine)
+    out = []
+    for r in rows:
+        if not label_set_readable(r["label_ids"], mine):
+            continue
+        # Also protect existing pre-fix rows created before check labels were stamped onto citation_report.
+        if r["claim_n"] is not None and not chk_readable:
+            continue
+        out.append({k: v for k, v in r.items() if k != "label_ids"})
+    return out
+
+
+def _evidence_in_check(conn, check_id: str, ev: EvidenceRef) -> bool:
+    rows = conn.execute("select evidence, calculations from content_claim where check_id = %s", (check_id,)).fetchall()
+    for r in rows:
+        for item in r["evidence"] or []:
+            if isinstance(item, dict) and item.get("server") == ev.server and item.get("object_ref") == ev.object_ref:
+                return True
+        for calc in r["calculations"] or []:
+            if isinstance(calc, dict):
+                for inp in calc.get("inputs") or []:
+                    iev = inp.get("evidence") if isinstance(inp, dict) else None
+                    if isinstance(iev, dict) and iev.get("server") == ev.server and iev.get("object_ref") == ev.object_ref:
+                        return True
+    return False
 
 
 def build_signoff_router(db: Database) -> APIRouter:
@@ -104,8 +154,8 @@ def build_signoff_router(db: Database) -> APIRouter:
     @router.get("/v1/desk-approvals")
     def list_desk_approvals(viewer: str, subject_kind: Kind, subject_id: str, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
-            row, _space, mine, sha = _subject(conn, subject_kind, subject_id, viewer)
-            why = why_not_approve(conn, subject_kind, row, viewer)
+            row, space, mine, sha = _subject(conn, subject_kind, subject_id, viewer)
+            why = why_not_approve(conn, subject_kind, row, viewer, space=space, mine=mine)
             return {
                 "approvals": approvals_of(conn, subject_kind, subject_id, sha, viewer, mine),
                 "can_approve": why is None,
@@ -120,7 +170,7 @@ def build_signoff_router(db: Database) -> APIRouter:
             if body.subject_kind == "artifact":
                 # Hold the series so a new version can't arrive between the check and the approval.
                 conn.execute("select 1 from artifact where series_id = %s for update", (row["series_id"],)).fetchall()
-            why = why_not_approve(conn, body.subject_kind, row, body.principal_id)
+            why = why_not_approve(conn, body.subject_kind, row, body.principal_id, space=space, mine=mine)
             if why:
                 raise HTTPException(403, why)
             conn.execute(
@@ -171,36 +221,50 @@ def build_signoff_router(db: Database) -> APIRouter:
             if msg["kind"] != "agent":
                 raise HTTPException(404, "unknown message")
             ev = body.evidence
+            report_labels: set[int] = set(msg["label_ids"] or [])
+            check = current_check(conn, "message", msg["message_id"])
             if body.claim_n is not None:
-                check = current_check(conn, "message", msg["message_id"])
                 claim = check and label_set_readable(check["label_ids"], mine) and conn.execute(
                     "select evidence from content_claim where check_id = %s and n = %s", (check["check_id"], body.claim_n)
                 ).fetchone()
                 if not claim:
                     raise HTTPException(404, "unknown claim")
+                report_labels.update(check["label_ids"] or [])
                 if ev is None and claim["evidence"]:
                     ev = EvidenceRef(**claim["evidence"][0])
+            elif (
+                ev is not None
+                and check
+                and label_set_readable(check["label_ids"], mine)
+                and _evidence_in_check(conn, check["check_id"], ev)
+            ):
+                report_labels.update(check["label_ids"] or [])
+            sorted_labels = sorted(report_labels)
             conn.execute(
                 """insert into citation_report (report_id, message_id, task_id, space_id, epoch, label_ids, claim_n, server,
                                                 object_ref, quote, reason, reported_by)
                    values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 (
-                    new_id("rpt"), msg["message_id"], msg["task_id"], msg["space_id"], msg["epoch"], msg["label_ids"] or [],
+                    new_id("rpt"), msg["message_id"], msg["task_id"], msg["space_id"], msg["epoch"], sorted_labels,
                     body.claim_n, clean(ev.server) if ev else "", clean(ev.object_ref) if ev else "",
                     clean(ev.quote) if ev else "", reason, body.principal_id,
                 ),
             )  # fmt: skip
             asked = conn.execute("select requested_by from task where task_id = %s", (msg["task_id"],)).fetchone()
-            if asked and asked["requested_by"] != body.principal_id:
+            if (
+                asked
+                and asked["requested_by"] != body.principal_id
+                and label_set_readable(sorted_labels, viewer_permitted(conn, asked["requested_by"]))
+            ):
                 notify(
                     conn, [asked["requested_by"]], kind="citation.reported", title="A citation was reported as wrong",
                     safe_title="A citation was reported as wrong",
                     body=reason, link=f"/spaces/{space['space_id']}/messages/{msg['message_id']}",
-                    space_id=space["space_id"], epoch=msg["epoch"], label_ids=msg["label_ids"] or [],
+                    space_id=space["space_id"], epoch=msg["epoch"], label_ids=sorted_labels,
                     source={"message_id": msg["message_id"]},
                     group_key=f"citation:{msg['message_id']}",
                     group_title="{n} citations reported as wrong",
                 )
-            return {"reports": reports_of(conn, msg["message_id"])}
+            return {"reports": reports_of(conn, msg["message_id"], mine)}
 
     return router

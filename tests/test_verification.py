@@ -559,11 +559,43 @@ def test_an_approver_who_cannot_read_the_sources_sees_the_score_but_no_passages(
     v.read(t, label=world["label"])
     _, apr = v.email(room, world["ada"], GOOD, task=t)
     v.run("verify-run")
+    # Non-member compliance_admin has no automatic view into a private room's requester-only approval.
+    assert v.gate(apr, world["lex"]).status_code == 404
+
+    # When a stage actually assigns Compliance to decide it, Compliance sees the score & claims, never the private sources.
     with v.db.tx() as conn:
+        conn.execute(
+            "update approval set stages = %s, current_stage = 0 where approval_id = %s",
+            (json.dumps([{"role": "compliance", "status": "pending"}]), apr["approval_id"]),
+        )
         conn.execute("delete from principal_group where principal_id = %s", (world["lex"],))
     mine, officer = v.gate(apr, world["ada"]).json(), v.gate(apr, world["lex"]).json()
     assert mine["claims"][0]["evidence"] and officer["claims"][0]["evidence"] == []
-    assert officer["check"]["passed"] == 2 and not officer["can_decide"]
+    assert officer["check"]["passed"] == 2 and officer["can_decide"] is True
+
+    # Even if check.label_ids is empty (unlabelled personal/private room docs), a non-member compliance decider still gets no sources.
+    ps = v.room(world["ada"], mode="required", kind="personal")
+    t_ps = v.task(ps, world["ada"])
+    v.read(t_ps, label=world["free"])
+    _, apr_ps = v.email(ps, world["ada"], GOOD, task=t_ps)
+    v.run("verify-run")
+    assert v.gate(apr_ps, world["lex"]).status_code == 404
+    with v.db.tx() as conn:
+        conn.execute(
+            "update approval set stages = %s, current_stage = 0 where approval_id = %s",
+            (json.dumps([{"role": "compliance", "status": "pending"}]), apr_ps["approval_id"]),
+        )
+    ps_officer = v.gate(apr_ps, world["lex"]).json()
+    assert ps_officer["check"]["passed"] == 2 and ps_officer["claims"][0]["evidence"] == []
+
+    # Deactivated principal cannot read send-check claims.
+    with v.db.tx() as conn:
+        conn.execute("update principal set active = false where principal_id = %s", (world["ada"],))
+    try:
+        assert v.gate(apr_ps, world["ada"]).status_code == 403
+    finally:
+        with v.db.tx() as conn:
+            conn.execute("update principal set active = true where principal_id = %s", (world["ada"],))
 
 
 def test_a_release_to_another_room_is_checked_too(v, world):
@@ -623,6 +655,16 @@ def test_desk_approval_of_answers_and_files(v, world):
     assert post(world["bo"], "artifact", one).status_code == 403  # no longer the latest
     assert post(world["ada"], "artifact", two).status_code == 403  # wrote the version this one builds on
 
+    # A restricted newer version that Bo cannot read must not be disclosed via "newer version".
+    with v.db.tx() as conn:
+        base_v1 = save_artifact(conn, file, space=space, saved_by=world["ada"], label_ids=[world["free"]])
+        parent_row = conn.execute("select * from artifact where artifact_id = %s", (base_v1["artifact_id"],)).fetchone()
+        save_artifact(conn, file, space=space, saved_by=world["ada"], label_ids=[world["label"]], revises=parent_row)
+    bo_check = seen(base_v1["artifact_id"], world["bo"])
+    assert bo_check["can_approve"] is True and bo_check["why_not"] is None
+    bo_sign = post(world["bo"], "artifact", base_v1["artifact_id"])
+    assert bo_sign.status_code == 201 and "newer version" not in bo_sign.text.lower()
+
 
 def test_reporting_a_wrong_citation(v, world):
     room = v.room(world["ada"], world["cy"])
@@ -642,6 +684,50 @@ def test_reporting_a_wrong_citation(v, world):
     with v.db.tx() as conn:
         told = conn.execute("select principal_id from notification where kind = 'citation.reported' and space_id = %s", (room,))
         assert [r["principal_id"] for r in told.fetchall()] == [world["ada"]]
+
+
+def test_citation_report_keeps_check_labels_and_never_launders_restricted_evidence(v, world):
+    # Ada has g_{tag} (world["label"]); Bo does not.
+    room = v.room(world["ada"], world["bo"])
+    mid = v.answer(room, world["bo"], "Revenue was $100M.", label=world["free"])
+    secret_quote = "CONFIDENTIAL_DEAL_EBITDA_99M"
+    with v.db.tx() as conn:
+        chk_id = f"chk_cr_{world['tag']}"
+        conn.execute(
+            """insert into content_check
+                 (check_id, subject_kind, subject_id, space_id, epoch, label_ids, content_sha256, status, claims_total, claims_passed, current)
+               values (%s, 'message', %s, %s, 1, %s, %s, 'done', 1, 0, true)""",
+            (chk_id, mid, room, [world["label"]], "sha256:cr"),
+        )
+        conn.execute(
+            """insert into content_claim
+                 (check_id, n, start_at, end_at, kind, text, context, verdict, method, evidence, calculations, note)
+               values (%s, 1, 0, 10, 'figure', 'Revenue was $100M', '', 'unsupported', 'rule', %s, '[]', 'diff')""",
+            (chk_id, json.dumps([{"server": "store1", "object_ref": "secret_rec_1", "quote": secret_quote}])),
+        )
+    assert v.state(mid, world["bo"]).json()["status"] == "none"
+
+    # Ada (who holds world["label"]) reports the citation on claim 1.
+    rpt = v.s.post(
+        "/v1/citation-reports",
+        json={"principal_id": world["ada"], "message_id": mid, "claim_n": 1, "reason": "Wrong restricted source"},
+    )
+    assert rpt.status_code == 201 and len(rpt.json()["reports"]) == 1
+
+    # Bo must see neither the report nor the quote, and must not receive a notification carrying the check's labels.
+    bo_after = v.state(mid, world["bo"]).json()
+    assert secret_quote not in json.dumps(bo_after) and bo_after["reports"] == []
+    with v.db.tx() as conn:
+        row = conn.execute("select label_ids from citation_report where message_id = %s", (mid,)).fetchone()
+        assert world["label"] in row["label_ids"]
+        notifs = conn.execute(
+            "select * from notification where principal_id = %s and kind = 'citation.reported' and space_id = %s",
+            (world["bo"], room),
+        ).fetchall()
+        assert notifs == []
+        # Even a legacy pre-fix report row with empty label_ids but claim_n set is hidden from Bo.
+        conn.execute("update citation_report set label_ids = '{}' where message_id = %s", (mid,))
+    assert v.state(mid, world["bo"]).json()["reports"] == []
 
 
 def test_workbook_findings_belong_to_one_version(v, world):
