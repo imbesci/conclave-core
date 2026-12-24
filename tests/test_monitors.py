@@ -866,3 +866,26 @@ def test_totals_are_read_from_the_group_they_name(w):
     d = _get(w, m["monitor_id"])
     assert d["latest"][0]["shown"] == "$215m" and d["breaches"] == 1
     assert d["latest"][0]["evidence"]["object_ref"] == ref
+
+    # An agent can also pass a warehouse total without source_id when creating a monitor.
+    task = _lead(w, m["space_id"])
+    w["s"].post(
+        f"/v1/tasks/{task}/reads",
+        json={"server": "store1", "items": [{"label_id": w["label"], "object_ref": ref, "evidence": evidence}]},
+    ).raise_for_status()
+    r = w["s"].post(
+        f"/v1/tasks/{task}/monitors",
+        json={
+            **HEADROOM,
+            "figures": [{"name": "Total exposure"}],
+            "conditions": [{"type": "above", "limit": "$200m"}],
+            "readings": [
+                {
+                    "subject": "Northwind Logistics", "figure": "Total exposure", "value": "$215m", "unit": "USD",
+                    "server": "store1", "field": "exposure", "group": "Northwind Logistics",
+                }
+            ],
+        },
+    )
+    assert r.status_code == 201, r.text
+    assert r.json()["first_readings"][0]["value"] == "$215m"

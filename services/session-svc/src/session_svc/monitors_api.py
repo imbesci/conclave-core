@@ -84,7 +84,7 @@ class AgentReading(BaseModel):
     unit: str = Field(default="", max_length=20)
     as_of: str = Field(default="", max_length=60)
     server: Literal["store1", "docs", "room_files", "crm"]
-    source_id: str = Field(max_length=300)
+    source_id: str = Field(default="", max_length=300)
     field: str = Field(default="", max_length=80)
     group: str = Field(default="", max_length=120)
     quote: str = Field(default="", max_length=600)
