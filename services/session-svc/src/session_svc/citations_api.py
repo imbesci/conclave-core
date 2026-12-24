@@ -15,6 +15,9 @@ from .compliance import expire_wall_crossings
 from .helpers import _context_label_set, _space, _task
 from .viewer_access import thread_root_visible
 
+# High enough that a long run keeps every source: the list is sorted by server, so a low cap silently drops whole servers.
+MAX_TASK_SOURCES = 300
+
 
 def _task_sources(conn, root_task_id: str) -> list[dict]:
     """Deduplicated source citations read by a task tree (real evidence ranked ahead of pins; never label IDs)."""
@@ -33,9 +36,9 @@ def _task_sources(conn, root_task_id: str) -> list[dict]:
           order by server, object_ref, (evidence <> '{}'::jsonb) desc, id desc
         ) dedup
         order by (server = 'memory') asc, server asc, object_ref asc
-        limit 30
+        limit %s
         """,
-        (root_task_id,),
+        (root_task_id, MAX_TASK_SOURCES),
     ).fetchall()
     out: list[dict] = []
     for r in rows:

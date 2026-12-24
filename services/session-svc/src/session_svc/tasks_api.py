@@ -29,6 +29,7 @@ from .helpers import (
     log,
 )
 from .live import hub
+from .messages_api import latest_versions
 from .scheduler import finalize_playbook_run, service_principal_id
 from .threads import require_thread
 from .viewer_access import (
@@ -556,6 +557,8 @@ def build_tasks_router(db: Database) -> APIRouter:
             enriched_body = {**payload.body}
             if sources and "sources" not in enriched_body:
                 enriched_body["sources"] = sources
+            if isinstance(enriched_body.get("artifacts"), list):
+                enriched_body["artifacts"] = latest_versions(conn, enriched_body["artifacts"])
             if payload.usage and "usage" not in enriched_body:
                 enriched_body["usage"] = payload.usage
             same_epoch = space["current_epoch"] == task["epoch"]

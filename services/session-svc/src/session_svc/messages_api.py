@@ -56,11 +56,52 @@ class ArtifactIn(BaseModel):
     size_bytes: int | None = None
     series_id: str | None = None
     parent_artifact_id: str | None = None
+    # Saving the same file name again in one run adds a version of that file instead of a second file.
+    revise_same_name: bool = False
     title: str | None = None
     mime_type: str | None = None
     content_sha256: str | None = None
     render_mode: str | None = None
     meta: dict[str, Any] = Field(default_factory=dict)
+
+
+def _same_run_file(conn, body: ArtifactIn, min_epoch: int) -> dict | None:
+    """The latest file this run already saved under the same name, if any."""
+    run = conn.execute(
+        "select root_task_id from task where task_id = %s and space_id = %s", (body.task_id, body.space_id)
+    ).fetchone()
+    if not run:
+        return None
+    # Two saves at once must not both find nothing and start separate files.
+    conn.execute(
+        "select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"artifact-name:{run['root_task_id']}:{body.name}",)
+    )
+    return conn.execute(
+        """
+        select a.artifact_id, a.series_id, a.epoch, a.label_ids
+        from artifact a join task t on t.task_id = a.task_id
+        where t.root_task_id = %s and a.space_id = %s and a.name = %s and a.kind = %s
+          and a.uploaded_by is null and a.epoch between %s and %s
+        order by a.created_at desc, a.version desc
+        limit 1
+        """,
+        (run["root_task_id"], body.space_id, body.name, body.kind, min_epoch, body.epoch),
+    ).fetchone()
+
+
+def latest_versions(conn, artifact_ids: list) -> list:
+    """The same list without files that a later version in the list replaces."""
+    ids = [a for a in artifact_ids if isinstance(a, str)]
+    if len(ids) < 2:
+        return artifact_ids
+    rows = conn.execute(
+        "select artifact_id, series_id, version from artifact where artifact_id = any(%s)", (ids,)
+    ).fetchall()
+    top: dict[str, int] = {}
+    for r in rows:
+        top[r["series_id"]] = max(top.get(r["series_id"], 0), r["version"])
+    replaced = {r["artifact_id"] for r in rows if r["version"] < top[r["series_id"]]}
+    return [a for a in artifact_ids if not (isinstance(a, str) and a in replaced)]
 
 
 def _viewer_message_scope(conn, space_id: str, viewer: str) -> tuple[dict, int, set[int]]:
@@ -460,6 +501,8 @@ def build_messages_router(db: Database) -> APIRouter:
                     raise HTTPException(404, "unknown artifact series")
                 if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > body.epoch):
                     raise HTTPException(404, "unknown artifact series")
+            elif body.revise_same_name and body.task_id:
+                parent = _same_run_file(conn, body, min_ep)
             art_epoch = int(body.epoch)
             if parent is not None:
                 series_id = parent["series_id"]
