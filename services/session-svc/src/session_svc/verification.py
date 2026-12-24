@@ -48,10 +48,10 @@ AGENT_MINUTES = 20
 _STRUCTURED = {"sql_row", "sql_aggregate", "crm_note"}
 
 _EVIDENCE_PROPS = {
-    "server": {"type": "string", "maxLength": 40, "description": "Where you read it: store1, docs, crm or room_files"},
-    "object_ref": {"type": "string", "maxLength": 300, "description": "The id of the record, passage or file you read"},
-    "page": {"type": ["integer", "null"], "minimum": 1},
-    "quote": {"type": "string", "maxLength": 600, "description": "The exact words or value, copied from the source"},
+    "server": {"type": "string", "description": "Where you read it: store1, docs, crm or room_files"},
+    "object_ref": {"type": "string", "description": "The id of the record, passage or file you read"},
+    "page": {"type": "integer", "minimum": 1},
+    "quote": {"type": "string", "description": "The exact words or value, copied from the source"},
 }
 RESULT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -67,8 +67,8 @@ RESULT_SCHEMA: dict[str, Any] = {
                 "additionalProperties": False,
                 "properties": {
                     "n": {"type": "integer"},
-                    "verdict": {"enum": ["supported", "calculated", "partly_supported", "not_supported", "couldnt_check"]},
-                    "reason": {"type": "string", "maxLength": 600, "description": "One short plain sentence"},
+                    "verdict": {"type": "string", "enum": ["supported", "calculated", "partly_supported", "not_supported", "couldnt_check"]},
+                    "reason": {"type": "string", "description": "One short plain sentence"},
                     "sources": {
                         "type": "array",
                         "maxItems": 6,
@@ -87,7 +87,7 @@ RESULT_SCHEMA: dict[str, Any] = {
                             "required": ["expression", "inputs"],
                             "additionalProperties": False,
                             "properties": {
-                                "expression": {"type": "string", "maxLength": 300, "description": "e.g. (a - b) / b"},
+                                "expression": {"type": "string", "description": "e.g. (a - b) / b"},
                                 "inputs": {
                                     "type": "array",
                                     "minItems": 1,
@@ -97,8 +97,8 @@ RESULT_SCHEMA: dict[str, Any] = {
                                         "required": ["name", "value", "server", "object_ref", "quote"],
                                         "additionalProperties": False,
                                         "properties": {
-                                            "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,30}$"},
-                                            "value": {"type": "string", "maxLength": 60, "description": "As written, e.g. $344M"},
+                                            "name": {"type": "string", "description": "One lowercase word"},
+                                            "value": {"type": "string", "description": "As written, e.g. $344M"},
                                             **_EVIDENCE_PROPS,
                                         },
                                     },
