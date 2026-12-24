@@ -2,7 +2,7 @@
 
 A row in ``notification_delivery`` is one send of one thing to one address. Replicas claim rows with ``for update skip
 locked`` and a lease, send outside the transaction, and record the result against the attempt they claimed. Push and
-email are sent from here; Slack and Teams rows are claimed by the chat adapter through ``chat_api``. What may leave is
+email are sent from here, and so are rooms' channel webhooks; other Slack and Teams rows are claimed by the chat adapter through ``chat_api``. What may leave is
 decided at claim time, right before sending: the person's access, the firm's channel rules, and whether they have
 already read it in the app.
 """
@@ -492,7 +492,9 @@ def use_database(db: Database) -> None:
 def send_due(conn) -> int:
     with _busy_lock:
         room = _MAX_BUSY - len(_busy)
-    claimed = claim(conn, ["push", "email"], room)
+    from .chat_api import _prepare_room
+
+    claimed = claim(conn, ["push", "email", "webhook"], room, prepare_room=_prepare_room)
     for c in claimed:
         after_commit(conn, lambda c=c: _start(c))
     return len(claimed)
@@ -519,9 +521,19 @@ def wait_for_sends(timeout: float = 10) -> None:
 
 
 def _send(c: dict) -> None:
+    from .bridge import WebhookGone, post_webhook
+    from .chat_api import room_sent
+
     outcome: dict[str, Any] = {"ok": True}
     try:
-        _send_push(c) if c["channel"] == "push" else _send_email(c)
+        if c["channel"] == "webhook":
+            post_webhook(c["message"]["webhook_url"], c["message"]["card"])
+        elif c["channel"] == "push":
+            _send_push(c)
+        else:
+            _send_email(c)
+    except WebhookGone as exc:
+        outcome = {"ok": False, "gone": True, "error": str(exc)}
     except webpush.PushGone:
         outcome = {"ok": False, "gone": True, "error": "this device stopped accepting notifications"}
     except smtplib.SMTPRecipientsRefused:
@@ -532,7 +544,8 @@ def _send(c: dict) -> None:
     try:
         assert _db is not None
         with _db.tx() as conn:
-            record_result(conn, c["delivery_id"], c["attempt"], **outcome)
+            status = record_result(conn, c["delivery_id"], c["attempt"], **outcome)
+            room_sent(conn, c["room_delivery_id"], status, outcome.get("error", ""))
     except Exception:
         log.exception("could not record the result of %s", c["delivery_id"])
 

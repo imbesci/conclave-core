@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from .bridge import disable_bindings_for_removed_member
 from .compliance import expire_wall_crossings, has_active_wall_crossing
 from .config_common import barrier_conflicts, is_valid_barrier
-from .epochs import epoch_info, members, start_new_epoch
+from .epochs import epoch_info, members, settle_entitlements, start_new_epoch
 from .file_text import copy_text
 from .helpers import (
     _admit,
@@ -75,7 +75,7 @@ def build_spaces_router(db: Database) -> APIRouter:
     router = APIRouter()
 
     @router.post("/v1/spaces/check-invite")
-    def check_invite(body: CheckInviteIn, _=ServiceCaller) -> dict:
+    def check_invite(body: CheckInviteIn, _=EdgeOrCoreCaller) -> dict:
         """Check Cedar barrier rules and cross-division room policy for a specific invite (never accepts arbitrary colleague lists)."""
         with db.tx() as conn:
             require_active_principal(conn, body.inviter)
@@ -557,7 +557,7 @@ def build_spaces_router(db: Database) -> APIRouter:
 
 
     @router.get("/v1/spaces")
-    def list_spaces(principal_id: str, include_archived: bool = False, _=ServiceCaller) -> list[dict]:
+    def list_spaces(principal_id: str, include_archived: bool = False, _=EdgeOrCoreCaller) -> list[dict]:
         """The directory: spaces you're in (with live working/idle activity status), plus joinable division spaces."""
         with db.tx() as conn:
             person = require_active_principal(conn, principal_id)
@@ -673,7 +673,7 @@ def build_spaces_router(db: Database) -> APIRouter:
 
 
     @router.get("/v1/spaces/{space_id}")
-    def get_space(space_id: str, viewer: str | None = None, _=ServiceCaller) -> dict:
+    def get_space(space_id: str, viewer: str | None = None, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             if viewer is not None:
                 space, _min_epoch, _mine = room_scope(
@@ -716,6 +716,7 @@ def build_spaces_router(db: Database) -> APIRouter:
                 "select 1 from space_member where space_id=%s and principal_id=%s", (space_id, body.principal_id)
             ).fetchone():
                 return {"space_id": space_id, "epoch": space["current_epoch"], "changed": False}
+            settle_entitlements(conn, [body.principal_id])
             _admit(conn, space, body.principal_id)
             if space["kind"] == "private":
                 cross_ok, cross_reason = check_cross_division_room_allowed(

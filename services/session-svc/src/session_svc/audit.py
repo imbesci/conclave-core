@@ -654,6 +654,7 @@ def _sanitize_audit_record(
     ):
         out = dict(record)
         out.pop("signing_secret", None)
+        out.pop("webhook_url", None)  # whoever has it can post in the channel
         return out
 
     allowed = _SAFE_FIELDS.get(stream, _DEFAULT_SAFE_FIELDS)
@@ -706,8 +707,8 @@ def build_audit_router(db: Database) -> APIRouter:
                 clauses.append("stream = %s")
                 params.append(stream)
             if op:
-                clauses.append("op = %s")
-                params.append(op.upper())
+                clauses.append("lower(op) = %s")
+                params.append(op.lower())
             if record_id:
                 clauses.append("record_id = %s")
                 params.append(record_id)

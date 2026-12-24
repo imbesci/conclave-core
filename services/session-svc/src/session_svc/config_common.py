@@ -7,7 +7,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from conclave_contracts import server_of_tool, tool_matches
-from conclave_policy import authorize_join, authorize_tool, groups_of, meets_admission
+from conclave_policy import authorize_join, authorize_tool, barrier_conflicts, groups_of, meets_admission
 from conclave_service import ServiceIdentity
 from fastapi import HTTPException
 
@@ -28,17 +28,6 @@ def is_valid_barrier(value: str | None) -> bool:
         return True
     cleaned = value.strip().lower()
     return bool(cleaned) and cleaned != "none" and bool(_BARRIER_RE.fullmatch(cleaned))
-
-
-def barrier_conflicts(conn) -> set[tuple[str, str]]:
-    """Load configured ethical-wall conflict pairs from DB (always includes default private <-> public)."""
-    pairs: set[tuple[str, str]] = {("private", "public")}
-    # Never swallow a read error here: missing pairs would let someone through a configured wall.
-    for r in conn.execute("select barrier_a, barrier_b from barrier_conflict").fetchall():
-        a, b = str(r["barrier_a"]).strip().lower(), str(r["barrier_b"]).strip().lower()
-        if a and b and a != b:
-            pairs.add((a, b) if a < b else (b, a))
-    return pairs
 
 
 _NEVER_REPLAY_SAFE = {

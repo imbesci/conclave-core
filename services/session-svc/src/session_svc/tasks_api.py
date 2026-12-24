@@ -9,11 +9,18 @@ from conclave_contracts import AgentDefinition, TaskRecord
 from conclave_db import Database
 from conclave_labels import Label, label_set_readable
 from conclave_policy import intern_label, viewer_permitted
-from conclave_service import ServiceCaller, new_id
+from conclave_service import (
+    AppCaller,
+    EdgeOrCoreCaller,
+    ServiceCaller,
+    ServiceIdentity,
+    new_id,
+    require_app_caller,
+)
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from .bridge import dispatch_pending_bridge_deliveries, publish_space_answer_to_bridges
+from .bridge import publish_space_answer_to_bridges
 from .citations_api import _task_sources
 from .compliance import expire_wall_crossings
 from .config_api import latest_platform_config
@@ -375,7 +382,7 @@ def build_tasks_router(db: Database) -> APIRouter:
     router = APIRouter()
 
     @router.post("/v1/agent-definitions")
-    def register_agent(body: AgentDefinition, _=ServiceCaller) -> dict:
+    def register_agent(body: AgentDefinition, _=AppCaller) -> dict:
         db.execute(
             """
             insert into agent_definition (role, version, tools, model, description) values (%s, %s, %s, %s, %s)
@@ -390,7 +397,7 @@ def build_tasks_router(db: Database) -> APIRouter:
         return {"ok": True}
 
     @router.post("/v1/tasks", response_model=TaskRecord)
-    def create_task(body: TaskIn, _=ServiceCaller) -> Any:
+    def create_task(body: TaskIn, _=AppCaller) -> Any:
         with db.tx() as conn:
             return _create_task_in_tx(
                 conn,
@@ -406,7 +413,9 @@ def build_tasks_router(db: Database) -> APIRouter:
 
 
     @router.get("/v1/tasks/{task_id}", response_model=TaskRecord)
-    def get_task(task_id: str, viewer: str | None = None, _=ServiceCaller) -> Any:
+    def get_task(task_id: str, viewer: str | None = None, caller: ServiceIdentity = ServiceCaller) -> Any:
+        if viewer:
+            require_app_caller(caller)
         with db.tx() as conn:
             t = _task(conn, task_id)
             # Real-time wall-crossing expiry check for ANY member of this space (not only task requester — M9).
@@ -429,7 +438,7 @@ def build_tasks_router(db: Database) -> APIRouter:
             return {**t, "token_budget": token_budget}
 
     @router.get("/v1/tasks/{task_id}/details")
-    def get_task_details(task_id: str, viewer: str, _=ServiceCaller) -> dict:
+    def get_task_details(task_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict:
         """Rich view of a task for the Task Detail screen: children, sources, artifacts and approvals."""
         with db.tx() as conn:
             task, space, _min_epoch, mine = visible_task(conn, task_id, viewer, not_member_status=403)
@@ -492,7 +501,7 @@ def build_tasks_router(db: Database) -> APIRouter:
 
 
     @router.get("/v1/spaces/{space_id}/tasks")
-    def list_space_tasks(space_id: str, viewer: str, limit: int = 25, _=ServiceCaller) -> list[dict]:
+    def list_space_tasks(space_id: str, viewer: str, limit: int = 25, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
             space, min_epoch, mine = room_scope(
                 conn, space_id, viewer, not_member_status=403, not_member_detail="not a member"
@@ -516,7 +525,7 @@ def build_tasks_router(db: Database) -> APIRouter:
             return [r for r in rows if not r.get("thread_root_id") or r["thread_root_id"] not in hidden][:cap]
 
     @router.post("/v1/tasks/{task_id}/status")
-    def set_status(task_id: str, body: StatusIn, _=ServiceCaller) -> dict:
+    def set_status(task_id: str, body: StatusIn, _=AppCaller) -> dict:
         with db.tx() as conn:
             if body.status == "done":
                 t = conn.execute("select purpose, parent_task_id from task where task_id = %s", (task_id,)).fetchone()
@@ -556,7 +565,7 @@ def build_tasks_router(db: Database) -> APIRouter:
             return {"label_ids": ids, "untrusted_data_read": bool(row["tainted"])}
 
     @router.post("/v1/tasks/{task_id}/deliver")
-    def deliver(task_id: str, payload: DeliverIn, _=ServiceCaller) -> dict:
+    def deliver(task_id: str, payload: DeliverIn, _=AppCaller) -> dict:
         """Post a task's result. Same epoch: run the flow check and post to the space.
 
         * Cancelled tasks and tasks from revoked epochs are NEVER delivered: their context is discarded.
@@ -568,10 +577,14 @@ def build_tasks_router(db: Database) -> APIRouter:
         """
         blocked_exc: HTTPException | None = None
         result: dict | None = None
-        outbox: list[tuple[str, str, dict[str, Any]]] = []
         final_task_status = "failed" if payload.failed else "done"
         with db.tx() as conn:
-            # Lock task BEFORE playbook_run (consistent with set_status() to prevent AB-BA deadlocks — M2).
+            # The space, then the task, then playbook_run: the order of every path that takes access away, so an answer
+            # that lands meanwhile waits instead of deadlocking with it.
+            at = conn.execute("select space_id from task where task_id = %s", (task_id,)).fetchone()
+            if not at:
+                raise HTTPException(404, "unknown task")
+            space = _space(conn, at["space_id"], for_update=True)
             task = conn.execute("select * from task where task_id = %s for update", (task_id,)).fetchone()
             if not task:
                 raise HTTPException(404, "unknown task")
@@ -592,7 +605,6 @@ def build_tasks_router(db: Database) -> APIRouter:
             if root["purpose"] != "chat":
                 # The feature that asked is waiting for it at /result; nobody in the room asked for a message.
                 raise HTTPException(409, {"error": "task_not_deliverable", "reason": "a background run ends with a result"})
-            space = _space(conn, task["space_id"], for_update=True)
             info = epoch_info(conn, space["space_id"], task["epoch"])
             if task["status"] != "running" or (info and info["end_reason"] == "revocation"):
                 raise HTTPException(
@@ -673,7 +685,6 @@ def build_tasks_router(db: Database) -> APIRouter:
                             label_ids=eff_labels,
                             sources=sources,
                             diff=pb_run["diff_summary"] if pb_run else None,
-                            outbox=outbox,
                         )
                     result = {
                         "delivered_to": "space",
@@ -838,8 +849,6 @@ def build_tasks_router(db: Database) -> APIRouter:
                 )
         if blocked_exc is not None:
             raise blocked_exc
-        if outbox:
-            dispatch_pending_bridge_deliveries(db, outbox)
         assert result is not None
         return result
 

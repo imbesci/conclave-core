@@ -9,7 +9,7 @@ from typing import Any, Literal
 from conclave_db import Database
 from conclave_labels import Audience, permitted_label_ids
 from conclave_policy import authorize_join, effective_label_mode, groups_of, load_catalog, meets_admission
-from conclave_service import EdgeOrCoreCaller, ServiceCaller, ServiceIdentity, new_id
+from conclave_service import AppCaller, EdgeOrCoreCaller, ServiceIdentity, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
@@ -144,7 +144,7 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
         return row
 
     @router.get("/v1/divisions")
-    def list_divisions(viewer: str | None = None, _=ServiceCaller) -> list[dict]:
+    def list_divisions(viewer: str | None = None, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
             all_divs = conn.execute("select * from division order by display_name").fetchall()
             if not viewer:
@@ -501,7 +501,7 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
         division_id: str | None = None,
         space_id: str | None = None,
         viewer: str | None = None,
-        _=ServiceCaller,
+        _=AppCaller,
     ) -> list[dict]:
         with db.tx() as conn:
             rows = conn.execute(
@@ -636,7 +636,7 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             ).fetchone()
 
     @router.get("/v1/playbooks/{playbook_id}")
-    def get_playbook(playbook_id: str, viewer: str | None = None, _=ServiceCaller) -> dict:
+    def get_playbook(playbook_id: str, viewer: str | None = None, _=AppCaller) -> dict:
         with db.tx() as conn:
             row = conn.execute("select * from playbook where playbook_id = %s", (playbook_id,)).fetchone()
             if not row:

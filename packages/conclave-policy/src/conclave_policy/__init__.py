@@ -19,12 +19,14 @@ from .scope import (
     viewer_permitted,
     who_cannot_read,
 )
+from .walls import barrier_conflicts, may_stay
 
 __all__ = [
     "AdmissionDecision",
     "EpochScope",
     "authorize_join",
     "authorize_tool",
+    "barrier_conflicts",
     "canonical_barrier_pair",
     "compute_scope",
     "effective_label_mode",
@@ -35,6 +37,7 @@ __all__ = [
     "intern_label",
     "label_mode",
     "load_catalog",
+    "may_stay",
     "meets_admission",
     "tool_writes",
     "viewer_permitted",

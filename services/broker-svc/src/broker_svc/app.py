@@ -19,8 +19,8 @@ import uuid
 
 from conclave_contracts import TaskTokenRequest, TaskTokenResponse, server_of_tool, tool_matches
 from conclave_db import Database
-from conclave_policy import authorize_tool, compute_scope
-from conclave_service import ServiceCaller, create_app
+from conclave_policy import authorize_tool, compute_scope, may_stay
+from conclave_service import AppCaller, create_app
 from fastapi import HTTPException
 
 from .signer import make_signer
@@ -51,7 +51,7 @@ def _deny(conn, jti: str, req: TaskTokenRequest, audience: str, reason: str) -> 
 
 
 @app.post("/v1/task-tokens", response_model=TaskTokenResponse)
-def mint(req: TaskTokenRequest, _=ServiceCaller) -> TaskTokenResponse:
+def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
     try:
         server = server_of_tool(req.tool)
     except ValueError as exc:
@@ -89,8 +89,8 @@ def mint(req: TaskTokenRequest, _=ServiceCaller) -> TaskTokenResponse:
                            limit 1""",
                         (wc["principal_id"], task["space_id"]),
                     ).fetchone()
-                    if still_active:
-                        continue
+                    if still_active or (space and may_stay(conn, wc["principal_id"], space)):
+                        continue  # another crossing, or they belong here without one
                     del_row = conn.execute(
                         "delete from space_member where space_id = %s and principal_id = %s returning principal_id",
                         (task["space_id"], wc["principal_id"]),
@@ -113,8 +113,13 @@ def mint(req: TaskTokenRequest, _=ServiceCaller) -> TaskTokenResponse:
                         (space["space_id"], cur_ep),
                     )
                     conn.execute(
-                        "update task set status = 'cancelled', ended_at = now() where space_id = %s and epoch = %s and status = 'running'",
-                        (space["space_id"], cur_ep),
+                        """update epoch set end_reason = 'revocation' where space_id = %s and epoch in (
+                             select epoch from task where space_id = %s and status = 'running') and ended_at is not null""",
+                        (space["space_id"], space["space_id"]),
+                    )
+                    conn.execute(
+                        "update task set status = 'cancelled', ended_at = now() where space_id = %s and status = 'running'",
+                        (space["space_id"],),
                     )
                     mems = [
                         r["principal_id"]

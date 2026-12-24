@@ -150,7 +150,7 @@ def build_principals_router(db: Database) -> APIRouter:
 
     @router.get("/v1/principals")
     def list_principals(
-        q: str = "", ids: str = "", limit: int = 50, viewer: str | None = None, _=ServiceCaller
+        q: str = "", ids: str = "", limit: int = 50, viewer: str | None = None, _=EdgeOrCoreCaller
     ) -> list[dict]:
         """The people directory: names only. Groups are never listed, and non-human service principals are excluded."""
         if viewer is not None:

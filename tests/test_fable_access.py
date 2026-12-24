@@ -1,0 +1,423 @@
+"""What the December 2026 audit found in identity, membership and what may be seen or sent, each as a test."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+import uuid
+
+import pytest
+from fastapi.routing import APIRoute
+
+
+@pytest.fixture()
+def w(apps):
+    """Small helpers around a set of ids nobody else uses."""
+    from session_svc.app import db
+
+    s, tag = apps["session"], uuid.uuid4().hex[:6]
+
+    class World:
+        def id(self, name: str) -> str:
+            return f"{name}_{tag}"
+
+        def ok(self, r, code: int | None = None):
+            assert r.status_code == code if code else r.status_code < 300, (r.status_code, r.text[:400])
+            return r.json() if r.content else None
+
+        def group(self, name: str) -> str:
+            self.ok(s.post("/v1/groups", json={"group_id": self.id(name), "display_name": name}))
+            return self.id(name)
+
+        def person(self, name: str, *groups: str, barrier: str | None = None, compliance: bool = False) -> str:
+            self.ok(s.post("/v1/principals", json={
+                "principal_id": self.id(name), "display_name": name, "groups": list(groups), "barrier": barrier,
+                "is_compliance": compliance,
+            }))
+            return self.id(name)
+
+        def label(self, *all_of: str) -> int:
+            return self.ok(apps["policy"].post("/v1/labels:intern", json={"all_of": list(all_of), "any_of": []}))["label_id"]
+
+        def room(self, creator: str, *others: str) -> str:
+            return self.ok(s.post("/v1/spaces", json={
+                "kind": "private", "name": "Deal", "created_by": creator, "members": list(others),
+            }))["space_id"]
+
+        def division_room(self, base: str) -> tuple[str, str, str]:
+            """A division, its administrator, and one room anybody in ``base`` may join."""
+            div, adm = self.id("div"), self.person("divadm", base)
+            self.ok(s.post("/v1/divisions", json={
+                "division_id": div, "display_name": div, "group_ids": [base], "actor": "system"}))
+            self.role(adm, "division_admin", div)
+            sp = self.ok(s.post(f"/v1/divisions/{div}/spaces", json={"actor": adm, "name": "Desk", "admission": [[base]]}))
+            return div, adm, sp["space_id"]
+
+        def role(self, pid: str, role: str, scope: str = "*") -> None:
+            self.ok(s.post("/v1/roles", json={"principal_id": pid, "role": role, "scope_id": scope, "granted_by": "system"}))
+
+        def task(self, space: str, by: str) -> dict:
+            return self.ok(s.post("/v1/tasks", json={"space_id": space, "requested_by": by, "agent_role": "lead"}))
+
+        def read(self, task: dict, label: int) -> None:
+            self.ok(s.post(f"/v1/tasks/{task['task_id']}/reads", json={
+                "server": "store1", "items": [{"label_id": label, "object_ref": "rec-1"}]}))
+
+        def members(self, space: str) -> set[str]:
+            return {r["principal_id"] for r in db.all("select principal_id from space_member where space_id = %s", space)}
+
+        def bind(self, actor: str, space: str, code: int = 201, **more):
+            return self.ok(s.post("/v1/channel-bindings", json={
+                "actor": actor, "space_id": space, "provider": "slack", "external_channel_id": f"C-{uuid.uuid4().hex[:8]}",
+                **more}), code)
+
+        def callback(self, binding: dict, secret: str, **payload):
+            from session_svc.bridge import sign_bridge_payload
+
+            raw, ts = json.dumps({"binding_id": binding["binding_id"], **payload}), str(int(time.time()))
+            return s.post("/v1/bridges/slack/callback", json={
+                "binding_id": binding["binding_id"], "timestamp": ts, "raw_body": raw,
+                "signature": sign_bridge_payload(secret, ts, raw.encode()),
+            })
+
+    s.post("/v1/agent-definitions", json={"role": "lead", "version": 1, "tools": ["store1.search", "actions.email_send"]})
+    return World()
+
+
+SLACK = "https://hooks.slack.com/services/T000/B000/"
+
+
+# ------------------------------------------------------------------ losing access
+def test_reactivated_people_do_not_get_their_old_scope_back(apps, w):
+    from session_svc.app import db
+
+    s, deal = apps["session"], w.group("deal")
+    ann, label = w.person("ann", deal), w.label(deal)
+    for active in (False, True):
+        w.ok(s.patch(f"/scim/v2/Users/{ann}", json={"Operations": [{"op": "replace", "path": "active", "value": active}]}))
+    t = w.task(f"personal_{ann}", ann)
+    scope = db.one("select permitted_label_ids from epoch where space_id = %s and epoch = %s", t["space_id"], t["epoch"])
+    assert label not in scope["permitted_label_ids"]
+
+
+def test_a_draft_is_hidden_from_those_who_cannot_read_its_sources(apps, w):
+    from session_svc.live import hub
+
+    s, deal = apps["session"], w.group("deal")
+    ann, label = w.person("ann", deal), w.label(deal)
+    t = w.task(f"personal_{ann}", ann)
+    w.read(t, label)
+    w.ok(s.post(f"/v1/tasks/{t['task_id']}/stream", json={"kind": "token", "seq": 1, "text": "figure 42"}))
+    assert hub.active_snapshots(t["space_id"], min_epoch=0, permitted=set(), private=False) == []
+    assert hub.active_snapshots(t["space_id"], min_epoch=0, permitted={label}, private=False)
+
+
+def test_a_revocation_stops_work_pinned_to_an_earlier_epoch(apps, w):
+    s, deal = apps["session"], w.group("deal")
+    bob, cat, dan = (w.person(n, deal) for n in ("bob", "cat", "dan"))
+    room = w.room(bob, cat)
+    t = w.task(room, bob)
+    w.ok(s.post(f"/v1/spaces/{room}/members", json={"principal_id": dan, "added_by": bob}))
+    assert w.ok(s.get(f"/v1/tasks/{t['task_id']}"))["status"] == "running"  # a join doesn't stop it
+    w.ok(s.post("/v1/entitlements/events", json={"principal_id": bob, "group_id": deal, "op": "remove"}))
+    assert w.ok(s.get(f"/v1/tasks/{t['task_id']}"))["status"] == "cancelled"
+    assert w.ok(s.get(f"/v1/spaces/{room}/epochs/{t['epoch']}"))["end_reason"] == "revocation"
+    assert apps["broker"].post("/v1/task-tokens", json={"task_id": t["task_id"], "tool": "store1.search"}).status_code == 403
+
+
+def test_deleting_a_group_in_the_identity_provider_takes_it_from_everyone(apps, w):
+    s, deal = apps["session"], w.group("deal")
+    ivy, label = w.person("ivy", deal), w.label(deal)
+    got = w.ok(s.get(f"/scim/v2/Groups/{deal}"))
+    assert [m["value"] for m in got["members"]] == [ivy]
+    assert s.delete(f"/scim/v2/Groups/{deal}").status_code == 204
+    from session_svc.app import db
+
+    assert not db.one("select 1 as x from principal_group where principal_id = %s and group_id = %s", ivy, deal)
+    open_epoch = db.one("select permitted_label_ids from epoch where space_id = %s and ended_at is null", f"personal_{ivy}")
+    assert label not in open_epoch["permitted_label_ids"]
+    assert s.delete("/scim/v2/Groups/no-such-group").status_code == 404
+
+
+def test_a_join_that_overlaps_a_removal_ends_with_the_smaller_scope(apps, w, monkeypatch):
+    from session_svc import epochs
+    from session_svc.app import db
+
+    s, deal = apps["session"], w.group("deal")
+    bob, cat, dan = (w.person(n, deal) for n in ("bob", "cat", "dan"))
+    label, room = w.label(deal), w.room(bob, cat)
+    real, computed = epochs.compute_scope, threading.Event()
+
+    def slow(conn, space, participants):
+        out = real(conn, space, participants)
+        if space["space_id"] == room and not computed.is_set():
+            computed.set()
+            time.sleep(0.5)  # worked out, not committed
+        return out
+
+    monkeypatch.setattr(epochs, "compute_scope", slow)
+    join = threading.Thread(target=lambda: s.post(f"/v1/spaces/{room}/members", json={"principal_id": dan, "added_by": bob}))
+    join.start()
+    assert computed.wait(5)
+    w.ok(s.post("/v1/entitlements/events", json={"principal_id": dan, "group_id": deal, "op": "remove"}))
+    join.join()
+    now = db.one("select participants, permitted_label_ids from epoch where space_id = %s and ended_at is null", room)
+    assert dan in now["participants"] and label not in now["permitted_label_ids"]
+
+
+def test_an_answer_and_a_revocation_in_one_room_do_not_deadlock(apps, w, monkeypatch):
+    from session_svc import tasks_api
+
+    s, deal = apps["session"], w.group("deal")
+    bob, cat = w.person("bob", deal), w.person("cat", deal)
+    t = w.task(w.room(bob, cat), bob)
+    real, started = tasks_api._task, threading.Event()
+
+    def slow(conn, task_id, *a, **k):
+        started.set()
+        time.sleep(0.5)
+        return real(conn, task_id, *a, **k)
+
+    monkeypatch.setattr(tasks_api, "_task", slow)
+    codes = []
+    d = threading.Thread(target=lambda: codes.append(
+        s.post(f"/v1/tasks/{t['task_id']}/deliver", json={"body": {"text": "answer"}}).status_code))
+    d.start()
+    assert started.wait(5)
+    w.ok(s.post("/v1/entitlements/events", json={"principal_id": bob, "group_id": deal, "op": "remove"}))
+    d.join()
+    assert codes and codes[0] < 500
+
+
+# ------------------------------------------------------------------ ethical walls
+def test_a_new_wall_is_applied_to_rooms_both_sides_share(apps, w):
+    s, comp = apps["session"], w.person("comp", compliance=True)
+    a, b = w.id("sidea"), w.id("sideb")
+    amy, ben, cal, dee = w.person("amy", barrier=a), w.person("ben", barrier=b), w.person("cal"), w.person("dee", barrier=b)
+    room, apart = w.room(amy, ben, cal, dee), w.room(ben, cal)
+    t = w.task(room, amy)
+    wc = w.ok(s.post("/v1/wall-crossings", json={
+        "principal_id": dee, "space_id": room, "requested_by": amy, "purpose": "named adviser", "duration_hours": 1}))
+    w.ok(s.post(f"/v1/wall-crossings/{wc['crossing_id']}/decide", json={"approver": comp, "allow": True}))
+    done = w.ok(s.post("/v1/barriers/conflicts", json={"actor": comp, "barrier_a": a, "barrier_b": b}))
+    assert w.members(room) == {amy, cal, dee}  # the creator's side stays, and so does an approved crossing
+    assert w.members(apart) == {ben, cal}
+    assert room not in json.dumps(done)  # a private room stays private from Compliance
+    assert w.ok(s.get(f"/v1/tasks/{t['task_id']}"))["status"] == "cancelled"
+    assert s.get(f"/v1/spaces/{room}/messages", params={"viewer": ben}).status_code == 403
+
+
+def test_an_expired_crossing_keeps_people_who_never_needed_it(apps, w):
+    from session_svc.app import db
+
+    s, comp = apps["session"], w.person("comp", compliance=True)
+    gus, hal = w.person("gus"), w.person("hal")
+    room = w.room(gus, hal)
+    wc = w.ok(s.post("/v1/wall-crossings", json={
+        "principal_id": hal, "space_id": room, "requested_by": gus, "purpose": "just in case", "duration_hours": 1}))
+    w.ok(s.post(f"/v1/wall-crossings/{wc['crossing_id']}/decide", json={"approver": comp, "allow": True}))
+    with db.tx() as conn:
+        conn.execute("update wall_crossing set expires_at = now() - interval '1 minute' where crossing_id = %s", (wc["crossing_id"],))
+    w.ok(s.post("/v1/wall-crossings/expire"))
+    assert w.members(room) == {gus, hal}
+
+
+# ------------------------------------------------------------------ channels
+def test_rooms_post_only_to_addresses_the_installation_allows(apps, w, monkeypatch):
+    from session_svc.bridge import webhook_allowed
+
+    fay = w.person("fay")
+    room = w.room(fay)
+    for bad in ("https://collector.example.com/hook", "https://hooks.slack.com.example.com/x", "https://xhooks.slack.com/x"):
+        w.bind(fay, room, 400, webhook_url=bad)
+    assert webhook_allowed(SLACK + "x") and webhook_allowed("https://acme.webhook.office.com/webhookb2/1")
+    monkeypatch.setenv("CONCLAVE_BRIDGE_WEBHOOK_HOSTS", "hooks.slack.com/services/T111/, *.acme.example")
+    assert webhook_allowed("https://hooks.slack.com/services/T111/B/x") and webhook_allowed("https://chat.acme.example/x")
+    assert not webhook_allowed(SLACK + "x") and not webhook_allowed("https://acme.example/x")
+    assert not webhook_allowed("https://hooks.slack.com/services/T111/../T000/B/x")
+    monkeypatch.setenv("CONCLAVE_BRIDGE_WEBHOOK_HOSTS", "")
+    assert not webhook_allowed(SLACK + "x")
+
+
+def _posts(monkeypatch, *outcomes):
+    """Stand in for Slack: each post is recorded and answered with the next outcome, then with success."""
+    from session_svc import bridge
+
+    sent, answers = [], list(outcomes)
+
+    def post(url, card):
+        sent.append((url, json.dumps(card)))
+        if answers:
+            raise answers.pop(0)
+
+    monkeypatch.setattr(bridge, "post_webhook", post)
+    return sent
+
+
+def _send_now(delivery_id: str) -> dict:
+    """Run the sender for one room post, whenever it was due."""
+    from session_svc import notify_delivery
+    from session_svc.app import db
+
+    notify_delivery.use_database(db)
+    with db.tx() as conn:
+        conn.execute("update notification_delivery set next_attempt_at = now() + interval '1 day' where status = 'queued'")
+        conn.execute("update notification_delivery set next_attempt_at = now() where room_delivery_id = %s", (delivery_id,))
+    with db.tx() as conn:
+        notify_delivery.send_due(conn)
+    notify_delivery.wait_for_sends()
+    return db.one("select * from channel_delivery where delivery_id = %s", delivery_id)
+
+
+def test_a_private_rooms_channel_learns_only_that_there_is_an_answer(apps, w, monkeypatch):
+    from session_svc.app import db
+
+    s, sent = apps["session"], _posts(monkeypatch)
+    fay, eve = w.person("fay"), w.person("eve")
+    room = w.room(fay, eve)
+    b = w.bind(eve, room, webhook_url=SLACK + "x", allowed_external_users={"U1": eve})
+    t = w.task(room, fay)
+    ap = w.ok(s.post("/v1/approvals", json={
+        "task_id": t["task_id"], "tool": "actions.email_send", "args_digest": "sha256:x",
+        "summary": {"to": ["target@corp.example"], "subject": "Project Falcon", "body": "b"}}))
+    w.ok(s.post(f"/v1/tasks/{t['task_id']}/deliver", json={"body": {"text": "Covenant headroom is 0.3x"}}))
+    rows = db.all("select * from channel_delivery where binding_id = %s", b["binding_id"])
+    assert {r["kind"] for r in rows} >= {"approval_card", "agent_answer"} and ap
+    cards = json.dumps([r["card_payload"] for r in rows])
+    assert not any(x in cards for x in ("headroom", "Falcon", "target@corp"))
+    answer = next(r for r in rows if r["kind"] == "agent_answer")
+    assert _send_now(answer["delivery_id"])["status"] == "delivered"
+    assert len(sent) == 1 and "headroom" not in sent[0][1]
+
+
+def test_a_channel_post_is_tried_again_and_checked_again(apps, w, monkeypatch):
+    from session_svc.app import db
+    from session_svc.bridge import WebhookGone
+
+    s, base = apps["session"], w.group("base")
+    _, adm, room = w.division_room(base)
+    ann = w.person("ann", base)
+    w.ok(s.post(f"/v1/spaces/{room}/members", json={"principal_id": ann, "added_by": ann}))
+    b = w.bind(adm, room, webhook_url=SLACK + "secret-part")
+
+    def answer(text: str) -> dict:
+        t = w.task(room, ann)
+        w.ok(s.post(f"/v1/tasks/{t['task_id']}/deliver", json={"body": {"text": text}}))
+        return db.one("select * from channel_delivery where binding_id = %s order by created_at desc limit 1", b["binding_id"])
+
+    sent = _posts(monkeypatch, RuntimeError("the channel's webhook answered 503"))
+    d = answer("The desk is flat")
+    assert _send_now(d["delivery_id"])["status"] == "recorded"
+    assert _send_now(d["delivery_id"])["status"] == "delivered"
+    assert len(sent) == 2 and "The desk is flat" in sent[1][1]
+
+    _posts(monkeypatch, WebhookGone("the channel's webhook answered 404"))
+    assert _send_now(answer("Second")["delivery_id"])["status"] == "failed"
+
+    sent = _posts(monkeypatch)
+    d = answer("Third")
+    w.ok(s.patch(f"/v1/channel-bindings/{b['binding_id']}", json={"actor": adm, "enabled": False}))
+    assert _send_now(d["delivery_id"])["status"] == "blocked" and sent == []
+    w.ok(s.patch(f"/v1/channel-bindings/{b['binding_id']}", json={"actor": adm, "enabled": True}))
+
+    # What may not leave the firm doesn't leave through a channel either.
+    from session_svc import artifacts_api
+
+    monkeypatch.setattr(artifacts_api, "latest_platform_config", lambda conn: {"export_deny_regex": "project\\s+falcon"})
+    d = answer("Update on Project Falcon")
+    assert d["status"] == "blocked" and d["card_payload"] == {}
+
+
+def test_a_signed_callback_speaks_for_the_holder_of_the_secret_only(apps, w):
+    s, base = apps["session"], w.group("base")
+    vic, mal = w.person("vic", base), w.person("mal", base)
+    room = w.room(vic, mal)
+    b = w.bind(mal, room, allowed_external_users={"U-MAL": mal, "U-VIC": vic})
+    w.ok(s.post(f"/v1/channel-bindings/{b['binding_id']}/confirm-link", json={"actor": vic, "external_user_id": "U-VIC"}))
+    for action in ("message", "ask"):
+        assert w.callback(b, b["signing_secret"], external_user_id="U-VIC", action=action, text="I approve").status_code == 403
+        assert w.callback(b, b["signing_secret"], external_user_id="U-MAL", action=action, text="Hello").status_code == 200
+    assert s.post(f"/v1/channel-bindings/{b['binding_id']}/rotate-secret", json={"actor": vic}).status_code == 403
+    w.ok(s.post(f"/v1/channel-bindings/{b['binding_id']}/rotate-secret", json={"actor": mal}))
+
+    # In a division room a platform admin may run the relay for everybody, until somebody else is given the secret.
+    _, adm, desk = w.division_room(base)
+    boss = w.person("boss", base)
+    w.role(boss, "platform_admin")
+    w.ok(s.post(f"/v1/spaces/{desk}/members", json={"principal_id": vic, "added_by": vic}))
+    b = w.bind(boss, desk, allowed_external_users={"U-VIC": vic})
+    w.ok(s.post(f"/v1/channel-bindings/{b['binding_id']}/confirm-link", json={"actor": vic, "external_user_id": "U-VIC"}))
+    assert w.callback(b, b["signing_secret"], external_user_id="U-VIC", action="message", text="Hi").status_code == 200
+    new = w.ok(s.post(f"/v1/channel-bindings/{b['binding_id']}/rotate-secret", json={"actor": adm}))["signing_secret"]
+    assert w.callback(b, new, external_user_id="U-VIC", action="message", text="Hi").status_code == 403
+
+
+# ------------------------------------------------------------------ audit log
+def test_the_audit_log_filters_by_operation_and_holds_no_webhook_address(apps, w):
+    from session_svc.app import db
+
+    s, base, comp = apps["session"], w.group("base"), w.person("comp", compliance=True)
+    _, adm, room = w.division_room(base)
+    b = w.bind(adm, room, webhook_url=SLACK + "SECRETTOKEN")
+    for op in ("insert", "INSERT"):
+        got = w.ok(s.get("/v1/audit/events", params={
+            "actor": comp, "stream": "channel_binding", "op": op, "record_id": b["binding_id"]}))["events"]
+        assert len(got) == 1 and got[0]["record"]["has_webhook"] is True
+    stored = db.all("select record::text as r from audit_event where stream = 'channel_binding' and record_id = %s", b["binding_id"])
+    assert stored and not any("SECRETTOKEN" in x["r"] for x in stored)
+
+
+# ------------------------------------------------------------------ what one person may read
+def test_the_label_rule_in_sql_is_the_label_rule(apps, w):
+    from conclave_labels import Audience, permitted_label_ids
+    from conclave_policy import flow_allowed, groups_of, load_catalog, viewer_permitted, who_cannot_read
+    from session_svc.app import db
+
+    g = [w.group(f"g{i}") for i in range(4)]
+    combos = [([], []), ([g[0]], []), ([g[0], g[1]], []), ([], [g[0], g[2]]), ([g[1]], [g[2], g[3]]), ([g[3]], [g[0]])]
+    ids = [apps["policy"].post("/v1/labels:intern", json={"all_of": a, "any_of": o}).json()["label_id"] for a, o in combos]
+    for i, held in enumerate(([], [g[0]], [g[0], g[1]], [g[1], g[2]], [g[0], g[3]], g)):
+        pid = w.person(f"p{i}", *held)
+        ids.append(apps["policy"].post("/v1/labels:intern", json={"all_of": [], "any_of": [f"user:{pid}"]}).json()["label_id"])
+        with db.tx() as conn:
+            want = permitted_label_ids(load_catalog(conn), Audience.participants([groups_of(conn, pid)]))
+            assert viewer_permitted(conn, pid) == want
+            for lid in ids:
+                assert flow_allowed(conn, [lid], [pid]) == (lid in want) == (not who_cannot_read(conn, [pid], [lid]))
+            assert not flow_allowed(conn, [2_000_000_000], [pid]) and who_cannot_read(conn, [pid], [2_000_000_000]) == {pid}
+
+
+# ------------------------------------------------------------------ which service may ask
+def test_data_servers_cannot_read_as_a_person():
+    """Routes that name a person or show a room are for the app. A new one on ``ServiceCaller`` fails here."""
+    from broker_svc.app import app as broker
+    from conclave_service import ServiceCaller
+    from session_svc.app import app as session
+
+    people = {"viewer", "principal_id", "actor"}
+    task_scoped = {
+        "/v1/principals/{principal_id}",  # who a recipient is: the mail tool asks
+        "/v1/artifacts/{artifact_id}", "/v1/tasks/{task_id}",  # refuse a ``viewer`` from anyone but the app
+    }
+    open_routes = [
+        r.path
+        for app in (session, broker)
+        for r in app.routes
+        if isinstance(r, APIRoute)
+        and any(d.call is ServiceCaller.dependency for d in r.dependant.dependencies)
+        and people & {p.name for p in (*r.dependant.query_params, *r.dependant.path_params)}
+    ]
+    assert set(open_routes) <= task_scoped
+
+
+def test_only_the_app_may_name_the_person_it_reads_for(monkeypatch):
+    import conclave_service
+    from conclave_db.service_auth import ServiceIdentity
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(conclave_service._auth, "mode", "k8s")
+    conclave_service.require_app_caller(ServiceIdentity("conclave-edge-api", "edge"))
+    for name, ns in (("conclave-data", "data"), ("conclave-sandbox-mcp", "sandbox"), ("conclave-edge-api", "data")):
+        with pytest.raises(HTTPException):
+            conclave_service.require_app_caller(ServiceIdentity(name, ns))

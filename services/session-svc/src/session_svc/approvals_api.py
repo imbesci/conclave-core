@@ -5,16 +5,15 @@ from __future__ import annotations
 import json
 import re
 from datetime import UTC, datetime, timedelta
-from typing import Any
 
 from conclave_db import Database
 from conclave_policy import viewer_permitted
-from conclave_service import EdgeOrCoreCaller, ServiceCaller, new_id
+from conclave_service import AppCaller, EdgeOrCoreCaller, ServiceCaller, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .approval_engine import expire_pending_approvals
-from .bridge import dispatch_pending_bridge_deliveries, publish_approval_to_bridges
+from .bridge import publish_approval_to_bridges
 from .compliance import expire_wall_crossings
 from .config_api import (
     can_decide_approval_stage,
@@ -149,7 +148,6 @@ def build_approvals_router(db: Database) -> APIRouter:
         Also evaluates declarative `approval_policy` rules server-side so direct MCP calls can never downgrade a
         multi-stage policy to single-stage. Full draft body stays strictly on the approval row (C1).
         """
-        outbox: list[tuple[str, str, dict[str, Any]]] = []
         with db.tx() as conn:
             task = _task(conn, body.task_id)
             if task["status"] != "running":
@@ -254,15 +252,12 @@ def build_approvals_router(db: Database) -> APIRouter:
                     epoch=eff_epoch,
                     approval=row,
                     task_label_ids=eff_labels,
-                    outbox=outbox,
                 )
-        if outbox:
-            dispatch_pending_bridge_deliveries(db, outbox)
         return row
 
 
     @router.get("/v1/approvals/{approval_id}")
-    def get_approval(approval_id: str, viewer: str | None = None, _=ServiceCaller) -> dict:
+    def get_approval(approval_id: str, viewer: str | None = None, _=AppCaller) -> dict:
         with db.tx() as conn:
             expire_pending_approvals(conn, approval_id=approval_id)
             row = conn.execute("select * from approval where approval_id = %s", (approval_id,)).fetchone()
@@ -285,7 +280,7 @@ def build_approvals_router(db: Database) -> APIRouter:
         return {"allowed": allowed, "reason": reason}
 
     @router.get("/v1/approvals")
-    def list_approvals(principal_id: str, status: str = "pending", _=ServiceCaller) -> list[dict]:
+    def list_approvals(principal_id: str, status: str = "pending", _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
             from .viewer_access import require_active_principal
 
@@ -329,7 +324,6 @@ def build_approvals_router(db: Database) -> APIRouter:
 
     @router.post("/v1/approvals/{approval_id}/decide")
     def decide(approval_id: str, body: DecisionIn, _=EdgeOrCoreCaller) -> dict:
-        outbox: list[tuple[str, str, dict[str, Any]]] = []
         with db.tx() as conn:
             prev = conn.execute(
                 "select status, current_stage from approval where approval_id = %s", (approval_id,)
@@ -342,15 +336,13 @@ def build_approvals_router(db: Database) -> APIRouter:
                 task = _task(conn, updated["task_id"])
                 space = _space(conn, task["space_id"], for_update=False)
                 publish_approval_to_bridges(
-                    conn, space=space, epoch=task["epoch"], approval=updated, is_update=True, outbox=outbox
+                    conn, space=space, epoch=task["epoch"], approval=updated, is_update=True
                 )
-        if outbox:
-            dispatch_pending_bridge_deliveries(db, outbox)
         return updated
 
 
     @router.get("/v1/inbox")
-    def inbox(principal_id: str, _=ServiceCaller) -> dict:
+    def inbox(principal_id: str, _=EdgeOrCoreCaller) -> dict:
         """Cross-space inbox: pending approvals (including multi-stage & peer 4-eyes), recently finished tasks, and mentions."""
         with db.tx() as conn:
             from .viewer_access import is_active_compliance, require_active_principal

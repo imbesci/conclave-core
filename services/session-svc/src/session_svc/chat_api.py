@@ -29,7 +29,9 @@ from .bridge import (
     _check_bridge_egress,
     approval_names,
     approval_outcome,
+    build_agent_answer_card,
     build_approval_card,
+    outgoing_problem,
     publish_approval_to_bridges,
     reply_binding,
 )
@@ -382,7 +384,7 @@ def _can_view_approval(conn, a: dict, pid: str) -> bool:
     )
 
 
-def _decide(conn, db: Database, provider: str, e: ChatEventIn, pid: str, outbox: list) -> list[dict]:
+def _decide(conn, db: Database, provider: str, e: ChatEventIn, pid: str) -> list[dict]:
     a = load_approval(conn, e.approval_id) if e.approval_id and e.allow is not None else None
     gone = [_reply("This approval isn’t available to you.", private=True)]
     if not a:
@@ -408,7 +410,7 @@ def _decide(conn, db: Database, provider: str, e: ChatEventIn, pid: str, outbox:
         return [_reply("This approval is no longer waiting.", private=True, links=_open(f"/inbox/{a['approval_id']}"))]
     if done["status"] != "pending" or int(done["current_stage"] or 0) != before:
         space = conn.execute("select * from space where space_id = %s", (a["space_id"],)).fetchone()
-        publish_approval_to_bridges(conn, space=space, epoch=a["epoch"], approval=done, is_update=True, outbox=outbox)
+        publish_approval_to_bridges(conn, space=space, epoch=a["epoch"], approval=done, is_update=True)
     if done["status"] != "pending":
         conn.execute("insert into approval_wake (approval_id) values (%s) on conflict do nothing", (a["approval_id"],))
     return [_reply(approval_outcome(conn, {**a, **done}), replace=True, links=_open(f"/inbox/{a['approval_id']}"))]
@@ -466,8 +468,13 @@ def _prepare_room(conn, r: dict) -> tuple[dict | None, str]:
             if vblock:
                 why = f"verification required before posting outside: {vblock[1]}"
         task_id, fallback = m["task_id"], f"New answer in {space['name']}"
+        if space["kind"] == "private":
+            card = build_agent_answer_card(d["provider"], space, message_id=m["message_id"], text="", sources=[])
+    why = why or outgoing_problem(conn, b, card)
     if why:
         return stop(why)
+    if r["channel"] == "webhook":
+        return {"card": card, "webhook_url": b["webhook_url"]}, ""
     if task_id:
         t = conn.execute("select thread_ref from chat_task where task_id = %s and binding_id = %s", (task_id, b["binding_id"])).fetchone()
         thread_ref = t["thread_ref"] if t else ""
@@ -482,6 +489,15 @@ def _prepare_room(conn, r: dict) -> tuple[dict | None, str]:
         "to": {"conversation_id": b["external_channel_id"], "service_url": service_url,
                "thread_ref": thread_ref, "update_ref": update_ref, "scope": "channel"},
     }, ""
+
+
+def room_sent(conn, room_delivery_id: str | None, status: str | None, error: str = "") -> None:
+    """Show the outcome of a room post where the room's channel history is read."""
+    if room_delivery_id and status in ("sent", "failed"):
+        conn.execute(
+            "update channel_delivery set status = %s, error = %s where delivery_id = %s",
+            ("delivered" if status == "sent" else "failed", None if status == "sent" else error[:300], room_delivery_id),
+        )
 
 
 def _personal_target(conn, provider: str, c: dict) -> dict | None:
@@ -537,7 +553,6 @@ def build_chat_router(db: Database) -> APIRouter:
     @router.post("/v1/chat/{provider}/events")
     def chat_event(provider: Provider, e: ChatEventIn, _=ChatAdapter) -> dict:
         """One message or button press, already proven to come from the provider. Repeats do nothing."""
-        outbox: list = []
         with db.tx() as conn:
             conn_row = conn.execute(
                 "select workspace_id from chat_connection where provider = %s", (provider,)
@@ -603,15 +618,11 @@ def build_chat_router(db: Database) -> APIRouter:
             if not pid:
                 return {"replies": [_invite(conn, provider, e)]}
             if e.type == "decide":
-                replies = _decide(conn, db, provider, e, pid, outbox)
+                replies = _decide(conn, db, provider, e, pid)
             elif e.scope == "personal":
                 replies = _personal(conn, provider, e, pid)
             else:
                 replies = _channel(conn, provider, e, pid)
-        if outbox:
-            from .bridge import dispatch_pending_bridge_deliveries
-
-            dispatch_pending_bridge_deliveries(db, outbox)
         return {"replies": replies}
 
     @router.post("/v1/chat/{provider}/outbox")
@@ -653,11 +664,7 @@ def build_chat_router(db: Database) -> APIRouter:
                 conn, delivery_id, body.attempt, ok=body.ok, error=body.error, retry_after=body.retry_after, gone=body.gone,
                 provider_ref=body.ref,
             )
-            if row["room_delivery_id"] and status in ("sent", "failed"):
-                conn.execute(
-                    "update channel_delivery set status = %s, error = %s where delivery_id = %s",
-                    ("delivered" if status == "sent" else "failed", None if body.ok else body.error[:300], row["room_delivery_id"]),
-                )
+            room_sent(conn, row["room_delivery_id"], status, body.error)
         return {"status": status}
 
     # ---- the person's side of linking, called by the web app for whoever is signed in

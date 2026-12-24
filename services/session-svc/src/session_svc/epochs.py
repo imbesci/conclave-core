@@ -20,6 +20,14 @@ def members(conn: psycopg.Connection, space_id: str) -> list[str]:
     return [r["principal_id"] for r in rows.fetchall()]
 
 
+def settle_entitlements(conn: psycopg.Connection, principal_ids: list[str]) -> None:
+    """Wait for changes of these people's groups that are being saved, and hold off new ones until this is saved. A
+    change locks the person's spaces first, so it can't see a join that isn't saved yet. The caller holds the space."""
+    conn.execute(
+        "select 1 from principal where principal_id = any(%s) order by principal_id for share", (sorted(principal_ids),)
+    ).fetchall()
+
+
 def start_new_epoch(conn: psycopg.Connection, space: dict, end_reason: str | None) -> dict:
     """End the current epoch (if any) and start the next one, computed from who is in the space now."""
     space_id = space["space_id"]
@@ -30,21 +38,30 @@ def start_new_epoch(conn: psycopg.Connection, space: dict, end_reason: str | Non
             (end_reason or "membership_changed", space_id, current),
         )
         if end_reason == "revocation":
-            # Someone lost access: work pinned to the old epoch may hold data they can no longer see.
+            # Someone lost access: running work may hold data they can no longer see. That includes work still pinned to
+            # an earlier epoch, which a join or a leave had left running: its epoch now counts as revoked too, so no
+            # token is issued, nothing is read and nothing is sent under it.
             cancelled = conn.execute(
                 """update task set status = 'cancelled', ended_at = now()
-                   where space_id = %s and epoch = %s and status = 'running'
-                   returning task_id, root_task_id""",
-                (space_id, current),
+                   where space_id = %s and status = 'running'
+                   returning task_id, root_task_id, epoch""",
+                (space_id,),
             ).fetchall()
             if cancelled:
+                conn.execute(
+                    """update epoch set end_reason = 'revocation'
+                       where space_id = %s and epoch = any(%s) and end_reason is distinct from 'revocation'""",
+                    (space_id, sorted({r["epoch"] for r in cancelled})),
+                )
                 conn.execute(
                     "update approval set status = 'cancelled', decided_at = now() where task_id = any(%s) and status = 'pending'",
                     ([r["task_id"] for r in cancelled],),
                 )
-                for root_tid in {r["root_task_id"] for r in cancelled}:
-                    hub.clear_task(space_id, root_tid, current, terminal=True, conn=conn)
+                for root_tid, ep in {(r["root_task_id"], r["epoch"]) for r in cancelled}:
+                    hub.clear_task(space_id, root_tid, ep, terminal=True, conn=conn)
     participants = members(conn, space_id)
+    if space["kind"] != "division":
+        settle_entitlements(conn, participants)
     scope = compute_scope(conn, space, participants)
     nxt = current + 1
     conn.execute(

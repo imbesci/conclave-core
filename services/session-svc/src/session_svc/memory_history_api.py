@@ -9,7 +9,7 @@ from typing import Any
 from conclave_db import Database
 from conclave_labels import Label, label_set_readable
 from conclave_policy import intern_label, viewer_permitted
-from conclave_service import EdgeOrCoreCaller, ServiceCaller, new_id, require_caller_roles
+from conclave_service import EdgeOrCoreCaller, new_id, require_caller_roles
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
@@ -292,7 +292,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
 
     @router.get("/v1/spaces/{space_id}/memories")
     def list_memories(
-        space_id: str, viewer: str | None = None, epoch: int | None = None, limit: int = 50, _=ServiceCaller
+        space_id: str, viewer: str | None = None, epoch: int | None = None, limit: int = 50, _=EdgeOrCoreCaller
     ) -> list[dict]:
         """Return only space memories whose label set is readable by the epoch (and active viewer if provided)."""
         with db.tx() as conn:

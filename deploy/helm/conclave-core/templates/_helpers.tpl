@@ -54,6 +54,10 @@
 - name: CONCLAVE_PUBLIC_URL
   value: {{ .publicUrl | quote }}
 {{- end }}
+{{- if not (kindIs "invalid" .webhookHosts) }}
+- name: CONCLAVE_BRIDGE_WEBHOOK_HOSTS
+  value: {{ .webhookHosts | quote }}
+{{- end }}
 {{- if .push.vapidSecret }}
 - name: CONCLAVE_VAPID_PRIVATE_KEY
   valueFrom: { secretKeyRef: { name: {{ .push.vapidSecret }}, key: key } }

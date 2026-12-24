@@ -166,7 +166,7 @@ def build_platform_config_router(db: Database) -> APIRouter:
         return {"ok": True}
 
     @router.get("/v1/roles/{principal_id}")
-    def get_roles(principal_id: str, _=ServiceCaller) -> list[dict]:
+    def get_roles(principal_id: str, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
             return principal_roles(conn, principal_id)
 

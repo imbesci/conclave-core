@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Collection
+
 import psycopg
 from conclave_labels import Label
 
@@ -28,8 +30,12 @@ def intern_label(conn: psycopg.Connection, label: Label) -> int:
     return label_id
 
 
-def load_catalog(conn: psycopg.Connection) -> dict[int, Label]:
-    rows = conn.execute("select label_id, all_of, any_of from label").fetchall()
+def load_catalog(conn: psycopg.Connection, only: Collection[int] | None = None) -> dict[int, Label]:
+    """Every label, or just those asked for. Ids that don't exist are missing from the result."""
+    rows = conn.execute(
+        "select label_id, all_of, any_of from label where %(only)s::int[] is null or label_id = any(%(only)s::int[])",
+        {"only": None if only is None else sorted(set(only))},
+    ).fetchall()
     return {
         int(r["label_id"]): Label(frozenset(r["all_of"]), frozenset(r["any_of"]))
         for r in rows

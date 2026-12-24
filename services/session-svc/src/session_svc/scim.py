@@ -17,7 +17,7 @@ from typing import Any
 import psycopg
 from conclave_db import Database
 from conclave_service import EdgeOrCoreCaller, require_caller_roles
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from .epochs import start_new_epoch
@@ -286,6 +286,9 @@ def _deactivate_user(conn, pid: str) -> list[dict]:
     changed: list[dict] = []
     for sp in spaces:
         if sp["kind"] == "personal":
+            # They keep the space, not what their groups let agents read in it: coming back starts from no groups.
+            info = start_new_epoch(conn, sp, "revocation")
+            changed.append({"space_id": sp["space_id"], "epoch": info["epoch"]})
             continue
         conn.execute(
             "delete from space_member where space_id = %s and principal_id = %s", (sp["space_id"], pid)
@@ -299,6 +302,15 @@ def _deactivate_user(conn, pid: str) -> list[dict]:
         else:
             changed.append({"space_id": sp["space_id"], "removed": True})
     return changed
+
+
+def _group_members(conn, group_id: str) -> list[str]:
+    return [
+        r["principal_id"]
+        for r in conn.execute(
+            "select principal_id from principal_group where group_id = %s order by principal_id", (group_id,)
+        ).fetchall()
+    ]
 
 
 def _reject_service_principal(conn, pid: str) -> None:
@@ -715,6 +727,44 @@ def build_scim_router(
                 ).fetchall()
             ]
         return _scim_group_resource(g, ms)
+
+    @router.get("/scim/v2/Groups/{group_id}")
+    def get_group(group_id: str, _=ScimCaller) -> dict:
+        with db.tx() as conn:
+            g = conn.execute("select * from acg_group where group_id = %s", (group_id,)).fetchone()
+            if not g:
+                raise HTTPException(404, "unknown group")
+            return _scim_group_resource(g, _group_members(conn, group_id))
+
+    @router.put("/scim/v2/Groups/{group_id}")
+    def replace_group(group_id: str, body: dict, _=ScimCaller) -> dict:
+        """A full replacement is the same as a PATCH that replaces the members."""
+        members_in = [m for m in (body.get("members") or []) if isinstance(m, dict) and m.get("value")]
+        if name := str(body.get("displayName") or "").strip():
+            with db.tx() as conn:
+                conn.execute("update acg_group set display_name = %s where group_id = %s", (name, group_id))
+        return patch_group(group_id, {"Operations": [{"op": "replace", "path": "members", "value": members_in}]})
+
+    @router.delete("/scim/v2/Groups/{group_id}", status_code=204)
+    def delete_group(group_id: str, _=ScimCaller) -> Response:
+        """The group is gone at the identity provider: everyone in it loses it, and their spaces are scoped again. The
+        group's own row stays, because labels and policies name it; with nobody in it, it opens nothing."""
+        with db.tx() as conn:
+            conn.execute("select pg_advisory_xact_lock(%s)", (_scim_lock_key(f"scim_group:{group_id}"),))
+            if not conn.execute("select 1 from acg_group where group_id = %s", (group_id,)).fetchone():
+                raise HTTPException(404, "unknown group")
+            pids = _group_members(conn, group_id)
+            _prelock_spaces_for(conn, pids)
+            conn.execute(
+                "select 1 from principal where principal_id = any(%s) order by principal_id for no key update", (pids,)
+            ).fetchall()
+            for pid in sorted({*pids, *_group_members(conn, group_id)}):
+                conn.execute("delete from principal_group where principal_id = %s and group_id = %s", (pid, group_id))
+                conn.execute(
+                    "insert into entitlement_event (principal_id, group_id, op) values (%s, %s, 'remove')", (pid, group_id)
+                )
+                rescope_principal(conn, pid, "revocation")
+        return Response(status_code=204)
 
     @router.patch("/scim/v2/Groups/{group_id}")
     def patch_group(group_id: str, body: dict, _=ScimCaller) -> dict:

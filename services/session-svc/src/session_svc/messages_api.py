@@ -9,7 +9,14 @@ from typing import Annotated, Any, Literal
 
 from conclave_db import Database
 from conclave_labels import label_set_readable
-from conclave_service import EdgeOrCoreCaller, ServiceCaller, new_id
+from conclave_service import (
+    AppCaller,
+    EdgeOrCoreCaller,
+    ServiceCaller,
+    ServiceIdentity,
+    new_id,
+    require_app_caller,
+)
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
@@ -184,7 +191,7 @@ def build_messages_router(db: Database) -> APIRouter:
     router = APIRouter()
 
     @router.post("/v1/spaces/{space_id}/messages")
-    def post_message(space_id: str, body: MessageIn, _=ServiceCaller) -> dict:
+    def post_message(space_id: str, body: MessageIn, _=AppCaller) -> dict:
         with db.tx() as conn:
             if body.kind == "chat":
                 space, _min_ep, _mine = room_scope(
@@ -286,7 +293,7 @@ def build_messages_router(db: Database) -> APIRouter:
 
     @router.get("/v1/spaces/{space_id}/messages")
     def list_messages(
-        space_id: str, viewer: str, limit: int = 200, thread_root_id: str | None = None, _=ServiceCaller
+        space_id: str, viewer: str, limit: int = 200, thread_root_id: str | None = None, _=EdgeOrCoreCaller
     ) -> list[dict]:
         """Messages a viewer may see: from when they joined (private rooms), and only content they could read alone."""
         with db.tx() as conn:
@@ -308,7 +315,7 @@ def build_messages_router(db: Database) -> APIRouter:
         around: Annotated[str | None, Query(max_length=120)] = None,
         thread_root_id: Annotated[str | None, Query(max_length=120)] = None,
         limit: Annotated[int, Query(ge=1, le=200)] = 60,
-        _=ServiceCaller,
+        _=EdgeOrCoreCaller,
     ) -> dict:
         """One page of a conversation, oldest first: the newest messages, those ``before`` or ``after`` a place, or the
         ones ``around`` a message. ``older`` and ``newer`` continue from here; null means there is nothing further.
@@ -358,7 +365,7 @@ def build_messages_router(db: Database) -> APIRouter:
         }
 
     @router.get("/v1/spaces/{space_id}/messages/{message_id}")
-    def get_message(space_id: str, message_id: str, viewer: str, _=ServiceCaller) -> dict:
+    def get_message(space_id: str, message_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict:
         """Read one message if the viewer is allowed to see it (same visibility rules as list_messages)."""
         with db.tx() as conn:
             space, min_epoch, mine = _viewer_message_scope(conn, space_id, viewer)
@@ -570,8 +577,10 @@ def build_messages_router(db: Database) -> APIRouter:
         artifact_id: str,
         viewer: str | None = None,
         task_id: str | None = None,
-        _=ServiceCaller,
+        caller: ServiceIdentity = ServiceCaller,
     ) -> dict:
+        if viewer:
+            require_app_caller(caller)
         with db.tx() as conn:
             if viewer:
                 row, space, min_epoch, mine = visible_artifact_scope(conn, artifact_id, viewer)
@@ -624,7 +633,7 @@ def build_messages_router(db: Database) -> APIRouter:
 
 
     @router.get("/v1/spaces/{space_id}/artifacts")
-    def list_artifacts(space_id: str, viewer: str, _=ServiceCaller) -> list[dict]:
+    def list_artifacts(space_id: str, viewer: str, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
             _space_row, min_epoch, mine = room_scope(
                 conn, space_id, viewer, not_member_status=403, not_member_detail="not a member"

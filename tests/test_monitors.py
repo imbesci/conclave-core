@@ -164,6 +164,11 @@ WATCHER_TOOLS = ["store1.*", "docs.*", "room_files.*", "crm.*"]
 @pytest.fixture(scope="module")
 def w(apps):
     s = apps["session"]
+    from session_svc.app import db
+
+    with db.tx() as conn:  # grids another file left behind would keep asking for runs
+        conn.execute("delete from grid")
+        conn.execute("delete from agent_launch where status = 'queued'")
     tag = uuid.uuid4().hex[:6]
     people = {n: f"{n}_{tag}" for n in ("ada", "bo", "cy", "dee")}
     group = f"mg_{tag}"

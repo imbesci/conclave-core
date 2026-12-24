@@ -14,6 +14,7 @@ from conclave_policy import (
     authorize_join,
     canonical_barrier_pair,
     groups_of,
+    may_stay,
     meets_admission,
     viewer_permitted,
 )
@@ -56,10 +57,50 @@ def has_active_wall_crossing(conn, principal_id: str, space_id: str) -> bool:
     return row is not None
 
 
-def _remove_wall_crossed_member(conn, space_id: str, principal_id: str, notice: str) -> dict:
+def _separate(conn, a: str, b: str) -> list[dict]:
+    """Take one side of a new wall out of every space both sides are in. The side of whoever made the space stays, or
+    the larger one when they have left. People with an approved wall-crossing stay. Returns the division spaces that
+    changed; a private room's existence is nobody else's business, so its members are told in the room."""
+    spaces = conn.execute(
+        """select s.* from space s
+           where s.kind <> 'personal' and (
+             select count(distinct lower(p.barrier)) from space_member m join principal p using (principal_id)
+             where m.space_id = s.space_id and lower(p.barrier) in (%s, %s)) = 2
+           order by s.space_id for update of s""",
+        (a, b),
+    ).fetchall()
+    changed: list[dict] = []
+    for space in spaces:
+        rows = conn.execute(
+            """select m.principal_id, lower(p.barrier) as side from space_member m join principal p using (principal_id)
+               where m.space_id = %s and lower(p.barrier) in (%s, %s) order by m.principal_id""",
+            (space["space_id"], a, b),
+        ).fetchall()
+        sides = {side: [r["principal_id"] for r in rows if r["side"] == side] for side in (a, b)}
+        stays = next((side for side, who in sides.items() if space["created_by"] in who), None)
+        stays = stays or max((a, b), key=lambda side: (len(sides[side]), side))
+        gone = 0
+        for pid in sides[b if stays == a else a]:
+            if has_active_wall_crossing(conn, pid, space["space_id"]):
+                continue
+            got = _remove_wall_crossed_member(
+                conn, space["space_id"], pid, "An ethical wall now applies here · some people were removed and agents restarted",
+                kind_detail="ethical_wall",
+            )  # fmt: skip
+            gone += bool(got["removed"])
+        if gone and space["kind"] == "division":
+            changed.append({"space_id": space["space_id"], "name": space["name"], "removed": gone})
+    return changed
+
+
+def _remove_wall_crossed_member(
+    conn, space_id: str, principal_id: str, notice: str, *, kind_detail: str = "wall_crossing_ended"
+) -> dict:
     space = conn.execute("select * from space where space_id = %s for update", (space_id,)).fetchone()
     if not space:
         return {"space_id": space_id, "removed": False}
+    if may_stay(conn, principal_id, space):
+        return {"space_id": space_id, "removed": False}  # they belong here without the crossing
     deleted = conn.execute(
         "delete from space_member where space_id = %s and principal_id = %s returning principal_id",
         (space_id, principal_id),
@@ -79,7 +120,7 @@ def _remove_wall_crossed_member(conn, space_id: str, principal_id: str, notice: 
         hub.publish_space_event(space_id, "epoch", epoch=int(space["current_epoch"]), conn=conn)
         return {"space_id": space_id, "removed": True, "epoch": space["current_epoch"]}
     info = start_new_epoch(conn, space, "revocation")
-    _event(conn, space_id, info["epoch"], notice, kind_detail="wall_crossing_ended")
+    _event(conn, space_id, info["epoch"], notice, kind_detail=kind_detail)
     return {"space_id": space_id, "removed": True, "epoch": info["epoch"]}
 
 
@@ -997,7 +1038,8 @@ def build_compliance_router(db: Database) -> APIRouter:
                 """,
                 (a, b, body.description.strip(), body.actor),
             ).fetchone()
-        return row
+            changed = _separate(conn, a, b)
+        return {**row, "spaces_changed": changed}
 
     @router.delete("/v1/barriers/conflicts")
     def delete_barrier_conflict(actor: str, barrier_a: str, barrier_b: str, _=EdgeOrCoreCaller) -> dict:

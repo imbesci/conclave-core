@@ -27,7 +27,11 @@ from test_grids import (  # noqa: F401
 @pytest.fixture()
 def room(apps, world):  # noqa: F811
     work(apps["session"])  # nothing left over from another test
-    return new_room(apps["session"], world["ann"], world["ann"], world["ben"])
+    yield new_room(apps["session"], world["ann"], world["ann"], world["ben"])
+    from session_svc.app import db
+
+    with db.tx() as conn:  # nor from these, for the next file
+        conn.execute("delete from agent_launch where status = 'queued'")
 
 
 # ------------------------------------------------------------------ events

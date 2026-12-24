@@ -103,8 +103,15 @@ def compute_scope(conn: psycopg.Connection, space: dict, participants: list[str]
 
 def viewer_permitted(conn: psycopg.Connection, viewer: str) -> frozenset[int]:
     """Everything one person could read alone; used to filter what a viewer is shown."""
-    catalog = load_catalog(conn)
-    return permitted_label_ids(catalog, Audience.participants([groups_of(conn, viewer)], label_mode()))
+    # The rule of ``readable_by`` for one person, where the per-person and strict modes agree. It is asked on every room
+    # read, so the indexes on ``label`` answer it instead of the whole catalog being loaded.
+    rows = conn.execute(
+        """select label_id from label where any_of && %(groups)s and all_of <@ %(groups)s
+           union all
+           select label_id from label where any_of = '{}' and all_of <@ %(groups)s""",
+        {"groups": sorted(groups_of(conn, viewer))},
+    ).fetchall()
+    return frozenset(int(r["label_id"]) for r in rows)
 
 
 def who_cannot_read(conn: psycopg.Connection, principal_ids: Iterable[str], label_ids: Iterable[int]) -> set[str]:
@@ -115,7 +122,7 @@ def who_cannot_read(conn: psycopg.Connection, principal_ids: Iterable[str], labe
     people, wanted = sorted(set(principal_ids)), sorted(set(label_ids))
     if not people or not wanted:
         return set()
-    catalog = load_catalog(conn)
+    catalog = load_catalog(conn, wanted)
     labels = [catalog.get(lid) for lid in wanted]
     if any(label is None for label in labels):
         return set(people)
@@ -135,10 +142,10 @@ def who_cannot_read(conn: psycopg.Connection, principal_ids: Iterable[str], labe
 
 def flow_allowed(conn: psycopg.Connection, label_ids: Iterable[int], readers: Iterable[str]) -> bool:
     """The flow check: may content carrying ``label_ids`` reach this set of readers?"""
-    readers = list(readers)
+    readers, label_ids = list(readers), list(label_ids)
     if not readers:
         return False
-    catalog = load_catalog(conn)
+    catalog = load_catalog(conn, label_ids)
     audience = Audience.participants([groups_of(conn, r) for r in readers], effective_platform_label_mode(conn))
     return label_set_readable(label_ids, permitted_label_ids(catalog, audience))
 
@@ -163,19 +170,28 @@ def extend_open_epochs(conn: psycopg.Connection, label_id: int, label: Label) ->
     """
     rows = conn.execute(
         """
-        select e.space_id, e.epoch, e.audience, e.permitted_label_ids
+        select e.space_id, e.epoch, e.audience
         from epoch e
         where e.ended_at is null
            or (coalesce(e.end_reason, '') <> 'revocation'
                and exists (select 1 from task t where t.space_id = e.space_id and t.epoch = e.epoch and t.status = 'running'))
-        for update
+        order by e.space_id, e.epoch
         """
     ).fetchall()
     changed = 0
     for r in rows:
         if not readable_by_audience(label, audience_of(conn, r["audience"])):
             continue
-        permitted = sorted(set(r["permitted_label_ids"]) | {label_id})
+        # Only the epochs that change are locked, always in the same order.
+        now = conn.execute(
+            """select permitted_label_ids from epoch
+               where space_id = %s and epoch = %s and (ended_at is null or coalesce(end_reason, '') <> 'revocation')
+               for update""",
+            (r["space_id"], r["epoch"]),
+        ).fetchone()
+        if not now:
+            continue
+        permitted = sorted(set(now["permitted_label_ids"]) | {label_id})
         conn.execute(
             "update epoch set permitted_label_ids = %s, plabels_hash = %s where space_id = %s and epoch = %s",
             (permitted, plabels_hash(permitted), r["space_id"], r["epoch"]),

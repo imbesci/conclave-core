@@ -57,6 +57,7 @@ The integration suite walks the design's scenario with A {1,2,3} and B {1,2,4}: 
 | `CONCLAVE_BROKER_KMS_KEY_ID` | unset | KMS key for signing; unset = local ES256 key file |
 | `CONCLAVE_MCP_AUDIENCE_BASE` | `https://mcp.conclave.internal/` | Token audience prefix; audience = base + server |
 | `CONCLAVE_PUBLIC_URL` | unset | Address people open Conclave at, for links in email, Slack and Teams |
+| `CONCLAVE_BRIDGE_WEBHOOK_HOSTS` | Slack's and Microsoft's webhook hosts | Where a room's channel may post. Comma list of hosts, `*.` for subdomains, each with an optional path prefix that pins one workspace: `hooks.slack.com/services/T0123/`. Empty = nowhere |
 | `CONCLAVE_VAPID_PRIVATE_KEY`, `CONCLAVE_VAPID_SUBJECT` | unset | Browser push. See below |
 | `CONCLAVE_PUSH_HOSTS` | unset | Extra push services besides those of Chrome, Edge, Firefox and Safari |
 | `CONCLAVE_EMAIL_FROM`, `CONCLAVE_EMAIL_DOMAIN` | unset | Email sender, and the domains mail may go to |

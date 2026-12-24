@@ -376,7 +376,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
     router = APIRouter()
 
     @router.get("/v1/approval-policies")
-    def list_approval_policies(viewer: str | None = None, _=ServiceCaller) -> list[dict]:
+    def list_approval_policies(viewer: str | None = None, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
             rows = conn.execute("select * from approval_policy order by owner_tier, name").fetchall()
             if not viewer:
@@ -630,7 +630,6 @@ def build_approval_policy_router(db: Database) -> APIRouter:
             server = server_of_tool(body.tool)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        outbox: list[tuple[str, str, dict]] = []
         res_out: dict | None = None
         with db.tx() as conn:
             task = conn.execute("select * from task where task_id = %s", (body.task_id,)).fetchone()
@@ -838,7 +837,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                         "update message set body = %s, epoch = %s, label_ids = %s, thread_root_id = %s where message_id = %s",
                         (card_body, eff_epoch, eff_labels, root_id, existing_msg["message_id"]),
                     )
-                from .bridge import dispatch_pending_bridge_deliveries, publish_approval_to_bridges
+                from .bridge import publish_approval_to_bridges
 
                 publish_approval_to_bridges(
                     conn,
@@ -846,7 +845,6 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                     epoch=eff_epoch,
                     approval=row,
                     task_label_ids=eff_labels,
-                    outbox=outbox,
                 )
                 res_out = {
                     "status": "approval_required",
@@ -863,10 +861,6 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                     "stages": row["stages"],
                     "matched_policies": ev["matched_policies"],
                 }
-        if outbox:
-            from .bridge import dispatch_pending_bridge_deliveries
-
-            dispatch_pending_bridge_deliveries(db, outbox)
         assert res_out is not None
         return res_out
 

@@ -67,6 +67,18 @@ def require_caller_roles(*allowed_k8s_accounts: str):
 
 
 EdgeOrCoreCaller = require_caller_roles("edge:conclave-edge-api", "core:conclave-core")
+# The services that run conversations. The data and sandbox servers work for one task at a time, so routes that act for
+# a person or read a whole room never use plain ``ServiceCaller``.
+_APP = (
+    "edge:conclave-edge-api", "core:conclave-core", "agents:conclave-agents-worker", "agents:conclave-agents-api",
+)
+AppCaller = require_caller_roles(*_APP)
+
+
+def require_app_caller(identity: ServiceIdentity) -> None:
+    """For a route the data servers need too: only the app itself may name the person it reads for."""
+    if _auth.mode == "k8s" and f"{identity.namespace}:{identity.name}" not in _APP:
+        raise HTTPException(status_code=403, detail=f"service {identity.name} cannot read on a person's behalf")
 
 
 def new_id(prefix: str) -> str:

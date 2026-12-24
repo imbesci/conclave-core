@@ -9,12 +9,12 @@ from typing import Any, Literal
 
 from conclave_db import Database
 from conclave_labels import label_set_readable
-from conclave_service import EdgeOrCoreCaller, ServiceCaller
+from conclave_service import AppCaller, EdgeOrCoreCaller
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from .helpers import _space
+from .helpers import _context_label_set, _space
 from .live import hub, strip_internal
 from .viewer_access import (
     hidden_thread_roots,
@@ -113,7 +113,7 @@ def build_realtime_router(db: Database) -> APIRouter:
         return {"ok": True}
 
     @router.post("/v1/tasks/{task_id}/stream")
-    def push_task_stream(task_id: str, body: StreamEventIn, _=ServiceCaller) -> dict:
+    def push_task_stream(task_id: str, body: StreamEventIn, _=AppCaller) -> dict:
         """Ephemeral live streaming update from an active agent task (never written to WORM audit)."""
         with db.tx() as conn:
             # FOR SHARE serializes cleanly against deliver()/set_status() exclusive task UPDATEs (M9).
@@ -143,6 +143,8 @@ def build_realtime_router(db: Database) -> APIRouter:
                 if r_epoch is not None:
                     vis_epoch = min(vis_epoch, r_epoch)
                 vis_labels = r_labels
+            # A draft shows what the agent has read, so it is for the people who may open the finished answer.
+            vis_labels = sorted({*vis_labels, *_context_label_set(conn, t)})
             hub.publish_stream(
                 space_id=t["space_id"],
                 task_id=t["root_task_id"],

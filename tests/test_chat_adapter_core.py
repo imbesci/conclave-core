@@ -331,7 +331,8 @@ def test_a_private_rooms_answer_is_refused_once_somebody_in_the_channel_lost_acc
 
     ask()
     [item] = c.outbox()
-    assert "Deal answer" in json.dumps(item["card"])
+    # Whoever reads the channel need not be in the room, so its card says only that there is an answer.
+    assert "New answer in Deal room" in json.dumps(item["card"]) and "Deal answer" not in json.dumps(item["card"])
     _ok(c.sent(item))
     ask()
     _ok(c.s.post("/v1/entitlements/events", json={"principal_id": c.ada, "group_id": f"deal_{c.tag}", "op": "remove"}))
