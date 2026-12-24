@@ -161,3 +161,52 @@ def test_questions_must_make_sense():
         with pytest.raises(ValueError):
             Question(**bad)
     assert len(STARTER_SETS) == 4 and all(len({q["title"] for q in s["questions"]}) == len(s["questions"]) for s in STARTER_SETS)
+
+
+def test_bps_table_quotes_and_fractional_year_month_conversions_confirm_while_wrong_answers_flag():
+    from session_svc import evidence, grid_questions
+
+    # Direct number_claims checks (without source)
+    bps_claims = grid_questions.number_claims(350, "bps")
+    assert any(evidence.matching_figures(c, evidence.figures_in("Term Loan B | 350 | SOFR + 350")) for c in bps_claims)
+    yr_claims = grid_questions.number_claims(1.5, "years")
+    assert any(evidence.matching_figures(c, evidence.figures_in("Initial maturity is 18 months from closing.")) for c in yr_claims)
+
+    doc = Pages([
+        {"page": 1, "text": "Term Loan B | 350 | SOFR + 350"},
+        {"page": 2, "text": "Applicable Margin is SOFR + 250 bps. Facility size is $350M. Closing fee is $350. Default rate is 350%."},
+        {"page": 3, "text": "Initial maturity is 18 months from closing."},
+        {"page": 4, "text": "Renewal term is 1.5 years."},
+        {"page": 5, "text": "Long-dated facility matures in 18 years."},
+        {"page": 6, "text": "Short extension is 1.5 months."},
+    ])
+
+    # Valid bps quotes (table row without bps suffix) are NOT flagged
+    ok_bps = check_answer(doc, col(unit="bps"), ans("350", "Term Loan B | 350 | SOFR + 350", page=1), task_id="t")
+    assert (ok_bps.confidence, ok_bps.check_flag) == ("high", "")
+
+    # Wrong bps answers MUST still be flagged (wrong bps, $350M facility, $350 fee, 350% rate)
+    for bad_quote in (
+        "Applicable Margin is SOFR + 250 bps",
+        "Facility size is $350M",
+        "Closing fee is $350",
+        "Default rate is 350%",
+    ):
+        bad_bps = check_answer(doc, col(unit="bps"), ans("350", bad_quote, page=2), task_id="t")
+        assert bad_bps.check_flag == "The number isn't in the quoted words", f"expected flag for {bad_quote!r}: {bad_bps}"
+
+    # Valid fractional year <-> month conversions (1.5 years <-> 18 months) are NOT flagged
+    ok_yr = check_answer(doc, col(unit="years"), ans("1.5", "Initial maturity is 18 months from closing", page=3), task_id="t")
+    assert (ok_yr.confidence, ok_yr.check_flag) == ("high", "")
+    ok_mo = check_answer(doc, col(unit="months"), ans("18", "Renewal term is 1.5 years", page=4), task_id="t")
+    assert (ok_mo.confidence, ok_mo.check_flag) == ("high", "")
+
+    # Wrong month / year answers MUST still be flagged (1.5 years vs 18 years; 18 months vs 1.5 months; 2 years vs 18 months; 24 months vs 1.5 years)
+    bad_yr_unit = check_answer(doc, col(unit="years"), ans("1.5", "Long-dated facility matures in 18 years", page=5), task_id="t")
+    assert bad_yr_unit.check_flag == "The number isn't in the quoted words"
+    bad_mo_unit = check_answer(doc, col(unit="months"), ans("18", "Short extension is 1.5 months", page=6), task_id="t")
+    assert bad_mo_unit.check_flag == "The number isn't in the quoted words"
+    bad_yr_val = check_answer(doc, col(unit="years"), ans("2", "Initial maturity is 18 months from closing", page=3), task_id="t")
+    assert bad_yr_val.check_flag == "The number isn't in the quoted words"
+    bad_mo_val = check_answer(doc, col(unit="months"), ans("24", "Renewal term is 1.5 years", page=4), task_id="t")
+    assert bad_mo_val.check_flag == "The number isn't in the quoted words"

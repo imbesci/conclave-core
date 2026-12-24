@@ -13,7 +13,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
-from .evidence import Figure, figures_in
+from .evidence import Figure, figures_in, matching_figures
 
 AnswerType = Literal["text", "number", "date", "yes_no", "choice", "list"]
 Short = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
@@ -96,6 +96,11 @@ _PERIODS = {"day": "day", "days": "day", "month": "month", "months": "month", "m
 def period_of(text: str) -> str | None:
     """``day``, ``month`` or ``year`` if ``text`` names one, so "2 years" isn't stored as 2 months."""
     return next((_PERIODS[w] for w in re.findall(r"[a-z]+", text.casefold()) if w in _PERIODS), None)
+
+
+def periods_in(text: str) -> set[str]:
+    """Every time unit named in ``text``."""
+    return {_PERIODS[w] for w in re.findall(r"[a-z]+", text.casefold()) if w in _PERIODS}
 
 
 def _parse_number(text: str, unit: str, *, first: bool = False) -> float:
@@ -296,13 +301,28 @@ def number_claims(value: float, unit: str, source: str = "") -> list[Figure]:
     kind, scale = unit_scale(unit)
     n = Decimal(str(value)).normalize()
     plain = f"{n:f}"
-    ours, theirs = period_of(unit), period_of(source)
-    if (ours, theirs) == ("month", "year") and n % 12 == 0:
-        return figures_in(plain) + figures_in(f"{n / 12:f}")
-    if (ours, theirs) == ("year", "month"):
-        return figures_in(plain) + figures_in(f"{n * 12:f}")
+    ours, theirs = period_of(unit), periods_in(source)
+    if ours == "month" and (not source or "year" in theirs) and n % 3 == 0:
+        years = (n / Decimal(12)).normalize()
+        # Converted years must match accurately (e.g. 24 months = 2.00 years must not match 1.5 years via integer rounding).
+        return figures_in(plain) + [Figure(years, Decimal("0.01"), "amount", False, False, f"{years:f}")]
+    if ours == "year" and (not source or "month" in theirs):
+        months = (n * Decimal(12)).normalize()
+        if months == months.to_integral_value() or (months * 2) == (months * 2).to_integral_value():
+            return figures_in(plain) + [Figure(months, Decimal("0.01"), "amount", False, False, f"{months:f}")]
     if kind == "percent":
-        return figures_in(f"{n * scale:f}%")
+        out = figures_in(f"{n * scale:f}%")
+        if scale == Decimal("0.01"):
+            # Tables headed "Margin (bps)" write bare "350" rather than "350 bps" or "3.5%".
+            # Marking kind="percent", has_unit=True matches bare "350" while rejecting "$350", "$350M", and "350x".
+            raw = figures_in(plain)
+            if raw:
+                bps_bare = Figure(raw[0].value, raw[0].step, "percent", True, False, plain)
+                if not source or matching_figures(
+                    bps_bare, [f for f in figures_in(source) if not f.has_unit and not f.has_currency]
+                ):
+                    out += [bps_bare]
+        return out
     if kind == "multiple":
         return figures_in(f"{plain}x") + figures_in(plain)
     if scale != 1:
