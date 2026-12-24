@@ -8,7 +8,8 @@ needs under its own permission checks. Data services report warehouse and docume
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+import logging
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from conclave_db import Database
@@ -16,7 +17,10 @@ from conclave_service import ServiceCaller
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
+log = logging.getLogger("conclave.events")
+
 RETENTION_DAYS = 30
+MAX_EVENT_ATTEMPTS = 3
 EXTERNAL_KINDS = {"data.changed", "document.added", "document.changed"}
 
 
@@ -117,6 +121,107 @@ def drain(
             (end[0], end[1], consumer),
         )
     return rows
+
+
+def record_failure(
+    conn,
+    consumer: str,
+    event_id: int,
+    exc: BaseException,
+    *,
+    max_attempts: int = MAX_EVENT_ATTEMPTS,
+) -> tuple[int, str]:
+    """Record one failed attempt to handle ``event_id`` for ``consumer``. Returns ``(attempts, status)``."""
+    err = f"{type(exc).__name__}: {exc}"[:500]
+    row = conn.execute(
+        """
+        insert into domain_event_failure (consumer, event_id, attempts, status, next_try_at, last_error, updated_at)
+        values (%s, %s, 1, case when 1 >= %s then 'failed' else 'retry' end, now(), %s, now())
+        on conflict (consumer, event_id) do update
+          set attempts = domain_event_failure.attempts + 1,
+              status = case when domain_event_failure.attempts + 1 >= %s then 'failed' else 'retry' end,
+              next_try_at = now(),
+              last_error = excluded.last_error,
+              updated_at = now()
+        returning attempts, status
+        """,
+        (consumer, event_id, max_attempts, err, max_attempts),
+    ).fetchone()
+    return int(row["attempts"]), str(row["status"])
+
+
+def consume(
+    conn,
+    consumer: str,
+    handle: Callable[[Any, dict], Any],
+    *,
+    kinds: Iterable[str] | None = None,
+    payload_eq: dict[str, Any] | None = None,
+    limit: int = 200,
+    max_attempts: int = MAX_EVENT_ATTEMPTS,
+    on_give_up: Callable[[Any, dict, BaseException], None] | None = None,
+) -> int:
+    """Drain and retry events for ``consumer`` with a savepoint per event.
+
+    One raising event rolls back only itself, is logged with its ids, and is retried up to ``max_attempts`` times
+    before staying recorded as ``failed`` (and optionally calling ``on_give_up``). Events after it are never blocked.
+    Returns the number of events attempted (including retries).
+    """
+    retries = conn.execute(
+        """
+        select e.event_id, e.txid::text as txid, e.kind, e.space_id, e.epoch, e.actor, e.ref_id, e.label_ids,
+               e.payload, e.created_at
+        from domain_event_failure f
+        join domain_event e using (event_id)
+        where f.consumer = %s and f.status = 'retry' and f.next_try_at <= now()
+        order by f.next_try_at, f.event_id
+        limit %s
+        for update of f skip locked
+        """,
+        (consumer, limit),
+    ).fetchall()
+    if payload_eq is None:
+        fresh = drain(conn, consumer, kinds=kinds, limit=limit)
+    else:
+        fresh = drain(conn, consumer, kinds=kinds, payload_eq=payload_eq, limit=limit)
+    tracked: set[int] = set()
+    if fresh:
+        tracked = {
+            int(r["event_id"])
+            for r in conn.execute(
+                "select event_id from domain_event_failure where consumer = %s and event_id = any(%s)",
+                (consumer, [int(e["event_id"]) for e in fresh]),
+            ).fetchall()
+        }
+    work: list[tuple[dict, bool]] = [({**r, "_retry": True}, True) for r in retries] + [
+        (r, False) for r in fresh if int(r["event_id"]) not in tracked
+    ]
+    for e, is_retry in work:
+        try:
+            with conn.transaction():
+                handle(conn, e)
+        except Exception as exc:
+            attempts, status = record_failure(conn, consumer, int(e["event_id"]), exc, max_attempts=max_attempts)
+            log.exception(
+                "consumer %s failed on event %s (%s ref=%s space=%s, attempt %d/%d -> %s)",
+                consumer, e["event_id"], e["kind"], e["ref_id"], e["space_id"], attempts, max_attempts, status,
+            )
+            if status == "failed" and on_give_up is not None:
+                try:
+                    with conn.transaction():
+                        on_give_up(conn, e, exc)
+                except Exception:
+                    log.exception(
+                        "consumer %s give-up handler failed on event %s (%s ref=%s space=%s)",
+                        consumer, e["event_id"], e["kind"], e["ref_id"], e["space_id"],
+                    )
+        else:
+            if is_retry:
+                conn.execute(
+                    "delete from domain_event_failure where consumer = %s and event_id = %s",
+                    (consumer, int(e["event_id"])),
+                )
+    return len(work)
 
 
 def prune(conn) -> int:

@@ -35,22 +35,28 @@ _MONITOR_EVENT_KINDS = (
 
 @periodic("monitor-events", seconds=5)
 def _on_events(conn) -> int:
-    noticed: dict[str, dict[str, Any]] = {}
     seen_files: set[str] = set()
-    for e in events.drain(conn, "monitors", kinds=_MONITOR_EVENT_KINDS):
+    alerted: set[str] = set()
+
+    def _one(c, e: dict) -> None:
         kind = e["kind"]
         if kind in ("file.uploaded", "file.text_ready", "artifact.created", "artifact.revised") and e["ref_id"]:
             if e["ref_id"] in seen_files:
-                continue
-            if _file_event(conn, e, noticed):
+                return
+            event_noticed: dict[str, dict[str, Any]] = {}
+            handled = _file_event(c, e, event_noticed)
+            for mid, n in event_noticed.items():
+                raise_alerts(c, n["monitor"], n["space"], n["alerts"], epoch=n["epoch"], skip=n["by"])
+                alerted.add(mid)
+            if handled:
                 seen_files.add(e["ref_id"])
         elif kind in ("document.added", "document.changed") and e["ref_id"]:
-            _document_event(conn, e)
+            _document_event(c, e)
         elif kind == "data.changed":
-            _data_event(conn, e)
-    for n in noticed.values():
-        raise_alerts(conn, n["monitor"], n["space"], n["alerts"], epoch=n["epoch"], skip=n["by"])
-    return len(noticed)
+            _data_event(c, e)
+
+    events.consume(conn, "monitors", _one, kinds=_MONITOR_EVENT_KINDS)
+    return len(alerted)
 
 
 def _look_soon(conn, monitor_ids: list[str]) -> None:

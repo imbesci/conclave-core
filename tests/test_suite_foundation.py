@@ -66,7 +66,7 @@ def _enqueue(tx, world, ref, **kw):
     with tx() as conn:
         return enqueue_run(
             conn, space_id=world["room"], requested_by=kw.pop("requested_by", world["ada"]), role="extractor_t",
-            prompt="Read the file", purpose="test", purpose_ref=ref, result_schema=SCHEMA,
+            prompt="Read the file", purpose=kw.pop("purpose", "test"), purpose_ref=ref, result_schema=SCHEMA,
             group_key=kw.pop("group_key", ref), **kw,
         )
 
@@ -449,3 +449,242 @@ def test_busy_or_locked_group_does_not_block_other_groups(apps, world, tx):
         got_r1 = _claim_all(s, limit=4)
         assert len(got_r1) == 1
         fk_holder.rollback()
+
+
+def test_raising_result_handler_does_not_block_claims_or_other_outcomes(apps, world, tx, caplog):
+    import logging
+
+    from session_svc import launches
+    from session_svc.app import db
+    from session_svc.jobs import run_job
+
+    s = apps["session"]
+    with tx() as conn:
+        conn.execute("update agent_launch set status = 'cancelled' where status in ('queued', 'claimed', 'started')")
+        conn.execute("update task set status = 'cancelled', ended_at = now() where purpose <> 'chat' and status = 'running'")
+    run_job(db, "launch-outcomes")
+
+    tag = uuid.uuid4().hex[:6]
+    ok_seen: list = []
+    done_attempts: list[str] = []
+    fallback_seen: list = []
+    flaky_calls = [0]
+    always_calls = [0]
+
+    def _ok_handler(conn, o):
+        ok_seen.append(o)
+
+    def _boom_on_done(conn, o):
+        if o.status == "done":
+            done_attempts.append(o.purpose_ref)
+            raise RuntimeError("boom on done")
+        fallback_seen.append(o)
+
+    def _flaky_handler(conn, o):
+        flaky_calls[0] += 1
+        if flaky_calls[0] == 1:
+            raise RuntimeError("transient db hiccup")
+        ok_seen.append(o)
+
+    def _always_boom(conn, o):
+        always_calls[0] += 1
+        raise RuntimeError("permanent crash")
+
+    launches.on_result(f"ok_{tag}")(_ok_handler)
+    launches.on_result(f"boom_done_{tag}")(_boom_on_done)
+    launches.on_result(f"flaky_{tag}")(_flaky_handler)
+    launches.on_result(f"always_{tag}")(_always_boom)
+    try:
+        # 1. A raising handler during /launches/claim (_fail_launch) must not roll back other claims.
+        bad_lnc = _enqueue(tx, world, f"bad_claim_{tag}", requested_by=world["cy"], purpose=f"always_{tag}")
+        good_lnc = _enqueue(tx, world, f"good_claim_{tag}", requested_by=world["ada"], purpose=f"ok_{tag}")
+        with caplog.at_level(logging.ERROR, logger="conclave.launches"):
+            claimed = _claim_all(s, limit=10)
+        assert [c["launch_id"] for c in claimed] == [good_lnc]
+        with tx() as conn:
+            bad_row = conn.execute("select status from agent_launch where launch_id = %s", (bad_lnc,)).fetchone()
+        assert bad_row["status"] == "failed"
+        assert any(bad_lnc in rec.getMessage() for rec in caplog.records)
+        _finish_all(s, claimed)
+
+        # 2. A raising handler in submit_result commits the task, retries up to MAX_ATTEMPTS, then marks failed and
+        #    delivers a failed outcome so the feature does not stay "running" forever.
+        lid_boom = _enqueue(tx, world, f"done_fail_{tag}", purpose=f"boom_done_{tag}")
+        (c_boom,) = _claim_all(s, limit=10)
+        assert c_boom["launch_id"] == lid_boom
+        resp = s.post(f"/v1/tasks/{c_boom['task_id']}/result", json={"result": {"value": 42}})
+        assert resp.status_code == 200
+        assert len(done_attempts) == 1
+        assert fallback_seen == []
+        for _ in range(4):
+            run_job(db, "launch-outcomes")
+        assert len(done_attempts) == launches.MAX_ATTEMPTS
+        assert len(fallback_seen) == 1
+        assert fallback_seen[0].status == "failed"
+        assert fallback_seen[0].purpose_ref == f"done_fail_{tag}"
+        with tx() as conn:
+            trow = conn.execute("select status from task where task_id = %s", (c_boom["task_id"],)).fetchone()
+            frow = conn.execute(
+                """select f.status, f.attempts from domain_event_failure f
+                   join domain_event e using (event_id)
+                   where f.consumer = 'launch-outcomes' and e.ref_id = %s""",
+                (c_boom["task_id"],),
+            ).fetchone()
+        assert trow["status"] == "failed"
+        assert frow["status"] == "failed" and frow["attempts"] == launches.MAX_ATTEMPTS
+
+        # 3. A transient failure in submit_result recovers on retry in launch-outcomes.
+        ok_seen.clear()
+        lid_flaky = _enqueue(tx, world, f"flaky_ref_{tag}", purpose=f"flaky_{tag}")
+        (c_flaky,) = _claim_all(s, limit=10)
+        assert c_flaky["launch_id"] == lid_flaky
+        resp = s.post(f"/v1/tasks/{c_flaky['task_id']}/result", json={"result": {"value": 7}})
+        assert resp.status_code == 200
+        assert ok_seen == []
+        run_job(db, "launch-outcomes")
+        assert len(ok_seen) == 1 and ok_seen[0].result == {"value": 7}
+        with tx() as conn:
+            rem = conn.execute(
+                """select 1 from domain_event_failure f join domain_event e using (event_id)
+                   where f.consumer = 'launch-outcomes' and e.ref_id = %s""",
+                (c_flaky["task_id"],),
+            ).fetchone()
+        assert rem is None
+
+        # 4. In launch-outcomes, one always-raising failure handler must not block another outcome right after it.
+        ok_seen.clear()
+        always_calls[0] = 0
+        _enqueue(tx, world, f"ab_1_{tag}", purpose=f"always_{tag}")
+        _enqueue(tx, world, f"ok_2_{tag}", purpose=f"ok_{tag}")
+        pair = _claim_all(s, limit=10)
+        by_ref = {s.get(f"/v1/tasks/{c['task_id']}").json()["purpose_ref"]: c["task_id"] for c in pair}
+        s.post(f"/v1/tasks/{by_ref[f'ab_1_{tag}']}/result", json={"error": "err1"}).raise_for_status()
+        s.post(f"/v1/tasks/{by_ref[f'ok_2_{tag}']}/result", json={"error": "err2"}).raise_for_status()
+        run_job(db, "launch-outcomes")
+        assert [o.purpose_ref for o in ok_seen] == [f"ok_2_{tag}"]
+        assert always_calls[0] == 1
+        for _ in range(4):
+            run_job(db, "launch-outcomes")
+        assert always_calls[0] == launches.MAX_ATTEMPTS
+
+        # 5. launch_failed setting purpose='unstarted' must not log "no result handler for purpose unstarted".
+        caplog.clear()
+        lid_un = _enqueue(tx, world, f"unstarted_{tag}", purpose=f"ok_{tag}")
+        (c_un,) = _claim_all(s, limit=10)
+        assert c_un["launch_id"] == lid_un
+        s.post(f"/v1/launches/{lid_un}/failed", json={"error": "temporal blip"}).raise_for_status()
+        with caplog.at_level(logging.ERROR, logger="conclave.launches"):
+            run_job(db, "launch-outcomes")
+        assert not any("unstarted" in rec.getMessage() for rec in caplog.records)
+    finally:
+        for name in (f"ok_{tag}", f"boom_done_{tag}", f"flaky_{tag}", f"always_{tag}"):
+            launches._HANDLERS.pop(name, None)
+
+
+def test_drain_consumers_isolate_bad_events_and_retry(apps, world, tx, monkeypatch, caplog):
+    import logging
+
+    from session_svc import events, monitor_events, notify_events, verification
+    from session_svc.app import db
+    from session_svc.jobs import run_job
+
+    s = apps["session"]
+    tag = uuid.uuid4().hex[:6]
+
+    # 1. events.consume directly: bad event does not block next event, retries MAX_EVENT_ATTEMPTS, then records failed.
+    consumer = f"c_{tag}"
+    with tx() as conn:
+        events.drain(conn, consumer)
+    with tx() as conn:
+        bad_id = events.emit(conn, "data.changed", ref_id=f"bad_{tag}")
+        events.emit(conn, "data.changed", ref_id=f"good_{tag}")
+    seen: list[str] = []
+    bad_tries = [0]
+
+    def _handle(conn, e):
+        if e["ref_id"] == f"bad_{tag}":
+            bad_tries[0] += 1
+            raise RuntimeError("corrupt event")
+        seen.append(e["ref_id"])
+
+    with caplog.at_level(logging.ERROR, logger="conclave.events"):
+        for _ in range(5):
+            with tx() as conn:
+                events.consume(conn, consumer, _handle, kinds={"data.changed"})
+    assert seen == [f"good_{tag}"]
+    assert bad_tries[0] == events.MAX_EVENT_ATTEMPTS
+    assert any(str(bad_id) in rec.getMessage() for rec in caplog.records)
+    with tx() as conn:
+        row = conn.execute(
+            "select status, attempts from domain_event_failure where consumer = %s and event_id = %s",
+            (consumer, bad_id),
+        ).fetchone()
+    assert row == {"status": "failed", "attempts": events.MAX_EVENT_ATTEMPTS}
+
+    # 2. monitor-events consumer: one raising event does not block the next event.
+    run_job(db, "monitor-events")
+    m_seen: list[str] = []
+    orig_data = monitor_events._data_event
+
+    def _flaky_data(conn, e):
+        if e["ref_id"] == f"mbad_{tag}":
+            raise RuntimeError("monitor event boom")
+        m_seen.append(e["ref_id"])
+        return orig_data(conn, e)
+
+    monkeypatch.setattr(monitor_events, "_data_event", _flaky_data)
+    with tx() as conn:
+        events.emit(conn, "data.changed", ref_id=f"mbad_{tag}", payload={"store": "store1"})
+        events.emit(conn, "data.changed", ref_id=f"mgood_{tag}", payload={"store": "store1"})
+    run_job(db, "monitor-events")
+    assert f"mgood_{tag}" in m_seen
+
+    # 3. verification consumer: one raising event does not block the next agent answer.
+    run_job(db, "verify-new-answers")
+    v_seen: list[str] = []
+
+    def _flaky_wants(conn, task):
+        if task["task_id"] == f"vbad_{tag}":
+            raise RuntimeError("verify boom")
+        v_seen.append(task["task_id"])
+        return False
+
+    monkeypatch.setattr(verification, "wants_check", _flaky_wants)
+    # Emit synthetic message.posted events with kind='agent' pointing at two messages.
+    m1 = s.post(
+        f"/v1/spaces/{world['room']}/messages", json={"author": world["ada"], "body": {"text": "m1"}}
+    ).json()["message_id"]
+    m2 = s.post(
+        f"/v1/spaces/{world['room']}/messages", json={"author": world["ada"], "body": {"text": "m2"}}
+    ).json()["message_id"]
+    monkeypatch.setattr(
+        verification,
+        "message_run",
+        lambda conn, msg: {"task_id": f"vbad_{tag}" if msg["message_id"] == m1 else f"vgood_{tag}"},
+    )
+    with tx() as conn:
+        events.emit(conn, "message.posted", ref_id=m1, space_id=world["room"], payload={"kind": "agent"})
+        events.emit(conn, "message.posted", ref_id=m2, space_id=world["room"], payload={"kind": "agent"})
+    run_job(db, "verify-new-answers")
+    assert v_seen == [f"vgood_{tag}"]
+
+    # 4. notification-events consumer: transient failure is retried and succeeds; permanent failure recorded.
+    while run_job(db, "notification-events"):
+        pass
+    n_tries = [0]
+    orig_on_msg = notify_events._HANDLERS["message.posted"]
+
+    def _flaky_notify(conn, e):
+        if e["ref_id"] == m1:
+            n_tries[0] += 1
+            if n_tries[0] == 1:
+                raise RuntimeError("transient notify error")
+        return orig_on_msg(conn, e)
+
+    monkeypatch.setitem(notify_events._HANDLERS, "message.posted", _flaky_notify)
+    with tx() as conn:
+        events.emit(conn, "message.posted", ref_id=m1, space_id=world["room"], payload={"kind": "user"})
+    run_job(db, "notification-events")
+    assert n_tries[0] == 1
+    run_job(db, "notification-events")
+    assert n_tries[0] == 2
