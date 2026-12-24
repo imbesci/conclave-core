@@ -37,7 +37,8 @@ jobs:
 
   image:
     needs: [test, chart]
-    if: github.ref == 'refs/heads/main'
+    # Publishes to ECR once the AWS_CI_ROLE_ARN and AWS_REGION repository variables are set; skipped until then.
+    if: github.ref == 'refs/heads/main' && vars.AWS_CI_ROLE_ARN != '' && vars.AWS_REGION != ''
     runs-on: ubuntu-latest
     permissions:
       id-token: write
