@@ -241,7 +241,7 @@ _RAW_TEMPLATES: list[dict[str, Any]] = [
     },
     {
         "template_id": "buyout-irr",
-        "category": "Private equity & leveraged finance",
+        "category": "Buyout / LBO",
         "summary": "Five-year leveraged buyout returns with annual debt paydown, exit multiple sensitivity, MOIC, and equity IRR.",
         "document": {
             "title": "Exit multiple and IRR for a buyout",
