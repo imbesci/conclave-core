@@ -264,12 +264,18 @@ def fail_cells(conn, row_id: str, columns: list[dict], error: str) -> None:
         )
 
 
-def _end_run(conn, run: dict, state: str, error: str = "") -> None:
-    conn.execute(
-        "update grid_run set state = %s, error = %s, finished_at = now() where run_id = %s", (state, error[:400], run["run_id"])
-    )
+def _end_run(
+    conn, run: dict, state: str, error: str = "", *, from_states: tuple[str, ...] = ("waiting", "started")
+) -> bool:
+    updated = conn.execute(
+        "update grid_run set state = %s, error = %s, finished_at = now() where run_id = %s and state = any(%s)",
+        (state, error[:400], run["run_id"], list(from_states)),
+    ).rowcount
+    if not updated:
+        return False
     if state == "failed":
         fail_cells(conn, run["row_id"], _open_columns(conn, run), error)
+    return True
 
 
 _HOPELESS = ("not in this space", "account is inactive", "archived")
@@ -507,8 +513,13 @@ def feed_waiting(conn) -> int:
         {"s": STUCK_SECONDS},
     ).fetchall()
     for run in stuck:
-        if lock_grid(conn, run["grid_id"]):
-            _end_run(conn, run, "failed", "The agent stopped before it finished this file.")
+        grid = lock_grid(conn, run["grid_id"])
+        if grid and _end_run(
+            conn, run, "failed", "The agent stopped before it finished this file.", from_states=("started",)
+        ):
+            feed(conn, grid["grid_id"])
+            _touch(conn, grid)
+            _tell_when_finished(conn, grid, run)
     ready = conn.execute(
         """select distinct g.grid_id from grid_run g join grid_row r using (row_id) left join file_text f using (artifact_id)
            where g.state = 'waiting' and coalesce(f.state, 'ready') in ('ready', 'no_text', 'failed')

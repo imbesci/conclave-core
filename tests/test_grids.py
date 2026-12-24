@@ -794,3 +794,74 @@ def test_hidden_column_edits_do_not_change_columns_key_or_since_poll_and_future_
         unbounded = read_rows(conn, grid, Reader(floor=0, labels=[], ceiling=2))
     assert "text" not in bounded[0]["cells"][col_pub]
     assert unbounded[0]["cells"][col_pub]["text"] == "Epoch 2 answer"
+
+
+def test_feed_waiting_does_not_overwrite_newly_completed_run_and_advances_truly_stuck_runs(apps, world, room, tx):
+    import os
+    import threading
+
+    import psycopg
+    from psycopg.rows import dict_row
+    from session_svc import grid_runs
+
+    s, ann = apps["session"], world["ann"]
+    grid = make(s, room, ann, [upload(s, room, ann, "Race.pdf")], [LAW])
+    with tx() as conn:
+        row_id = conn.execute("select row_id from grid_row where grid_id = %s", (grid,)).fetchone()["row_id"]
+        run_id = f"grn_{uuid.uuid4().hex[:8]}"
+        conn.execute(
+            """insert into grid_run (run_id, grid_id, batch_id, row_id, space_id, column_ids, requested_by, state, launch_id, attempts)
+               values (%s, %s, %s, %s, %s, '{}', %s, 'started', null, '{1}')""",
+            (run_id, grid, f"bat_{uuid.uuid4().hex[:8]}", row_id, room, ann),
+        )
+
+    url = os.environ["CONCLAVE_APP_DB_URL"]
+    selected = threading.Event()
+    proceed = threading.Event()
+    orig_lock = grid_runs.lock_grid
+
+    def _delayed_lock(conn, gid):
+        if gid == grid:
+            selected.set()
+            proceed.wait(timeout=5)
+        return orig_lock(conn, gid)
+
+    grid_runs.lock_grid = _delayed_lock
+    try:
+        def _run_feed():
+            with psycopg.connect(url, row_factory=dict_row) as c, c.transaction():
+                grid_runs.feed_waiting(c)
+
+        t = threading.Thread(target=_run_feed)
+        t.start()
+        assert selected.wait(timeout=5)
+        with tx() as conn:
+            conn.execute("update grid_run set state = 'done', finished_at = now() where run_id = %s", (run_id,))
+        proceed.set()
+        t.join(timeout=5)
+    finally:
+        grid_runs.lock_grid = orig_lock
+
+    with tx() as conn:
+        final_state = conn.execute("select state from grid_run where run_id = %s", (run_id,)).fetchone()["state"]
+    assert final_state == "done"
+
+    # A truly stuck run IS marked failed and triggers grid touch / feed progression
+    stuck_id = f"grn_{uuid.uuid4().hex[:8]}"
+    with tx() as conn:
+        col_id = conn.execute("select column_id from grid_column where grid_id = %s", (grid,)).fetchone()["column_id"]
+        conn.execute("update grid set updated_at = now() - interval '1 hour' where grid_id = %s", (grid,))
+        before_ts = conn.execute("select updated_at from grid where grid_id = %s", (grid,)).fetchone()["updated_at"]
+        conn.execute(
+            "update grid_cell set state = 'running', attempt = 9 where row_id = %s and column_id = %s",
+            (row_id, col_id),
+        )
+        conn.execute(
+            """insert into grid_run (run_id, grid_id, batch_id, row_id, space_id, column_ids, requested_by, state, launch_id, attempts)
+               values (%s, %s, %s, %s, %s, %s, %s, 'started', null, '{9}')""",
+            (stuck_id, grid, f"bat_{uuid.uuid4().hex[:8]}", row_id, room, [col_id], ann),
+        )
+        grid_runs.feed_waiting(conn)
+        st = conn.execute("select state from grid_run where run_id = %s", (stuck_id,)).fetchone()["state"]
+        after_ts = conn.execute("select updated_at from grid where grid_id = %s", (grid,)).fetchone()["updated_at"]
+    assert st == "failed" and after_ts > before_ts
