@@ -212,3 +212,87 @@ def test_a_document_read_whole_covers_its_later_pages_and_long_passages_are_comp
         assert check_evidence(conn, task, doc) == "exact"
         assert check_evidence(conn, task, doc.model_copy(update={"page": 7})) == "no_source"
         assert check_evidence(conn, task, long) == "exact"
+
+
+def test_parenthetical_prose_vs_accounting_losses():
+    """W-1: inline prose appositives like 'Facility ($150M)' and 'fee (50 bps)' are positive,
+    while accounting losses ('Net Income: ($50M)', '| Net Income | (50.0) |', 'Free cash flow was ($12.5M)')
+    remain strictly negative."""
+    memo = (
+        "The borrower maintains a Revolving Credit Facility ($150M) with a commitment fee (50 bps) "
+        "and available liquidity ($85M), providing covenant headroom (12.4%)."
+    )
+    for claim in ("$150M", "50 bps", "0.5%", "$85M", "12.4%"):
+        assert figure_supported(one(claim), memo), f"expected positive prose figure {claim!r} to match"
+    for wrong_sign in ("-$150M", "-50 bps", "-$85M", "-12.4%"):
+        assert not figure_supported(one(wrong_sign), memo), f"positive prose figure must not match {wrong_sign!r}"
+
+    # Reverse direction: parenthetical positive figure in claim matches plain source.
+    assert figure_supported(figures_in("Available liquidity ($85M) exceeds minimum.")[0], "Available liquidity is $85M.")
+
+    # Accounting losses MUST remain strictly negative.
+    for loss_text, neg_claim, pos_claim in (
+        ("Net Income: ($50M)", "-$50M", "$50M"),
+        ("| Net Income | (50.0) |\nSummary ($ in millions)", "-$50M", "$50M"),
+        ("Summary ($ in millions)\n| Metric | FY2025 |\n| --- | --- |\n| Net Income | (50.0) |", "-$50M", "$50M"),
+        ("Free cash flow was ($12.5M).", "-$12.5M", "$12.5M"),
+        ("Operating loss ($18.2M) widened in Q4.", "-$18.2M", "$18.2M"),
+        ("Net cash used in operating activities ($14.2M).", "-$14.2M", "$14.2M"),
+        ("Net Income    ($50M)", "-$50M", "$50M"),  # space-aligned table column
+    ):
+        assert figure_supported(one(neg_claim), loss_text), f"expected {neg_claim!r} to match {loss_text!r}"
+        assert not figure_supported(one(pos_claim), loss_text), f"loss must reject positive {pos_claim!r}: {loss_text!r}"
+
+
+def test_unified_table_reader_headers_whole_word_safety_and_cell_context():
+    """W-2 / W-5: common SEC scale headers work, ordinary words ending in mn/bn never scale, and
+    table_context_for / table_cell_context propagate table scale, currency, column headers, and row labels."""
+    from session_svc.evidence import header_context, table_cell_context, table_context_for
+
+    for hdr in ("($ in '000s)", "Amounts in $000s", "($ in '000)", "Amounts in $'000s", "In thousands"):
+        hc = header_context(hdr)
+        assert 3 in hc.scales, f"{hdr!r} missing scale 3: {hc}"
+        figs = figures_in(f"{hdr}\n| Revenue | 344,000 |")
+        rev = next(f for f in figs if f.raw == "344,000")
+        assert 3 in rev.header_scales
+
+    # Ordinary words ending in mn/bn/k/m and state abbreviation "in MN" must NOT declare a scale.
+    for plain in ("Autumn", "Column", "ABN", "Maximum", "Section (b)", "Headquartered in MN"):
+        hc = header_context(plain)
+        assert not hc.scales and not hc.kinds, f"{plain!r} falsely declared header context: {hc}"
+
+    # Multi-column Markdown table with banner + per-column unit override.
+    tbl = (
+        "Consolidated Financial Summary ($ in millions)\n"
+        "| Metric | FY2024 | FY2025 | Margin (%) | Spread (bps) |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| Revenue | 310.0 | 344.0 | 24.4 | 350 |"
+    )
+    row_quote = "| Revenue | 310.0 | 344.0 | 24.4 | 350 |"
+    row_ctx = table_context_for(tbl, row_quote)
+    assert row_ctx.header.scales == frozenset({6}) and row_ctx.header.currencies == frozenset({"USD"})
+    assert row_ctx.columns == ("Metric", "FY2024", "FY2025", "Margin (%)", "Spread (bps)")
+    assert row_ctx.row_label == "Revenue"
+    assert figure_supported(one("$344.0M"), row_quote, context=row_ctx.header)
+    assert not figure_supported(one("€344.0M"), row_quote, context=row_ctx.header)
+
+    # Cell-level override: 24.4 is percent (not $24.4M), 350 is 350 bps = 3.5% (not 350% or $350M).
+    assert figure_supported(one("$344.0M"), tbl)
+    assert figure_supported(one("24.4%"), tbl)
+    assert not figure_supported(one("$24.4M"), tbl)
+    assert figure_supported(one("350 bps"), tbl)
+    assert figure_supported(one("3.5%"), tbl)
+    assert not figure_supported(one("350%"), tbl)
+    assert not figure_supported(one("$350M"), tbl)
+
+    # Exact cell coordinates inside table.
+    pos_344 = tbl.index("344.0")
+    cell = table_cell_context(tbl, pos_344, pos_344 + 5)
+    assert cell and cell.row_label == "Revenue" and cell.columns[cell.col_index] == "FY2025"
+
+    # Multi-chunk sheet extra_header inheritance (tab-delimited).
+    top = "Income Statement ($ in millions)\nMetric\tFY2024\tFY2025\nGross Profit\t180.0\t205.0"
+    later = "Revenue\t310.0\t344.0\nAdjusted EBITDA\t74.5\t84.0"
+    later_ctx = table_context_for(later, "Revenue\t310.0\t344.0", extra_header=top)
+    assert later_ctx.header.scales == frozenset({6}) and later_ctx.columns == ("Metric", "FY2024", "FY2025")
+    assert figure_supported(one("$344M"), "Revenue\t310.0\t344.0", context=later_ctx.header)
