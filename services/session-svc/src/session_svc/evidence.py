@@ -21,9 +21,27 @@ _SCALES = {
     "k": 3, "thousand": 3, "m": 6, "mm": 6, "mn": 6, "million": 6, "b": 9, "bn": 9, "billion": 9, "t": 12, "tn": 12,
     "trillion": 12,
 }  # fmt: skip
+_HEADER_SCALES = {
+    **_SCALES,
+    "000": 3, "000s": 3, "thousands": 3, "millions": 6, "billions": 9, "trillions": 12,
+}
 _UNIT = r"""%|percent(?:age\spoints?)?\b|per\s?cent\b|ppts?\b|pp\b|bps\b|basis\spoints?\b|x\b|times\b|turns?\b
             |(?:thousand|million|billion|trillion|mm|mn|bn|tn|[kmbt])\b"""
-_CURRENCY = r"(?:US|HK|NZ|[CAS])?\$|[€£¥]|USD|EUR|GBP|CHF|JPY|CAD|AUD"
+_CURRENCY_CODES = r"USD|EUR|GBP|CHF|JPY|CAD|AUD|SGD|HKD|NZD|SEK|NOK|DKK"
+_CURRENCY = rf"(?:US|HK|NZ|[CAS])?\$|[€£¥]|(?<![A-Za-z])(?:{_CURRENCY_CODES})\b"
+_CURRENCY_MAP = {
+    "$": "USD", "US$": "USD", "USD": "USD",
+    "€": "EUR", "EUR": "EUR",
+    "£": "GBP", "GBP": "GBP",
+    "¥": "JPY", "JPY": "JPY",
+    "CHF": "CHF",
+    "C$": "CAD", "CAD": "CAD",
+    "A$": "AUD", "AUD": "AUD",
+    "HK$": "HKD", "HKD": "HKD",
+    "NZ$": "NZD", "NZD": "NZD",
+    "S$": "SGD", "SGD": "SGD",
+    "SEK": "SEK", "NOK": "NOK", "DKK": "DKK",
+}
 _NUMBER_RE = re.compile(
     rf"""(?<![\w.])
     (?P<neg>\(|[-−–](?=(?:{_CURRENCY})?\s?\.?\d))?\s*
@@ -32,10 +50,59 @@ _NUMBER_RE = re.compile(
     (?P<num>\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)
     (?:\s*(?P<unit>{_UNIT}))?
     (?:(?P<close>\))(?:\s*(?P<unit2>{_UNIT}))?)?
+    (?:\s+(?P<cur2>{_CURRENCY_CODES})\b)?
     """,
     re.IGNORECASE | re.VERBOSE,
 )
 _RANGE_GAP_RE = re.compile(r"\s*(?:-|–|—|−|to|and)\s*", re.IGNORECASE)
+_HEADER_PAREN_SCALE_RE = re.compile(
+    rf"\(\s*(?P<in1>in\s+)?(?:(?P<cur>{_CURRENCY})\s*)?(?P<in2>in\s+)?"
+    r"(?P<scale>thousands?|000s?|millions?|billions?|trillions?|mm|mn|bn|tn|[kmbt])\s*\)",
+    re.IGNORECASE,
+)
+_HEADER_IN_SCALE_RE = re.compile(
+    rf"(?:(?P<cur>{_CURRENCY})\s+)?\bin\s+(?:(?P<cur2>{_CURRENCY})\s+)?"
+    r"(?P<scale>thousands?|millions?|billions?|trillions?)\b",
+    re.IGNORECASE,
+)
+_HEADER_PAREN_UNIT_RE = re.compile(
+    r"\(\s*(?P<unit>%|percent|pct|bps|basis\s+points?|x|times|turns?)\s*\)",
+    re.IGNORECASE,
+)
+
+
+def _currency_code(raw: str | None) -> str:
+    if not raw:
+        return ""
+    return _CURRENCY_MAP.get(raw.strip().upper(), "")
+
+
+def _header_context(text: str) -> tuple[frozenset[int], frozenset[str], frozenset[str]]:
+    """Explicit scale, unit, and currency headers written in a table or section (e.g. '($M)', 'Margin (%)', 'in millions')."""
+    scales: set[int] = set()
+    kinds: set[str] = set()
+    currencies: set[str] = set()
+    for m in _HEADER_PAREN_SCALE_RE.finditer(text):
+        raw_scale = m["scale"]
+        cur = _currency_code(m["cur"])
+        # Avoid mistaking legal clause markers like "(b)" or "(m)" for scale headers unless paired with currency/"in"/uppercase.
+        if len(raw_scale) == 1 and not cur and not (m["in1"] or m["in2"]) and raw_scale.islower():
+            continue
+        scales.add(_HEADER_SCALES[raw_scale.casefold()])
+        if cur:
+            currencies.add(cur)
+    for m in _HEADER_IN_SCALE_RE.finditer(text):
+        scales.add(_HEADER_SCALES[m["scale"].casefold()])
+        cur = _currency_code(m["cur"] or m["cur2"])
+        if cur:
+            currencies.add(cur)
+    for m in _HEADER_PAREN_UNIT_RE.finditer(text):
+        u = m["unit"].casefold()
+        if u.startswith(("%", "percent", "pct", "bps", "basis")):
+            kinds.add("percent")
+        else:
+            kinds.add("multiple")
+    return frozenset(scales), frozenset(kinds), frozenset(currencies)
 
 
 @dataclass(frozen=True)
@@ -48,10 +115,13 @@ class Figure:
     has_unit: bool  # a scale (M, bn), %, bps or x was written next to it
     has_currency: bool
     raw: str
-    # "(3.5%)" is a loss in a table and just an aside in a sentence. The value is negative, but either sign matches.
     either_sign: bool = field(default=False, compare=False)
     start: int = field(default=-1, compare=False)  # where it sits in the text it was read from
     end: int = field(default=-1, compare=False)
+    currency: str = ""  # normalized ISO code when a currency symbol/code was written (e.g. USD, EUR, JPY)
+    header_scales: frozenset[int] = field(default_factory=frozenset, compare=False)
+    header_kinds: frozenset[str] = field(default_factory=frozenset, compare=False)
+    header_currencies: frozenset[str] = field(default_factory=frozenset, compare=False)
 
 
 def normalize(text: str) -> str:
@@ -83,6 +153,7 @@ def figures_in(text: str) -> list[Figure]:
     """Every number in ``text`` with its scale and unit applied. Basis points become percent (50 bps is 0.5%)."""
     out: list[Figure] = []
     text = fold_width(text)
+    h_scales, h_kinds, h_currencies = _header_context(text)
     for m in _NUMBER_RE.finditer(text):
         digits = m["num"].replace(",", "")
         try:
@@ -93,25 +164,41 @@ def figures_in(text: str) -> list[Figure]:
         step = Decimal(1).scaleb(-len(digits.split(".")[1])) if "." in digits else Decimal(1)
         kind, value, step, has_unit = _with_unit(value, step, m["unit"] or (m["unit2"] if bracketed else None))
         negative = bool(m["neg2"]) or bool(m["neg"] and m["neg"] != "(")
-        # "(4.1x)" is an aside; "(12.5)" and "($12.5) million" are negative, though a table and a sentence look alike.
-        either = bracketed and kind != "multiple" and not negative
-        if negative or either:
+        # Accounting parentheses "(12.5)", "($50M)", "(3.5)%" are strictly negative; "(4.10x)" is a positive multiple aside.
+        if negative or (bracketed and kind != "multiple"):
             value = -value
-        end = m.end() if bracketed else (m.end("unit") if m["unit"] else m.end("num"))
+        cur_code = _currency_code(m["cur"] or m["cur2"])
+        has_cur = bool(cur_code)
+        if m["cur2"]:
+            end = m.end("cur2")
+        elif bracketed:
+            end = m.end("unit2") if m["unit2"] else m.end("close")
+        else:
+            end = m.end("unit") if m["unit"] else m.end("num")
         start = m.start() if bracketed or m["neg"] not in (None, "(") else (m.start("cur") if m["cur"] else m.start("num"))
-        out.append(Figure(value, step, kind, has_unit, bool(m["cur"]), text[start:end].strip(), either, start, end))
-    # "$340–350M" and "3.0 to 3.5x": the first number takes the unit written after the second.
+        out.append(
+            Figure(
+                value, step, kind, has_unit, has_cur, text[start:end].strip(), False, start, end,
+                cur_code, h_scales, h_kinds, h_currencies,
+            )
+        )
+    # "$340–350M" and "3.0 to 3.5x": the first number takes the unit written after the second,
+    # and the second inherits the currency written before the first.
     for i in range(len(out) - 1):
         a, b = out[i], out[i + 1]
         gap = text[a.end : b.start]
-        if a.has_unit or not b.has_unit or not (_RANGE_GAP_RE.fullmatch(gap)):
+        if not _RANGE_GAP_RE.fullmatch(gap):
             continue
         if "and" in gap.casefold() and not text[: a.start].rstrip().casefold().endswith("between"):
             continue
-        unit = re.search(rf"(?:{_UNIT})\)?$", b.raw, re.IGNORECASE | re.VERBOSE)
-        if unit:
-            kind, value, step, _ = _with_unit(a.value, a.step, unit[0].rstrip(")"))
-            out[i] = replace(a, value=value, step=step, kind=kind, has_unit=True)
+        if not a.has_unit and b.has_unit:
+            unit = re.search(rf"(?:{_UNIT})\)?$", b.raw, re.IGNORECASE | re.VERBOSE)
+            if unit:
+                kind, value, step, _ = _with_unit(a.value, a.step, unit[0].rstrip(")"))
+                out[i] = replace(a, value=value, step=step, kind=kind, has_unit=True)
+                a = out[i]
+        if a.currency and not b.currency and b.kind == "amount":
+            out[i + 1] = replace(b, has_currency=True, currency=a.currency)
     return out
 
 
@@ -131,29 +218,45 @@ def _with_unit(value: Decimal, step: Decimal, unit: str | None):
 def matching_figures(claim: Figure, figures: Iterable[Figure]) -> list[Figure]:
     """The ``figures`` that say the same as ``claim``, allowing the claim to be a rounding ("4.1x" for "4.08x").
 
-    Units must agree when both are written. A figure written without one matches any: tables put "$M" or "%" in the
-    header, so there "344" can stand for $344M and "18.2" for 18.2%. A bare 0.182 also stands for 18.2%, which is how
-    spreadsheets and warehouse fields store a percentage.
+    Units and currencies must agree when written. A bare number without a unit only scales or adopts a unit when an
+    explicit header in its text declares that scale/unit (e.g. "($M)" or "Margin (%)") — except a decimal fraction
+    such as ``0.182`` for ``18.2%``, which is how spreadsheets and warehouse fields store a percentage.
     """
 
     def close(theirs: Decimal, their_step: Decimal, ours: Decimal = claim.value, our_step: Decimal = claim.step) -> bool:
         return abs(theirs - ours) <= (our_step / 2 if our_step >= their_step else 0)
 
     def same(f: Figure) -> bool:
+        if claim.currency and f.currency and claim.currency != f.currency:
+            return False
         if f.kind == claim.kind and close(f.value, f.step):
             return True
         if not f.has_unit and claim.has_unit:
             if claim.kind == "amount":
-                return any(close(f.value.scaleb(n), f.step.scaleb(n)) for n in (3, 6, 9))
+                if not f.header_scales:
+                    return False
+                if claim.currency and f.header_currencies and claim.currency not in f.header_currencies:
+                    return False
+                return any(close(f.value.scaleb(n), f.step.scaleb(n)) for n in f.header_scales)
             if f.has_currency:
                 return False
-            if close(f.value, f.step):
-                return True
-            return claim.kind == "percent" and abs(f.value) < 1 and f.step < 1 and close(f.value * 100, f.step * 100)
+            if claim.kind == "percent":
+                if "percent" in f.header_kinds and close(f.value, f.step):
+                    return True
+                return abs(f.value) < 1 and f.step < 1 and close(f.value * 100, f.step * 100)
+            if claim.kind == "multiple":
+                return "multiple" in f.header_kinds and close(f.value, f.step)
+            return False
         if f.has_unit and not claim.has_unit:
             if f.kind == "amount":
-                return any(close(f.value, f.step, claim.value.scaleb(n), claim.step.scaleb(n)) for n in (3, 6, 9))
-            return not claim.has_currency and close(f.value, f.step)
+                if not claim.header_scales:
+                    return False
+                if f.currency and claim.header_currencies and f.currency not in claim.header_currencies:
+                    return False
+                return any(close(f.value, f.step, claim.value.scaleb(n), claim.step.scaleb(n)) for n in claim.header_scales)
+            if claim.has_currency:
+                return False
+            return f.kind in claim.header_kinds and close(f.value, f.step)
         return False
 
     out = []

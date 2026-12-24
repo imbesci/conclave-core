@@ -241,6 +241,19 @@ def build_spaces_router(db: Database) -> APIRouter:
             info = start_new_epoch(conn, new_space, None)
             new_permitted = set(info["permitted_label_ids"])
 
+            # Inherit the source space's verification mode so forking a required room never drops verification.
+            from .verification import current_check, room_modes
+
+            src_vmodes = room_modes(conn, space_id)
+            if src_vmodes["mode"] != "off":
+                conn.execute(
+                    """insert into space_verification (space_id, mode, changed_by)
+                       values (%s, %s, %s)
+                       on conflict (space_id) do update
+                       set mode = excluded.mode, changed_by = excluded.changed_by, changed_at = now()""",
+                    (new_space_id, src_vmodes["mode"], body.actor),
+                )
+
             # 1. Copy visible artifacts up to target timestamp (preserving versions, chunks, and IFC labels).
             src_artifacts = conn.execute(
                 """
@@ -384,6 +397,13 @@ def build_spaces_router(db: Database) -> APIRouter:
                     new_body["forked_from_space_id"] = space_id
                     new_body["forked_from_message_id"] = m["message_id"]
                     new_body["untrusted"] = True
+                    src_chk = current_check(conn, "message", m["message_id"])
+                    if (
+                        src_vmodes["effective"] == "required"
+                        or m_body.get("verification_required")
+                        or (src_chk and src_chk["required"])
+                    ):
+                        new_body["verification_required"] = True
                     new_kind = "agent"
                 else:
                     new_body = {**m_body}

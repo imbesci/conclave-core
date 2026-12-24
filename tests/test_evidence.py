@@ -65,7 +65,9 @@ def test_table_numbers_take_their_unit_from_the_header(claim, ok):
         ("18.2%", "margin: 0.182", True),  # a spreadsheet stores a percentage as a fraction
         ("18.2%", "dividend $0.182", False),
         ("-$12.5M", "Net income ($12.5) million", True),
-        ("$12.5M", "Net income (12.5)", True),  # an aside or a loss: the words around it decide, not this
+        ("-$12.5M", "P&L ($M) | Net income | (12.5)", True),
+        ("$12.5M", "P&L ($M) | Net income | (12.5)", False),  # accounting brackets mean a loss, not a positive figure
+        ("$12.5M", "Net income (12.5)", False),  # bare unitless loss must not pass as +$12.5M
         ("4.1x", "net leverage (4.10x) improved", True),
         ("(3.5)%", "down -3.5%", True),
         ("-3.5%", "rose 3.5%", False),
@@ -100,6 +102,28 @@ def test_the_same_figure_written_another_way(claim, source, ok):
 )
 def test_dates_match_when_the_source_is_at_least_as_precise(claim, source, ok):
     assert date_supported(dates_in(claim)[0], source) is ok
+
+
+@pytest.mark.parametrize(
+    ("claim", "source", "ok"),
+    [
+        ("$100M", "Debt is ¥100M", False),
+        ("$100M", "Debt is €100M", False),
+        ("$100M", "Debt is USD 100 million", True),
+        ("$50M", "Net Income: ($50M)", False),
+        ("-$50M", "Net Income: ($50M)", True),
+        ("$344B", "Fee was $344", False),
+        ("$344M", "Fee was $344", False),
+        ("12%", "Facility has 12 lenders", False),
+        ("$344M", "Revenue was 344", False),  # bare number with no scale header must not auto-scale
+        ("$344B", TABLE, False),  # table is in ($M), not ($B)
+        ("€344M", TABLE, False),  # table is in ($M), not (€M)
+        ("$350M", "guidance of $340–350M", True),  # second end of range inherits $ currency
+        ("€350M", "guidance of $340–350M", False),  # range currency mismatch
+    ],
+)
+def test_currency_sign_and_unitless_inflation_are_rejected(claim, source, ok):
+    assert figure_supported(one(claim), source) is ok
 
 
 def test_positions_point_into_the_text_as_written():

@@ -113,8 +113,8 @@ def answer_state(conn, msg: dict, viewer: str, mine: set[int], *, full: bool = F
         if state["status"] == "done" and c["verdict"] not in PASSING
     ]
     state["approvals"] = approvals_of(conn, "message", msg["message_id"], sha, viewer, mine)
-    state["can_approve"] = why_not_approve(conn, "message", msg, viewer) is None
-    state["reports"] = reports_of(conn, msg["message_id"])
+    state["can_approve"] = why_not_approve(conn, "message", msg, viewer, mine=mine) is None
+    state["reports"] = reports_of(conn, msg["message_id"], mine)
     return state
 
 
@@ -207,8 +207,11 @@ def build_verification_router(db: Database) -> APIRouter:
     @router.get("/v1/artifacts/{artifact_id}/workbook-check")
     def get_workbook_check(artifact_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
-            visible_artifact(conn, artifact_id, viewer)
-            return _workbook(current_check(conn, "workbook", artifact_id))
+            _art, _space, mine = visible_artifact(conn, artifact_id, viewer)
+            chk = current_check(conn, "workbook", artifact_id)
+            if chk and not label_set_readable(chk["label_ids"], mine):
+                chk = None
+            return _workbook(chk)
 
     @router.post("/v1/artifacts/{artifact_id}/workbook-check", status_code=201)
     def save_workbook_check(artifact_id: str, body: WorkbookCheckIn, _=EdgeOrCoreCaller) -> dict:

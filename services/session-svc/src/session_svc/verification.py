@@ -16,7 +16,8 @@ from collections.abc import Callable, Iterable
 from typing import Any, Literal
 
 from conclave_contracts import EvidenceRef
-from conclave_labels import label_set_readable
+from conclave_labels import Audience, label_set_readable, permitted_label_ids
+from conclave_policy import effective_platform_label_mode, groups_of, load_catalog
 from conclave_service import new_id
 
 from . import events
@@ -264,6 +265,37 @@ def _fail(conn, check_id: str, why: str) -> None:
     )
 
 
+def _include_fenced(check: dict) -> bool:
+    return check["subject_kind"] in ("approval", "release") or bool(check.get("required"))
+
+
+def approval_recipients(conn, approval_id: str) -> list[str]:
+    """Recipient principal ids / addresses recorded on an outgoing approval, if any."""
+    row = conn.execute("select summary from approval where approval_id = %s", (approval_id,)).fetchone()
+    if not row or not isinstance(row["summary"], dict):
+        return []
+    summary = row["summary"]
+    args = summary.get("args") if isinstance(summary.get("args"), dict) else summary
+    to = args.get("to")
+    if isinstance(to, str) and to.strip():
+        return [to.strip()]
+    if isinstance(to, list):
+        return [str(x).strip() for x in to if str(x).strip()]
+    return []
+
+
+def _recipient_permitted_labels(conn, check: dict) -> frozenset[int] | None:
+    """Labels readable by every recipient of an outgoing approval, or None when no recipient filter applies."""
+    if check["subject_kind"] != "approval":
+        return None
+    recipients = approval_recipients(conn, check["subject_id"])
+    if not recipients:
+        return None
+    catalog = load_catalog(conn)
+    audience = Audience.participants([groups_of(conn, r) for r in recipients], effective_platform_label_mode(conn))
+    return permitted_label_ids(catalog, audience)
+
+
 def _first_pass(conn, check: dict) -> None:
     """Split the content into claims, settle what the rules can, and hand the rest to one agent run."""
     content = _CONTENT[check["subject_kind"]](conn, check["subject_id"])
@@ -272,10 +304,16 @@ def _first_pass(conn, check: dict) -> None:
         return
     text, _, attached = content
     sources = run_sources(conn, check["root_task_id"]) if check["root_task_id"] else []
-    claims = split_claims(text, {i for s in sources for i in (s.object_ref, s.artifact_id, s.doc.split(":", 1)[-1]) if i})
+    rec_perm = _recipient_permitted_labels(conn, check)
+    usable_sources = [s for s in sources if rec_perm is None or s.label_id in rec_perm]
+    claims = split_claims(
+        text,
+        {i for s in usable_sources for i in (s.object_ref, s.artifact_id, s.doc.split(":", 1)[-1]) if i},
+        include_fenced=_include_fenced(check),
+    )
     for name in attached:
         claims.append(Claim(len(claims) + 1, len(text), len(text), f"Attached file: {name}", "file"))
-    known = ready(sources)
+    known = ready(usable_sources)
     found: dict[int, Finding] = {}
     for c in claims:
         done = check_by_rule(c, known)
@@ -306,7 +344,7 @@ def _first_pass(conn, check: dict) -> None:
         _finish(conn, check["check_id"])
         return
     enqueue_run(
-        conn, space_id=check["space_id"], requested_by=person, role="checker", prompt=_prompt(left, sources),
+        conn, space_id=check["space_id"], requested_by=person, role="checker", prompt=_prompt(left, usable_sources),
         purpose=PURPOSE, purpose_ref=check["check_id"], result_schema=RESULT_SCHEMA,
         group_key=f"verify:{check['space_id']}", group_limit=4,
     )  # fmt: skip
@@ -439,11 +477,17 @@ def _agent_done(conn, o: Outcome) -> None:
         return
     mine = run_sources(conn, o.task_id) if o.task_id else []
     earlier = run_sources(conn, check["root_task_id"]) if check["root_task_id"] else []
+    rec_perm = _recipient_permitted_labels(conn, check)
+    usable_earlier = [s for s in earlier if rec_perm is None or s.label_id in rec_perm]
+    usable_mine = [s for s in mine if rec_perm is None or s.label_id in rec_perm]
     # Re-split the same text rather than trust stored fragments: the figures and dates of each claim come from here.
     text, _, _ = content
-    ids = {i for s in earlier for i in (s.object_ref, s.artifact_id, s.doc.split(":", 1)[-1]) if i}
-    claims = {(_utf16(text, c.start), _utf16(text, c.end)): c for c in split_claims(text, ids)}
-    locate = _locator([*mine, *earlier])
+    ids = {i for s in usable_earlier for i in (s.object_ref, s.artifact_id, s.doc.split(":", 1)[-1]) if i}
+    claims = {
+        (_utf16(text, c.start), _utf16(text, c.end)): c
+        for c in split_claims(text, ids, include_fenced=_include_fenced(check))
+    }
+    locate = _locator([*usable_mine, *usable_earlier])
     answers = {a["n"]: a for a in reversed(o.result.get("claims") or [])}
     waiting = conn.execute(
         "select n, start_at, end_at from content_claim where check_id = %s and method is null order by n",
