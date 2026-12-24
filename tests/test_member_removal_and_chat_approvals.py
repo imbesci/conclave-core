@@ -106,14 +106,48 @@ def test_removed_room_member_cannot_approve_and_running_work_is_cancelled(apps):
             f"/v1/approvals/{apr['approval_id']}/decide",
             json={"principal_id": bob, "allow": True},
         )
-        assert r_dec.status_code != 200 or r_dec.json().get("status") != "approved", (
-            f"{label}: removed member approved {r_dec.status_code} {r_dec.text}"
-        )
+        assert r_dec.status_code == 403, f"{label}: removed member got {r_dec.status_code} {r_dec.text}"
         r_chk = s.get(
             f"/v1/approvals/{apr['approval_id']}/send-check",
             params={"args_digest": args_digest},
         )
         assert r_chk.status_code == 200 and not r_chk.json()["allowed"], f"{label}: send-check allowed {r_chk.json()}"
+
+
+def test_stranger_or_removed_member_cannot_read_settled_approval_via_decide(apps):
+    """POST /v1/approvals/{id}/decide must authorize non-pending approvals before returning, so neither
+    strangers nor removed members can read settled draft bodies via /decide."""
+    s = apps["session"]
+    t = _tag()
+    role = _ensure_role(s, f"lead_set_{t}")
+    alice, bob, mallory = f"alice_{t}", f"bob_{t}", f"mallory_{t}"
+    _seed_user(s, alice, "Alice")
+    _seed_user(s, bob, "Bob")
+    _seed_user(s, mallory, "Mallory")
+
+    room = s.post(
+        "/v1/spaces",
+        json={"kind": "private", "name": f"Settled Apr {t}", "created_by": alice, "members": [bob]},
+    ).json()["space_id"]
+    t1 = s.post("/v1/tasks", json={"space_id": room, "requested_by": bob, "agent_role": role}).json()["task_id"]
+    apr = s.post(
+        "/v1/approvals",
+        json={
+            "task_id": t1,
+            "tool": "actions.email_send",
+            "args_digest": f"sha256:set_{t}",
+            "summary": {"to": [alice], "subject": "Secret", "body": f"SECRET_SETTLED_BODY_{t}"},
+        },
+    ).json()
+    # Bob approves while still in the room.
+    assert s.post(f"/v1/approvals/{apr['approval_id']}/decide", json={"principal_id": bob, "allow": True}).status_code == 200
+    # Stranger Mallory cannot read the approved draft via /decide.
+    r_mal = s.post(f"/v1/approvals/{apr['approval_id']}/decide", json={"principal_id": mallory, "allow": True})
+    assert r_mal.status_code == 403 and f"SECRET_SETTLED_BODY_{t}" not in r_mal.text
+    # After Bob is removed, Bob cannot read the approved draft via /decide either.
+    s.delete(f"/v1/spaces/{room}/members/{bob}").raise_for_status()
+    r_bob = s.post(f"/v1/approvals/{apr['approval_id']}/decide", json={"principal_id": bob, "allow": True})
+    assert r_bob.status_code == 403 and f"SECRET_SETTLED_BODY_{t}" not in r_bob.text
 
 
 def test_email_approved_before_leaving_or_crossing_expiry_is_blocked_at_send_check(apps):

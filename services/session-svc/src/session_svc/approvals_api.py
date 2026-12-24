@@ -68,9 +68,16 @@ def _decide_approval_in_tx(
     ).fetchone()
     if not row:
         raise HTTPException(404, "unknown approval")
-    if row["status"] == "expired":
-        raise HTTPException(409, "approval has expired")
+    from .viewer_access import require_active_principal, viewer_may_read_approval
+
+    person = require_active_principal(conn, principal_id)
     if row["status"] != "pending":
+        if not viewer_may_read_approval(conn, row, principal_id, person=person):
+            raise HTTPException(403, "not authorized to decide this approval stage")
+        if row["status"] == "expired":
+            raise HTTPException(409, "approval has expired")
+        if row["status"] == "cancelled":
+            raise HTTPException(409, "approval was cancelled")
         return row
     task = _task(conn, row["task_id"])
     if task["status"] != "running":
