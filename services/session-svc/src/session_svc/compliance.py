@@ -22,6 +22,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .epochs import epoch_info, members, start_new_epoch
+from .jobs import periodic
 
 log = logging.getLogger("conclave.compliance")
 
@@ -93,6 +94,42 @@ def expire_wall_crossings(
     conn, *, space_id: str | None = None, principal_id: str | None = None
 ) -> list[dict]:
     """Expire overdue wall-crossings in deterministic space_id order, removing access & cancelling tasks."""
+    # Fast read-only probe against wall_crossing_active_idx / wall_crossing_expiry_idx so normal page loads
+    # never acquire write locks or allocate a transaction XID when nothing is overdue.
+    if space_id and principal_id:
+        due = conn.execute(
+            """
+            select 1 from wall_crossing
+            where status = 'approved' and expires_at <= now() and space_id = %s and principal_id = %s
+            limit 1
+            """,
+            (space_id, principal_id),
+        ).fetchone()
+    elif space_id:
+        due = conn.execute(
+            """
+            select 1 from wall_crossing
+            where status = 'approved' and expires_at <= now() and space_id = %s
+            limit 1
+            """,
+            (space_id,),
+        ).fetchone()
+    elif principal_id:
+        due = conn.execute(
+            """
+            select 1 from wall_crossing
+            where status = 'approved' and expires_at <= now() and principal_id = %s
+            limit 1
+            """,
+            (principal_id,),
+        ).fetchone()
+    else:
+        due = conn.execute(
+            "select 1 from wall_crossing where status = 'approved' and expires_at <= now() limit 1"
+        ).fetchone()
+    if not due:
+        return []
+
     if space_id and principal_id:
         overdue = conn.execute(
             """
@@ -112,6 +149,16 @@ def expire_wall_crossings(
             returning crossing_id, principal_id, space_id
             """,
             (space_id,),
+        ).fetchall()
+    elif principal_id:
+        overdue = conn.execute(
+            """
+            update wall_crossing
+            set status = 'expired', revoked_at = now()
+            where status = 'approved' and expires_at <= now() and principal_id = %s
+            returning crossing_id, principal_id, space_id
+            """,
+            (principal_id,),
         ).fetchall()
     else:
         overdue = conn.execute(
@@ -135,6 +182,12 @@ def expire_wall_crossings(
         )
         out.append({"crossing_id": row["crossing_id"], "principal_id": row["principal_id"], **effect})
     return out
+
+
+@periodic("expire-wall-crossings", seconds=10)
+def _expire_wall_crossings_job(conn) -> int:
+    """Periodic backstop expiring overdue wall-crossings even when nobody opens the room."""
+    return len(expire_wall_crossings(conn))
 
 
 class WallCrossingIn(BaseModel):
