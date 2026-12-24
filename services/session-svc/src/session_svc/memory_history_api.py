@@ -186,8 +186,11 @@ def build_memory_history_router(db: Database) -> APIRouter:
                 # M13: Always copy canonical body & task_id from source message so pin authorship cannot be spoofed.
                 if task_id and src_msg.get("task_id") and task_id != src_msg["task_id"]:
                     raise HTTPException(400, "task_id does not match source_message_id")
-                labels = sorted(set(labels) | set(src_msg["label_ids"]))
-                epoch = int(src_msg["epoch"])
+                from .viewer_access import effective_thread_visibility
+
+                epoch, labels, _rid = effective_thread_visibility(
+                    conn, space, epoch=int(src_msg["epoch"]), label_ids=labels, source_message=src_msg
+                )
                 task_id = src_msg.get("task_id")
                 raw_text = str(src_body.get("text") or "").strip()
                 # Pass2-#15: Explicitly mark when a long answer was truncated at the 4,000-char memory cap.
@@ -220,8 +223,15 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     mem and not thread_root_visible(conn, space, min_ep, set(mine), task.get("thread_root_id"))
                 ):
                     raise HTTPException(404, "unknown task")
-                labels = sorted(set(labels) | set(_context_label_set(conn, task)))
-                epoch = int(task["epoch"])
+                from .viewer_access import effective_thread_visibility
+
+                epoch, labels, _rid = effective_thread_visibility(
+                    conn,
+                    space,
+                    epoch=int(task["epoch"]),
+                    label_ids=set(labels) | set(_context_label_set(conn, task)),
+                    task=task,
+                )
                 ut = conn.execute(
                     """select exists (
                          select 1 from read_log
@@ -274,7 +284,9 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     pin_truncated,
                 ),
             ).fetchone()
-            hub.publish_space_event(space_id, "memory", epoch=epoch, conn=conn)
+            hub.publish_space_event(
+                space_id, "memory", epoch=epoch, vis_epoch=epoch, vis_labels=labels, conn=conn
+            )
         return {**dict(row), "created_by_name": creator["display_name"]}
 
 
@@ -346,7 +358,14 @@ def build_memory_history_router(db: Database) -> APIRouter:
                 raise HTTPException(403, "only the author of this pin can unpin it in a private room")
             conn.execute("select set_config('conclave.actor', %s, true)", (actor,))
             conn.execute("delete from memory where memory_id = %s", (memory_id,))
-            hub.publish_space_event(space_id, "memory", epoch=int(space["current_epoch"]), conn=conn)
+            hub.publish_space_event(
+                space_id,
+                "memory",
+                epoch=int(row["epoch"]),
+                vis_epoch=int(row["epoch"]),
+                vis_labels=list(row["label_ids"] or []),
+                conn=conn,
+            )
         return {"deleted": True, "memory_id": memory_id}
 
     @router.get("/v1/tasks/{task_id}/memories")

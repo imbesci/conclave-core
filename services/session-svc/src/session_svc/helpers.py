@@ -67,17 +67,14 @@ def _rescope_principal_spaces(
                 ).allowed
             if not qualifies or not barrier_ok:
                 from .bridge import disable_bindings_for_removed_member
+                from .viewer_access import cancel_member_work_in_space
 
                 conn.execute(
                     "delete from space_member where space_id = %s and principal_id = %s",
                     (space["space_id"], principal_id),
                 )
                 disable_bindings_for_removed_member(conn, space["space_id"], principal_id)
-                conn.execute(
-                    """update task set status = 'cancelled', ended_at = now()
-                       where space_id = %s and requested_by = %s and status = 'running'""",
-                    (space["space_id"], principal_id),
-                )
+                cancel_member_work_in_space(conn, space["space_id"], principal_id)
                 changed.append({"space_id": space["space_id"], "removed": True})
             continue
         if space["kind"] == "private" and barrier_changed and person:
@@ -91,17 +88,14 @@ def _rescope_principal_spaces(
                 conflict_pairs=barrier_conflicts(conn),
             ).allowed:
                 from .bridge import disable_bindings_for_removed_member
+                from .viewer_access import cancel_member_work_in_space
 
                 conn.execute(
                     "delete from space_member where space_id = %s and principal_id = %s",
                     (space["space_id"], principal_id),
                 )
                 disable_bindings_for_removed_member(conn, space["space_id"], principal_id)
-                conn.execute(
-                    """update task set status = 'cancelled', ended_at = now()
-                       where space_id = %s and requested_by = %s and status = 'running'""",
-                    (space["space_id"], principal_id),
-                )
+                cancel_member_work_in_space(conn, space["space_id"], principal_id)
                 info = start_new_epoch(conn, space, "revocation")
                 _event(
                     conn,

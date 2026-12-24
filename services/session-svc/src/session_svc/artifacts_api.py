@@ -670,6 +670,9 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 if not parent:
                     raise HTTPException(404, "unknown artifact series")
 
+            from .viewer_access import effective_thread_visibility
+
+            art_epoch = int(task["epoch"])
             if parent is not None:
                 if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > task["epoch"]):
                     raise HTTPException(404, "unknown parent artifact")
@@ -684,6 +687,11 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 version = int(locked["mv"] or 1) + 1
                 parent_id = parent["artifact_id"]
                 lids = sorted(set(lids) | set(parent["label_ids"] or []))
+                if space["kind"] == "private":
+                    art_epoch = min(art_epoch, int(parent["epoch"]))
+            art_epoch, lids, root_id = effective_thread_visibility(
+                conn, space, epoch=art_epoch, label_ids=lids, task=task
+            )
 
             artifact_id = new_id("art")
             if not series_id:
@@ -694,7 +702,7 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 else _default_filename(body.title, body.render_mode)
             )
             mime = infer_mime_type(body.render_mode, clean_name)
-            uri = f"inline://{space['space_id']}/e{task['epoch']}/{artifact_id}"
+            uri = f"inline://{space['space_id']}/e{art_epoch}/{artifact_id}"
             size_bytes = len(content.encode("utf-8"))
             meta = {
                 "raw_sha256": sha,
@@ -716,7 +724,7 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 (
                     artifact_id,
                     space["space_id"],
-                    int(task["epoch"]),
+                    art_epoch,
                     task_id,
                     lids,
                     uri,
@@ -734,7 +742,15 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                     json.dumps(meta),
                 ),
             )
-            hub.publish_space_event(space["space_id"], "artifact", epoch=int(task["epoch"]), conn=conn)
+            hub.publish_space_event(
+                space["space_id"],
+                "artifact",
+                epoch=art_epoch,
+                thread_root_id=root_id,
+                vis_epoch=art_epoch,
+                vis_labels=lids,
+                conn=conn,
+            )
             return {
                 "artifact_id": artifact_id,
                 "series_id": series_id,
@@ -834,9 +850,15 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 raise HTTPException(400, "artifact title cannot be empty")
             new_title = (body.title or parent["title"] or parent["name"]).strip()[:160]
             content, sha = _sanitize_content(conn, render_mode, updated, new_title, body.summary)
+            from .viewer_access import effective_thread_visibility
+
             lids = sorted(set(_task_taint_labels(conn, task, space)) | set(parent["label_ids"] or []))
             if not label_set_readable(lids, permitted):
                 raise HTTPException(403, "revised artifact taint labels exceed current room epoch")
+            rev_epoch = min(int(task["epoch"]), int(parent["epoch"])) if space["kind"] == "private" else int(task["epoch"])
+            rev_epoch, lids, root_id = effective_thread_visibility(
+                conn, space, epoch=rev_epoch, label_ids=lids, task=task
+            )
 
             series_id = parent["series_id"]
             conn.execute("select artifact_id from artifact where series_id = %s for update", (series_id,))
@@ -845,7 +867,7 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
             ).fetchone()
             next_version = int(max_row["mv"] or 1) + 1
             new_art_id = new_id("art")
-            uri = f"inline://{space['space_id']}/e{task['epoch']}/{new_art_id}"
+            uri = f"inline://{space['space_id']}/e{rev_epoch}/{new_art_id}"
             size_bytes = len(content.encode("utf-8"))
             meta = {
                 **(parent.get("meta") if isinstance(parent.get("meta"), dict) else {}),
@@ -867,7 +889,7 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 (
                     new_art_id,
                     space["space_id"],
-                    int(task["epoch"]),
+                    rev_epoch,
                     task_id,
                     lids,
                     uri,
@@ -885,7 +907,15 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                     json.dumps(meta),
                 ),
             )
-            hub.publish_space_event(space["space_id"], "artifact", epoch=int(task["epoch"]), conn=conn)
+            hub.publish_space_event(
+                space["space_id"],
+                "artifact",
+                epoch=rev_epoch,
+                thread_root_id=root_id,
+                vis_epoch=rev_epoch,
+                vis_labels=lids,
+                conn=conn,
+            )
             return {
                 "artifact_id": new_art_id,
                 "series_id": series_id,

@@ -379,6 +379,11 @@ def may_send(conn, approval_id: str, args_digest: str) -> tuple[bool, str]:
         return False, "blocked: this was not approved"
     if row["args_digest"] != args_digest:
         return False, "blocked: the content is not what was approved"
+    from .viewer_access import approval_still_authorized_to_send
+
+    ok, why = approval_still_authorized_to_send(conn, row)
+    if not ok:
+        return False, why
     if leaves_firm(row["tool"]):
         task = conn.execute("select * from task where task_id = %s", (row["task_id"],)).fetchone()
         if not task:

@@ -23,14 +23,131 @@ VIEWER_ACCESS_FUNCTIONS = frozenset(
         "thread_root_visible",
         "hidden_thread_roots",
         "live_thread_visibility",
+        "effective_thread_visibility",
         "visible_thread",
         "message_visible_in_scope",
         "visible_message",
         "visible_task",
         "visible_artifact_scope",
         "visible_artifact",
+        "is_active_compliance",
+        "approval_has_compliance_stage",
+        "compliance_may_see_space_item",
+        "viewer_may_read_approval",
+        "cancel_member_work_in_space",
+        "approval_still_authorized_to_send",
     }
 )
+
+# Direct Compliance/admin role checks outside viewer_access. A room/content route that calls viewer_access
+# (e.g., require_active_principal) and then branches on one of these roles can silently skip room/item visibility.
+ROLE_CHECK_STRINGS = frozenset({"is_compliance", "compliance_admin", "platform_admin", "division_admin"})
+ROLE_CHECK_CALLS = frozenset(
+    {
+        "has_role",
+        "_require_compliance",
+        "_require_platform_admin",
+        "_require_division_admin",
+        "_require_platform_or_compliance",
+    }
+)
+# Centralized helpers that implement stage/visibility rules rather than caller-side bypasses.
+CENTRAL_ROLE_HELPERS = frozenset(
+    {
+        ("viewer_access", "is_active_compliance"),
+        ("viewer_access", "compliance_may_see_space_item"),
+        ("viewer_access", "viewer_may_read_approval"),
+        ("viewer_access", "approval_still_authorized_to_send"),
+        ("approval_engine", "can_decide_approval_stage"),
+        ("notify_events", "deciders"),
+    }
+)
+
+# Reviewed routes that legitimately inspect Compliance/admin roles for governance, policy, or admin actions.
+# Room-content reads (/v1/approvals, /v1/approvals/{id}, /v1/lineage, /v1/citations, /v1/tasks/{id}/details,
+# /v1/spaces/{id}/messages*, /v1/artifacts*, /v1/spaces/{id}/memories, /v1/search, /v1/grids*, /v1/monitors*,
+# /v1/scenarios*) MUST NEVER be added here — they must delegate to viewer_access.
+ROLE_CHECK_ALLOWLIST: dict[tuple[str, str], str] = {
+    # Compliance/admin audit & governance queues (C1-redacted or explicit Compliance workflows)
+    ("GET", "/v1/audit/entitlements"): "compliance audit stream (C1 allow-list redacted)",
+    ("GET", "/v1/audit/events"): "compliance audit stream (C1 allow-list redacted)",
+    ("GET", "/v1/audit/token-mints"): "compliance audit stream (C1 allow-list redacted)",
+    ("GET", "/v1/wall-crossings"): "compliance wall-crossing governance queue",
+    ("POST", "/v1/wall-crossings/{crossing_id}/decide"): "compliance wall-crossing decision",
+    ("POST", "/v1/wall-crossings/{crossing_id}/revoke"): "compliance wall-crossing revocation",
+    ("GET", "/v1/releases"): "compliance controlled-release queue",
+    ("POST", "/v1/releases/{release_id}/decide"): "compliance controlled-release decision",
+    ("GET", "/v1/barriers/conflicts"): "compliance/platform barrier conflict list",
+    ("POST", "/v1/barriers/conflicts"): "compliance barrier conflict upsert",
+    ("DELETE", "/v1/barriers/conflicts"): "compliance barrier conflict delete",
+    # Approval policies, simulation & send-checks (policy CRUD & release verification)
+    ("GET", "/v1/approval-policies"): "approval policy catalog filtered by role",
+    ("POST", "/v1/approval-policies"): "approval policy upsert by platform/compliance/division admin",
+    ("PATCH", "/v1/approval-policies/{policy_id}"): "approval policy toggle by owner tier",
+    ("DELETE", "/v1/approval-policies/{policy_id}"): "approval policy delete by owner tier",
+    ("PUT", "/v1/approval-policies/{policy_id}/outside"): "outside-app decision toggle by policy owner",
+    ("POST", "/v1/policies/simulate-approval"): "policy simulation returns policy IDs/stages only (no room content)",
+    ("GET", "/v1/send-checks/{kind}/{subject_id}"): "verification gate for approval/release deciders",
+    ("POST", "/v1/send-checks/{kind}/{subject_id}/accept"): "claim acceptance for approval/release deciders",
+    ("POST", "/v1/send-checks/{kind}/{subject_id}/retry"): "check retry for approval/release deciders",
+    ("GET", "/v1/inbox"): "candidate narrowing before filtering every approval via can_decide_approval_stage",
+    # Division/room admin mutations & bridge management (enforce member-only on private rooms, False on personal)
+    ("GET", "/v1/admin/division-spaces"): "division space admin directory (division spaces only)",
+    ("GET", "/v1/divisions"): "division catalog filtered by role",
+    ("POST", "/v1/divisions"): "division upsert by platform/compliance admin",
+    ("PATCH", "/v1/divisions/{division_id}"): "division settings update by admin",
+    ("POST", "/v1/divisions/{division_id}/spaces"): "division space creation by admin",
+    ("POST", "/v1/spaces/{space_id}/admission/preview"): "division admission preview by admin",
+    ("PATCH", "/v1/spaces/{space_id}/admission"): "division admission update by admin",
+    ("GET", "/v1/spaces/{space_id}/verification-setting"): "room verification setting (checked after room_scope)",
+    ("PUT", "/v1/spaces/{space_id}/verification-setting"): "room verification setting update (checked after room_scope)",
+    ("DELETE", "/v1/spaces/{space_id}/memories/{memory_id}"): "division-admin unpin (strictly after room_scope)",
+    ("PATCH", "/v1/spaces/{space_id}/artifacts/{artifact_id}/comments/{comment_id}"): "division-admin resolve (strictly after viewer_artifact)",
+    ("GET", "/v1/playbooks"): "division playbook list via can_view_playbook",
+    ("POST", "/v1/playbooks"): "division playbook creation by admin",
+    ("GET", "/v1/playbooks/{playbook_id}"): "division playbook read via can_view_playbook",
+    ("PATCH", "/v1/playbooks/{playbook_id}/schedule"): "division playbook schedule toggle by admin",
+    ("GET", "/v1/skills"): "skill catalog (global/division admin; personal is owner-only)",
+    ("POST", "/v1/skills"): "skill creation (global/division admin; personal is owner-only)",
+    ("PATCH", "/v1/skills/{skill_id}"): "skill edit (global/division admin; personal is owner-only)",
+    ("DELETE", "/v1/skills/{skill_id}"): "skill delete (global/division admin; personal is owner-only)",
+    ("POST", "/v1/skills/{skill_id}/render"): "skill render (global/division; personal is owner-only)",
+    ("GET", "/v1/channel-bindings"): "bridge management (member-only on private, False on personal)",
+    ("POST", "/v1/channel-bindings"): "bridge creation (member-only on private, False on personal)",
+    ("PATCH", "/v1/channel-bindings/{binding_id}"): "bridge update (member-only on private, False on personal)",
+    ("DELETE", "/v1/channel-bindings/{binding_id}"): "bridge delete (member-only on private, False on personal)",
+    ("POST", "/v1/channel-bindings/{binding_id}/confirm-link"): "bridge user-link self-confirmation",
+    ("GET", "/v1/channel-bindings/{binding_id}/deliveries"): "bridge delivery log (member-only on private, False on personal)",
+    ("POST", "/v1/channel-bindings/{binding_id}/rotate-secret"): "bridge secret rotation (member-only on private, False on personal)",
+    ("POST", "/v1/bridges/{provider}/callback"): "bridge signed callback (stricter SoD check for platform creator)",
+    # Internal task/delivery/chat routes calling bridge._check_bridge_egress or service-principal invariant guard
+    ("POST", "/v1/approvals"): "agent approval creation calling bridge egress check",
+    ("POST", "/v1/approvals/{approval_id}/decide"): "approval decision calling bridge egress check",
+    ("POST", "/v1/chat/{provider}/events"): "chat adapter event calling bridge egress check & service-account guard",
+    ("POST", "/v1/tasks"): "task creation enforcing service principals cannot hold is_compliance",
+    ("POST", "/v1/tasks/check-tool-approval"): "agent tool gate calling policy eval & bridge egress check",
+    ("POST", "/v1/tasks/{task_id}/deliver"): "agent task delivery calling bridge egress check",
+    # Platform configuration, secrets, notifications admin, model quality & identity/SCIM
+    ("POST", "/v1/config/platform"): "platform config update by platform/compliance admin",
+    ("GET", "/v1/config/provider-secrets"): "provider secrets metadata (platform_admin only)",
+    ("PUT", "/v1/config/provider-secrets/{provider}"): "provider secret write (platform_admin only)",
+    ("DELETE", "/v1/config/provider-secrets/{provider}"): "provider secret delete (platform_admin only)",
+    ("POST", "/v1/connectors"): "connector registration (platform_admin only)",
+    ("GET", "/v1/model-quality"): "verification quality metrics (platform_admin only)",
+    ("GET", "/v1/notification-channels"): "notification channel admin status",
+    ("PATCH", "/v1/notification-channels/{channel}"): "notification channel config (platform_admin only)",
+    ("POST", "/v1/roles"): "RBAC role grant (platform/compliance admin)",
+    ("DELETE", "/v1/roles"): "RBAC role revoke (platform/compliance admin)",
+    ("POST", "/v1/entitlements/reconcile"): "compliance entitlement reconciliation",
+    ("POST", "/v1/auth/entra-sync"): "IdP JIT user/role sync",
+    ("POST", "/v1/principals"): "service-authenticated principal seed/upsert",
+    ("GET", "/v1/principals/{principal_id}"): "service-authenticated principal profile lookup",
+    ("GET", "/scim/v2/Users"): "SCIM user list",
+    ("POST", "/scim/v2/Users"): "SCIM user create",
+    ("GET", "/scim/v2/Users/{principal_id}"): "SCIM user read",
+    ("PATCH", "/scim/v2/Users/{principal_id}"): "SCIM user patch",
+    ("PUT", "/scim/v2/Users/{principal_id}"): "SCIM user replace",
+}
 
 VIEWER_PARAM_NAMES = frozenset(
     {
@@ -301,3 +418,136 @@ def test_guard_catches_unprotected_synthetic_handler():
     func_calls_ok = {("synthetic_api", "get_secret_notes"): {"room_scope", "execute"}}
     mod_imports_ok = {"synthetic_api": {"room_scope": ("viewer_access", "room_scope")}}
     assert "room_scope" in _uses_viewer_access("synthetic_api", "get_secret_notes", func_calls_ok, mod_imports_ok)
+
+
+def _collect_role_checks() -> dict[tuple[str, str], set[str]]:
+    """Map ``(module, function)`` -> direct Compliance/admin role checks found in its AST."""
+    out: dict[tuple[str, str], set[str]] = {}
+    for py in sorted(SESSION_SVC_DIR.glob("*.py")):
+        tree = ast.parse(py.read_text(), filename=str(py))
+        mod = py.stem
+
+        class _RoleVisitor(ast.NodeVisitor):
+            def __init__(self, module_name: str) -> None:
+                self._mod = module_name
+
+            def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+                hits: set[str] = set()
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and sub.value in ROLE_CHECK_STRINGS:
+                        hits.add(sub.value)
+                    elif isinstance(sub, ast.Attribute) and sub.attr == "is_compliance":
+                        hits.add("is_compliance")
+                    elif isinstance(sub, ast.Call):
+                        f = sub.func
+                        name = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else "")
+                        if name in ROLE_CHECK_CALLS:
+                            hits.add(name)
+                if hits:
+                    out[(self._mod, node.name)] = hits
+                self.generic_visit(node)
+
+            visit_AsyncFunctionDef = visit_FunctionDef  # type: ignore[assignment]
+
+        _RoleVisitor(mod).visit(tree)
+    return out
+
+
+def _direct_role_checks(
+    mod: str,
+    fn_name: str,
+    func_calls: dict[tuple[str, str], set[str]],
+    mod_imports: dict[str, dict[str, tuple[str, str]]],
+    role_hits: dict[tuple[str, str], set[str]],
+    *,
+    depth: int = 0,
+    seen: set[tuple[str, str]] | None = None,
+) -> set[str]:
+    """Return any Compliance/admin role checks reachable from ``(mod, fn_name)`` outside centralized helpers."""
+    seen = seen if seen is not None else set()
+    if (
+        (mod, fn_name) in seen
+        or depth > 6
+        or mod == "viewer_access"
+        or (mod, fn_name) in CENTRAL_ROLE_HELPERS
+    ):
+        return set()
+    seen.add((mod, fn_name))
+    found: set[str] = set()
+    if (mod, fn_name) in role_hits:
+        found.add(f"{mod}.{fn_name}:{sorted(role_hits[(mod, fn_name)])}")
+    for callee in func_calls.get((mod, fn_name), set()):
+        target = (mod, callee) if (mod, callee) in func_calls else mod_imports.get(mod, {}).get(callee)
+        if target:
+            found |= _direct_role_checks(
+                target[0], target[1], func_calls, mod_imports, role_hits, depth=depth + 1, seen=seen
+            )
+    return found
+
+
+def test_room_content_routes_do_not_bypass_viewer_access_with_role_checks(apps):
+    """Fail if any endpoint (especially one that calls viewer_access) performs an unlisted direct Compliance or
+    admin role check that could skip room/item visibility rules (Findings 2 & 3)."""
+    from session_svc.app import app
+
+    func_calls, mod_imports = _build_call_graph()
+    role_hits = _collect_role_checks()
+    routes = _collect_routes(app)
+
+    # Core content-read endpoints must NEVER rely on caller-side Compliance/admin role checks.
+    for forbidden in (
+        ("GET", "/v1/approvals"),
+        ("GET", "/v1/approvals/{approval_id}"),
+        ("GET", "/v1/lineage"),
+        ("GET", "/v1/citations"),
+        ("GET", "/v1/tasks/{task_id}/details"),
+        ("GET", "/v1/spaces/{space_id}/messages"),
+        ("GET", "/v1/spaces/{space_id}/messages/page"),
+        ("GET", "/v1/spaces/{space_id}/messages/{message_id}"),
+        ("GET", "/v1/spaces/{space_id}/memories"),
+        ("GET", "/v1/artifacts/{artifact_id}"),
+        ("POST", "/v1/search"),
+    ):
+        assert forbidden not in ROLE_CHECK_ALLOWLIST, f"Content read route {forbidden} must not bypass viewer_access!"
+
+    violations: list[str] = []
+    for full_path, route in sorted(routes, key=lambda x: (x[0], sorted(x[1].methods))):
+        ep = route.endpoint
+        mod = ep.__module__.split(".")[-1]
+        fn = ep.__name__
+        hits = _direct_role_checks(mod, fn, func_calls, mod_imports, role_hits)
+        if not hits:
+            continue
+        for method in sorted(route.methods):
+            if (method, full_path) not in ROLE_CHECK_ALLOWLIST:
+                violations.append(f"{method} {full_path} ({mod}.{fn}) -> {sorted(hits)}")
+
+    assert not violations, (
+        "Routes may not inspect Compliance/admin roles outside session_svc.viewer_access "
+        "(use compliance_may_see_space_item / viewer_may_read_approval instead):\n- "
+        + "\n- ".join(violations)
+    )
+
+
+def test_guard_catches_role_bypass_after_calling_viewer_access():
+    """Self-test: a handler that calls require_active_principal AND THEN checks is_compliance to skip
+    membership/visibility checks passes the basic helper check but FAILS the role-bypass guard."""
+    # Handler calls require_active_principal (passes basic check) then branches on is_compliance (caught!)
+    func_calls = {("leaky_api", "read_private_draft"): {"require_active_principal", "execute"}}
+    mod_imports = {"leaky_api": {"require_active_principal": ("viewer_access", "require_active_principal")}}
+    role_hits = {("leaky_api", "read_private_draft"): {"is_compliance"}}
+
+    assert _uses_viewer_access("leaky_api", "read_private_draft", func_calls, mod_imports)
+    assert _direct_role_checks("leaky_api", "read_private_draft", func_calls, mod_imports, role_hits), (
+        "Guard failed to catch a handler that called viewer_access and then checked is_compliance!"
+    )
+
+    # Safe handler delegates Compliance visibility to viewer_access.compliance_may_see_space_item (no bypass!)
+    safe_calls = {("safe_api", "read_private_draft"): {"require_active_principal", "compliance_may_see_space_item"}}
+    safe_imports = {
+        "safe_api": {
+            "require_active_principal": ("viewer_access", "require_active_principal"),
+            "compliance_may_see_space_item": ("viewer_access", "compliance_may_see_space_item"),
+        }
+    }
+    assert not _direct_role_checks("safe_api", "read_private_draft", safe_calls, safe_imports, {})

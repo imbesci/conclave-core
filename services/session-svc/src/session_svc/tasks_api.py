@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from .bridge import dispatch_pending_bridge_deliveries, publish_space_answer_to_bridges
 from .citations_api import _task_sources
 from .compliance import expire_wall_crossings
-from .config_api import can_decide_approval_stage, latest_platform_config
+from .config_api import latest_platform_config
 from .epochs import epoch_info, members
 from .helpers import (
     _context_label_set,
@@ -32,8 +32,8 @@ from .live import hub
 from .scheduler import finalize_playbook_run, service_principal_id
 from .threads import require_thread
 from .viewer_access import (
+    effective_thread_visibility,
     hidden_thread_roots,
-    live_thread_visibility,
     room_scope,
     visible_task,
 )
@@ -347,27 +347,20 @@ def build_tasks_router(db: Database) -> APIRouter:
             ]
             label_ids = _context_label_set(conn, task)
             can_read_context = label_set_readable(label_ids, mine)
-            viewer_row = conn.execute(
-                "select is_compliance, active from principal where principal_id = %s", (viewer,)
-            ).fetchone()
-            viewer_is_comp = bool(
-                viewer_row and viewer_row.get("is_compliance") and viewer_row.get("active", True)
-            )
-            raw_approvals = (
-                conn.execute(
-                    "select approval_id, task_id, approver, tool, summary, status, policy_id, stages, current_stage, expires_at, decision_reason, created_at, decided_at from approval where task_id = any(%s) order by created_at",
-                    ([c["task_id"] for c in children],),
-                ).fetchall()
-                if (can_read_context or viewer_is_comp)
-                else []
-            )
-            # C1: strip full draft `body` from task-details approvals unless viewer is the approver,
-            # an eligible current-stage approver, or active Compliance.
+            from .viewer_access import compliance_may_see_space_item, viewer_may_read_approval
+
+            all_task_approvals = conn.execute(
+                "select approval_id, task_id, approver, tool, summary, status, policy_id, stages, current_stage, expires_at, decision_reason, created_at, decided_at from approval where task_id = any(%s) order by created_at",
+                ([c["task_id"] for c in children],),
+            ).fetchall()
+            # C1 + single Compliance rule: strip full draft `body` unless viewer is authorized via
+            # viewer_may_read_approval; only show context-restricted approvals when Compliance oversight applies.
             approvals = []
-            for ap in raw_approvals:
+            for ap in all_task_approvals:
+                if not can_read_context and not compliance_may_see_space_item(conn, space, viewer, approval=ap):
+                    continue
                 summary = dict(ap["summary"]) if isinstance(ap["summary"], dict) else {}
-                ok_stage, _ = can_decide_approval_stage(conn, ap, viewer)
-                if ap["approver"] != viewer and not ok_stage and not viewer_is_comp:
+                if not viewer_may_read_approval(conn, ap, viewer):
                     summary.pop("body", None)
                 approvals.append({**ap, "summary": summary})
             prompt_msg = conn.execute(
@@ -424,10 +417,10 @@ def build_tasks_router(db: Database) -> APIRouter:
             tree_rows = conn.execute(
                 """
                 with recursive tree as (
-                  select task_id, root_task_id, space_id, epoch from task where task_id = %s
-                  union all select t.task_id, t.root_task_id, t.space_id, t.epoch from task t join tree on t.parent_task_id = tree.task_id
+                  select task_id, root_task_id, space_id, epoch, thread_root_id from task where task_id = %s
+                  union all select t.task_id, t.root_task_id, t.space_id, t.epoch, t.thread_root_id from task t join tree on t.parent_task_id = tree.task_id
                 )
-                select task_id, root_task_id, space_id, epoch from tree order by task_id
+                select task_id, root_task_id, space_id, epoch, thread_root_id from tree order by task_id
                 """,
                 (task_id,),
             ).fetchall()
@@ -444,18 +437,32 @@ def build_tasks_router(db: Database) -> APIRouter:
                         (json.dumps(body.usage, default=str), task_id),
                     )
                 root_row = tree_rows[0]
+                sp_row = conn.execute(
+                    "select space_id, kind from space where space_id = %s", (root_row["space_id"],)
+                ).fetchone()
+                eff_epoch, eff_labels, tr_id = (
+                    effective_thread_visibility(conn, sp_row, epoch=int(root_row["epoch"]), task=root_row)
+                    if sp_row
+                    else (int(root_row["epoch"]), [], root_row.get("thread_root_id"))
+                )
                 hub.clear_task(
                     root_row["space_id"],
                     root_row["root_task_id"],
                     int(root_row["epoch"]),
                     terminal=True,
+                    thread_root_id=tr_id,
+                    vis_epoch=eff_epoch,
+                    vis_labels=eff_labels,
                     conn=conn,
                 )
                 hub.publish_space_event(
                     root_row["space_id"],
                     "status",
-                    epoch=int(root_row["epoch"]),
+                    epoch=eff_epoch,
                     task_id=root_row["root_task_id"],
+                    thread_root_id=tr_id,
+                    vis_epoch=eff_epoch,
+                    vis_labels=eff_labels,
                     conn=conn,
                 )
                 if body.status in ("cancelled", "failed"):
@@ -538,6 +545,9 @@ def build_tasks_router(db: Database) -> APIRouter:
                     409, {"error": "task_not_deliverable", "reason": "task was cancelled or revoked"}
                 )
             label_ids = _context_label_set(conn, task)
+            eff_epoch, eff_labels, tr_id = effective_thread_visibility(
+                conn, space, epoch=int(task["epoch"]), label_ids=label_ids, task=root
+            )
             sources = _task_sources(conn, task["root_task_id"])
             enriched_body = {**payload.body}
             if sources and "sources" not in enriched_body:
@@ -570,12 +580,12 @@ def build_tasks_router(db: Database) -> APIRouter:
                         (
                             message_id,
                             space["space_id"],
-                            task["epoch"],
+                            eff_epoch,
                             payload.author,
                             json.dumps(enriched_body),
-                            label_ids,
+                            eff_labels,
                             task_id,
-                            root.get("thread_root_id"),
+                            tr_id,
                         ),
                     )
                     if payload.failed:
@@ -593,18 +603,18 @@ def build_tasks_router(db: Database) -> APIRouter:
                             message_id=message_id,
                             summary_text=str(enriched_body.get("text") or ""),
                             sources=sources,
-                            epoch=task["epoch"],
-                            label_ids=label_ids,
+                            epoch=eff_epoch,
+                            label_ids=eff_labels,
                         )
                         # Publish flow-checked Adaptive Card / Slack Block Kit card to any bound Teams/Slack channels.
                         publish_space_answer_to_bridges(
                             conn,
                             space=space,
-                            epoch=task["epoch"],
+                            epoch=eff_epoch,
                             permitted_label_ids=permitted,
                             message_id=message_id,
                             text=str(enriched_body.get("text") or ""),
-                            label_ids=label_ids,
+                            label_ids=eff_labels,
                             sources=sources,
                             diff=pb_run["diff_summary"] if pb_run else None,
                             outbox=outbox,
@@ -613,7 +623,7 @@ def build_tasks_router(db: Database) -> APIRouter:
                         "delivered_to": "space",
                         "space_id": space["space_id"],
                         "message_id": message_id,
-                        "label_ids": label_ids,
+                        "label_ids": eff_labels,
                         **(
                             {"playbook_run_id": pb_run["run_id"], "material_change": pb_run["material_change"]}
                             if pb_run
@@ -632,8 +642,8 @@ def build_tasks_router(db: Database) -> APIRouter:
                         409,
                         {"error": "task_not_deliverable", "reason": "division policy changed during scheduled brief"},
                     )
-                # Verify the requester can still read every source before delivering privately.
-                elif not label_set_readable(label_ids, viewer_permitted(conn, root["requested_by"])):
+                # Verify the requester can still read every source (and thread root) before delivering privately.
+                elif not label_set_readable(eff_labels, viewer_permitted(conn, root["requested_by"])):
                     log.critical(
                         "SECURITY_ALERT private_delivery_label_mismatch task=%s requester=%s",
                         task_id,
@@ -689,7 +699,7 @@ def build_tasks_router(db: Database) -> APIRouter:
                             personal_epoch["current_epoch"],
                             payload.author,
                             json.dumps(body),
-                            label_ids,
+                            eff_labels,
                             task_id,
                         ),
                     )
@@ -711,7 +721,7 @@ def build_tasks_router(db: Database) -> APIRouter:
                         "delivered_to": "requester",
                         "space_id": target_space,
                         "message_id": message_id,
-                        "label_ids": label_ids,
+                        "label_ids": eff_labels,
                     }
             if blocked_exc is None:
                 if payload.usage:
@@ -724,14 +734,6 @@ def build_tasks_router(db: Database) -> APIRouter:
                         "update task set status = %s, ended_at = now() where task_id = %s and status = 'running'",
                         (final_task_status, task_id),
                     )
-                tr_id = root.get("thread_root_id")
-                eff_epoch = int(task["epoch"])
-                eff_labels = list(label_ids)
-                if tr_id:
-                    r_epoch, r_labels = live_thread_visibility(conn, space["space_id"], tr_id)
-                    if r_epoch is not None:
-                        eff_epoch = min(eff_epoch, r_epoch)
-                    eff_labels = sorted(set(eff_labels) | set(r_labels))
                 hub.clear_task(
                     space["space_id"],
                     task_id,
@@ -747,11 +749,11 @@ def build_tasks_router(db: Database) -> APIRouter:
                     hub.publish_space_event(
                         result["space_id"],
                         "message",
-                        epoch=task["epoch"],
+                        epoch=eff_epoch if is_same else int(task["epoch"]),
                         task_id=task_id,
                         thread_root_id=tr_id if is_same else None,
                         vis_epoch=eff_epoch if is_same else int(task["epoch"]),
-                        vis_labels=eff_labels if is_same else list(label_ids),
+                        vis_labels=eff_labels,
                         conn=conn,
                     )
                 if result and result.get("space_id") != space["space_id"]:
@@ -759,14 +761,6 @@ def build_tasks_router(db: Database) -> APIRouter:
                     hub.publish_space_event(space["space_id"], "message", epoch=space["current_epoch"], conn=conn)
             else:
                 # Always clear active streaming drafts even when delivery is blocked (M9).
-                tr_id = root.get("thread_root_id")
-                eff_epoch = int(task["epoch"])
-                eff_labels = []
-                if tr_id:
-                    r_epoch, r_labels = live_thread_visibility(conn, space["space_id"], tr_id)
-                    if r_epoch is not None:
-                        eff_epoch = min(eff_epoch, r_epoch)
-                    eff_labels = list(r_labels)
                 hub.clear_task(
                     space["space_id"],
                     task_id,
@@ -780,7 +774,7 @@ def build_tasks_router(db: Database) -> APIRouter:
                 hub.publish_space_event(
                     space["space_id"],
                     "status",
-                    epoch=task["epoch"],
+                    epoch=eff_epoch,
                     thread_root_id=tr_id,
                     vis_epoch=eff_epoch,
                     vis_labels=eff_labels,

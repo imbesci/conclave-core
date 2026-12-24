@@ -766,6 +766,9 @@ def build_spaces_router(db: Database) -> APIRouter:
                 "delete from space_member where space_id = %s and principal_id = %s", (space_id, principal_id)
             )
             disable_bindings_for_removed_member(conn, space_id, principal_id)
+            from .viewer_access import cancel_member_work_in_space
+
+            cancel_member_work_in_space(conn, space_id, principal_id)
             if space["kind"] == "division":
                 return {"space_id": space_id, "epoch": space["current_epoch"], "changed": False}
             info = start_new_epoch(conn, space, "member_left")

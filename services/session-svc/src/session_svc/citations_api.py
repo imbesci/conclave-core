@@ -12,8 +12,7 @@ from conclave_service import EdgeOrCoreCaller, ServiceCaller
 from fastapi import APIRouter, HTTPException
 
 from .compliance import expire_wall_crossings
-from .config_api import has_role
-from .helpers import _context_label_set, _principal, _space, _task
+from .helpers import _context_label_set, _space, _task
 from .viewer_access import thread_root_visible
 
 
@@ -82,11 +81,10 @@ def _load_citation_evidence(
     and strict zero private-room god-mode (`joined_epoch`)."""
     srv, ref = _validate_citation_params(server, object_ref)
     with db.tx() as conn:
-        person = _principal(conn, viewer)
-        if not person.get("active", True):
-            raise HTTPException(403, "account is inactive")
+        from .viewer_access import compliance_may_see_space_item, require_active_principal
+
+        person = require_active_principal(conn, viewer)
         expire_wall_crossings(conn, principal_id=viewer)
-        is_comp = has_role(conn, viewer, "compliance_admin")
 
         root_task_id: str | None = None
         space_id: str | None = None
@@ -124,15 +122,16 @@ def _load_citation_evidence(
             (space_id, viewer),
         ).fetchone()
         min_epoch = int(mem["joined_epoch"]) if (mem and space["kind"] == "private") else 0
-        # M5: Strict zero private/personal god-mode — even compliance_admin must be an explicit member!
-        if space["kind"] in ("private", "personal"):
-            if not mem or (target_epoch or 0) < min_epoch:
-                raise HTTPException(404, "citation not found")
-            allow_comp_override = False
-        elif not mem:
-            if not is_comp:
-                raise HTTPException(404, "citation not found")
-            allow_comp_override = True
+        # Single Compliance rule: division rooms or explicitly submitted releases / compliance approvals only.
+        allow_comp_override = (not mem) and compliance_may_see_space_item(
+            conn,
+            space,
+            viewer,
+            person=person,
+            message_id=message_id,
+            task_id=root_task_id if task_id else None,
+        )
+        if allow_comp_override:
             conn.execute(
                 "insert into audit_event (stream, record_id, op, record) values ('citation_access', %s, 'read', %s)",
                 (
@@ -140,8 +139,8 @@ def _load_citation_evidence(
                     json.dumps({"viewer": viewer, "message_id": message_id, "task_id": task_id}),
                 ),
             )
-        else:
-            allow_comp_override = False
+        elif not mem or (target_epoch or 0) < min_epoch:
+            raise HTTPException(404, "citation not found")
 
         # C3: A reply or task inside a pre-join or restricted-label thread stays hidden.
         if not allow_comp_override and not thread_root_visible(conn, space, min_epoch, mine, thread_root_id):

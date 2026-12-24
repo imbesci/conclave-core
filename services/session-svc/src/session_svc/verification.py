@@ -157,13 +157,37 @@ def start_check(
     if cur:
         conn.execute("update content_check set current = false where check_id = %s", (cur["check_id"],))
         cancel_runs(conn, purpose_ref=cur["check_id"])
+    from .viewer_access import effective_thread_visibility
+
+    eff_epoch, eff_labels = int(epoch), sorted(set(label_ids))
+    space = conn.execute("select space_id, kind from space where space_id = %s", (space_id,)).fetchone()
+    if space:
+        src_msg = (
+            conn.execute(
+                "select epoch, label_ids, thread_root_id from message where message_id = %s and space_id = %s",
+                (subject_id, space_id),
+            ).fetchone()
+            if kind == "message"
+            else None
+        )
+        src_task = (
+            conn.execute(
+                "select task_id, root_task_id, thread_root_id from task where task_id = %s and space_id = %s",
+                (root_task_id, space_id),
+            ).fetchone()
+            if root_task_id
+            else None
+        )
+        eff_epoch, eff_labels, _rid = effective_thread_visibility(
+            conn, space, epoch=eff_epoch, label_ids=eff_labels, task=src_task, source_message=src_msg
+        )
     row = conn.execute(
         """insert into content_check (check_id, subject_kind, subject_id, space_id, epoch, label_ids, content_sha256,
                                       root_task_id, requested_by, required)
            values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
            on conflict (subject_kind, subject_id) where current do nothing returning *""",
         (
-            new_id("chk"), kind, subject_id, space_id, epoch, sorted(set(label_ids)), sha, root_task_id, requested_by,
+            new_id("chk"), kind, subject_id, space_id, eff_epoch, eff_labels, sha, root_task_id, requested_by,
             required or bool(cur and cur["required"]),
         ),
     ).fetchone()  # fmt: skip

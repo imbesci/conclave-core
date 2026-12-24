@@ -21,7 +21,6 @@ from .config_api import (
     can_decide_approval_stage,
     ensure_approval_satisfies_stages,
     evaluate_approval_policies,
-    has_role,
 )
 from .helpers import _context_label_set, _space, _task
 from .send_gate import approval_requested, may_send, require_passed_approval
@@ -69,9 +68,14 @@ def _decide_approval_in_tx(
     ).fetchone()
     if not row:
         raise HTTPException(404, "unknown approval")
-    if row["status"] == "expired":
-        raise HTTPException(409, "approval has expired")
+    from .viewer_access import require_active_principal, viewer_may_read_approval
+
+    person = require_active_principal(conn, principal_id)
     if row["status"] != "pending":
+        if not viewer_may_read_approval(conn, row, principal_id, person=person, include_future_stages=True):
+            raise HTTPException(403, "not authorized to decide this approval stage")
+        if row["status"] == "expired":
+            raise HTTPException(409, "approval has expired")
         return row
     task = _task(conn, row["task_id"])
     if task["status"] != "running":
@@ -199,6 +203,11 @@ def build_approvals_router(db: Database) -> APIRouter:
             )
             row = approval_requested(conn, row, task)
             if row["status"] == "pending":
+                from .viewer_access import effective_thread_visibility
+
+                eff_epoch, eff_labels, root_id = effective_thread_visibility(
+                    conn, space, epoch=int(task["epoch"]), label_ids=label_ids, task=task
+                )
                 existing_msg = conn.execute(
                     "select message_id from message where task_id = %s and kind = 'approval' and body->>'approval_id' = %s",
                     (body.task_id, row["approval_id"]),
@@ -211,28 +220,29 @@ def build_approvals_router(db: Database) -> APIRouter:
                 card_body = json.dumps({"approval_id": row["approval_id"], "approver": approver, **card_summary})
                 if not existing_msg:
                     conn.execute(
-                        """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id)
-                           values (%s, %s, %s, 'system', 'approval', %s, %s, %s)""",
+                        """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id, thread_root_id)
+                           values (%s, %s, %s, 'system', 'approval', %s, %s, %s, %s)""",
                         (
                             new_id("msg"),
                             task["space_id"],
-                            task["epoch"],
+                            eff_epoch,
                             card_body,
-                            label_ids,
+                            eff_labels,
                             body.task_id,
+                            root_id,
                         ),
                     )
                 else:
                     conn.execute(
-                        "update message set body = %s where message_id = %s",
-                        (card_body, existing_msg["message_id"]),
+                        "update message set body = %s, epoch = %s, label_ids = %s, thread_root_id = %s where message_id = %s",
+                        (card_body, eff_epoch, eff_labels, root_id, existing_msg["message_id"]),
                     )
                 publish_approval_to_bridges(
                     conn,
                     space=space,
-                    epoch=task["epoch"],
+                    epoch=eff_epoch,
                     approval=row,
-                    task_label_ids=label_ids,
+                    task_label_ids=eff_labels,
                     outbox=outbox,
                 )
         if outbox:
@@ -248,18 +258,11 @@ def build_approvals_router(db: Database) -> APIRouter:
             if not row:
                 raise HTTPException(404, "unknown approval")
             if viewer:
-                from .viewer_access import require_active_principal
+                from .viewer_access import require_active_principal, viewer_may_read_approval
 
                 p = require_active_principal(conn, viewer)
-                expire_wall_crossings(conn, principal_id=viewer)
-                if row["approver"] != viewer:
-                    ok_stage, _ = can_decide_approval_stage(conn, row, viewer)
-                    decided_stage = any(
-                        isinstance(st, dict) and st.get("decided_by") == viewer for st in (row.get("stages") or [])
-                    )
-                    is_comp = bool(p.get("is_compliance"))
-                    if not ok_stage and not decided_stage and not is_comp:
-                        raise HTTPException(403, "only an authorized approver may inspect this approval draft")
+                if not viewer_may_read_approval(conn, row, viewer, person=p):
+                    raise HTTPException(403, "only an authorized approver may inspect this approval draft")
             return row
 
 
@@ -290,19 +293,26 @@ def build_approvals_router(db: Database) -> APIRouter:
                 (status, status),
             ).fetchall()
             if status != "pending":
+                from .viewer_access import viewer_may_read_approval
+
                 return [
                     r
                     for r in rows
-                    if r["approver"] == principal_id
-                    or any(
-                        isinstance(st, dict) and st.get("decided_by") == principal_id
-                        for st in (r.get("stages") or [])
+                    if (
+                        r["approver"] == principal_id
+                        or any(
+                            isinstance(st, dict) and st.get("decided_by") == principal_id
+                            for st in (r.get("stages") or [])
+                        )
                     )
+                    and viewer_may_read_approval(conn, r, principal_id)
                 ]
+            from .viewer_access import viewer_may_read_approval
+
             eligible: list[dict] = []
             for r in rows:
                 ok, _ = can_decide_approval_stage(conn, r, principal_id)
-                if ok:
+                if ok and viewer_may_read_approval(conn, r, principal_id):
                     eligible.append(r)
             return eligible
 
@@ -332,14 +342,14 @@ def build_approvals_router(db: Database) -> APIRouter:
     def inbox(principal_id: str, _=ServiceCaller) -> dict:
         """Cross-space inbox: pending approvals (including multi-stage & peer 4-eyes), recently finished tasks, and mentions."""
         with db.tx() as conn:
-            from .viewer_access import require_active_principal
+            from .viewer_access import is_active_compliance, require_active_principal
 
             person = require_active_principal(conn, principal_id)
             expire_wall_crossings(conn, principal_id=principal_id)
             expire_pending_approvals(conn)
             mine = viewer_permitted(conn, principal_id)
             # Pass2-#27: Filter candidate approvals BEFORE limiting so >50 firmwide approvals never hide mine!
-            is_comp_approver = bool(person.get("is_compliance")) or has_role(conn, principal_id, "compliance_admin")
+            is_comp_approver = is_active_compliance(conn, principal_id, person=person)
             div_admin_scopes = [
                 r["scope_id"]
                 for r in conn.execute(

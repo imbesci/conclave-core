@@ -136,6 +136,59 @@ def live_thread_visibility(conn, space_id: str, thread_root_id: str | None) -> t
     return int(root["epoch"]), list(root["label_ids"] or [])
 
 
+def effective_thread_visibility(
+    conn,
+    space: dict,
+    *,
+    epoch: int,
+    label_ids: Iterable[int] = (),
+    thread_root_id: str | None = None,
+    task: dict | None = None,
+    source_message: dict | None = None,
+) -> tuple[int, list[int], str | None]:
+    """Single rule for anything produced inside a thread or copied from a message.
+
+    Anything produced inside a thread (or copied from a threaded message) is AT MOST as visible as the
+    thread's first message:
+    - In ``private`` rooms, ``epoch`` is clamped to ``min(epoch, root.epoch)`` (and ``source_message.epoch``
+      when given).
+    - ``label_ids`` always includes the union of ``root.label_ids`` (and ``source_message.label_ids`` when
+      given).
+    - Returns ``(effective_epoch, effective_label_ids, thread_root_id)``.
+    """
+    eff_epoch = int(epoch)
+    eff_labels = {int(x) for x in label_ids}
+    root_id = thread_root_id
+    if source_message is not None:
+        if space["kind"] == "private" and source_message.get("epoch") is not None:
+            eff_epoch = min(eff_epoch, int(source_message["epoch"]))
+        eff_labels |= {int(x) for x in (source_message.get("label_ids") or [])}
+        if not root_id:
+            root_id = source_message.get("thread_root_id")
+    if task is not None and not root_id:
+        root_id = task.get("thread_root_id")
+        if not root_id and task.get("root_task_id") and task["root_task_id"] != task.get("task_id"):
+            rt = conn.execute(
+                "select thread_root_id from task where task_id = %s",
+                (task["root_task_id"],),
+            ).fetchone()
+            if rt:
+                root_id = rt.get("thread_root_id")
+    if root_id:
+        root = conn.execute(
+            "select epoch, label_ids, thread_root_id from message where message_id = %s and space_id = %s",
+            (root_id, space["space_id"]),
+        ).fetchone()
+        if root and root["thread_root_id"] is None:
+            if space["kind"] == "private":
+                eff_epoch = min(eff_epoch, int(root["epoch"]))
+            eff_labels |= {int(x) for x in (root["label_ids"] or [])}
+        elif space["kind"] == "private":
+            # Fail closed if a referenced thread root is missing or malformed.
+            eff_epoch = 0
+    return eff_epoch, sorted(eff_labels), root_id
+
+
 def visible_thread(
     conn,
     space_id: str,
@@ -276,3 +329,229 @@ def visible_artifact(
         conn, artifact_id, viewer, space_id=space_id, not_member_status=not_member_status
     )
     return art, space, mine
+
+
+def is_active_compliance(conn, principal_id: str, *, person: dict | None = None) -> bool:
+    """True only when ``principal_id`` is an active Compliance officer (``is_compliance`` or ``compliance_admin``)."""
+    from .config_common import has_role
+
+    if person is None:
+        person = conn.execute(
+            "select active, is_compliance from principal where principal_id = %s",
+            (principal_id,),
+        ).fetchone()
+    if not person or not person.get("active", True) or person.get("is_service"):
+        return False
+    return bool(person.get("is_compliance")) or has_role(conn, principal_id, "compliance_admin")
+
+
+def approval_has_compliance_stage(approval: dict) -> bool:
+    """True when ``approval`` has a Compliance review stage (``role == 'compliance'``)."""
+    return any(
+        isinstance(st, dict) and st.get("role") == "compliance"
+        for st in (approval.get("stages") or [])
+    )
+
+
+def compliance_may_see_space_item(
+    conn,
+    space: dict,
+    viewer: str,
+    *,
+    person: dict | None = None,
+    message_id: str | None = None,
+    approval: dict | None = None,
+    task_id: str | None = None,
+) -> bool:
+    """Single rule for Compliance visibility across the product.
+
+    - In ``division`` spaces: active Compliance officers may inspect content, approvals, citations, and
+      provenance for governance and oversight.
+    - In ``personal`` and ``private`` spaces: zero god-mode. Compliance sees ONLY items they were explicitly
+      asked to decide on (an approval with a ``compliance`` stage) or items submitted/released to them
+      (a ``release_request`` referencing the message).
+    """
+    if not is_active_compliance(conn, viewer, person=person):
+        return False
+    if space["kind"] == "division":
+        return True
+    if approval is not None and approval_has_compliance_stage(approval):
+        return True
+    if message_id and conn.execute(
+        "select 1 from release_request where source_message_id = %s or released_message_id = %s limit 1",
+        (message_id, message_id),
+    ).fetchone():
+        return True
+    if task_id:
+        task_aprs = conn.execute("select stages from approval where task_id = %s", (task_id,)).fetchall()
+        if any(approval_has_compliance_stage(a) for a in task_aprs):
+            return True
+        if conn.execute(
+            """select 1 from release_request rr
+               join message m on m.message_id in (rr.source_message_id, rr.released_message_id)
+               where m.task_id = %s limit 1""",
+            (task_id,),
+        ).fetchone():
+            return True
+    return False
+
+
+def viewer_may_read_approval(
+    conn,
+    approval: dict,
+    viewer: str,
+    *,
+    person: dict | None = None,
+    include_future_stages: bool = False,
+    allow_division_compliance: bool = True,
+) -> bool:
+    """Single check for whether ``viewer`` may inspect ``approval`` (draft body, stages, or outcome).
+
+    - Requester and peer access require live room visibility via ``visible_task`` (refusing removed
+      members, expired wall-crossings, and late joiners to pre-join or restricted threads).
+    - Compliance access follows ``compliance_may_see_space_item`` (or strictly ``approval_has_compliance_stage``
+      when ``allow_division_compliance=False``).
+    - Division-admin access requires a ``division_admin`` stage matching the viewer's division scope.
+    """
+    from .approval_engine import can_decide_approval_stage
+    from .config_common import has_role
+
+    if person is None:
+        try:
+            person = require_active_principal(conn, viewer)
+        except HTTPException:
+            return False
+    elif not person.get("active", True) or person.get("is_service"):
+        return False
+
+    task = conn.execute("select * from task where task_id = %s", (approval["task_id"],)).fetchone()
+    if not task:
+        return False
+    space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
+    if not space:
+        return False
+    expire_wall_crossings(conn, space_id=task["space_id"], principal_id=viewer)
+
+    member_visible = False
+    try:
+        visible_task(conn, approval["task_id"], viewer)
+        member_visible = True
+    except HTTPException:
+        member_visible = False
+
+    if approval.get("approver") == viewer and member_visible:
+        return True
+
+    stages = approval.get("stages") or []
+    idx = int(approval.get("current_stage") or 0)
+    cur_role = (
+        stages[idx].get("role", "requester")
+        if stages and idx < len(stages) and isinstance(stages[idx], dict)
+        else "requester"
+    )
+    if (
+        approval.get("status") == "pending"
+        and (cur_role not in ("requester", "peer") or member_visible)
+        and can_decide_approval_stage(conn, approval, viewer)[0]
+    ):
+        return True
+
+    if allow_division_compliance:
+        if compliance_may_see_space_item(conn, space, viewer, person=person, approval=approval):
+            return True
+    elif is_active_compliance(conn, viewer, person=person) and approval_has_compliance_stage(approval):
+        return True
+
+    for st in stages:
+        if not isinstance(st, dict):
+            continue
+        role = st.get("role", "requester")
+        decided_by_me = st.get("decided_by") == viewer
+        if not decided_by_me and not include_future_stages:
+            continue
+        if role in ("requester", "peer") and member_visible:
+            return True
+        if role == "compliance" and is_active_compliance(conn, viewer, person=person):
+            return True
+        if role == "division_admin" and has_role(conn, viewer, "division_admin", str(st.get("division_id") or "*")):
+            return True
+    return False
+
+
+def cancel_member_work_in_space(conn, space_id: str, principal_id: str) -> list[str]:
+    """Cancel running tasks and pending approvals for a member who left or lost access to ``space_id``.
+
+    Used uniformly across voluntary leaves, member removal, expired/revoked wall-crossings, entitlement/barrier
+    rescoping, and admission-policy narrowing so every access loss has the exact same effect.
+    """
+    from .live import hub
+
+    cancelled = conn.execute(
+        """update task set status = 'cancelled', ended_at = now()
+           where space_id = %s and status = 'running'
+             and (
+               requested_by = %s
+               or root_task_id in (
+                 select task_id from task where space_id = %s and requested_by = %s
+               )
+             )
+           returning task_id, root_task_id, epoch""",
+        (space_id, principal_id, space_id, principal_id),
+    ).fetchall()
+    cancelled_ids = [r["task_id"] for r in cancelled]
+    conn.execute(
+        """update approval a set status = 'cancelled', decided_at = now()
+           from task t
+           where a.task_id = t.task_id
+             and t.space_id = %s
+             and a.status = 'pending'
+             and (a.approver = %s or t.requested_by = %s or a.task_id = any(%s))""",
+        (space_id, principal_id, principal_id, cancelled_ids),
+    )
+    for root_tid, ep in {(r["root_task_id"], r["epoch"]) for r in cancelled}:
+        hub.clear_task(space_id, root_tid, ep, terminal=True, conn=conn)
+    return cancelled_ids
+
+
+def approval_still_authorized_to_send(conn, approval: dict) -> tuple[bool, str]:
+    """Re-verify live room membership, epoch validity, and approver authority right before sending."""
+    from .config_common import has_role
+    from .epochs import epoch_info
+
+    task = conn.execute("select * from task where task_id = %s", (approval["task_id"],)).fetchone()
+    if not task:
+        return False, "blocked: this was not approved"
+    expire_wall_crossings(conn, space_id=task["space_id"])
+    task = conn.execute("select * from task where task_id = %s", (approval["task_id"],)).fetchone()
+    if not task or task["status"] == "cancelled":
+        return False, "blocked: task was cancelled"
+    ep = epoch_info(conn, task["space_id"], task["epoch"])
+    if ep and ep.get("end_reason") == "revocation":
+        return False, "blocked: access to this room was revoked"
+    try:
+        visible_task(conn, task["task_id"], approval["approver"])
+    except HTTPException:
+        return False, "blocked: requester no longer has access to this room"
+    for st in approval.get("stages") or []:
+        if not isinstance(st, dict) or st.get("status") != "approved":
+            continue
+        decider = st.get("decided_by")
+        if not decider:
+            continue
+        role = st.get("role", "requester")
+        if role in ("requester", "peer"):
+            try:
+                visible_task(conn, task["task_id"], str(decider))
+            except HTTPException:
+                return False, "blocked: an approver no longer has access to this room"
+        elif role == "compliance":
+            if not is_active_compliance(conn, str(decider)):
+                return False, "blocked: compliance approver is no longer active"
+        elif role == "division_admin":
+            try:
+                require_active_principal(conn, str(decider))
+            except HTTPException:
+                return False, "blocked: approver account is inactive"
+            if not has_role(conn, str(decider), "division_admin", str(st.get("division_id") or "*")):
+                return False, "blocked: approver no longer holds division_admin authority"
+    return True, ""
