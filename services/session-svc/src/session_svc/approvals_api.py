@@ -23,7 +23,7 @@ from .config_api import (
     evaluate_approval_policies,
     has_role,
 )
-from .helpers import _context_label_set, _principal, _space, _task
+from .helpers import _context_label_set, _space, _task
 from .send_gate import approval_requested, may_send, require_passed_approval
 
 
@@ -247,17 +247,19 @@ def build_approvals_router(db: Database) -> APIRouter:
             row = conn.execute("select * from approval where approval_id = %s", (approval_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "unknown approval")
-            if viewer and row["approver"] != viewer:
-                ok_stage, _ = can_decide_approval_stage(conn, row, viewer)
-                decided_stage = any(
-                    isinstance(st, dict) and st.get("decided_by") == viewer for st in (row.get("stages") or [])
-                )
-                p = conn.execute(
-                    "select is_compliance, active from principal where principal_id = %s", (viewer,)
-                ).fetchone()
-                is_comp = bool(p and p["is_compliance"] and p.get("active", True))
-                if not ok_stage and not decided_stage and not is_comp:
-                    raise HTTPException(403, "only an authorized approver may inspect this approval draft")
+            if viewer:
+                from .viewer_access import require_active_principal
+
+                p = require_active_principal(conn, viewer)
+                expire_wall_crossings(conn, principal_id=viewer)
+                if row["approver"] != viewer:
+                    ok_stage, _ = can_decide_approval_stage(conn, row, viewer)
+                    decided_stage = any(
+                        isinstance(st, dict) and st.get("decided_by") == viewer for st in (row.get("stages") or [])
+                    )
+                    is_comp = bool(p.get("is_compliance"))
+                    if not ok_stage and not decided_stage and not is_comp:
+                        raise HTTPException(403, "only an authorized approver may inspect this approval draft")
             return row
 
 
@@ -271,6 +273,10 @@ def build_approvals_router(db: Database) -> APIRouter:
     @router.get("/v1/approvals")
     def list_approvals(principal_id: str, status: str = "pending", _=ServiceCaller) -> list[dict]:
         with db.tx() as conn:
+            from .viewer_access import require_active_principal
+
+            require_active_principal(conn, principal_id)
+            expire_wall_crossings(conn, principal_id=principal_id)
             expire_pending_approvals(conn)
             rows = conn.execute(
                 """
@@ -326,9 +332,9 @@ def build_approvals_router(db: Database) -> APIRouter:
     def inbox(principal_id: str, _=ServiceCaller) -> dict:
         """Cross-space inbox: pending approvals (including multi-stage & peer 4-eyes), recently finished tasks, and mentions."""
         with db.tx() as conn:
-            person = _principal(conn, principal_id)
-            if not person.get("active", True):
-                raise HTTPException(403, "account is inactive")
+            from .viewer_access import require_active_principal
+
+            person = require_active_principal(conn, principal_id)
             expire_wall_crossings(conn, principal_id=principal_id)
             expire_pending_approvals(conn)
             mine = viewer_permitted(conn, principal_id)
@@ -418,6 +424,7 @@ def build_approvals_router(db: Database) -> APIRouter:
                     (principal_id, principal_id),
                 ).fetchall()
             approvals = [a for a in all_pending if can_decide_approval_stage(conn, a, principal_id)[0]][:20]
+            readable_lids = sorted(mine)
             finished_rows = conn.execute(
                 """
                 select m.message_id, m.space_id, s.name as space_name, s.kind as space_kind,
@@ -426,9 +433,15 @@ def build_approvals_router(db: Database) -> APIRouter:
                 join space s using (space_id)
                 join space_member sm on sm.space_id = m.space_id and sm.principal_id = %s
                 where m.kind = 'agent' and (s.kind <> 'private' or m.epoch >= sm.joined_epoch)
+                  and (m.thread_root_id is null or exists (
+                    select 1 from message r
+                    where r.message_id = m.thread_root_id and r.space_id = m.space_id and r.thread_root_id is null
+                      and (s.kind <> 'private' or r.epoch >= sm.joined_epoch)
+                      and r.label_ids <@ %s::int[]
+                  ))
                 order by m.created_at desc limit 25
                 """,
-                (principal_id,),
+                (principal_id, readable_lids),
             ).fetchall()
             finished = [
                 {
@@ -457,9 +470,15 @@ def build_approvals_router(db: Database) -> APIRouter:
                 where m.kind = 'chat' and m.author <> %s
                   and (s.kind <> 'private' or m.epoch >= sm.joined_epoch)
                   and m.body->>'text' ~* %s
+                  and (m.thread_root_id is null or exists (
+                    select 1 from message r
+                    where r.message_id = m.thread_root_id and r.space_id = m.space_id and r.thread_root_id is null
+                      and (s.kind <> 'private' or r.epoch >= sm.joined_epoch)
+                      and r.label_ids <@ %s::int[]
+                  ))
                 order by m.created_at desc limit 15
                 """,
-                (principal_id, principal_id, mention_pattern),
+                (principal_id, principal_id, mention_pattern, readable_lids),
             ).fetchall()
             mentions = [
                 {

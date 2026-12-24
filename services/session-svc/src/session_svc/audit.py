@@ -387,11 +387,14 @@ def verify_audit_chain(db: Database, *, verify_blobs: bool = True) -> dict[str, 
 def _require_compliance_actor(conn, actor: str | None) -> None:
     if not actor:
         raise HTTPException(403, "compliance_admin actor required")
-    row = conn.execute(
-        "select active, is_compliance from principal where principal_id = %s", (actor,)
-    ).fetchone()
-    if not row or not row.get("active", True):
-        raise HTTPException(403, "account is inactive")
+    from .viewer_access import require_active_principal
+
+    try:
+        row = require_active_principal(conn, actor)
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            raise HTTPException(403, "account is inactive") from exc
+        raise
     if row.get("is_compliance"):
         return
     has_comp = conn.execute(
@@ -402,47 +405,260 @@ def _require_compliance_actor(conn, actor: str | None) -> None:
         raise HTTPException(403, "compliance_admin role required")
 
 
-# What people wrote or a run read, by stream. Who did what and when stays visible to compliance.
-_CONTENT_FIELDS: dict[str, tuple[str, ...]] = {
-    "agent_launch": ("prompt",),
-    "monitor": ("name", "state_reason", "subjects", "figures", "conditions", "sources", "pending", "tripped"),
-    "monitor_check": ("problem", "documents"),
-    "monitor_reading": ("value", "step", "shown", "as_of", "as_of_text", "evidence", "how", "problem"),
-    "monitor_alert": ("summary", "before_shown", "after_shown", "evidence"),
-    "monitor_draft": ("request", "proposal", "readings", "problem"),
+# Firm-wide governance streams that never carry personal or private workspace content.
+_GLOBAL_GOVERNANCE_STREAMS: frozenset[str] = frozenset({
+    "platform_config",
+    "division",
+    "connector_config",
+    "principal",
+    "principal_role",
+    "entitlement_event",
+    "barrier_conflict",
+    "notification_channel",
+    "notification_delivery",
+    "chat_account",
+    "wall_crossing",
+    "release_request",
+    "token_mint_log",
+    "lineage_access",
+    "citation_access",
+})
+
+# Fail-closed fallback for any audited table added later: structural IDs, lifecycle status, actors, timestamps only.
+_DEFAULT_SAFE_FIELDS: frozenset[str] = frozenset({
+    "space_id",
+    "epoch",
+    "label_ids",
+    "status",
+    "kind",
+    "op",
+    "version",
+    "created_by",
+    "updated_by",
+    "actor",
+    "author",
+    "principal_id",
+    "requested_by",
+    "approved_by",
+    "created_at",
+    "updated_at",
+    "ended_at",
+    "finished_at",
+    "started_at",
+    "deleted_at",
+    "task_id",
+    "root_task_id",
+    "message_id",
+    "artifact_id",
+    "series_id",
+})
+
+_SAFE_MESSAGE_BODY_FIELDS: frozenset[str] = frozenset({
+    "kind_detail",
+    "role",
+    "release_id",
+    "released",
+    "no_reshare",
+    "shared_by",
+    "shared_from_message_id",
+    "forked_from_space_id",
+    "forked_from_message_id",
+})
+
+# Explicit allow-list of non-content metadata fields per audited stream for personal, private, or unscoped rows.
+# Any field not listed here (and any table added later) is omitted by default until explicitly allowed.
+_SAFE_FIELDS: dict[str, frozenset[str]] = {
+    "message": frozenset({
+        "message_id", "space_id", "epoch", "author", "kind", "label_ids", "task_id", "thread_root_id", "created_at",
+    }),
+    "memory": frozenset({
+        "memory_id", "space_id", "epoch", "task_id", "source_message_id", "label_ids", "created_by",
+        "pinned", "untrusted", "truncated", "created_at",
+    }),
+    "artifact": frozenset({
+        "artifact_id", "space_id", "epoch", "task_id", "label_ids", "kind", "size_bytes", "uploaded_by",
+        "page_count", "series_id", "version", "parent_artifact_id", "mime_type", "content_sha256",
+        "render_mode", "created_at",
+    }),
+    "artifact_comment": frozenset({
+        "comment_id", "artifact_id", "series_id", "space_id", "epoch", "label_ids", "author", "status",
+        "resolved_by", "resolved_at", "created_at", "parent_comment_id", "edited_at", "deleted_at",
+        "settled_by_artifact_id",
+    }),
+    "artifact_review": frozenset({
+        "review_id", "space_id", "epoch", "label_ids", "series_id", "artifact_id", "requested_by", "role",
+        "comment_ids", "status", "new_artifact_id", "attempts", "created_at", "updated_at",
+    }),
+    "agent_launch": frozenset({
+        "launch_id", "space_id", "requested_by", "role", "purpose", "purpose_ref", "group_key",
+        "group_limit", "status", "task_id", "attempts", "not_before", "claimed_at", "created_at",
+    }),
+    "question_set": frozenset({
+        "set_id", "owner_id", "space_id", "epoch", "label_ids", "updated_by", "created_at", "updated_at",
+    }),
+    "grid": frozenset({
+        "grid_id", "space_id", "epoch", "label_ids", "created_by", "created_at", "updated_at",
+    }),
+    "grid_column": frozenset({
+        "column_id", "grid_id", "space_id", "epoch", "label_ids", "position", "answer_type",
+        "created_by", "updated_by", "created_at", "updated_at",
+    }),
+    "grid_row": frozenset({
+        "row_id", "grid_id", "space_id", "epoch", "label_ids", "artifact_id", "position", "added_by", "created_at",
+    }),
+    "grid_answer": frozenset({
+        "answer_id", "grid_id", "row_id", "column_id", "space_id", "epoch", "label_ids", "attempt",
+        "kind", "stated", "confidence", "agent_flag", "check_flag", "created_by", "task_id", "created_at",
+    }),
+    "grid_export": frozenset({
+        "export_id", "grid_id", "space_id", "epoch", "label_ids", "exported_by", "artifact_id", "created_at",
+    }),
+    "content_check": frozenset({
+        "check_id", "subject_kind", "subject_id", "space_id", "epoch", "label_ids", "content_sha256",
+        "root_task_id", "requested_by", "required", "status", "agent_task_id", "claims_total",
+        "claims_passed", "claims_by_agent", "current", "created_at", "finished_at",
+    }),
+    "content_claim": frozenset({
+        "check_id", "n", "start_at", "end_at", "kind", "verdict", "method",
+    }),
+    "claim_acceptance": frozenset({
+        "acceptance_id", "check_id", "n", "accepted_by", "created_at",
+    }),
+    "desk_approval": frozenset({
+        "desk_approval_id", "subject_kind", "subject_id", "series_id", "space_id", "epoch", "label_ids",
+        "content_sha256", "approved_by", "created_at", "withdrawn_at", "withdrawn_by", "withdrawn_reason",
+    }),
+    "citation_report": frozenset({
+        "report_id", "message_id", "task_id", "space_id", "epoch", "label_ids", "claim_n", "server",
+        "reported_by", "created_at",
+    }),
+    "space_verification": frozenset({
+        "space_id", "mode", "changed_by", "changed_at",
+    }),
+    "monitor": frozenset({
+        "monitor_id", "space_id", "epoch", "label_ids", "created_by", "run_as", "state", "schedule",
+        "on_changes", "tell", "post_in_room", "daily_limit", "baseline_at", "next_check_at",
+        "event_due_at", "retry_at", "fail_count", "told_attention", "source_task_id",
+        "source_message_id", "created_at", "updated_at",
+    }),
+    "monitor_check": frozenset({
+        "check_id", "monitor_id", "space_id", "epoch", "label_ids", "trigger", "status",
+        "launch_id", "task_id", "usage", "created_at", "ended_at",
+    }),
+    "monitor_reading": frozenset({
+        "reading_id", "monitor_id", "check_id", "space_id", "epoch", "label_ids", "subject_id",
+        "figure_id", "status", "kind", "currency", "created_at",
+    }),
+    "monitor_alert": frozenset({
+        "alert_id", "monitor_id", "check_id", "space_id", "epoch", "label_ids", "subject_id",
+        "figure_id", "condition_id", "created_at",
+    }),
+    "monitor_draft": frozenset({
+        "draft_id", "space_id", "requested_by", "epoch", "label_ids", "message_id", "status",
+        "launch_id", "task_id", "created_at", "ended_at",
+    }),
+    "approval": frozenset({
+        "approval_id", "task_id", "approver", "tool", "args_digest", "status", "decided_at",
+        "created_at", "policy_id", "stages", "current_stage", "expires_at",
+    }),
+    "read_log": frozenset({
+        "id", "task_id", "root_task_id", "label_id", "server", "read_at",
+    }),
+    "skill": frozenset({
+        "skill_id", "scope", "owner_id", "kind", "preferred_role", "enabled",
+        "created_by", "updated_by", "created_at", "updated_at",
+    }),
+    "space": frozenset({
+        "space_id", "kind", "created_by", "barriers", "current_epoch", "created_at",
+        "division_id", "label_mode", "archived_at",
+    }),
+    "playbook": frozenset({
+        "playbook_id", "division_id", "space_id", "slug", "version", "role", "schedule_enabled",
+        "created_by", "created_at", "updated_at",
+    }),
+    "playbook_run": frozenset({
+        "run_id", "playbook_id", "playbook_slug", "division_id", "space_id", "task_id", "trigger_kind",
+        "triggered_by", "status", "delivered_message_id", "previous_run_id", "material_change",
+        "started_at", "completed_at", "epoch", "label_ids",
+    }),
+    "channel_binding": frozenset({
+        "binding_id", "space_id", "provider", "post_agent_answers", "post_approvals", "enabled",
+        "created_by", "created_at", "updated_at", "deleted_at",
+    }),
+    "channel_delivery": frozenset({
+        "delivery_id", "binding_id", "space_id", "epoch", "provider", "kind", "reference_id",
+        "status", "created_at",
+    }),
+    "approval_policy": frozenset({
+        "policy_id", "owner_tier", "division_id", "space_kind", "space_id", "tool_pattern",
+        "require_when_untrusted_only", "enabled", "version", "created_by", "created_at",
+        "updated_at", "ttl_minutes", "decide_outside_app",
+    }),
 }
+
+
+def _is_non_private_audit_record(
+    stream: str,
+    record: dict[str, Any],
+    *,
+    division_spaces: set[str],
+    division_check_ids: set[str],
+    division_task_ids: set[str],
+    released_msg_ids: set[str],
+) -> bool:
+    """True only when the record provably belongs to firm governance or a division (non-personal/private) space."""
+    if stream in _GLOBAL_GOVERNANCE_STREAMS:
+        return True
+    if stream == "skill":
+        return record.get("scope") in ("division", "global")
+    if stream in ("approval_policy", "playbook"):
+        sid = str(record.get("space_id") or "")
+        return (not sid) or (sid in division_spaces)
+    if stream == "message":
+        mid = str(record.get("message_id") or "")
+        if mid and mid in released_msg_ids:
+            return True
+    if stream in ("content_claim", "claim_acceptance"):
+        cid = str(record.get("check_id") or "")
+        return bool(cid and cid in division_check_ids)
+    if stream in ("approval", "read_log"):
+        tid = str(record.get("task_id") or "")
+        return bool(tid and tid in division_task_ids)
+    sid = str(record.get("space_id") or "")
+    return bool(sid and sid in division_spaces)
 
 
 def _sanitize_audit_record(
     stream: str,
     record: Any,
-    private_or_personal_spaces: set[str],
+    *,
+    division_spaces: set[str],
+    division_check_ids: set[str],
+    division_task_ids: set[str],
     released_msg_ids: set[str],
 ) -> Any:
-    """Preserve zero-god-mode on personal/private workspace content inside Compliance Investigation queries."""
+    """Fail-closed allow-list sanitizer for Compliance Investigation queries (zero personal/private god-mode)."""
     if not isinstance(record, dict):
         return record
-    out = dict(record)
-    out.pop("signing_secret", None)
-    sid = str(out.get("space_id") or "")
-    if stream == "message" and sid in private_or_personal_spaces:
-        mid = str(out.get("message_id") or "")
-        if mid not in released_msg_ids and isinstance(out.get("body"), dict):
-            redacted_body = {
-                k: v
-                for k, v in out["body"].items()
-                if k not in ("text", "prompt", "body", "preview", "origin_prompt")
-            }
-            redacted_body["_redacted"] = True
-            out["body"] = redacted_body
-    elif stream == "memory" and sid in private_or_personal_spaces:
-        out.pop("body", None)
-        out["_redacted"] = True
-    elif stream == "artifact" and sid in private_or_personal_spaces:
-        out.pop("inline_content", None)
-    elif stream in _CONTENT_FIELDS and sid in private_or_personal_spaces:
-        for field in _CONTENT_FIELDS[stream]:
-            out.pop(field, None)
+    if _is_non_private_audit_record(
+        stream,
+        record,
+        division_spaces=division_spaces,
+        division_check_ids=division_check_ids,
+        division_task_ids=division_task_ids,
+        released_msg_ids=released_msg_ids,
+    ):
+        out = dict(record)
+        out.pop("signing_secret", None)
+        return out
+
+    allowed = _SAFE_FIELDS.get(stream, _DEFAULT_SAFE_FIELDS)
+    out = {k: v for k, v in record.items() if k in allowed and k != "signing_secret"}
+    if stream == "message" and isinstance(record.get("body"), dict):
+        redacted_body = {k: v for k, v in record["body"].items() if k in _SAFE_MESSAGE_BODY_FIELDS}
+        redacted_body["_redacted"] = True
+        out["body"] = redacted_body
+    else:
         out["_redacted"] = True
     return out
 
@@ -474,9 +690,10 @@ def build_audit_router(db: Database) -> APIRouter:
         offset: int = 0,
         _=EdgeOrCoreCaller,
     ) -> dict:
-        """Compliance-scoped investigation query over WORM audit_event (zero private/personal content leakage)."""
+        """Compliance-scoped investigation query over WORM audit_event (fail-closed allow-list redaction)."""
         cap = max(1, min(limit, 250))
         off = max(0, offset)
+        needle = (q or "").strip()
         with db.tx() as conn:
             _require_compliance_actor(conn, actor)
             clauses: list[str] = []
@@ -493,7 +710,8 @@ def build_audit_router(db: Database) -> APIRouter:
             if exported is not None:
                 clauses.append("exported = %s")
                 params.append(exported)
-            if q and q.strip():
+            if needle:
+                # Never search raw record::text on personal, private, or unknown/future tables.
                 clauses.append(
                     """(
                         record_id ilike %s
@@ -501,35 +719,49 @@ def build_audit_router(db: Database) -> APIRouter:
                         or coalesce(record->>'space_id', '') ilike %s
                         or coalesce(record->>'task_id', '') ilike %s
                         or (
-                            not (
+                            (
                                 stream = any(%s::text[])
-                                and coalesce(record->>'space_id', '') in (
-                                    select space_id from space where kind in ('personal', 'private')
+                                or (stream = 'skill' and record->>'scope' in ('division', 'global'))
+                                or (
+                                    stream in ('approval_policy', 'playbook')
+                                    and (
+                                        coalesce(record->>'space_id', '') = ''
+                                        or record->>'space_id' in (select space_id from space where kind = 'division')
+                                    )
+                                )
+                                or (
+                                    stream = 'message'
+                                    and record->>'message_id' in (
+                                        select source_message_id from release_request where source_message_id is not null
+                                        union select released_message_id from release_request where released_message_id is not null
+                                    )
+                                )
+                                or (
+                                    stream in ('content_claim', 'claim_acceptance')
+                                    and record->>'check_id' in (
+                                        select cc.check_id from content_check cc join space s using (space_id) where s.kind = 'division'
+                                    )
+                                )
+                                or (
+                                    stream in ('approval', 'read_log')
+                                    and record->>'task_id' in (
+                                        select t.task_id from task t join space s using (space_id) where s.kind = 'division'
+                                    )
+                                )
+                                or (
+                                    coalesce(record->>'space_id', '') in (select space_id from space where kind = 'division')
                                 )
                             )
                             and record::text ilike %s
                         )
                     )"""
                 )
-                pat = f"%{q.strip()}%"
-                params.extend([pat, pat, pat, pat, ["message", "memory", "artifact", *_CONTENT_FIELDS], pat])
+                pat = f"%{needle}%"
+                params.extend([pat, pat, pat, pat, sorted(_GLOBAL_GOVERNANCE_STREAMS), pat])
             where = f"where {' and '.join(clauses)}" if clauses else ""
-            rows = conn.execute(
-                f"""select seq, stream, record_id, op, record, exported, recorded_at
-                    from audit_event {where}
-                    order by seq desc limit %s offset %s""",
-                (*params, cap, off),
-            ).fetchall()
-            streams = [
-                r["stream"]
-                for r in conn.execute("select distinct stream from audit_event order by stream").fetchall()
-            ]
-            # Redact personal/private message bodies to uphold zero-god-mode (except released items).
-            priv_spaces = {
+            division_spaces = {
                 r["space_id"]
-                for r in conn.execute(
-                    "select space_id from space where kind in ('personal', 'private')"
-                ).fetchall()
+                for r in conn.execute("select space_id from space where kind = 'division'").fetchall()
             }
             released_msgs = {
                 r["mid"]
@@ -538,18 +770,85 @@ def build_audit_router(db: Database) -> APIRouter:
                        union select released_message_id as mid from release_request where released_message_id is not null"""
                 ).fetchall()
             }
-            items = [
-                {
-                    "seq": r["seq"],
-                    "stream": r["stream"],
-                    "record_id": r["record_id"],
-                    "op": r["op"],
-                    "exported": r["exported"],
-                    "recorded_at": r["recorded_at"],
-                    "record": _sanitize_audit_record(r["stream"], r["record"], priv_spaces, released_msgs),
-                }
-                for r in rows
+            streams = [
+                r["stream"]
+                for r in conn.execute("select distinct stream from audit_event order by stream").fetchall()
             ]
+            rows = conn.execute(
+                f"""select seq, stream, record_id, op, record, exported, recorded_at
+                    from audit_event {where}
+                    order by seq desc limit %s offset %s""",
+                (*params, cap, off),
+            ).fetchall()
+
+            # Resolve parent space membership for indirect streams (content_claim, claim_acceptance, approval, read_log).
+            check_ids = sorted({
+                str(r["record"].get("check_id"))
+                for r in rows
+                if r["stream"] in ("content_claim", "claim_acceptance")
+                and isinstance(r["record"], dict)
+                and r["record"].get("check_id")
+            })
+            division_check_ids = (
+                {
+                    r["check_id"]
+                    for r in conn.execute(
+                        """select cc.check_id from content_check cc join space s using (space_id)
+                           where cc.check_id = any(%s) and s.kind = 'division'""",
+                        (check_ids,),
+                    ).fetchall()
+                }
+                if check_ids
+                else set()
+            )
+            task_ids = sorted({
+                str(r["record"].get("task_id"))
+                for r in rows
+                if r["stream"] in ("approval", "read_log")
+                and isinstance(r["record"], dict)
+                and r["record"].get("task_id")
+            })
+            division_task_ids = (
+                {
+                    r["task_id"]
+                    for r in conn.execute(
+                        """select t.task_id from task t join space s using (space_id)
+                           where t.task_id = any(%s) and s.kind = 'division'""",
+                        (task_ids,),
+                    ).fetchall()
+                }
+                if task_ids
+                else set()
+            )
+
+            needle_cf = needle.casefold()
+            items: list[dict[str, Any]] = []
+            for r in rows:
+                sanitized = _sanitize_audit_record(
+                    r["stream"],
+                    r["record"],
+                    division_spaces=division_spaces,
+                    division_check_ids=division_check_ids,
+                    division_task_ids=division_task_ids,
+                    released_msg_ids=released_msgs,
+                )
+                if needle_cf:
+                    haystack = (
+                        f"{r['record_id']}\n{r['stream']}\n{json.dumps(sanitized, default=str)}"
+                    ).casefold()
+                    if needle_cf not in haystack:
+                        continue
+                items.append(
+                    {
+                        "seq": r["seq"],
+                        "stream": r["stream"],
+                        "record_id": r["record_id"],
+                        "op": r["op"],
+                        "exported": r["exported"],
+                        "recorded_at": r["recorded_at"],
+                        "record": sanitized,
+                    }
+                )
         return {"events": items, "streams": streams, "limit": cap, "offset": off}
 
     @router.get("/v1/audit/token-mints")

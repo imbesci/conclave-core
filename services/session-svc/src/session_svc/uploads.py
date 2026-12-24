@@ -153,14 +153,14 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
     def register_upload(space_id: str, body: SpaceUploadIn, _=EdgeOrCoreCaller) -> dict:
         clean_name = _SAFE_NAME_RE.sub("_", body.name).strip(" .")[:180] or "upload"
         with db.tx() as conn:
-            space = _space_fn(conn, space_id, for_update=False)
-            if not _member(conn, space_id, body.uploaded_by):
-                raise HTTPException(403, "not a member")
+            from .viewer_access import room_scope
+
+            space, _min_epoch, _mine = room_scope(
+                conn, space_id, body.uploaded_by, not_member_status=403, not_member_detail="not a member"
+            )
             label_ids = _division_upload_labels(conn, space)
-            if label_ids:
-                mine = viewer_permitted(conn, body.uploaded_by)
-                if not label_set_readable(label_ids, mine):
-                    raise HTTPException(403, "uploader lacks space label entitlements")
+            if label_ids and not label_set_readable(label_ids, viewer_permitted(conn, body.uploaded_by)):
+                raise HTTPException(403, "uploader lacks space label entitlements")
             from .artifacts_api import infer_mime_type, infer_render_mode
 
             sha = str(body.meta.get("raw_sha256") or "")
@@ -255,9 +255,9 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
     def which_are_known(space_id: str, body: KnownFilesIn, _=EdgeOrCoreCaller) -> dict:
         """Which of these files the room already has, so a bulk upload needn't send them again."""
         with db.tx() as conn:
-            space = _space_fn(conn, space_id, for_update=False)
-            if not _member(conn, space_id, body.viewer):
-                raise HTTPException(404, "unknown space")
+            from .viewer_access import room_scope
+
+            space, _min_epoch, _mine = room_scope(conn, space_id, body.viewer)
             known = known_files(conn, space, body.viewer, [s[:80] for s in body.sha256s])
             return {"known": [{"sha256": sha, **f} for sha, f in known.items()]}
 
@@ -278,14 +278,12 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
         """
         limit, offset = max(1, min(limit, MAX_FILES_LISTED)), max(0, min(offset, 1_000_000))
         with db.tx() as conn:
-            space = _space_fn(conn, space_id, for_update=False)
-            mem = _member(conn, space_id, viewer)
-            if not mem:
-                raise HTTPException(404, "unknown space")
-            floor = int(mem["joined_epoch"]) if space["kind"] == "private" else 0
+            from .viewer_access import room_scope
+
+            space, floor, mine = room_scope(conn, space_id, viewer)
             if usable:
                 floor = max(floor, _room_file_min_epoch(conn, space))
-            readable = sorted(viewer_permitted(conn, viewer))
+            readable = sorted(mine)
             seen = """
                 from artifact a left join file_text f using (artifact_id)
                 where a.space_id = %(space)s and a.uploaded_by is not null and a.inline_content is null

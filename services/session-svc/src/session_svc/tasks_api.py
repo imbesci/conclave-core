@@ -31,6 +31,12 @@ from .helpers import (
 from .live import hub
 from .scheduler import finalize_playbook_run, service_principal_id
 from .threads import require_thread
+from .viewer_access import (
+    hidden_thread_roots,
+    live_thread_visibility,
+    room_scope,
+    visible_task,
+)
 
 
 class TaskIn(BaseModel):
@@ -308,14 +314,10 @@ def build_tasks_router(db: Database) -> APIRouter:
                 expired = expire_wall_crossings(conn, space_id=t["space_id"])
                 if expired:
                     t = _task(conn, task_id)
-            space = _space(conn, t["space_id"], for_update=False)
             if viewer:
-                mem = conn.execute(
-                    "select joined_epoch from space_member where space_id = %s and principal_id = %s",
-                    (t["space_id"], viewer),
-                ).fetchone()
-                if not mem or (space["kind"] == "private" and t["epoch"] < mem["joined_epoch"]):
-                    raise HTTPException(404, "unknown task")
+                t, space, _min_epoch, _mine = visible_task(conn, task_id, viewer)
+            else:
+                space = _space(conn, t["space_id"], for_update=False)
             token_budget: int | None = None
             if space.get("division_id"):
                 div = conn.execute(
@@ -330,21 +332,11 @@ def build_tasks_router(db: Database) -> APIRouter:
     def get_task_details(task_id: str, viewer: str, _=ServiceCaller) -> dict:
         """Rich view of a task for the Task Detail screen: children, sources, artifacts and approvals."""
         with db.tx() as conn:
-            task = _task(conn, task_id)
-            space = _space(conn, task["space_id"], for_update=False)
-            member = conn.execute(
-                "select joined_epoch from space_member where space_id = %s and principal_id = %s",
-                (task["space_id"], viewer),
-            ).fetchone()
-            if not member:
-                raise HTTPException(403, "not a member")
-            if space["kind"] == "private" and task["epoch"] < member["joined_epoch"]:
-                raise HTTPException(404, "unknown task")
+            task, space, _min_epoch, mine = visible_task(conn, task_id, viewer, not_member_status=403)
             children = conn.execute(
                 "select task_id, agent_role, status, scope, created_at, ended_at from task where root_task_id = %s order by created_at",
                 (task["root_task_id"],),
             ).fetchall()
-            mine = viewer_permitted(conn, viewer)
             artifacts = [
                 a
                 for a in conn.execute(
@@ -407,25 +399,24 @@ def build_tasks_router(db: Database) -> APIRouter:
     @router.get("/v1/spaces/{space_id}/tasks")
     def list_space_tasks(space_id: str, viewer: str, limit: int = 25, _=ServiceCaller) -> list[dict]:
         with db.tx() as conn:
-            space = _space(conn, space_id, for_update=False)
-            member = conn.execute(
-                "select joined_epoch from space_member where space_id = %s and principal_id = %s",
-                (space_id, viewer),
-            ).fetchone()
-            if not member:
-                raise HTTPException(403, "not a member")
-            min_epoch = member["joined_epoch"] if space["kind"] == "private" else 0
-            return conn.execute(
+            space, min_epoch, mine = room_scope(
+                conn, space_id, viewer, not_member_status=403, not_member_detail="not a member"
+            )
+            cap = max(1, min(limit, 100))
+            rows = conn.execute(
                 """
-                select t.task_id, t.epoch, t.requested_by, t.agent_role, t.status, t.usage, t.created_at, t.ended_at,
+                select t.task_id, t.epoch, t.requested_by, t.agent_role, t.status, t.usage,
+                       t.thread_root_id, t.created_at, t.ended_at,
                        (select m.body->>'prompt' from message m where m.task_id = t.task_id and m.kind = 'task' order by m.created_at limit 1) as prompt
                 from task t
                 where t.space_id = %s and t.parent_task_id is null and t.purpose = 'chat' and t.epoch >= %s
                 order by t.created_at desc
                 limit %s
                 """,
-                (space_id, min_epoch, max(1, min(limit, 100))),
+                (space_id, min_epoch, cap * 3),
             ).fetchall()
+            hidden = hidden_thread_roots(conn, space, min_epoch, mine, (r.get("thread_root_id") for r in rows))
+            return [r for r in rows if not r.get("thread_root_id") or r["thread_root_id"] not in hidden][:cap]
 
     @router.post("/v1/tasks/{task_id}/status")
     def set_status(task_id: str, body: StatusIn, _=ServiceCaller) -> dict:
@@ -733,16 +724,68 @@ def build_tasks_router(db: Database) -> APIRouter:
                         "update task set status = %s, ended_at = now() where task_id = %s and status = 'running'",
                         (final_task_status, task_id),
                     )
-                hub.clear_task(space["space_id"], task_id, task["epoch"], terminal=True, conn=conn)
+                tr_id = root.get("thread_root_id")
+                eff_epoch = int(task["epoch"])
+                eff_labels = list(label_ids)
+                if tr_id:
+                    r_epoch, r_labels = live_thread_visibility(conn, space["space_id"], tr_id)
+                    if r_epoch is not None:
+                        eff_epoch = min(eff_epoch, r_epoch)
+                    eff_labels = sorted(set(eff_labels) | set(r_labels))
+                hub.clear_task(
+                    space["space_id"],
+                    task_id,
+                    task["epoch"],
+                    terminal=True,
+                    thread_root_id=tr_id,
+                    vis_epoch=eff_epoch,
+                    vis_labels=eff_labels,
+                    conn=conn,
+                )
                 if result and result.get("space_id"):
-                    hub.publish_space_event(result["space_id"], "message", epoch=task["epoch"], task_id=task_id, conn=conn)
+                    is_same = result["space_id"] == space["space_id"]
+                    hub.publish_space_event(
+                        result["space_id"],
+                        "message",
+                        epoch=task["epoch"],
+                        task_id=task_id,
+                        thread_root_id=tr_id if is_same else None,
+                        vis_epoch=eff_epoch if is_same else int(task["epoch"]),
+                        vis_labels=eff_labels if is_same else list(label_ids),
+                        conn=conn,
+                    )
                 if result and result.get("space_id") != space["space_id"]:
                     # Never include pre-join task_id in the current-epoch room event (L6).
                     hub.publish_space_event(space["space_id"], "message", epoch=space["current_epoch"], conn=conn)
             else:
                 # Always clear active streaming drafts even when delivery is blocked (M9).
-                hub.clear_task(space["space_id"], task_id, task["epoch"], terminal=True, conn=conn)
-                hub.publish_space_event(space["space_id"], "status", epoch=task["epoch"], conn=conn)
+                tr_id = root.get("thread_root_id")
+                eff_epoch = int(task["epoch"])
+                eff_labels = []
+                if tr_id:
+                    r_epoch, r_labels = live_thread_visibility(conn, space["space_id"], tr_id)
+                    if r_epoch is not None:
+                        eff_epoch = min(eff_epoch, r_epoch)
+                    eff_labels = list(r_labels)
+                hub.clear_task(
+                    space["space_id"],
+                    task_id,
+                    task["epoch"],
+                    terminal=True,
+                    thread_root_id=tr_id,
+                    vis_epoch=eff_epoch,
+                    vis_labels=eff_labels,
+                    conn=conn,
+                )
+                hub.publish_space_event(
+                    space["space_id"],
+                    "status",
+                    epoch=task["epoch"],
+                    thread_root_id=tr_id,
+                    vis_epoch=eff_epoch,
+                    vis_labels=eff_labels,
+                    conn=conn,
+                )
         if blocked_exc is not None:
             raise blocked_exc
         if outbox:

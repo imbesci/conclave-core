@@ -22,6 +22,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .epochs import epoch_info, members, start_new_epoch
+from .jobs import periodic
 
 log = logging.getLogger("conclave.compliance")
 
@@ -34,11 +35,9 @@ def _event(conn, space_id: str, epoch: int, text: str, **extra: Any) -> None:
 
 
 def _require_compliance(conn, principal_id: str) -> dict:
-    row = conn.execute("select * from principal where principal_id = %s", (principal_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "unknown principal")
-    if not row.get("active", True):
-        raise HTTPException(403, "account is inactive")
+    from .viewer_access import require_active_principal
+
+    row = require_active_principal(conn, principal_id)
     if not row.get("is_compliance"):
         raise HTTPException(403, "compliance officer authority required")
     return row
@@ -93,6 +92,42 @@ def expire_wall_crossings(
     conn, *, space_id: str | None = None, principal_id: str | None = None
 ) -> list[dict]:
     """Expire overdue wall-crossings in deterministic space_id order, removing access & cancelling tasks."""
+    # Fast read-only probe against wall_crossing_active_idx / wall_crossing_expiry_idx so normal page loads
+    # never acquire write locks or allocate a transaction XID when nothing is overdue.
+    if space_id and principal_id:
+        due = conn.execute(
+            """
+            select 1 from wall_crossing
+            where status = 'approved' and expires_at <= now() and space_id = %s and principal_id = %s
+            limit 1
+            """,
+            (space_id, principal_id),
+        ).fetchone()
+    elif space_id:
+        due = conn.execute(
+            """
+            select 1 from wall_crossing
+            where status = 'approved' and expires_at <= now() and space_id = %s
+            limit 1
+            """,
+            (space_id,),
+        ).fetchone()
+    elif principal_id:
+        due = conn.execute(
+            """
+            select 1 from wall_crossing
+            where status = 'approved' and expires_at <= now() and principal_id = %s
+            limit 1
+            """,
+            (principal_id,),
+        ).fetchone()
+    else:
+        due = conn.execute(
+            "select 1 from wall_crossing where status = 'approved' and expires_at <= now() limit 1"
+        ).fetchone()
+    if not due:
+        return []
+
     if space_id and principal_id:
         overdue = conn.execute(
             """
@@ -112,6 +147,16 @@ def expire_wall_crossings(
             returning crossing_id, principal_id, space_id
             """,
             (space_id,),
+        ).fetchall()
+    elif principal_id:
+        overdue = conn.execute(
+            """
+            update wall_crossing
+            set status = 'expired', revoked_at = now()
+            where status = 'approved' and expires_at <= now() and principal_id = %s
+            returning crossing_id, principal_id, space_id
+            """,
+            (principal_id,),
         ).fetchall()
     else:
         overdue = conn.execute(
@@ -135,6 +180,12 @@ def expire_wall_crossings(
         )
         out.append({"crossing_id": row["crossing_id"], "principal_id": row["principal_id"], **effect})
     return out
+
+
+@periodic("expire-wall-crossings", seconds=10)
+def _expire_wall_crossings_job(conn) -> int:
+    """Periodic backstop expiring overdue wall-crossings even when nobody opens the room."""
+    return len(expire_wall_crossings(conn))
 
 
 class WallCrossingIn(BaseModel):
@@ -211,14 +262,10 @@ def build_compliance_router(db: Database) -> APIRouter:
     @router.get("/v1/wall-crossings")
     def list_wall_crossings(viewer: str, status: str | None = None, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
+            from .viewer_access import require_active_principal
+
             expire_wall_crossings(conn)
-            person = conn.execute(
-                "select is_compliance, active from principal where principal_id = %s", (viewer,)
-            ).fetchone()
-            if not person:
-                raise HTTPException(404, "unknown principal")
-            if not person.get("active", True):
-                raise HTTPException(403, "account is inactive")
+            person = require_active_principal(conn, viewer)
             if person["is_compliance"]:
                 rows = conn.execute(
                     """
@@ -392,22 +439,12 @@ def build_compliance_router(db: Database) -> APIRouter:
         if any source label references a non-declassifiable (allow_release=false) group.
         """
         with db.tx() as conn:
-            src = conn.execute(
-                "select * from message where message_id = %s", (body.source_message_id,)
-            ).fetchone()
-            if not src or src["kind"] != "agent" or src["body"].get("released"):
+            from .viewer_access import room_scope, visible_message
+
+            src, _src_space, _mine = visible_message(conn, body.source_message_id, body.requested_by)
+            if src["kind"] != "agent" or src["body"].get("released"):
                 raise HTTPException(404, "unknown message")
-            src_space = conn.execute("select * from space where space_id = %s", (src["space_id"],)).fetchone()
-            src_mem = conn.execute(
-                "select joined_epoch from space_member where space_id = %s and principal_id = %s",
-                (src["space_id"], body.requested_by),
-            ).fetchone()
-            if not src_mem or (src_space["kind"] == "private" and src["epoch"] < src_mem["joined_epoch"]):
-                raise HTTPException(404, "unknown message")
-            if not label_set_readable(src["label_ids"], viewer_permitted(conn, body.requested_by)):
-                raise HTTPException(404, "unknown message")
-            if body.requested_by not in members(conn, body.target_space_id):
-                raise HTTPException(404, "unknown space")
+            room_scope(conn, body.target_space_id, body.requested_by)
             if _forbidden_release_groups(conn, src["label_ids"]):
                 raise HTTPException(
                     403,
@@ -445,13 +482,9 @@ def build_compliance_router(db: Database) -> APIRouter:
     @router.get("/v1/releases")
     def list_releases(viewer: str, status: str | None = None, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
-            person = conn.execute(
-                "select is_compliance, active from principal where principal_id = %s", (viewer,)
-            ).fetchone()
-            if not person:
-                raise HTTPException(404, "unknown principal")
-            if not person.get("active", True):
-                raise HTTPException(403, "account is inactive")
+            from .viewer_access import require_active_principal
+
+            person = require_active_principal(conn, viewer)
             if person["is_compliance"]:
                 rows = conn.execute(
                     """
@@ -582,13 +615,12 @@ def build_compliance_router(db: Database) -> APIRouter:
           `viewer_permitted`); cross-space source task trees, approvals, and release justifications are never leaked.
         """
         with db.tx() as conn:
-            person = conn.execute("select * from principal where principal_id = %s", (viewer,)).fetchone()
-            if not person:
-                raise HTTPException(404, "unknown principal")
-            if not person.get("active", True):
-                raise HTTPException(403, "account is inactive")
+            from .viewer_access import require_active_principal
+
+            person = require_active_principal(conn, viewer)
+            expire_wall_crossings(conn, principal_id=viewer)
             is_comp = bool(person["is_compliance"])
-            mine = viewer_permitted(conn, viewer)
+            mine = set(viewer_permitted(conn, viewer))
 
             msg = None
             art = None
@@ -596,18 +628,22 @@ def build_compliance_router(db: Database) -> APIRouter:
             space_id = None
             target_epoch = None
             target_labels: list[int] = []
+            target_thread_root_id: str | None = None
 
             if message_id:
                 msg = conn.execute("select * from message where message_id = %s", (message_id,)).fetchone()
                 if not msg:
                     raise HTTPException(404, "unknown message")
                 space_id, target_epoch, target_labels = msg["space_id"], msg["epoch"], list(msg["label_ids"])
+                target_thread_root_id = msg.get("thread_root_id")
                 if msg["task_id"]:
                     t = conn.execute(
-                        "select root_task_id, space_id from task where task_id = %s", (msg["task_id"],)
+                        "select root_task_id, space_id, thread_root_id from task where task_id = %s", (msg["task_id"],)
                     ).fetchone()
                     if t and (is_comp or t["space_id"] == space_id):
                         root_task_id = t["root_task_id"]
+                        if not target_thread_root_id and t["space_id"] == space_id:
+                            target_thread_root_id = t.get("thread_root_id")
                 # Only Compliance may traverse cross-space source_message_id / shared_from_message_id back to another space.
                 if is_comp and not root_task_id:
                     orig_id = msg["body"].get("source_message_id") or msg["body"].get(
@@ -639,6 +675,7 @@ def build_compliance_router(db: Database) -> APIRouter:
                     raise HTTPException(404, "unknown approval")
                 t = conn.execute("select * from task where task_id = %s", (apr["task_id"],)).fetchone()
                 root_task_id, space_id, target_epoch = t["root_task_id"], t["space_id"], t["epoch"]
+                target_thread_root_id = t.get("thread_root_id")
                 target_labels = [
                     r["label_id"]
                     for r in conn.execute(
@@ -650,6 +687,7 @@ def build_compliance_router(db: Database) -> APIRouter:
                 if not t:
                     raise HTTPException(404, "unknown task")
                 root_task_id, space_id, target_epoch = t["root_task_id"], t["space_id"], t["epoch"]
+                target_thread_root_id = t.get("thread_root_id")
                 target_labels = [
                     r["label_id"]
                     for r in conn.execute(
@@ -678,9 +716,14 @@ def build_compliance_router(db: Database) -> APIRouter:
                     )
                 allow_comp_lineage = has_release
             if not allow_comp_lineage:
-                if not mem or (space["kind"] == "private" and target_epoch < mem["joined_epoch"]):
+                from .viewer_access import thread_root_visible
+
+                min_ep = int(mem["joined_epoch"]) if (mem and space["kind"] == "private") else 0
+                if not mem or target_epoch < min_ep:
                     raise HTTPException(404, "not found")
                 if not label_set_readable(target_labels, mine):
+                    raise HTTPException(404, "not found")
+                if not thread_root_visible(conn, space, min_ep, mine, target_thread_root_id):
                     raise HTTPException(404, "not found")
             else:
                 # Audit every Compliance lineage inspection in the WORM audit_event stream.
@@ -905,7 +948,9 @@ def build_compliance_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             if viewer:
                 from .config_common import has_role
+                from .viewer_access import require_active_principal
 
+                require_active_principal(conn, viewer)
                 if not (has_role(conn, viewer, "compliance_admin") or has_role(conn, viewer, "platform_admin")):
                     raise HTTPException(403, "compliance_admin or platform_admin role required")
             return conn.execute(

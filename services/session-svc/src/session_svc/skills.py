@@ -52,8 +52,15 @@ def _clean_single_line(val: str, max_len: int) -> str:
 
 
 def _require_active(conn, principal_id: str) -> dict:
-    p = conn.execute("select * from principal where principal_id = %s", (principal_id,)).fetchone()
-    if not p or not p.get("active", True) or p.get("is_service"):
+    from .viewer_access import require_active_principal
+
+    try:
+        p = require_active_principal(conn, principal_id)
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            raise HTTPException(403, "account is inactive or unauthorized") from exc
+        raise
+    if p.get("is_service"):
         raise HTTPException(403, "account is inactive or unauthorized")
     return p
 
@@ -325,13 +332,9 @@ def build_skills_router(db, _space_fn) -> APIRouter:
             }
 
             if space_id:
-                sp = _space_fn(conn, space_id, for_update=False)
-                mem = conn.execute(
-                    "select 1 from space_member where space_id = %s and principal_id = %s",
-                    (space_id, viewer),
-                ).fetchone()
-                if not mem:
-                    raise HTTPException(404, "unknown space")
+                from .viewer_access import room_scope
+
+                sp, _min_ep, _mine = room_scope(conn, space_id, viewer)
                 div_id = sp.get("division_id") if sp["kind"] == "division" else None
                 enabled_clause = "" if include_disabled else "and enabled = true"
                 rows = conn.execute(
@@ -389,14 +392,9 @@ def build_skills_router(db, _space_fn) -> APIRouter:
         if not slug:
             raise HTTPException(400, "slug is required")
         with db.tx() as conn:
-            _require_active(conn, body.viewer)
-            sp = _space_fn(conn, space_id, for_update=False)
-            mem = conn.execute(
-                "select 1 from space_member where space_id = %s and principal_id = %s",
-                (space_id, body.viewer),
-            ).fetchone()
-            if not mem:
-                raise HTTPException(404, "unknown space")
+            from .viewer_access import room_scope
+
+            sp, _min_ep, _mine = room_scope(conn, space_id, body.viewer)
             div_id = sp.get("division_id") if sp["kind"] == "division" else None
             row = conn.execute(
                 """
@@ -570,13 +568,9 @@ def build_skills_router(db, _space_fn) -> APIRouter:
             if not sk or not sk.get("enabled") or not _can_read_skill(conn, sk, body.viewer, vdivs):
                 raise HTTPException(404, "unknown skill")
             if body.space_id:
-                sp = _space_fn(conn, body.space_id, for_update=False)
-                mem = conn.execute(
-                    "select 1 from space_member where space_id = %s and principal_id = %s",
-                    (body.space_id, body.viewer),
-                ).fetchone()
-                if not mem:
-                    raise HTTPException(404, "unknown space")
+                from .viewer_access import room_scope
+
+                sp, _min_ep, _mine = room_scope(conn, body.space_id, body.viewer)
                 if not _skill_allowed_in_space(sk, sp, body.viewer):
                     raise HTTPException(
                         403,
@@ -597,6 +591,8 @@ def build_skills_router(db, _space_fn) -> APIRouter:
         task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
         if not task:
             raise HTTPException(404, "unknown task")
+        if expire_wall_crossings(conn, space_id=task["space_id"]):
+            task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
         space = _space_fn(conn, task["space_id"], for_update=False)
         info = epoch_info(conn, space["space_id"], task["epoch"])
         if (

@@ -11,7 +11,7 @@ from conclave_policy import authorize_join, authorize_tool, groups_of, meets_adm
 from conclave_service import ServiceIdentity
 from fastapi import HTTPException
 
-from .compliance import has_active_wall_crossing
+from .compliance import expire_wall_crossings, has_active_wall_crossing
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
 _DIVISION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_]{1,48}$")
@@ -168,6 +168,7 @@ def can_view_playbook(conn, pb: dict, viewer: str) -> bool:
     if pb["division_id"] and has_role(conn, viewer, "division_admin", pb["division_id"]):
         return True
     if pb["space_id"]:
+        expire_wall_crossings(conn, space_id=pb["space_id"], principal_id=viewer)
         sp = conn.execute("select * from space where space_id = %s", (pb["space_id"],)).fetchone()
         if not sp:
             return False
@@ -314,12 +315,9 @@ def principal_roles(conn, principal_id: str) -> list[dict]:
 
 
 def _require_active(conn, principal_id: str) -> dict:
-    p = conn.execute("select * from principal where principal_id = %s", (principal_id,)).fetchone()
-    if not p:
-        raise HTTPException(404, f"unknown principal {principal_id}")
-    if not p.get("active", True):
-        raise HTTPException(403, "account is inactive")
-    return p
+    from .viewer_access import require_active_principal
+
+    return require_active_principal(conn, principal_id)
 
 
 def has_role(conn, principal_id: str, role: str, scope_id: str = "*") -> bool:

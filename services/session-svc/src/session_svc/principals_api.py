@@ -149,8 +149,15 @@ def build_principals_router(db: Database) -> APIRouter:
 
 
     @router.get("/v1/principals")
-    def list_principals(q: str = "", ids: str = "", limit: int = 50, _=ServiceCaller) -> list[dict]:
+    def list_principals(
+        q: str = "", ids: str = "", limit: int = 50, viewer: str | None = None, _=ServiceCaller
+    ) -> list[dict]:
         """The people directory: names only. Groups are never listed, and non-human service principals are excluded."""
+        if viewer is not None:
+            from .viewer_access import require_active_principal
+
+            with db.tx() as conn:
+                require_active_principal(conn, viewer)
         if ids.strip():
             wanted = [i.strip() for i in ids.split(",") if i.strip()][:500]
             return db.all(

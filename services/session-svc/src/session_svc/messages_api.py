@@ -9,20 +9,26 @@ from typing import Annotated, Any, Literal
 
 from conclave_db import Database
 from conclave_labels import label_set_readable
-from conclave_policy import viewer_permitted
 from conclave_service import EdgeOrCoreCaller, ServiceCaller, new_id
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from .artifacts_api import effective_render_mode, infer_mime_type, infer_render_mode
-from .compliance import expire_wall_crossings
 from .config_api import check_tool_policy_allowed
-from .epochs import epoch_info, members
+from .epochs import epoch_info
 from .helpers import _principal, _space
 from .live import hub
 from .mentions import parse_mentions, room_people
 from .send_gate import require_verified_message
 from .threads import add_thread_summaries, require_thread
+from .viewer_access import (
+    live_thread_visibility,
+    message_visible_in_scope,
+    room_scope,
+    visible_artifact,
+    visible_artifact_scope,
+    visible_message,
+)
 
 
 class MessageIn(BaseModel):
@@ -31,6 +37,7 @@ class MessageIn(BaseModel):
     body: dict
     task_id: str | None = None
     thread_root_id: str | None = None
+    artifact_ids: list[str] = Field(default_factory=list, max_length=20)
 
 
 class ShareIn(BaseModel):
@@ -56,22 +63,9 @@ class ArtifactIn(BaseModel):
     meta: dict[str, Any] = Field(default_factory=dict)
 
 
-def _viewer_message_scope(conn, space_id: str, viewer: str) -> tuple[int, set[int]]:
-    """Verify viewer access to a space and return ``(min_epoch, permitted_label_ids)``."""
-    # Expire any overdue wall-crossings in this space before checking membership (M9).
-    expire_wall_crossings(conn, space_id=space_id)
-    viewer_row = _principal(conn, viewer)
-    if not viewer_row.get("active", True):
-        raise HTTPException(403, "account is inactive")
-    space = _space(conn, space_id, for_update=False)
-    member = conn.execute(
-        "select joined_epoch, joined_at from space_member where space_id = %s and principal_id = %s",
-        (space_id, viewer),
-    ).fetchone()
-    if not member:
-        raise HTTPException(403, "not a member")
-    min_epoch = member["joined_epoch"] if space["kind"] == "private" else 0
-    return min_epoch, viewer_permitted(conn, viewer)
+def _viewer_message_scope(conn, space_id: str, viewer: str) -> tuple[dict, int, set[int]]:
+    """Verify viewer access to a space and return ``(space, min_epoch, permitted_label_ids)``."""
+    return room_scope(conn, space_id, viewer, not_member_status=403, not_member_detail="not a member")
 
 
 Place = tuple[datetime, str]  # where a message stands in its feed; the id decides between equal times
@@ -92,16 +86,16 @@ def _read_place(cursor: str) -> Place:
     return when, message_id
 
 
-def _readable_message(conn, space_id: str, scope: tuple[int, set[int]], message_id: str) -> dict:
+def _readable_message(conn, space: dict, min_epoch: int, mine: set[int], message_id: str) -> dict:
     row = conn.execute(
         """
         select message_id, space_id, epoch, author, kind, body, label_ids, task_id, thread_root_id, created_at
         from message
         where space_id = %s and message_id = %s
         """,
-        (space_id, message_id),
+        (space["space_id"], message_id),
     ).fetchone()
-    if not row or row["epoch"] < scope[0] or not label_set_readable(row["label_ids"], scope[1]):
+    if not message_visible_in_scope(conn, space, min_epoch, mine, row):
         raise HTTPException(404, "unknown message")
     return row
 
@@ -152,32 +146,58 @@ def build_messages_router(db: Database) -> APIRouter:
     def post_message(space_id: str, body: MessageIn, _=ServiceCaller) -> dict:
         with db.tx() as conn:
             if body.kind == "chat":
-                expire_wall_crossings(conn, space_id=space_id)
-                author = _principal(conn, body.author)
-                if not author.get("active", True):
-                    raise HTTPException(403, "account is inactive")
-            space = _space(conn, space_id, for_update=False)
+                space, _min_ep, _mine = room_scope(
+                    conn, space_id, body.author, not_member_status=403, not_member_detail="not a member"
+                )
+            else:
+                space = _space(conn, space_id, for_update=False)
             if space.get("archived_at") is not None and body.kind in ("chat", "task"):
                 raise HTTPException(409, "this session is archived; unarchive it to post messages")
-            if body.kind == "chat" and body.author not in members(conn, space_id):
-                raise HTTPException(403, "not a member")
             if body.thread_root_id:
                 require_thread(conn, space, body.thread_root_id, body.author if body.kind in ("chat", "task") else None)
             message_id = new_id("msg")
+            msg_epoch = int(space["current_epoch"])
+            msg_labels: set[int] = set()
+            msg_body = dict(body.body)
             if body.kind in ("chat", "task"):
-                said = str(body.body.get("text") or body.body.get("prompt") or "")
+                # Core alone decides what an attachment exposes; never trust caller-supplied attachment metadata.
+                msg_body.pop("attachments", None)
+                msg_body.pop("mentions", None)
+                said = str(msg_body.get("text") or msg_body.get("prompt") or "")
                 mentions = [p for p in parse_mentions(said, room_people(conn, space_id))[0] if p != body.author]
-                body.body = {k: v for k, v in body.body.items() if k != "mentions"} | ({"mentions": mentions} if mentions else {})
+                if mentions:
+                    msg_body["mentions"] = mentions
+                if body.artifact_ids:
+                    attached: list[dict[str, Any]] = []
+                    for aid in dict.fromkeys(body.artifact_ids):
+                        art, _art_space, _art_mine = visible_artifact(conn, aid, body.author, space_id=space_id)
+                        attached.append(
+                            {
+                                "artifact_id": art["artifact_id"],
+                                "name": art["name"],
+                                "title": art.get("title") or art["name"],
+                                "kind": art["kind"],
+                                "size_bytes": art.get("size_bytes"),
+                                "page_count": art.get("page_count"),
+                            }
+                        )
+                        msg_labels |= set(art["label_ids"] or [])
+                        if space["kind"] == "private":
+                            msg_epoch = min(msg_epoch, int(art["epoch"]))
+                    if attached:
+                        msg_body["attachments"] = attached
+            label_ids_sorted = sorted(msg_labels)
             conn.execute(
-                """insert into message (message_id, space_id, epoch, author, kind, body, task_id, thread_root_id)
-                   values (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id, thread_root_id)
+                   values (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 (
                     message_id,
                     space_id,
-                    space["current_epoch"],
+                    msg_epoch,
                     body.author,
                     body.kind,
-                    json.dumps(body.body),
+                    json.dumps(msg_body),
+                    label_ids_sorted,
                     body.task_id,
                     body.thread_root_id,
                 ),
@@ -197,7 +217,7 @@ def build_messages_router(db: Database) -> APIRouter:
                 and not space.get("title_customized")
                 and body.kind in ("chat", "task")
             ):
-                raw_txt = str(body.body.get("text") or body.body.get("prompt") or "").strip()
+                raw_txt = str(msg_body.get("text") or msg_body.get("prompt") or "").strip()
                 first_line = raw_txt.splitlines()[0].strip() if raw_txt else ""
                 cleaned_title = re.sub(r"^(?:@[a-z0-9_-]+\s+|/[a-z0-9_-]+\s+)+", "", first_line, flags=re.IGNORECASE).strip()
                 if cleaned_title:
@@ -208,8 +228,24 @@ def build_messages_router(db: Database) -> APIRouter:
                         "update space set name = %s, title_customized = true where space_id = %s and not title_customized",
                         (auto_title, space_id),
                     )
-            hub.publish_space_event(space_id, "message", epoch=space["current_epoch"], task_id=body.task_id, conn=conn)
-        return {"message_id": message_id, "epoch": space["current_epoch"]}
+            eff_epoch = msg_epoch
+            eff_labels = list(label_ids_sorted)
+            if body.thread_root_id:
+                r_epoch, r_labels = live_thread_visibility(conn, space_id, body.thread_root_id)
+                if r_epoch is not None:
+                    eff_epoch = min(eff_epoch, r_epoch)
+                eff_labels = sorted(set(eff_labels) | set(r_labels))
+            hub.publish_space_event(
+                space_id,
+                "message",
+                epoch=msg_epoch,
+                task_id=body.task_id,
+                thread_root_id=body.thread_root_id,
+                vis_epoch=eff_epoch,
+                vis_labels=eff_labels,
+                conn=conn,
+            )
+        return {"message_id": message_id, "epoch": msg_epoch, "label_ids": label_ids_sorted}
 
 
     @router.get("/v1/spaces/{space_id}/messages")
@@ -218,12 +254,13 @@ def build_messages_router(db: Database) -> APIRouter:
     ) -> list[dict]:
         """Messages a viewer may see: from when they joined (private rooms), and only content they could read alone."""
         with db.tx() as conn:
-            scope = _viewer_message_scope(conn, space_id, viewer)
+            space, min_epoch, mine = _viewer_message_scope(conn, space_id, viewer)
+            scope = (min_epoch, mine)
             if thread_root_id:
-                require_thread(conn, _space(conn, space_id, for_update=False), thread_root_id, viewer)
+                require_thread(conn, space, thread_root_id, viewer)
             rows = _feed(conn, space_id, scope, limit=max(1, min(limit, 500)), root=thread_root_id)
             if not thread_root_id:
-                add_thread_summaries(conn, space_id, rows, min_epoch=scope[0], readable=sorted(scope[1]), viewer=viewer)
+                add_thread_summaries(conn, space_id, rows, min_epoch=min_epoch, readable=sorted(mine), viewer=viewer)
             return rows
 
     @router.get("/v1/spaces/{space_id}/messages/page")
@@ -243,23 +280,16 @@ def build_messages_router(db: Database) -> APIRouter:
         if sum(x is not None for x in (before, after, around)) > 1:
             raise HTTPException(400, "give one of before, after or around")
         with db.tx() as conn:
-            if not conn.execute(
-                "select 1 from space_member where space_id = %s and principal_id = %s", (space_id, viewer)
-            ).fetchone():
-                raise HTTPException(404, "unknown space")
-            try:
-                scope = _viewer_message_scope(conn, space_id, viewer)
-            except HTTPException as exc:
-                # Membership can end inside this very call, when a wall-crossing has just run out.
-                raise HTTPException(404, "unknown space") if exc.detail == "not a member" else exc from exc
+            space, min_epoch, mine = room_scope(conn, space_id, viewer)
+            scope = (min_epoch, mine)
             if thread_root_id:
-                require_thread(conn, _space(conn, space_id, for_update=False), thread_root_id, viewer)
+                require_thread(conn, space, thread_root_id, viewer)
             focus = root = None
             if around:
-                focus = row = _readable_message(conn, space_id, scope, around)
+                focus = row = _readable_message(conn, space, min_epoch, mine, around)
                 if row["thread_root_id"] and not thread_root_id:
                     root = row["thread_root_id"]
-                    row = _readable_message(conn, space_id, scope, root)
+                    row = _readable_message(conn, space, min_epoch, mine, root)
                 elif row["thread_root_id"] != thread_root_id:
                     raise HTTPException(404, "unknown message")
                 place = (row["created_at"], row["message_id"])
@@ -282,7 +312,7 @@ def build_messages_router(db: Database) -> APIRouter:
                 more_before, more_after = len(rows) > limit, before is not None
                 rows = rows[-limit:]
             if not thread_root_id:
-                add_thread_summaries(conn, space_id, rows, min_epoch=scope[0], readable=sorted(scope[1]), viewer=viewer)
+                add_thread_summaries(conn, space_id, rows, min_epoch=min_epoch, readable=sorted(mine), viewer=viewer)
         return {
             "messages": rows,
             "older": _place(rows[0]) if rows and more_before else None,
@@ -295,7 +325,8 @@ def build_messages_router(db: Database) -> APIRouter:
     def get_message(space_id: str, message_id: str, viewer: str, _=ServiceCaller) -> dict:
         """Read one message if the viewer is allowed to see it (same visibility rules as list_messages)."""
         with db.tx() as conn:
-            return _readable_message(conn, space_id, _viewer_message_scope(conn, space_id, viewer), message_id)
+            space, min_epoch, mine = _viewer_message_scope(conn, space_id, viewer)
+            return _readable_message(conn, space, min_epoch, mine, message_id)
 
     @router.post("/v1/messages/{message_id}/share")
     def share_message(message_id: str, body: ShareIn, _=EdgeOrCoreCaller) -> dict:
@@ -306,18 +337,8 @@ def build_messages_router(db: Database) -> APIRouter:
         * When blocked, never names who or which source caused the block.
         """
         with db.tx() as conn:
-            expire_wall_crossings(conn, space_id=body.target_space_id, principal_id=body.shared_by)
-            src = conn.execute("select * from message where message_id = %s", (message_id,)).fetchone()
-            if not src or src["kind"] != "agent":
-                raise HTTPException(404, "unknown message")
-            src_space = _space(conn, src["space_id"], for_update=False)
-            src_member = conn.execute(
-                "select joined_epoch from space_member where space_id = %s and principal_id = %s",
-                (src["space_id"], body.shared_by),
-            ).fetchone()
-            if not src_member or (src_space["kind"] == "private" and src["epoch"] < src_member["joined_epoch"]):
-                raise HTTPException(404, "unknown message")
-            if not label_set_readable(src["label_ids"], viewer_permitted(conn, body.shared_by)):
+            src, src_space, _mine = visible_message(conn, message_id, body.shared_by)
+            if src["kind"] != "agent":
                 raise HTTPException(404, "unknown message")
             require_verified_message(conn, src)
             if src["body"].get("released") or src["body"].get("no_reshare"):
@@ -328,9 +349,8 @@ def build_messages_router(db: Database) -> APIRouter:
                         "reason": "Compliance-released items cannot be re-shared outside their approved room.",
                     },
                 )
+            room_scope(conn, body.target_space_id, body.shared_by)
             target = _space(conn, body.target_space_id, for_update=True)
-            if body.shared_by not in members(conn, body.target_space_id):
-                raise HTTPException(404, "unknown space")
             target_epoch = epoch_info(conn, target["space_id"], target["current_epoch"])
             permitted = set(target_epoch["permitted_label_ids"]) if target_epoch else set()
             if not label_set_readable(src["label_ids"], permitted):
@@ -479,20 +499,8 @@ def build_messages_router(db: Database) -> APIRouter:
         _=ServiceCaller,
     ) -> dict:
         with db.tx() as conn:
-            row = conn.execute("select * from artifact where artifact_id = %s", (artifact_id,)).fetchone()
-            if not row:
-                raise HTTPException(404, "unknown artifact")
             if viewer:
-                space = _space(conn, row["space_id"], for_update=False)
-                mem = conn.execute(
-                    "select joined_epoch from space_member where space_id = %s and principal_id = %s",
-                    (row["space_id"], viewer),
-                ).fetchone()
-                if not mem or (space["kind"] == "private" and row["epoch"] < mem["joined_epoch"]):
-                    raise HTTPException(404, "unknown artifact")
-                mine = viewer_permitted(conn, viewer)
-                if not label_set_readable(row["label_ids"], mine):
-                    raise HTTPException(404, "unknown artifact")
+                row, space, min_epoch, mine = visible_artifact_scope(conn, artifact_id, viewer)
                 # L14: Null out parent_artifact_id if parent is pre-join or unreadable to viewer.
                 item = dict(row)
                 item["render_mode"] = effective_render_mode(item.get("render_mode"), item["kind"], item["name"])
@@ -503,11 +511,15 @@ def build_messages_router(db: Database) -> APIRouter:
                     ).fetchone()
                     if (
                         not par
-                        or (space["kind"] == "private" and par["epoch"] < mem["joined_epoch"])
+                        or par["epoch"] < min_epoch
                         or not label_set_readable(par["label_ids"], mine)
                     ):
                         item["parent_artifact_id"] = None
                 row = item
+            else:
+                row = conn.execute("select * from artifact where artifact_id = %s", (artifact_id,)).fetchone()
+                if not row:
+                    raise HTTPException(404, "unknown artifact")
             if task_id:
                 task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
                 if not task or task["space_id"] != row["space_id"] or task["status"] != "running":
@@ -540,19 +552,13 @@ def build_messages_router(db: Database) -> APIRouter:
     @router.get("/v1/spaces/{space_id}/artifacts")
     def list_artifacts(space_id: str, viewer: str, _=ServiceCaller) -> list[dict]:
         with db.tx() as conn:
-            space = _space(conn, space_id, for_update=False)
-            member = conn.execute(
-                "select joined_epoch from space_member where space_id = %s and principal_id = %s",
-                (space_id, viewer),
-            ).fetchone()
-            if not member:
-                raise HTTPException(403, "not a member")
-            min_epoch = member["joined_epoch"] if space["kind"] == "private" else 0
+            _space_row, min_epoch, mine = room_scope(
+                conn, space_id, viewer, not_member_status=403, not_member_detail="not a member"
+            )
             rows = conn.execute(
                 "select * from artifact where space_id = %s and epoch >= %s order by created_at desc",
                 (space_id, min_epoch),
             ).fetchall()
-            mine = viewer_permitted(conn, viewer)
             visible_rows = [r for r in rows if label_set_readable(r["label_ids"], mine)]
             visible_ids = {r["artifact_id"] for r in visible_rows}
             out: list[dict] = []

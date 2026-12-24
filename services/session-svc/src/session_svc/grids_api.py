@@ -224,6 +224,11 @@ def build_grids_router(db: Database) -> APIRouter:
     def list_grids(viewer: str, space_id: str | None = None, limit: int = MAX_GRIDS_LISTED, _=EdgeOrCoreCaller) -> list[dict]:
         limit = max(1, min(limit, MAX_GRIDS_LISTED))
         with db.tx() as conn:
+            from .compliance import expire_wall_crossings
+            from .viewer_access import require_active_principal
+
+            require_active_principal(conn, viewer)
+            expire_wall_crossings(conn, principal_id=viewer)
             mine = sorted(viewer_permitted(conn, viewer))
             rows = conn.execute(
                 """select g.*, s.name as space_name, s.kind as space_kind, coalesce(p.display_name, g.created_by) as created_by_name,

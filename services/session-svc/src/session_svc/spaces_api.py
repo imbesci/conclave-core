@@ -28,6 +28,7 @@ from .helpers import (
     check_cross_division_room_allowed,
 )
 from .uploads import _division_upload_labels
+from .viewer_access import require_active_principal, room_scope
 
 
 class SpaceIn(BaseModel):
@@ -77,6 +78,7 @@ def build_spaces_router(db: Database) -> APIRouter:
     def check_invite(body: CheckInviteIn, _=ServiceCaller) -> dict:
         """Check Cedar barrier rules and cross-division room policy for a specific invite (never accepts arbitrary colleague lists)."""
         with db.tx() as conn:
+            require_active_principal(conn, body.inviter)
             candidate = _principal(conn, body.candidate)
             if body.space_id:
                 expire_wall_crossings(conn, space_id=body.space_id, principal_id=body.candidate)
@@ -488,10 +490,11 @@ def build_spaces_router(db: Database) -> APIRouter:
     def update_space(space_id: str, body: SpaceUpdateIn, _=EdgeOrCoreCaller) -> dict:
         """Rename or archive/unarchive an owner's personal session (strictly sole-owner; zero admin override)."""
         with db.tx() as conn:
+            room_scope(conn, space_id, body.actor)
             space = _space(conn, space_id, for_update=True)
             if space["kind"] != "personal":
                 raise HTTPException(400, "only personal sessions can be renamed or archived here")
-            if space["created_by"] != body.actor or body.actor not in members(conn, space_id):
+            if space["created_by"] != body.actor:
                 raise HTTPException(404, "unknown space")
             new_name = space["name"]
             new_custom = bool(space.get("title_customized"))
@@ -555,29 +558,68 @@ def build_spaces_router(db: Database) -> APIRouter:
     def list_spaces(principal_id: str, include_archived: bool = False, _=ServiceCaller) -> list[dict]:
         """The directory: spaces you're in (with live working/idle activity status), plus joinable division spaces."""
         with db.tx() as conn:
-            person = _principal(conn, principal_id)
-            if not person.get("active", True):
-                raise HTTPException(403, "account is inactive")
+            person = require_active_principal(conn, principal_id)
+            expire_wall_crossings(conn, principal_id=principal_id)
+            readable = sorted(viewer_permitted(conn, principal_id))
             mine_rows = conn.execute(
                 """
                 select s.space_id, s.kind, s.name, s.current_epoch, s.division_id, s.archived_at, s.created_at,
                        true as member,
                        (select count(*)::int from task t
-                        where t.space_id = s.space_id and t.status = 'running' and t.parent_task_id is null and t.purpose = 'chat') as active_tasks,
+                        where t.space_id = s.space_id and t.status = 'running' and t.parent_task_id is null and t.purpose = 'chat'
+                          and (s.kind <> 'private' or t.epoch >= m.joined_epoch)
+                          and (t.thread_root_id is null or exists (
+                            select 1 from message r
+                            where r.message_id = t.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
+                              and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
+                              and r.label_ids <@ %(labels)s::int[]
+                          ))) as active_tasks,
                        (select count(*)::int from approval a join task t using (task_id)
-                        where t.space_id = s.space_id and a.status = 'pending') as pending_approvals,
+                        where t.space_id = s.space_id and a.status = 'pending' and t.status = 'running'
+                          and (s.kind <> 'private' or t.epoch >= m.joined_epoch)
+                          and (t.thread_root_id is null or exists (
+                            select 1 from message r
+                            where r.message_id = t.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
+                              and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
+                              and r.label_ids <@ %(labels)s::int[]
+                          ))) as pending_approvals,
                        greatest(
                          s.created_at,
-                         coalesce((select max(msg.created_at) from message msg where msg.space_id = s.space_id), s.created_at),
-                         coalesce((select max(t.created_at) from task t where t.space_id = s.space_id), s.created_at)
+                         coalesce((select max(msg.created_at) from message msg
+                                   where msg.space_id = s.space_id
+                                     and (s.kind <> 'private' or msg.epoch >= m.joined_epoch)
+                                     and msg.label_ids <@ %(labels)s::int[]
+                                     and (msg.thread_root_id is null or exists (
+                                       select 1 from message r
+                                       where r.message_id = msg.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
+                                         and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
+                                         and r.label_ids <@ %(labels)s::int[]
+                                     ))), s.created_at),
+                         coalesce((select max(t.created_at) from task t
+                                   where t.space_id = s.space_id
+                                     and (s.kind <> 'private' or t.epoch >= m.joined_epoch)
+                                     and (t.thread_root_id is null or exists (
+                                       select 1 from message r
+                                       where r.message_id = t.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
+                                         and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
+                                         and r.label_ids <@ %(labels)s::int[]
+                                     ))), s.created_at)
                        ) as last_activity_at,
                        (select max(msg.created_at) from message msg
-                        where msg.space_id = s.space_id and msg.kind = 'agent') as last_agent_at
+                        where msg.space_id = s.space_id and msg.kind = 'agent'
+                          and (s.kind <> 'private' or msg.epoch >= m.joined_epoch)
+                          and msg.label_ids <@ %(labels)s::int[]
+                          and (msg.thread_root_id is null or exists (
+                            select 1 from message r
+                            where r.message_id = msg.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
+                              and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
+                              and r.label_ids <@ %(labels)s::int[]
+                          ))) as last_agent_at
                 from space s join space_member m using (space_id)
-                where m.principal_id = %s and (%s or s.archived_at is null)
+                where m.principal_id = %(pid)s and (%(include_archived)s or s.archived_at is null)
                 order by s.kind, last_activity_at desc, s.name
                 """,
-                (principal_id, include_archived),
+                {"pid": principal_id, "include_archived": include_archived, "labels": readable},
             ).fetchall()
             mine = []
             for r in mine_rows:
@@ -629,9 +671,15 @@ def build_spaces_router(db: Database) -> APIRouter:
 
 
     @router.get("/v1/spaces/{space_id}")
-    def get_space(space_id: str, _=ServiceCaller) -> dict:
+    def get_space(space_id: str, viewer: str | None = None, _=ServiceCaller) -> dict:
         with db.tx() as conn:
-            space = _space(conn, space_id, for_update=False)
+            if viewer is not None:
+                space, _min_epoch, _mine = room_scope(
+                    conn, space_id, viewer, with_labels=False, expire_all_in_space=True
+                )
+            else:
+                expire_wall_crossings(conn, space_id=space_id)
+                space = _space(conn, space_id, for_update=False)
             return {
                 "space_id": space_id,
                 "kind": space["kind"],

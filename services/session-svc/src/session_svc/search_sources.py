@@ -57,10 +57,10 @@ class Viewer:
 
 
 def load_viewer(conn, principal_id: str) -> Viewer:
-    person = conn.execute("select active, is_service from principal where principal_id = %s", (principal_id,)).fetchone()
-    if not person:
-        raise HTTPException(404, "unknown principal")
-    if not person["active"] or person["is_service"]:
+    from .viewer_access import require_active_principal
+
+    person = require_active_principal(conn, principal_id)
+    if person.get("is_service"):
         raise HTTPException(403, "account is inactive")
     # An information-barrier exception that has run out ends here and now, as when opening a room.
     expire_wall_crossings(conn, principal_id=principal_id)

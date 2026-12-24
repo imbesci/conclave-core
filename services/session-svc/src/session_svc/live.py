@@ -21,6 +21,7 @@ from typing import Any
 
 import psycopg
 from conclave_db import after_commit
+from conclave_labels import label_set_readable
 
 log = logging.getLogger("conclave.session.live")
 
@@ -41,12 +42,18 @@ class TaskStreamDraft:
     epoch: int
     role: str = "lead"
     thread_root_id: str | None = None
+    vis_epoch: int | None = None
+    vis_labels: list[int] = field(default_factory=list)
     text: str = ""
     thinking: str = ""
     activities: list[dict[str, Any]] = field(default_factory=list)
     steers: list[dict[str, Any]] = field(default_factory=list)
     seq: int = 0
     updated_at: float = field(default_factory=time.monotonic)
+
+    @property
+    def effective_epoch(self) -> int:
+        return min(self.epoch, self.vis_epoch) if self.vis_epoch is not None else self.epoch
 
     def snapshot(self) -> dict[str, Any]:
         snap: dict[str, Any] = {
@@ -65,6 +72,17 @@ class TaskStreamDraft:
         if self.thread_root_id:
             snap["thread_root_id"] = self.thread_root_id
         return snap
+
+
+def strip_internal(event: dict[str, Any]) -> dict[str, Any]:
+    """Remove internal visibility metadata (underscore-prefixed keys) before emitting an SSE frame."""
+    out = {k: v for k, v in event.items() if not k.startswith("_")}
+    if out.get("type") == "typing" and isinstance(out.get("typers"), list):
+        out["typers"] = [
+            {k: v for k, v in t.items() if not k.startswith("_")} if isinstance(t, dict) else t
+            for t in out["typers"]
+        ]
+    return out
 
 
 @dataclass
@@ -86,8 +104,8 @@ class LiveHub:
         # Ephemeral room presence (never defaultdict, so misses/leaves never allocate empty space entries — M11):
         # space_id -> { principal_id: _PresenceEntry }
         self._presence: dict[str, dict[str, _PresenceEntry]] = {}
-        # Ephemeral room typing: space_id -> { principal_id: (display_name, expires_at_monotonic, thread_root_id) }
-        self._typing: dict[str, dict[str, tuple[str, float, str | None]]] = {}
+        # Ephemeral room typing: space_id -> { principal_id: (display_name, expires_at_monotonic, thread_root_id, vis_epoch, vis_labels) }
+        self._typing: dict[str, dict[str, tuple[str, float, str | None, int | None, list[int]]]] = {}
         self._last_sweep = time.monotonic()
         # space_id -> set of (loop, asyncio.Queue)
         self._subs: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]]] = defaultdict(set)
@@ -167,6 +185,8 @@ class LiveHub:
                                         str(payload.get("display_name") or ""),
                                         typing=bool(payload.get("typing")),
                                         thread_root_id=payload.get("thread_root_id") or None,
+                                        vis_epoch=payload.get("_vis_epoch"),
+                                        vis_labels=payload.get("_vis_labels"),
                                     )
                                 else:
                                     self._dispatch_local(sid, payload, from_pg=True)
@@ -231,21 +251,27 @@ class LiveHub:
         ]
         return viewers, bool(expired_principals)
 
-    def _typing_list_locked(self, space_id: str, now: float) -> tuple[list[dict[str, str]], bool]:
+    def _typing_list_locked(self, space_id: str, now: float) -> tuple[list[dict[str, Any]], bool]:
         """Return (sorted_typers, expired_any). Removes expired typers & empty space dicts."""
         tmap = self._typing.get(space_id)
         if not tmap:
             return [], False
-        expired = [pid for pid, (_, exp, _t) in tmap.items() if now >= exp]
+        expired = [pid for pid, item in tmap.items() if now >= item[1]]
         for pid in expired:
             tmap.pop(pid, None)
         if not tmap:
             self._typing.pop(space_id, None)
             return [], bool(expired)
-        typers = [
-            {"principal_id": pid, "display_name": name, **({"thread_root_id": thread} if thread else {})}
-            for pid, (name, _, thread) in sorted(tmap.items(), key=lambda kv: kv[1][0].lower())
-        ]
+        typers: list[dict[str, Any]] = []
+        for pid, (name, _, thread, ve, vl) in sorted(tmap.items(), key=lambda kv: kv[1][0].lower()):
+            entry: dict[str, Any] = {"principal_id": pid, "display_name": name}
+            if thread:
+                entry["thread_root_id"] = thread
+            if ve is not None:
+                entry["_vis_epoch"] = ve
+            if vl:
+                entry["_vis_labels"] = list(vl)
+            typers.append(entry)
         return typers, bool(expired)
 
     def _sweep_all_locked(
@@ -361,8 +387,16 @@ class LiveHub:
         return viewers
 
     def _apply_typing_local(
-        self, space_id: str, principal_id: str, display_name: str, *, typing: bool, thread_root_id: str | None = None
-    ) -> list[dict[str, str]]:
+        self,
+        space_id: str,
+        principal_id: str,
+        display_name: str,
+        *,
+        typing: bool,
+        thread_root_id: str | None = None,
+        vis_epoch: int | None = None,
+        vis_labels: list[int] | None = None,
+    ) -> list[dict[str, Any]]:
         if not space_id or not principal_id:
             return []
         now = time.monotonic()
@@ -373,7 +407,13 @@ class LiveHub:
                 if tmap is None:
                     tmap = {}
                     self._typing[space_id] = tmap
-                tmap[principal_id] = (display_name or principal_id, now + TYPING_TTL_SECONDS, thread_root_id)
+                tmap[principal_id] = (
+                    display_name or principal_id,
+                    now + TYPING_TTL_SECONDS,
+                    thread_root_id,
+                    vis_epoch,
+                    list(vis_labels or []),
+                )
             elif tmap is not None:
                 tmap.pop(principal_id, None)
                 if not tmap:
@@ -423,27 +463,37 @@ class LiveHub:
         *,
         typing: bool,
         thread_root_id: str | None = None,
+        vis_epoch: int | None = None,
+        vis_labels: list[int] | None = None,
         conn=None,
-    ) -> list[dict[str, str]]:
-        op = {
+    ) -> list[dict[str, Any]]:
+        op: dict[str, Any] = {
             "type": "typing_op",
             "space_id": space_id,
             "principal_id": principal_id,
             "display_name": display_name,
             "typing": typing,
             **({"thread_root_id": thread_root_id} if thread_root_id else {}),
+            **({"_vis_epoch": vis_epoch} if vis_epoch is not None else {}),
+            **({"_vis_labels": list(vis_labels)} if vis_labels else {}),
         }
         self._pg_notify(conn, op)
         if conn is not None:
             after_commit(
                 conn,
-                lambda sid=space_id, pid=principal_id, dn=display_name, ty=typing, th=thread_root_id: self._apply_typing_local(
-                    sid, pid, dn, typing=ty, thread_root_id=th
+                lambda sid=space_id, pid=principal_id, dn=display_name, ty=typing, th=thread_root_id, ve=vis_epoch, vl=list(vis_labels or []): self._apply_typing_local(
+                    sid, pid, dn, typing=ty, thread_root_id=th, vis_epoch=ve, vis_labels=vl
                 ),
             )
             return self.active_typing(space_id)
         return self._apply_typing_local(
-            space_id, principal_id, display_name, typing=typing, thread_root_id=thread_root_id
+            space_id,
+            principal_id,
+            display_name,
+            typing=typing,
+            thread_root_id=thread_root_id,
+            vis_epoch=vis_epoch,
+            vis_labels=vis_labels,
         )
 
     def active_presence(self, space_id: str) -> list[dict[str, str]]:
@@ -490,6 +540,8 @@ class LiveHub:
             self._closed_tasks.pop(task_id, None)
 
         draft = self._drafts[space_id].get(task_id)
+        ev_vis_epoch = event.get("_vis_epoch")
+        ev_vis_labels = list(event.get("_vis_labels") or [])
         if not draft:
             draft = TaskStreamDraft(
                 task_id=task_id,
@@ -497,10 +549,19 @@ class LiveHub:
                 epoch=int(event.get("epoch") or 0),
                 role=str(event.get("role") or "lead"),
                 thread_root_id=str(event["thread_root_id"]) if event.get("thread_root_id") else None,
+                vis_epoch=int(ev_vis_epoch) if isinstance(ev_vis_epoch, int) else None,
+                vis_labels=ev_vis_labels,
             )
             self._drafts[space_id][task_id] = draft
-        elif event.get("thread_root_id") and not draft.thread_root_id:
-            draft.thread_root_id = str(event["thread_root_id"])
+        else:
+            if event.get("thread_root_id") and not draft.thread_root_id:
+                draft.thread_root_id = str(event["thread_root_id"])
+            if isinstance(ev_vis_epoch, int):
+                draft.vis_epoch = (
+                    min(draft.vis_epoch, ev_vis_epoch) if draft.vis_epoch is not None else ev_vis_epoch
+                )
+            if ev_vis_labels:
+                draft.vis_labels = sorted(set(draft.vis_labels) | set(ev_vis_labels))
 
         seq = int(event.get("seq") or 0)
         # Reject duplicate or out-of-order token/thinking frames (seq <= draft.seq) so deltas are strictly idempotent (H2).
@@ -651,6 +712,8 @@ class LiveHub:
         author: str | None = None,
         mode: str | None = None,
         applied: bool | None = None,
+        vis_epoch: int | None = None,
+        vis_labels: list[int] | None = None,
         conn=None,
     ) -> dict[str, Any]:
         event: dict[str, Any] = {
@@ -664,6 +727,10 @@ class LiveHub:
         }
         if thread_root_id:
             event["thread_root_id"] = thread_root_id
+        if vis_epoch is not None:
+            event["_vis_epoch"] = int(vis_epoch)
+        if vis_labels:
+            event["_vis_labels"] = list(vis_labels)
         if text is not None:
             event["text"] = text[:MAX_DRAFT_CHARS]
         if delta is not None:
@@ -713,6 +780,9 @@ class LiveHub:
         epoch: int = 0,
         *,
         terminal: bool = False,
+        thread_root_id: str | None = None,
+        vis_epoch: int | None = None,
+        vis_labels: list[int] | None = None,
         conn=None,
     ) -> None:
         self.publish_stream(
@@ -721,6 +791,9 @@ class LiveHub:
             epoch=epoch,
             kind="clear",
             terminal=terminal,
+            thread_root_id=thread_root_id,
+            vis_epoch=vis_epoch,
+            vis_labels=vis_labels,
             conn=conn,
         )
 
@@ -731,6 +804,9 @@ class LiveHub:
         *,
         epoch: int | None = None,
         task_id: str | None = None,
+        thread_root_id: str | None = None,
+        vis_epoch: int | None = None,
+        vis_labels: list[int] | None = None,
         conn=None,
     ) -> None:
         event: dict[str, Any] = {"type": "space_event", "kind": kind, "space_id": space_id}
@@ -738,17 +814,31 @@ class LiveHub:
             event["epoch"] = epoch
         if task_id is not None:
             event["task_id"] = task_id
+        if thread_root_id:
+            event["_thread_root_id"] = thread_root_id
+        if vis_epoch is not None:
+            event["_vis_epoch"] = int(vis_epoch)
+        if vis_labels:
+            event["_vis_labels"] = list(vis_labels)
         self._pg_notify(conn, event)
         after_commit(conn, lambda sid=space_id, ev=event: self._dispatch_local(sid, ev))
 
-    def active_snapshots(self, space_id: str, *, min_epoch: int = 0) -> list[dict[str, Any]]:
+    def active_snapshots(
+        self,
+        space_id: str,
+        *,
+        min_epoch: int = 0,
+        permitted: set[int] | frozenset[int] | None = None,
+        private: bool = True,
+    ) -> list[dict[str, Any]]:
         with self._lock:
             notes = self._sweep_all_locked(force=False)
             self._prune_locked(space_id)
             snaps = [
                 d.snapshot()
                 for d in self._drafts.get(space_id, {}).values()
-                if d.epoch >= min_epoch
+                if (not private or d.effective_epoch >= min_epoch)
+                and (permitted is None or label_set_readable(d.vis_labels, permitted))
             ]
         for nt_targets, nt_ev in notes:
             self._fanout(nt_targets, nt_ev)

@@ -14,8 +14,6 @@ from collections.abc import Iterable
 from typing import Any, Literal
 
 from conclave_db import Database
-from conclave_labels import label_set_readable
-from conclave_policy import viewer_permitted
 from conclave_service import EdgeOrCoreCaller, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -128,19 +126,9 @@ def text_status(conn, artifact_id: str) -> dict:
 
 def readable_file(conn, space: dict, artifact_id: str, viewer: str) -> dict:
     """The file's row if ``viewer`` may read it now; otherwise 404, whatever the reason."""
-    mem = conn.execute(
-        "select joined_epoch from space_member where space_id = %s and principal_id = %s", (space["space_id"], viewer)
-    ).fetchone()
-    art = conn.execute(
-        "select * from artifact where artifact_id = %s and space_id = %s", (artifact_id, space["space_id"])
-    ).fetchone()
-    if (
-        not mem
-        or not art
-        or (space["kind"] == "private" and art["epoch"] < mem["joined_epoch"])
-        or not label_set_readable(art["label_ids"], viewer_permitted(conn, viewer))
-    ):
-        raise HTTPException(404, "unknown artifact")
+    from .viewer_access import visible_artifact
+
+    art, _space_row, _mine = visible_artifact(conn, artifact_id, viewer, space_id=space["space_id"])
     return art
 
 

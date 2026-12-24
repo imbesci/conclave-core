@@ -243,30 +243,12 @@ def build_diffs_router(db, _space_fn) -> APIRouter:
     ) -> dict:
         """Compare two uploaded files in a room with numeric metric deltas & page-linked diff hunks."""
         with db.tx() as conn:
-            p = conn.execute("select active from principal where principal_id = %s", (viewer,)).fetchone()
-            if not p or not p.get("active", True):
-                raise HTTPException(403, "account is inactive")
-            expire_wall_crossings(conn, space_id=space_id)
-            space = _space_fn(conn, space_id, for_update=False)
-            mem = conn.execute(
-                "select joined_epoch from space_member where space_id = %s and principal_id = %s",
-                (space_id, viewer),
-            ).fetchone()
-            if not mem:
-                raise HTTPException(404, "unknown artifact")
-            mine = viewer_permitted(conn, viewer)
+            from .viewer_access import room_scope, visible_artifact
+
+            room_scope(conn, space_id, viewer, not_member_status=404, not_member_detail="unknown artifact")
 
             def _load_art(aid: str) -> tuple[dict, list[dict]]:
-                art = conn.execute(
-                    "select * from artifact where artifact_id = %s and space_id = %s",
-                    (aid, space_id),
-                ).fetchone()
-                if not art:
-                    raise HTTPException(404, "unknown artifact")
-                if space["kind"] == "private" and art["epoch"] < mem["joined_epoch"]:
-                    raise HTTPException(404, "unknown artifact")
-                if not label_set_readable(art["label_ids"], mine):
-                    raise HTTPException(404, "unknown artifact")
+                art, _sp, _mine = visible_artifact(conn, aid, viewer, space_id=space_id)
                 chunks = conn.execute(
                     """
                     select chunk_id, page, ord, heading, text
@@ -368,9 +350,9 @@ def build_diffs_router(db, _space_fn) -> APIRouter:
     ) -> dict:
         """Compare two playbook runs side-by-side with numeric deltas, added/removed sources, and line diff."""
         with db.tx() as conn:
-            p = conn.execute("select active from principal where principal_id = %s", (viewer,)).fetchone()
-            if not p or not p.get("active", True):
-                raise HTTPException(403, "account is inactive")
+            from .viewer_access import require_active_principal
+
+            require_active_principal(conn, viewer)
             expire_wall_crossings(conn, principal_id=viewer)
             pb = conn.execute("select * from playbook where playbook_id = %s", (playbook_id,)).fetchone()
             if not pb or not can_view_playbook(conn, pb, viewer):
