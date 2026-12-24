@@ -74,6 +74,9 @@ def _remove_wall_crossed_member(conn, space_id: str, principal_id: str, notice: 
     if not deleted:
         return {"space_id": space_id, "removed": False}
     if space["kind"] == "division":
+        from .live import hub
+
+        hub.publish_space_event(space_id, "epoch", epoch=int(space["current_epoch"]), conn=conn)
         return {"space_id": space_id, "removed": True, "epoch": space["current_epoch"]}
     info = start_new_epoch(conn, space, "revocation")
     _event(conn, space_id, info["epoch"], notice, kind_detail="wall_crossing_ended")

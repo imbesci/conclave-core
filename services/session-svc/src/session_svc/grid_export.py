@@ -61,7 +61,7 @@ def build_grid_export_router(db: Database) -> APIRouter:
                 labels |= set(r["label_ids"])
                 source_epochs.extend((int(r["row_epoch"]), int(r["file_epoch"])))
             for a in conn.execute(
-                """select e.row_id, e.column_id, n.value, n.display, n.evidence, n.reason, n.kind,
+                """select e.row_id, e.column_id, n.epoch, n.label_ids, n.value, n.display, n.evidence, n.reason, n.kind,
                           coalesce(p.display_name, n.created_by) as by
                    from grid_cell e join grid_answer n on n.answer_id = coalesce(e.correction_id, e.answer_id)
                    left join principal p on p.principal_id = n.created_by
@@ -72,6 +72,8 @@ def build_grid_export_router(db: Database) -> APIRouter:
                 cell = by_id[a["row_id"]]["cells"].get(a["column_id"])
                 if cell is None:
                     continue
+                labels |= set(a["label_ids"] or [])
+                source_epochs.append(int(a["epoch"]))
                 cell |= {"text": a["display"], "value": a["value"]}
                 cell["sources"] = [
                     {k: (e.get(k) or "")[:QUOTE_CHARS] if k == "quote" else e.get(k) for k in ("quote", "page", "sheet", "cell")}

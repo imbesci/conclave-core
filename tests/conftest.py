@@ -20,6 +20,7 @@ def apps():
     os.environ["CONCLAVE_SERVICE_AUTH"] = "static"
     os.environ["CONCLAVE_SERVICE_TOKEN"] = "test-token"
     os.environ["CONCLAVE_BROKER_KEY_FILE"] = os.path.join(tempfile.mkdtemp(), "broker.pem")
+    os.environ.setdefault("CONCLAVE_BACKGROUND_JOBS", "0")
 
     from conclave_db import apply_migrations
 

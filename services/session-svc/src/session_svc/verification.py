@@ -221,7 +221,7 @@ def check_message(conn, msg: dict, task: dict, *, requested_by: str, again: bool
 def _check_new_answers(conn) -> int:
     """Start a check for each new answer where the room, the firm or the person who asked wants one."""
     n = 0
-    for e in events.drain(conn, "verification", kinds={"message.posted"}):
+    for e in events.drain(conn, "verification", kinds={"message.posted"}, payload_eq={"kind": "agent"}):
         if e["payload"].get("kind") != "agent":
             continue
         msg = conn.execute("select * from message where message_id = %s", (e["ref_id"],)).fetchone()

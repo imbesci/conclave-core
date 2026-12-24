@@ -105,17 +105,49 @@ def _on_message(conn, e: dict) -> None:
             (m["space_id"], m["author"], eff_epoch),
         ).fetchall()
     named = _can_read(conn, mentioned(text, people), eff_labels)
+    already_read: dict[str, Any] = {}
+    if named:
+        if m["thread_root_id"]:
+            read_rows = conn.execute(
+                """select principal_id, last_read_at from thread_read
+                   where space_id = %s and thread_root_id = %s and principal_id = any(%s)
+                     and last_read_at >= %s""",
+                (m["space_id"], m["thread_root_id"], named, m["created_at"]),
+            ).fetchall()
+        else:
+            read_rows = conn.execute(
+                """select principal_id, last_read_at from space_read
+                   where space_id = %s and principal_id = any(%s)
+                     and not marked_unread and last_read_at >= %s""",
+                (m["space_id"], named, m["created_at"]),
+            ).fetchall()
+        already_read = {r["principal_id"]: r["last_read_at"] for r in read_rows}
     for pid in named:
         conn.execute(
-            """insert into message_mention (message_id, principal_id, space_id, epoch, label_ids, in_thread, created_at)
-               values (%s, %s, %s, %s, %s, %s, %s) on conflict do nothing""",
-            (m["message_id"], pid, m["space_id"], eff_epoch, eff_labels, bool(m["thread_root_id"]), m["created_at"]),
+            """insert into message_mention (message_id, principal_id, space_id, epoch, label_ids, in_thread, created_at, read_at)
+               values (%s, %s, %s, %s, %s, %s, %s, %s) on conflict do nothing""",
+            (
+                m["message_id"],
+                pid,
+                m["space_id"],
+                eff_epoch,
+                eff_labels,
+                bool(m["thread_root_id"]),
+                m["created_at"],
+                already_read.get(pid),
+            ),
         )
     notify(
         conn, named, kind="mention", title=f"{author} mentioned you in {room}",
         safe_title=f"{author} mentioned you in {room}", source=source,
         dedupe_key=f"mention:{m['message_id']}", **common,
     )
+    for pid, seen_at in already_read.items():
+        conn.execute(
+            """update notification set read_at = coalesce(read_at, %s)
+               where principal_id = %s and dedupe_key = %s and read_at is null""",
+            (seen_at, pid, f"mention:{m['message_id']}"),
+        )
     if m["kind"] == "chat" and m["thread_root_id"]:
         in_thread = [
             r["author"]

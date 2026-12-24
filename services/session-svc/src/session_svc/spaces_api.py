@@ -767,6 +767,9 @@ def build_spaces_router(db: Database) -> APIRouter:
 
             cancel_member_work_in_space(conn, space_id, principal_id)
             if space["kind"] == "division":
+                from .live import hub
+
+                hub.publish_space_event(space_id, "epoch", epoch=int(space["current_epoch"]), conn=conn)
                 return {"space_id": space_id, "epoch": space["current_epoch"], "changed": False}
             info = start_new_epoch(conn, space, "member_left")
             _event(

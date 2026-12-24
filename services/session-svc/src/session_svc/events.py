@@ -40,7 +40,14 @@ def emit(
     return int(row["event_id"])
 
 
-def drain(conn, consumer: str, *, kinds: Iterable[str] | None = None, limit: int = 200) -> list[dict]:
+def drain(
+    conn,
+    consumer: str,
+    *,
+    kinds: Iterable[str] | None = None,
+    payload_eq: dict[str, Any] | None = None,
+    limit: int = 200,
+) -> list[dict]:
     """Return the next events for ``consumer`` and move its cursor, all in the caller's transaction.
 
     Handle them in the same transaction: if it rolls back, the cursor rolls back too, so nothing is lost. Ordering by
@@ -60,7 +67,7 @@ def drain(conn, consumer: str, *, kinds: Iterable[str] | None = None, limit: int
     if not cur:
         return []
     wanted = sorted(set(kinds)) if kinds is not None else None
-    if wanted is None:
+    if wanted is None and not payload_eq:
         rows = conn.execute(
             """
             select event_id, txid::text as txid, kind, space_id, epoch, actor, ref_id, label_ids, payload, created_at
@@ -73,15 +80,24 @@ def drain(conn, consumer: str, *, kinds: Iterable[str] | None = None, limit: int
         ).fetchall()
         end = (rows[-1]["txid"], rows[-1]["event_id"]) if rows else None
     else:
+        clauses = ["(txid, event_id) > (%s::xid8, %s)", "txid < %s::xid8"]
+        params: list[Any] = [cur["last_txid"], cur["last_event"], xmin]
+        if wanted is not None:
+            clauses.append("kind = any(%s)")
+            params.append(wanted)
+        if payload_eq:
+            clauses.append("payload @> %s::jsonb")
+            params.append(json.dumps(payload_eq))
+        params.append(limit)
         rows = conn.execute(
-            """
+            f"""
             select event_id, txid::text as txid, kind, space_id, epoch, actor, ref_id, label_ids, payload, created_at
             from domain_event
-            where (txid, event_id) > (%s::xid8, %s) and txid < %s::xid8 and kind = any(%s)
+            where {" and ".join(clauses)}
             order by txid, event_id
             limit %s
             """,
-            (cur["last_txid"], cur["last_event"], xmin, wanted, limit),
+            tuple(params),
         ).fetchall()
         if len(rows) == limit:
             end = (rows[-1]["txid"], rows[-1]["event_id"])
