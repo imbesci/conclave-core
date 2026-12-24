@@ -373,6 +373,7 @@ def test_another_feature_can_add_its_rows(w):
         )
         conn.execute("insert into test_grid values ('g1', %s, 1, '{}', 'Selenium grid', 'loan tape', %s)", (w.room, w.id("ivy")))
         conn.execute("insert into test_grid values ('g2', %s, 1, %s, 'Selenium two', '', %s)", (w.room, [w.label], w.id("ivy")))
+    prev_grid = src.SOURCES.get("grid")
     src.register(src.room_records(
         "grid", "Data rooms", "/grids/{id}",
         "select grid_id as id, space_id, epoch, label_ids, title, note as text, made_by as author, created_at from test_grid",
@@ -381,7 +382,10 @@ def test_another_feature_can_add_its_rows(w):
         assert set(w.ids("selenium")) == {"g1", "g2"} and w.ids("selenium", "joe") == ["g1"] and w.ids("selenium", "kim") == []
         assert w.hits("selenium tape")[0]["link"] == "/grids/g1" and w.ids("selenium type:grid -two") == ["g1"]
     finally:
-        del src.SOURCES["grid"]
+        if prev_grid is not None:
+            src.SOURCES["grid"] = prev_grid
+        else:
+            src.SOURCES.pop("grid", None)
         with w.tx() as conn:
             conn.execute("drop table test_grid")
 

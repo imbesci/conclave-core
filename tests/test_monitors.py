@@ -146,7 +146,10 @@ def w(apps):
             "/v1/principals",
             json={"principal_id": pid, "display_name": n.title(), "groups": [group] if n != "cy" else []},
         ).raise_for_status()
-    for role, tools in (("watcher", WATCHER_TOOLS), ("lead", [*WATCHER_TOOLS, "monitors.*"])):
+    for role, tools in (
+        ("watcher", WATCHER_TOOLS),
+        ("lead", [*WATCHER_TOOLS, "monitors.*", "scenarios.*", "grids.*", "artifacts.*", "actions.email_send"]),
+    ):
         s.post("/v1/agent-definitions", json={"role": role, "version": 900, "tools": tools}).raise_for_status()
     label = apps["policy"].post("/v1/labels:intern", json={"all_of": [group], "any_of": []}).json()["label_id"]
     plain = apps["policy"].post("/v1/labels:intern", json={"all_of": [], "any_of": []}).json()["label_id"]

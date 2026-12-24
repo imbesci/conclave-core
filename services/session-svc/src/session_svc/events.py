@@ -47,10 +47,11 @@ def drain(conn, consumer: str, *, kinds: Iterable[str] | None = None, limit: int
     transaction id and stopping at the oldest open transaction means a slow writer's event is never skipped. A new
     consumer starts at the present. Returns nothing if another replica is draining for the same consumer.
     """
+    xmin = conn.execute("select pg_snapshot_xmin(pg_current_snapshot())::text as x").fetchone()["x"]
     conn.execute(
         """insert into domain_event_cursor (consumer, last_txid)
-           values (%s, pg_snapshot_xmin(pg_current_snapshot())) on conflict (consumer) do nothing""",
-        (consumer,),
+           values (%s, %s::xid8) on conflict (consumer) do nothing""",
+        (consumer, xmin),
     )
     cur = conn.execute(
         "select last_txid::text as last_txid, last_event from domain_event_cursor where consumer = %s for update skip locked",
@@ -58,23 +59,48 @@ def drain(conn, consumer: str, *, kinds: Iterable[str] | None = None, limit: int
     ).fetchone()
     if not cur:
         return []
-    rows = conn.execute(
-        """
-        select event_id, txid::text as txid, kind, space_id, epoch, actor, ref_id, label_ids, payload, created_at
-        from domain_event
-        where (txid, event_id) > (%s::xid8, %s) and txid < pg_snapshot_xmin(pg_current_snapshot())
-        order by txid, event_id
-        limit %s
-        """,
-        (cur["last_txid"], cur["last_event"], limit),
-    ).fetchall()
-    if rows:
+    wanted = sorted(set(kinds)) if kinds is not None else None
+    if wanted is None:
+        rows = conn.execute(
+            """
+            select event_id, txid::text as txid, kind, space_id, epoch, actor, ref_id, label_ids, payload, created_at
+            from domain_event
+            where (txid, event_id) > (%s::xid8, %s) and txid < %s::xid8
+            order by txid, event_id
+            limit %s
+            """,
+            (cur["last_txid"], cur["last_event"], xmin, limit),
+        ).fetchall()
+        end = (rows[-1]["txid"], rows[-1]["event_id"]) if rows else None
+    else:
+        rows = conn.execute(
+            """
+            select event_id, txid::text as txid, kind, space_id, epoch, actor, ref_id, label_ids, payload, created_at
+            from domain_event
+            where (txid, event_id) > (%s::xid8, %s) and txid < %s::xid8 and kind = any(%s)
+            order by txid, event_id
+            limit %s
+            """,
+            (cur["last_txid"], cur["last_event"], xmin, wanted, limit),
+        ).fetchall()
+        if len(rows) == limit:
+            end = (rows[-1]["txid"], rows[-1]["event_id"])
+        else:
+            tail = conn.execute(
+                """
+                select txid::text as txid, event_id from domain_event
+                where (txid, event_id) > (%s::xid8, %s) and txid < %s::xid8
+                order by txid desc, event_id desc limit 1
+                """,
+                (cur["last_txid"], cur["last_event"], xmin),
+            ).fetchone()
+            end = (tail["txid"], tail["event_id"]) if tail else None
+    if end:
         conn.execute(
             "update domain_event_cursor set last_txid = %s::xid8, last_event = %s, updated_at = now() where consumer = %s",
-            (rows[-1]["txid"], rows[-1]["event_id"], consumer),
+            (end[0], end[1], consumer),
         )
-    wanted = set(kinds) if kinds is not None else None
-    return [r for r in rows if wanted is None or r["kind"] in wanted]
+    return rows
 
 
 def prune(conn) -> int:

@@ -7,9 +7,27 @@ import os
 import time
 import uuid
 
+import pytest
 from conclave_db import Database
 from conclave_labels import Label
 from conclave_policy import intern_label
+
+
+@pytest.fixture(autouse=True)
+def _clean_seam_queue(apps):
+    """Keep background launch queue & event cursor isolated across tests in this module."""
+    from session_svc import monitor_events
+
+    db = _db()
+    with db.tx() as conn:
+        monitor_events._on_events(conn)
+    yield
+    with db.tx() as conn:
+        conn.execute("update agent_launch set status = 'cancelled' where status = 'queued'")
+        conn.execute("update task set status = 'cancelled' where status = 'running'")
+        conn.execute("update monitor set state = 'paused'")
+        conn.execute("update content_check set status = 'failed', current = false where status in ('queued', 'checking')")
+        monitor_events._on_events(conn)
 
 
 def _uid(prefix: str) -> str:
@@ -102,7 +120,7 @@ def test_monitor_waits_for_file_text_ready_and_ignores_failed(apps):
 
     # Claim both queued files via file-text API, finish the first and fail the second.
     claims = {}
-    for _ in range(10):
+    for _ in range(200):
         c = s.post("/v1/file-text/claim", json={}).json().get("file")
         if not c:
             break

@@ -22,14 +22,22 @@ from .uploads import _escape_ilike
 MAX_PENDING = 50
 
 
+_MONITOR_EVENT_KINDS = (
+    "file.uploaded",
+    "file.text_ready",
+    "artifact.created",
+    "document.added",
+    "document.changed",
+    "data.changed",
+)
+
+
 @periodic("monitor-events", seconds=5)
 def _on_events(conn) -> int:
     noticed: dict[str, dict[str, Any]] = {}
     seen_files: set[str] = set()
-    for e in events.drain(conn, "monitors"):
+    for e in events.drain(conn, "monitors", kinds=_MONITOR_EVENT_KINDS):
         kind = e["kind"]
-        if kind == "file.text_failed":
-            continue
         if kind in ("file.uploaded", "file.text_ready", "artifact.created") and e["ref_id"]:
             if e["ref_id"] in seen_files:
                 continue
