@@ -28,7 +28,7 @@ from .helpers import (
     check_cross_division_room_allowed,
 )
 from .uploads import _division_upload_labels
-from .viewer_access import require_active_principal, room_scope
+from .viewer_access import message_visible_in_scope, require_active_principal, room_scope
 
 
 class SpaceIn(BaseModel):
@@ -190,27 +190,12 @@ def build_spaces_router(db: Database) -> APIRouter:
           when forking out of a division space) so no label laundering is possible.
         """
         with db.tx() as conn:
-            expire_wall_crossings(conn, space_id=space_id, principal_id=body.actor)
-            actor_row = _principal(conn, body.actor)
-            if not actor_row.get("active", True):
-                raise HTTPException(403, "account is inactive")
-            source = _space(conn, space_id, for_update=False)
-            mem = conn.execute(
-                "select joined_epoch from space_member where space_id = %s and principal_id = %s",
-                (space_id, body.actor),
-            ).fetchone()
-            if not mem:
-                raise HTTPException(404, "unknown space")
-            min_epoch = int(mem["joined_epoch"]) if source["kind"] == "private" else 0
-            mine = viewer_permitted(conn, body.actor)
+            source, min_epoch, mine = room_scope(conn, space_id, body.actor)
             target = conn.execute(
-                """
-                select * from message
-                where message_id = %s and space_id = %s and epoch >= %s and thread_root_id is null
-                """,
-                (body.up_to_message_id, space_id, min_epoch),
+                "select * from message where message_id = %s and space_id = %s and thread_root_id is null",
+                (body.up_to_message_id, space_id),
             ).fetchone()
-            if not target or not label_set_readable(target["label_ids"], mine):
+            if not message_visible_in_scope(conn, source, min_epoch, mine, target):
                 raise HTTPException(404, "unknown message")
             target_body = target["body"] if isinstance(target.get("body"), dict) else {}
             if target_body.get("released") or target_body.get("no_reshare"):

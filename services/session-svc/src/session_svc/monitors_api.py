@@ -53,6 +53,7 @@ from .monitor_store import (
     visible_monitor,
 )
 from .room_files import active_task, log_reads
+from .viewer_access import require_active_principal
 
 
 class CreateIn(MonitorIn):
@@ -120,10 +121,8 @@ def build_monitors_router(db: Database) -> APIRouter:
                 scope, _space_row = viewer_in(conn, space_id, viewer)
                 scopes = {space_id: scope}
             else:
+                require_active_principal(conn, viewer)
                 expire_wall_crossings(conn, principal_id=viewer)
-                person = _principal(conn, viewer)
-                if not person.get("active", True):
-                    raise HTTPException(403, "account is inactive")
                 permitted = viewer_permitted(conn, viewer)
                 scopes = {
                     r["space_id"]: Viewer(viewer, r["joined_epoch"] if r["kind"] == "private" else 0, permitted)

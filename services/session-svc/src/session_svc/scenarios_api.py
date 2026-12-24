@@ -16,7 +16,6 @@ from typing import Any
 from conclave_contracts import EvidenceRef
 from conclave_db import Database
 from conclave_labels import label_set_readable
-from conclave_policy import viewer_permitted
 from conclave_service import EdgeOrCoreCaller, new_id, require_caller_roles
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -27,7 +26,6 @@ from . import scenario_templates as templates
 from . import scenario_words as words
 from . import scenario_xlsx as xlsx
 from .artifacts_api import _scan_inline_dlp, _task_taint_labels
-from .compliance import expire_wall_crossings
 from .config_api import check_tool_policy_allowed
 from .evidence import check_evidence, source_text
 from .helpers import _principal
@@ -42,6 +40,7 @@ from .stored_files import (
     save_artifact,
 )
 from .uploads import _division_upload_labels, _room_file_min_epoch
+from .viewer_access import room_scope, visible_artifact_scope
 
 AgentsOrCoreCaller = require_caller_roles(
     "agents:conclave-agents-worker", "agents:conclave-agents-api", "core:conclave-core"
@@ -275,48 +274,18 @@ def _insert_scenario_version(
 
 
 def _require_viewer_space(conn, space_id: str, viewer: str) -> tuple[dict, dict, set[int]]:
-    person = _principal(conn, viewer)
-    if not person.get("active", True):
-        raise HTTPException(403, "account is inactive")
-    expire_wall_crossings(conn, principal_id=viewer)
-    space = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
-    if not space:
-        raise HTTPException(404, "unknown space")
-    mem = conn.execute(
-        "select joined_epoch from space_member where space_id = %s and principal_id = %s",
-        (space_id, viewer),
-    ).fetchone()
-    if not mem:
-        raise HTTPException(404, "unknown space")
-    return dict(space), dict(mem), viewer_permitted(conn, viewer)
+    space, min_epoch, mine = room_scope(conn, space_id, viewer)
+    return dict(space), {"joined_epoch": min_epoch}, mine
 
 
 def _require_viewer_scenario(conn, scenario_id: str, viewer: str) -> tuple[dict, dict, dict, set[int]]:
-    person = _principal(conn, viewer)
-    if not person.get("active", True):
-        raise HTTPException(403, "account is inactive")
-    expire_wall_crossings(conn, principal_id=viewer)
-    art = conn.execute(
-        "select * from artifact where artifact_id = %s and kind = %s",
-        (scenario_id, SCENARIO_KIND),
-    ).fetchone()
-    if not art:
+    try:
+        art, space, min_epoch, mine = visible_artifact_scope(conn, scenario_id, viewer)
+    except HTTPException as exc:
+        raise HTTPException(404, "calculator not found") if exc.status_code == 404 else exc from None
+    if art["kind"] != SCENARIO_KIND:
         raise HTTPException(404, "calculator not found")
-    space = conn.execute("select * from space where space_id = %s", (art["space_id"],)).fetchone()
-    if not space:
-        raise HTTPException(404, "calculator not found")
-    mem = conn.execute(
-        "select joined_epoch from space_member where space_id = %s and principal_id = %s",
-        (art["space_id"], viewer),
-    ).fetchone()
-    if not mem:
-        raise HTTPException(404, "calculator not found")
-    if space["kind"] == "private" and art["epoch"] < mem["joined_epoch"]:
-        raise HTTPException(404, "calculator not found")
-    mine = viewer_permitted(conn, viewer)
-    if not label_set_readable(art["label_ids"], mine):
-        raise HTTPException(404, "calculator not found")
-    return dict(space), dict(mem), dict(art), mine
+    return dict(space), {"joined_epoch": min_epoch}, dict(art), mine
 
 
 def _visible_versions(conn, space: dict, mem: dict, series_id: str, mine: set[int]) -> list[dict[str, Any]]:

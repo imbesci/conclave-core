@@ -7,13 +7,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 from conclave_labels import label_set_readable
-from conclave_policy import viewer_permitted
 from fastapi import HTTPException
 
 from . import monitor_rules as rules
-from .compliance import expire_wall_crossings
-from .helpers import _principal
 from .monitor_schedule import checks_per_month, describe_schedule
+from .viewer_access import room_scope
 
 CHART_POINTS = 400
 
@@ -37,17 +35,13 @@ class Viewer:
 
 def viewer_in(conn, space_id: str, viewer: str, *, missing: str = "unknown space") -> tuple[Viewer, dict]:
     """The viewer's scope in a space and the space itself. Someone outside gets the same 404 as for no such space."""
-    expire_wall_crossings(conn, space_id=space_id)
-    person = _principal(conn, viewer)
-    row = conn.execute(
-        """select s.*, m.joined_epoch from space s join space_member m using (space_id)
-           where s.space_id = %s and m.principal_id = %s""",
-        (space_id, viewer),
-    ).fetchone()
-    if not row or not person.get("active", True):
-        raise HTTPException(404, missing)
-    min_epoch = row["joined_epoch"] if row["kind"] == "private" else 0
-    return Viewer(viewer, min_epoch, viewer_permitted(conn, viewer)), row
+    try:
+        space, min_epoch, permitted = room_scope(
+            conn, space_id, viewer, not_member_detail=missing, expire_all_in_space=True
+        )
+    except HTTPException as exc:
+        raise HTTPException(404, missing) if exc.status_code == 404 else exc from None
+    return Viewer(viewer, min_epoch, frozenset(permitted)), space
 
 
 def visible_monitor(conn, monitor_id: str, viewer: str, *, lock: bool = False) -> tuple[dict, Viewer, dict]:
