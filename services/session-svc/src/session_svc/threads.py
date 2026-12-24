@@ -19,7 +19,6 @@ from .epochs import epoch_info
 from .mentions import CHAT_ROLES, decide_audience
 from .viewer_access import room_scope, visible_artifact, visible_thread
 
-
 MAX_NAMED = 100  # people named one by one; the notice says how many there are in all
 
 

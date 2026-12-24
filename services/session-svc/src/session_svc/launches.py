@@ -103,8 +103,8 @@ def enqueue_run(
     ``requested_by`` must be a person in the space, or the space's own service account: the run gets exactly their
     space's access. Returns the launch id.
     """
-    if purpose == "chat":
-        raise ValueError("chat runs are started by a person, not queued")
+    if purpose in ("chat", "unstarted"):
+        raise ValueError(f"a queued run can't have the purpose {purpose!r}")
     if result_schema.get("type") != "object" or len(json.dumps(result_schema)) > MAX_SCHEMA_BYTES:
         raise ValueError("result_schema must describe an object and stay under 40 KB")
     jsonschema.Draft202012Validator.check_schema(result_schema)

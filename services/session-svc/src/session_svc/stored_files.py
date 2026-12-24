@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from collections.abc import Iterable
 from typing import Any
 
@@ -22,7 +23,7 @@ from .file_text import MAX_FILE_BYTES, MAX_INLINE_SECTIONS, MAX_PAGES, MAX_SECTI
 from .live import hub
 
 MAX_CHUNK_CHARS = MAX_SECTION_CHARS
-_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._ -]+")
+MAX_NAME_CHARS, MAX_NAME_BYTES = 160, 200  # a file system allows 255 bytes, and an id goes in front
 
 
 class StoredFile(BaseModel):
@@ -43,7 +44,19 @@ class StoredFile(BaseModel):
 
 
 def clean_name(name: str, fallback: str = "file") -> str:
-    return _SAFE_NAME_RE.sub("_", name).strip(" .")[:180] or fallback
+    """``name`` as a file name: letters and digits of any script, spaces and ``._-()&,'+``. Never a path, a control
+    character or a leading dot. A name that is too long keeps its extension."""
+    text = "".join(
+        c if c.isalnum() or c in " ._-()&,'+" or unicodedata.category(c) in ("Mn", "Mc") else "\0"
+        for c in unicodedata.normalize("NFC", name or "")
+    )
+    text = re.sub("\0+", "_", text).strip(" .")
+    stem, dot, ext = text.rpartition(".")
+    tail = f".{ext}" if dot and len(ext) <= 10 else ""
+    body = (stem if tail else text)[: MAX_NAME_CHARS - len(tail)]
+    while len(f"{body}{tail}".encode()) > MAX_NAME_BYTES:
+        body = body[:-1]
+    return (body.rstrip(" .") or fallback) + tail
 
 
 def version_epoch(space: dict, base_epoch: int | None) -> int:

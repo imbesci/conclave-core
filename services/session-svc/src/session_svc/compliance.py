@@ -35,10 +35,10 @@ def _event(conn, space_id: str, epoch: int, text: str, **extra: Any) -> None:
 
 
 def _require_compliance(conn, principal_id: str) -> dict:
-    from .viewer_access import require_active_principal
+    from .viewer_access import is_active_compliance, require_active_principal
 
     row = require_active_principal(conn, principal_id)
-    if not row.get("is_compliance"):
+    if not is_active_compliance(conn, principal_id, person=row):
         raise HTTPException(403, "compliance officer authority required")
     return row
 
@@ -257,11 +257,11 @@ def build_compliance_router(db: Database) -> APIRouter:
     @router.get("/v1/wall-crossings")
     def list_wall_crossings(viewer: str, status: str | None = None, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
-            from .viewer_access import require_active_principal
+            from .viewer_access import is_active_compliance, require_active_principal
 
             expire_wall_crossings(conn)
             person = require_active_principal(conn, viewer)
-            if person["is_compliance"]:
+            if is_active_compliance(conn, viewer, person=person):
                 rows = conn.execute(
                     """
                     select wc.*, s.name as space_name, p.display_name as principal_name, r.display_name as requester_name
@@ -484,10 +484,10 @@ def build_compliance_router(db: Database) -> APIRouter:
     @router.get("/v1/releases")
     def list_releases(viewer: str, status: str | None = None, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
-            from .viewer_access import require_active_principal
+            from .viewer_access import is_active_compliance, require_active_principal
 
             person = require_active_principal(conn, viewer)
-            if person["is_compliance"]:
+            if is_active_compliance(conn, viewer, person=person):
                 rows = conn.execute(
                     """
                     select rr.*, m.body->>'text' as original_text, m.body->'sources' as original_sources,
@@ -619,6 +619,7 @@ def build_compliance_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             from .viewer_access import (
                 compliance_may_see_space_item,
+                hidden_thread_roots,
                 require_active_principal,
                 thread_root_visible,
             )
@@ -703,8 +704,21 @@ def build_compliance_router(db: Database) -> APIRouter:
                 approval=apr,
                 task_id=root_task_id if (task_id or approval_id) else None,
             )
+            min_ep = int(mem["joined_epoch"]) if (mem and space["kind"] == "private") else 0
+
+            def visible_here(rows: list[dict]) -> list[dict]:
+                """The rows a regular member may see: in this room, since they joined, in a thread they can open."""
+                if allow_comp_lineage:
+                    return rows
+                here = [r for r in rows if r["space_id"] == space_id and r["epoch"] >= min_ep]
+                hidden = hidden_thread_roots(conn, space, min_ep, mine, {r.get("thread_root_id") for r in here})
+                return [
+                    r
+                    for r in here
+                    if r.get("thread_root_id") not in hidden and label_set_readable(r.get("label_ids") or [], mine)
+                ]
+
             if not allow_comp_lineage:
-                min_ep = int(mem["joined_epoch"]) if (mem and space["kind"] == "private") else 0
                 if not mem or target_epoch < min_ep:
                     raise HTTPException(404, "not found")
                 if not label_set_readable(target_labels, mine):
@@ -786,6 +800,8 @@ def build_compliance_router(db: Database) -> APIRouter:
                 tasks = conn.execute(
                     "select * from task where root_task_id = %s order by created_at", (root_task_id,)
                 ).fetchall()
+                tasks = visible_here(tasks)
+                tids = [t["task_id"] for t in tasks]
                 for t in tasks:
                     tid = f"task:{t['task_id']}"
                     add_node(
@@ -809,10 +825,10 @@ def build_compliance_router(db: Database) -> APIRouter:
                 reads = conn.execute(
                     """
                     select distinct task_id, server, object_ref, label_id
-                    from read_log where root_task_id = %s
+                    from read_log where task_id = any(%s)
                     order by server, object_ref
                     """,
-                    (root_task_id,),
+                    (tids,),
                 ).fetchall()
                 if comp_view:
                     all_lids = sorted({r["label_id"] for r in reads})
@@ -833,15 +849,10 @@ def build_compliance_router(db: Database) -> APIRouter:
                     add_node(sid, "source", f"{ref} ({r['server']})", **meta)
                     edges.append({"from": sid, "to": f"task:{r['task_id']}", "relation": "read_by"})
 
-                tids = [t["task_id"] for t in tasks]
                 arts = conn.execute(
                     "select * from artifact where task_id = any(%s) order by created_at", (tids,)
                 ).fetchall()
-                for a in arts:
-                    if not comp_view and (
-                        a["space_id"] != space_id or not label_set_readable(a["label_ids"], mine)
-                    ):
-                        continue
+                for a in visible_here(arts):
                     aid = f"artifact:{a['artifact_id']}"
                     add_node(
                         aid,
@@ -875,14 +886,10 @@ def build_compliance_router(db: Database) -> APIRouter:
                     )
 
                 msgs = conn.execute(
-                    "select message_id, space_id, epoch, author, body, label_ids, created_at from message where task_id = any(%s) and kind = 'agent'",
+                    "select message_id, space_id, epoch, thread_root_id, label_ids from message where task_id = any(%s) and kind = 'agent'",
                     (tids,),
                 ).fetchall()
-                for dm in msgs:
-                    if not comp_view and (
-                        dm["space_id"] != space_id or not label_set_readable(dm["label_ids"], mine)
-                    ):
-                        continue
+                for dm in visible_here(msgs):
                     mid = f"message:{dm['message_id']}"
                     add_node(
                         mid,

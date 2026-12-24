@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import itertools
 import json
-import re
 from typing import Any, Literal
 
 from conclave_labels import Label, label_set_readable
@@ -34,10 +33,10 @@ from .file_text import (
     text_status,
 )
 from .live import hub
+from .stored_files import clean_name
 
 MAX_FILES_LISTED = 200
 MAX_KNOWN_HASHES = 1_000
-_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._ -]+")
 
 
 def _intern_label(conn, all_of: list[str], any_of: list[str]) -> int:
@@ -151,7 +150,7 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
 
     @router.post("/v1/spaces/{space_id}/uploads", status_code=201)
     def register_upload(space_id: str, body: SpaceUploadIn, _=EdgeOrCoreCaller) -> dict:
-        clean_name = _SAFE_NAME_RE.sub("_", body.name).strip(" .")[:180] or "upload"
+        filename = clean_name(body.name, "upload")
         with db.tx() as conn:
             from .viewer_access import room_scope
 
@@ -172,8 +171,8 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
                     return {**known, "space_id": space_id, "already_here": True}
             artifact_id = new_id("art")
             epoch = int(space["current_epoch"])
-            rmode = infer_render_mode(body.kind, clean_name)
-            mime = infer_mime_type(rmode, clean_name)
+            rmode = infer_render_mode(body.kind, filename)
+            mime = infer_mime_type(rmode, filename)
             conn.execute("select set_config('conclave.actor', %s, true)", (body.uploaded_by,))
             conn.execute(
                 """
@@ -184,8 +183,8 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
                 values (%s, %s, %s, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s)
                 """,
                 (
-                    artifact_id, space_id, epoch, label_ids, body.uri, body.kind, clean_name, body.size_bytes,
-                    body.uploaded_by, body.page_count, json.dumps(body.meta), artifact_id, clean_name, mime, sha, rmode,
+                    artifact_id, space_id, epoch, label_ids, body.uri, body.kind, filename, body.size_bytes,
+                    body.uploaded_by, body.page_count, json.dumps(body.meta), artifact_id, filename, mime, sha, rmode,
                 ),
             )
             state = store_text(
@@ -205,8 +204,8 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
                     "artifact_id": artifact_id,
                     "series_id": artifact_id,
                     "version": 1,
-                    "name": clean_name,
-                    "title": clean_name,
+                    "name": filename,
+                    "title": filename,
                     "kind": body.kind,
                     "render_mode": rmode,
                     "mime_type": mime,
@@ -216,7 +215,7 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
                     "meta": body.meta,
                 }
                 msg_body = {
-                    "text": (body.caption or "").strip() or f"Shared {clean_name}",
+                    "text": (body.caption or "").strip() or f"Shared {filename}",
                     "attachments": [att],
                 }
                 conn.execute(
@@ -233,8 +232,8 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
                 "version": 1,
                 "space_id": space_id,
                 "epoch": epoch,
-                "name": clean_name,
-                "title": clean_name,
+                "name": filename,
+                "title": filename,
                 "kind": body.kind,
                 "render_mode": rmode,
                 "mime_type": mime,

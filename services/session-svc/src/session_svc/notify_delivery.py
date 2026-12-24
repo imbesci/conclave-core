@@ -602,4 +602,4 @@ def prune(conn) -> int:
     conn.execute("delete from chat_link_request where expires_at < now() - interval '1 day'")
     conn.execute("delete from chat_event_seen where seen_at < now() - interval '2 days'")
     conn.execute("delete from approval_wake where created_at < now() - interval '7 days'")
-    return conn.execute("delete from notification where updated_at < now() - interval '90 days' and read_at is not null").rowcount
+    return conn.execute("delete from notification where updated_at < now() - interval '90 days'").rowcount

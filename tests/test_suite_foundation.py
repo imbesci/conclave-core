@@ -635,7 +635,7 @@ def test_raising_result_handler_does_not_block_claims_or_other_outcomes(apps, wo
                             {"kind": "task.finished", "ref_id": c_lo["task_id"], "payload": {}},
                             RuntimeError("boom"),
                         )
-                except BaseException as exc:
+                except BaseException as exc:  # noqa: BLE001 - checked below
                     give_up_err.append(exc)
                 finally:
                     give_up_done.set()
@@ -727,7 +727,8 @@ def test_drain_consumers_isolate_bad_events_and_retry(apps, world, tx, monkeypat
     assert row == {"status": "failed", "attempts": 4}
 
     # 2. monitor-events consumer: one raising event does not block the next event.
-    run_job(db, "monitor-events")
+    for _ in range(20):  # other tests' events first: a run takes 200 at a time
+        run_job(db, "monitor-events")
     m_seen: list[str] = []
     orig_data = monitor_events._data_event
 
@@ -745,7 +746,8 @@ def test_drain_consumers_isolate_bad_events_and_retry(apps, world, tx, monkeypat
     assert f"mgood_{tag}" in m_seen
 
     # 3. verification consumer: one raising event does not block the next agent answer.
-    run_job(db, "verify-new-answers")
+    for _ in range(20):
+        run_job(db, "verify-new-answers")
     v_seen: list[str] = []
 
     def _flaky_wants(conn, task):

@@ -225,7 +225,7 @@ def consume(
         try:
             with conn.transaction():
                 handle(conn, e)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - recorded, and tried again
             failed(e, exc)
         else:
             handled.append((e, is_retry))

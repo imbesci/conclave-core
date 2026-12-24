@@ -57,7 +57,7 @@ begin
             from jsonb_path_query(content::jsonb, 'strict $.** ? (@.type() == "string")') as v);
   elsif render_mode in ('html', 'svg') then
     return regexp_replace(regexp_replace(regexp_replace(left(content, 400000),
-      '<script\M.*?</script\s*>', ' ', 'gis'), '<style\M.*?</style\s*>', ' ', 'gis'), '<[^>]*>', ' ', 'g');
+      '<script\M.*?</script\s*>', ' ', 'gis'), '<style\M.*?</style\s*>', ' ', 'gis'), '<[^<>]*>', ' ', 'g');
   end if;
   return coalesce(content, '');
 end;

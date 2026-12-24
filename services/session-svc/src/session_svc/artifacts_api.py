@@ -51,7 +51,6 @@ VALID_INTERACTIVE_MODES = frozenset({"chart", "html", "svg", "mermaid", "markdow
 VALID_CHART_TYPES = frozenset(
     {"bar", "grouped_bar", "stacked_bar", "line", "area", "waterfall", "scatter", "donut"}
 )
-_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._ -]+")
 
 # H5: Parity with sandbox-mcp's credential patterns (no leading \b before AKIA/ASIA so prefixed keys like kAKIA... match).
 _CREDENTIAL_RES = [
@@ -698,12 +697,9 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
             artifact_id = new_id("art")
             if not series_id:
                 series_id = artifact_id
-            clean_name = (
-                _SAFE_NAME_RE.sub("_", body.name).strip(" .")[:180]
-                if body.name
-                else _default_filename(body.title, body.render_mode)
-            )
-            mime = infer_mime_type(body.render_mode, clean_name)
+            default_name = _default_filename(body.title, body.render_mode)
+            filename = clean_name(body.name, default_name) if body.name else default_name
+            mime = infer_mime_type(body.render_mode, filename)
             uri = f"inline://{space['space_id']}/e{art_epoch}/{artifact_id}"
             size_bytes = len(content.encode("utf-8"))
             meta = {
@@ -731,7 +727,7 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                     lids,
                     uri,
                     body.render_mode,
-                    clean_name,
+                    filename,
                     size_bytes,
                     series_id,
                     version,
@@ -759,7 +755,7 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 "version": version,
                 "parent_artifact_id": parent_id,
                 "title": body.title.strip(),
-                "name": clean_name,
+                "name": filename,
                 "render_mode": body.render_mode,
                 "mime_type": mime,
                 "size_bytes": size_bytes,

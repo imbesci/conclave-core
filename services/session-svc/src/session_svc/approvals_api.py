@@ -8,7 +8,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from conclave_db import Database
-from conclave_labels import label_set_readable
 from conclave_policy import viewer_permitted
 from conclave_service import EdgeOrCoreCaller, ServiceCaller, new_id
 from fastapi import APIRouter, HTTPException
@@ -360,8 +359,7 @@ def build_approvals_router(db: Database) -> APIRouter:
             expire_wall_crossings(conn, principal_id=principal_id)
             expire_pending_approvals(conn)
             mine = viewer_permitted(conn, principal_id)
-            # Pass2-#27: Filter candidate approvals BEFORE limiting so >50 firmwide approvals never hide mine!
-            is_comp_approver = is_active_compliance(conn, principal_id, person=person)
+            # Only approvals this person can decide now, so a limit never hides theirs behind other people's.
             div_admin_scopes = [
                 r["scope_id"]
                 for r in conn.execute(
@@ -369,83 +367,34 @@ def build_approvals_router(db: Database) -> APIRouter:
                     (principal_id,),
                 ).fetchall()
             ]
-            if is_comp_approver or "*" in div_admin_scopes:
-                all_pending = conn.execute(
-                    """
-                    select a.approval_id, a.task_id, a.approver, a.tool, a.summary, a.status, a.stages, a.current_stage,
-                           a.expires_at, a.decision_reason, a.created_at, t.space_id, s.name as space_name, s.kind as space_kind
-                    from approval a
-                    join task t using (task_id)
-                    join space s using (space_id)
-                    where a.status = 'pending' and t.status = 'running'
-                    order by a.created_at desc
-                    limit 500
-                    """
-                ).fetchall()
-            elif div_admin_scopes:
-                all_pending = conn.execute(
-                    """
-                    select a.approval_id, a.task_id, a.approver, a.tool, a.summary, a.status, a.stages, a.current_stage,
-                           a.expires_at, a.decision_reason, a.created_at, t.space_id, s.name as space_name, s.kind as space_kind
-                    from approval a
-                    join task t using (task_id)
-                    join space s using (space_id)
-                    where a.status = 'pending' and t.status = 'running'
-                      and (
-                        a.approver = %s
-                        or s.division_id = any(%s)
-                        or exists (
-                          select 1
-                          from jsonb_array_elements(coalesce(a.stages, '[]'::jsonb)) st
-                          where st->>'role' = 'division_admin'
-                            and st->>'division_id' = any(%s)
-                        )
-                        or (
-                          exists (
-                            select 1
-                            from jsonb_array_elements(coalesce(a.stages, '[]'::jsonb)) st
-                            where st->>'role' = 'peer'
-                          )
-                          and exists (
-                            select 1 from space_member sm
-                            where sm.space_id = t.space_id and sm.principal_id = %s
-                          )
-                        )
-                      )
-                    order by a.created_at desc
-                    limit 200
-                    """,
-                    (principal_id, div_admin_scopes, div_admin_scopes, principal_id),
-                ).fetchall()
-            else:
-                all_pending = conn.execute(
-                    """
-                    select a.approval_id, a.task_id, a.approver, a.tool, a.summary, a.status, a.stages, a.current_stage,
-                           a.expires_at, a.decision_reason, a.created_at, t.space_id, s.name as space_name, s.kind as space_kind
-                    from approval a
-                    join task t using (task_id)
-                    join space s using (space_id)
-                    where a.status = 'pending' and t.status = 'running'
-                      and (
-                        a.approver = %s
-                        or (
-                          exists (
-                            select 1
-                            from jsonb_array_elements(coalesce(a.stages, '[]'::jsonb)) st
-                            where st->>'role' = 'peer'
-                          )
-                          and exists (
-                            select 1 from space_member sm
-                            where sm.space_id = t.space_id and sm.principal_id = %s
-                          )
-                        )
-                      )
-                    order by a.created_at desc
-                    limit 100
-                    """,
-                    (principal_id, principal_id),
-                ).fetchall()
-            approvals = [a for a in all_pending if can_decide_approval_stage(conn, a, principal_id)[0]][:20]
+            pending = conn.execute(
+                """
+                select a.approval_id, a.task_id, a.approver, a.tool, a.summary, a.status, a.stages, a.current_stage,
+                       a.expires_at, a.decision_reason, a.created_at, t.space_id, s.name as space_name, s.kind as space_kind
+                from approval a
+                join task t using (task_id)
+                join space s using (space_id)
+                cross join lateral (
+                  select coalesce(a.stages -> a.current_stage ->> 'role', 'requester') as role,
+                         coalesce(nullif(a.stages -> a.current_stage ->> 'division_id', ''), '*') as division_id
+                ) st
+                where a.status = 'pending' and t.status = 'running'
+                  and case when a.approver = %(me)s then st.role = 'requester'
+                           when st.role = 'peer' then exists (
+                             select 1 from space_member sm where sm.space_id = t.space_id and sm.principal_id = %(me)s)
+                           when st.role = 'compliance' then %(compliance)s
+                           when st.role = 'division_admin' then st.division_id = any(%(divisions)s) or '*' = any(%(divisions)s)
+                           else false end
+                order by (a.approver = %(me)s) desc, a.created_at desc
+                limit 200
+                """,
+                {
+                    "me": principal_id,
+                    "compliance": is_active_compliance(conn, principal_id, person=person),
+                    "divisions": div_admin_scopes,
+                },
+            ).fetchall()
+            approvals = [a for a in pending if can_decide_approval_stage(conn, a, principal_id)[0]][:20]
             readable_lids = sorted(mine)
             finished_rows = conn.execute(
                 """
@@ -455,15 +404,16 @@ def build_approvals_router(db: Database) -> APIRouter:
                 join space s using (space_id)
                 join space_member sm on sm.space_id = m.space_id and sm.principal_id = %s
                 where m.kind = 'agent' and (s.kind <> 'private' or m.epoch >= sm.joined_epoch)
+                  and m.label_ids <@ %s::int[]
                   and (m.thread_root_id is null or exists (
                     select 1 from message r
                     where r.message_id = m.thread_root_id and r.space_id = m.space_id and r.thread_root_id is null
                       and (s.kind <> 'private' or r.epoch >= sm.joined_epoch)
                       and r.label_ids <@ %s::int[]
                   ))
-                order by m.created_at desc limit 25
+                order by m.created_at desc limit 10
                 """,
-                (principal_id, readable_lids),
+                (principal_id, readable_lids, readable_lids),
             ).fetchall()
             finished = [
                 {
@@ -478,8 +428,7 @@ def build_approvals_router(db: Database) -> APIRouter:
                     "created_at": r["created_at"],
                 }
                 for r in finished_rows
-                if label_set_readable(r["label_ids"], mine)
-            ][:10]
+            ]
             mention_pattern = _mention_regex(principal_id, person.get("display_name"))
             mention_rows = conn.execute(
                 """
@@ -492,15 +441,16 @@ def build_approvals_router(db: Database) -> APIRouter:
                 where m.kind = 'chat' and m.author <> %s
                   and (s.kind <> 'private' or m.epoch >= sm.joined_epoch)
                   and m.body->>'text' ~* %s
+                  and m.label_ids <@ %s::int[]
                   and (m.thread_root_id is null or exists (
                     select 1 from message r
                     where r.message_id = m.thread_root_id and r.space_id = m.space_id and r.thread_root_id is null
                       and (s.kind <> 'private' or r.epoch >= sm.joined_epoch)
                       and r.label_ids <@ %s::int[]
                   ))
-                order by m.created_at desc limit 15
+                order by m.created_at desc limit 10
                 """,
-                (principal_id, principal_id, mention_pattern, readable_lids),
+                (principal_id, principal_id, mention_pattern, readable_lids, readable_lids),
             ).fetchall()
             mentions = [
                 {
@@ -514,8 +464,7 @@ def build_approvals_router(db: Database) -> APIRouter:
                     "created_at": r["created_at"],
                 }
                 for r in mention_rows
-                if label_set_readable(r["label_ids"], mine)
-            ][:10]
+            ]
             # Material-change escalations from scheduled & manual desk playbooks (strictly filtered by membership, epoch & labels).
             alert_rows = conn.execute(
                 """
@@ -532,10 +481,11 @@ def build_approvals_router(db: Database) -> APIRouter:
                   and r.material_change = true
                   and r.completed_at >= now() - interval '72 hours'
                   and (s.kind <> 'private' or m.epoch >= sm.joined_epoch)
+                  and m.label_ids <@ %s::int[]
                 order by r.completed_at desc
-                limit 20
+                limit 10
                 """,
-                (principal_id,),
+                (principal_id, readable_lids),
             ).fetchall()
             alerts = [
                 {
@@ -554,8 +504,7 @@ def build_approvals_router(db: Database) -> APIRouter:
                     "completed_at": r["completed_at"],
                 }
                 for r in alert_rows
-                if label_set_readable(r["label_ids"], mine)
-            ][:10]
+            ]
         return {"approvals": approvals, "alerts": alerts, "finished": finished, "mentions": mentions}
 
     return router

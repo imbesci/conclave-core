@@ -65,7 +65,7 @@ def _on_events(conn) -> int:
             try:
                 with c.transaction():
                     raise_alerts(c, n["monitor"], n["space"], n["alerts"], epoch=n["epoch"], skip=n["by"])
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - recorded, and tried again
                 again |= dict.fromkeys(told_by[mid], exc)
         return again
 
