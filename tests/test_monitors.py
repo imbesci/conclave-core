@@ -1164,3 +1164,38 @@ def test_inherited_unit_from_restricted_prior_reading_taints_new_reading(apps, w
     assert len(rows) == 2
     assert rows[-1]["shown"] == "$150m"
     assert lbl_sec in rows[-1]["label_ids"]
+
+
+def test_personal_session_auto_title_stays_out_of_monitor_safe_titles(w, tx):
+    import json
+
+    from session_svc import monitor_checks as mc
+    from session_svc.brief import build_brief, outside_brief
+    from session_svc.notify_delivery import outside_message
+
+    secret_prompt = f"Acquisition bid for Project Zeus {uuid.uuid4().hex[:6]}"
+    ps = w["s"].post("/v1/spaces", json={"kind": "personal", "name": "New chat", "created_by": w["ada"]}).json()["space_id"]
+    with tx() as conn:
+        conn.execute("update space set title_customized = false where space_id = %s", (ps,))
+    w["s"].post(f"/v1/spaces/{ps}/messages", json={"author": w["ada"], "kind": "chat", "body": {"text": secret_prompt}}).raise_for_status()
+    m = _create(w, ps)
+    mid, sid, fid = m["monitor_id"], m["subjects"][0]["id"], m["figures"][0]["id"]
+    with tx() as conn:
+        mon = conn.execute("select * from monitor where monitor_id = %s", (mid,)).fetchone()
+        sp = conn.execute("select * from space where space_id = %s", (ps,)).fetchone()
+        assert "Project Zeus" in sp["name"]
+        mc.raise_alerts(
+            conn, mon, sp,
+            [{"subject": sid, "figure": fid, "condition": mon["conditions"][0]["id"], "label_ids": [], "summary": "Breach", "key": f"k_{mid}"}],
+            epoch=1,
+        )
+        mc.pause(conn, mon, "paused for test")
+        notifs = conn.execute(
+            "select * from notification where principal_id = %s and space_id = %s", (w["ada"], ps)
+        ).fetchall()
+        assert len(notifs) >= 2
+        for n in notifs:
+            assert "Project Zeus" not in n["safe_title"]
+            assert "Project Zeus" not in json.dumps(outside_message(conn, n, allow_body=False))
+        ob = outside_brief(conn, build_brief(conn, w["ada"]), allow_body=False)
+        assert "Project Zeus" not in json.dumps(ob)
