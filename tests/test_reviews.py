@@ -479,13 +479,95 @@ def test_failed_cancelled_and_forbidden_edits_end_clearly(apps, world):
     rid = _apply(s, room, art, world["ada"], [c1]).json()["review_id"]
     run = _claim(s, rid)
     assert s.post(f"/v1/spaces/{room}/reviews/{rid}/cancel", json={"actor": world["bo"]}).status_code == 403
-    assert s.post(f"/v1/spaces/{room}/reviews/{rid}/cancel", json={"actor": world["ada"]}).json()["status"] == "cancelled"
+    stopped = s.post(f"/v1/spaces/{room}/reviews/{rid}/cancel", json={"actor": world["ada"]}).json()
+    assert stopped["status"] == "cancelled" and stopped["cancelled"] is True and "Stopped" in stopped["outcome"]
     assert s.post(f"/v1/tasks/{run['task_id']}/result", json={"result": {"comments": []}}).json()["ok"] is False
 
     rid = _apply(s, room, art, world["ada"], [c1]).json()["review_id"]
     _answer(s, rid, [{"comment": 1, "edits": [{"ref": "L3", "old": "4.2x", "new": "AKIAABCDEFGHIJKLMNOP"}]}])
     end = _review(s, room, rid, world["ada"])
     assert end["status"] == "unchanged" and end["changes"][0]["status"] == "refused"
+
+
+def test_cancel_stops_review_in_ready_applying_and_reports_outcome_when_already_saved(apps, world):
+    """Stop cancels reviews in ready and applying states, rejects late worker callbacks, and reports clearly when a save raced ahead."""
+    s = apps["session"]
+    room = _room(s, world, "ada", "bo")
+    art = _stored(s, room, world["ada"], "memo.docx", "docx")["artifact_id"]
+    c1 = _comment(s, room, art, world["bo"], "Update 4.2x to 4.8x", {"kind": "paragraph", "ref": "p1", "quote": "4.2x"}).json()["comment_id"]
+    blocks = [{"ref": "p1", "text": "Leverage was 4.2x"}]
+    change = {"comment_id": c1, "status": "applied", "place": "Paragraph 1", "before": "4.2x", "after": "4.8x"}
+    file_v2 = {"uri": "file:///nowhere/cancel_v2.docx", "name": "memo.docx", "kind": "docx", "size_bytes": 12}
+
+    # 1. Cancel in 'ready' state: worker never claims it, no new version, comment stays open.
+    rid_ready = _apply(s, room, art, world["ada"], [c1], blocks=blocks).json()["review_id"]
+    _answer(s, rid_ready, [{"comment": 1, "edits": [{"ref": "p1", "old": "4.2x", "new": "4.8x"}]}])
+    assert _review(s, room, rid_ready, world["ada"])["status"] == "ready"
+    res_ready = s.post(f"/v1/spaces/{room}/reviews/{rid_ready}/cancel", json={"actor": world["ada"]}).json()
+    assert res_ready["status"] == "cancelled" and res_ready["cancelled"] is True and "Stopped" in res_ready["outcome"]
+    assert all(j["review_id"] != rid_ready for j in s.post("/v1/reviews/claim", json={"limit": 10}).json())
+    assert _comments(s, room, art, world["ada"])[0]["status"] == "open"
+
+    # 2. Cancel in 'applying' state: in-flight worker /apply-text and /applied both get 409, no new version, comment stays open.
+    rid_apply = _apply(s, room, art, world["ada"], [c1], blocks=blocks).json()["review_id"]
+    _answer(s, rid_apply, [{"comment": 1, "edits": [{"ref": "p1", "old": "4.2x", "new": "4.8x"}]}])
+    (job,) = [j for j in s.post("/v1/reviews/claim", json={"limit": 10}).json() if j["review_id"] == rid_apply]
+    assert _review(s, room, rid_apply, world["ada"])["status"] == "applying"
+    res_apply = s.post(f"/v1/spaces/{room}/reviews/{rid_apply}/cancel", json={"actor": world["ada"]}).json()
+    assert res_apply["status"] == "cancelled" and res_apply["cancelled"] is True
+    assert s.post(f"/v1/reviews/{rid_apply}/apply-text", json={"attempt": job["attempt"], "content": "x"}).status_code == 409
+    assert s.post(f"/v1/reviews/{rid_apply}/applied", json={"attempt": job["attempt"], "changes": [change], "file": file_v2}).status_code == 409
+    detail = s.get(f"/v1/spaces/{room}/artifacts/{art}/detail", params={"viewer": world["ada"]}).json()
+    assert len(detail["versions"]) == 1
+    assert detail["comments"][0]["status"] == "open" and detail["comments"][0]["settled_by_artifact_id"] is None
+
+    # 3. Cancel vs /applied race: whichever wins, state is completely consistent (never half-done) and outcome says which happened.
+    rid_race = _apply(s, room, art, world["ada"], [c1], blocks=blocks).json()["review_id"]
+    _answer(s, rid_race, [{"comment": 1, "edits": [{"ref": "p1", "old": "4.2x", "new": "4.8x"}]}])
+    (race_job,) = [j for j in s.post("/v1/reviews/claim", json={"limit": 10}).json() if j["review_id"] == rid_race]
+
+    barrier = threading.Barrier(2)
+    results: dict[str, tuple[int, dict]] = {}
+
+    def _do_cancel() -> None:
+        barrier.wait()
+        r = s.post(f"/v1/spaces/{room}/reviews/{rid_race}/cancel", json={"actor": world["ada"]})
+        results["cancel"] = (r.status_code, r.json())
+
+    def _do_applied() -> None:
+        barrier.wait()
+        r = s.post(f"/v1/reviews/{rid_race}/applied", json={"attempt": race_job["attempt"], "changes": [change], "file": file_v2})
+        results["applied"] = (r.status_code, r.json())
+
+    t1 = threading.Thread(target=_do_cancel)
+    t2 = threading.Thread(target=_do_applied)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    cancel_code, cancel_body = results["cancel"]
+    applied_code, applied_body = results["applied"]
+    assert cancel_code == 200
+    after = s.get(f"/v1/spaces/{room}/artifacts/{art}/detail", params={"viewer": world["ada"]}).json()
+    if cancel_body["cancelled"]:
+        assert cancel_body["status"] == "cancelled" and applied_code == 409
+        assert len(after["versions"]) == 1
+        assert after["comments"][0]["status"] == "open" and after["comments"][0]["settled_by_artifact_id"] is None
+    else:
+        assert cancel_body["status"] == "done" and "already been saved" in cancel_body["outcome"]
+        assert applied_code == 200 and applied_body["artifact_id"] == cancel_body["new_artifact_id"]
+        assert len(after["versions"]) == 2
+        assert after["comments"][0]["status"] == "resolved" and after["comments"][0]["settled_by_artifact_id"] == cancel_body["new_artifact_id"]
+
+    # 4. Calling cancel on an already-saved review explicitly reports that the new version was already saved.
+    if cancel_body["cancelled"]:
+        rid_done = _apply(s, room, art, world["ada"], [c1], blocks=blocks).json()["review_id"]
+        _answer(s, rid_done, [{"comment": 1, "edits": [{"ref": "p1", "old": "4.2x", "new": "4.8x"}]}])
+        (done_job,) = [j for j in s.post("/v1/reviews/claim", json={"limit": 10}).json() if j["review_id"] == rid_done]
+        s.post(f"/v1/reviews/{rid_done}/applied", json={"attempt": done_job["attempt"], "changes": [change], "file": file_v2}).raise_for_status()
+        late = s.post(f"/v1/spaces/{room}/reviews/{rid_done}/cancel", json={"actor": world["ada"]}).json()
+        assert late["status"] == "done" and late["cancelled"] is False and "already been saved" in late["outcome"] and late["new_version"] == 2
 
 
 def test_office_files_are_claimed_once_and_settled_by_the_edge(apps, world):

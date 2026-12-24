@@ -644,10 +644,25 @@ def build_reviews_router(db: Database) -> APIRouter:
             r, *_rest = _visible(conn, space_id, review_id, body.actor, lock=True)
             if r["requested_by"] != body.actor:
                 raise HTTPException(403, "only the person who asked can stop this")
-            if r["status"] == "running":
-                cancel_runs(conn, purpose_ref=review_id)
+            was = r["status"]
+            if was in ACTIVE:
+                if was == "running":
+                    cancel_runs(conn, purpose_ref=review_id)
                 r = _fail(conn, r, "Stopped before it finished.", "cancelled")
-            return _shown(conn, r)
+                return {**_shown(conn, r), "cancelled": True, "outcome": "Stopped before a new version was saved."}
+            shown = _shown(conn, r)
+            if was == "done":
+                ver = f" (version {shown['new_version']})" if shown.get("new_version") else ""
+                outcome = f"The new version{ver} had already been saved."
+            elif was == "cancelled":
+                outcome = "Already stopped."
+            elif was == "unchanged":
+                outcome = "Already finished — no changes were saved."
+            elif was == "stale":
+                outcome = "Already finished — a newer version had been saved first."
+            else:
+                outcome = "Already finished without saving changes."
+            return {**shown, "cancelled": was == "cancelled", "outcome": outcome}
 
     @router.post("/v1/spaces/{space_id}/reviews/{review_id}/reapply")
     def reapply(space_id: str, review_id: str, body: ActorIn, _=EdgeOrCoreCaller) -> dict:
