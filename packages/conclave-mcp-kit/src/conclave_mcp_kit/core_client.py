@@ -74,6 +74,13 @@ class CoreClient:
     async def label_set_info(self, task_id: str) -> dict:
         return await self._get(f"{self.session_url}/v1/tasks/{task_id}/label-set")
 
+    async def sandbox_scope(self, task_id: str, label_ids: list[int]) -> dict:
+        """Which Python session the task belongs to, and whether its person may see everything labeled ``label_ids``."""
+        return await self._post(f"{self.session_url}/v1/tasks/{task_id}/sandbox-scope", {"label_ids": label_ids})
+
+    async def check_sandbox_scopes(self, scopes: list[dict]) -> list[dict]:
+        return (await self._post(f"{self.session_url}/v1/sandbox-scopes/check", {"scopes": scopes}))["scopes"]
+
     async def task_sources(self, task_id: str) -> list[dict[str, Any]]:
         return await self._get(f"{self.session_url}/v1/tasks/{task_id}/sources")
 
