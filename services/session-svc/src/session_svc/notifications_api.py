@@ -25,6 +25,7 @@ from . import (
     notify_events,  # noqa: F401 - registers the event consumer
     webpush,
 )
+from .bridge import approval_outcome
 from .brief import build_brief
 from .chat_api import build_chat_router, connection_summary
 from .config_common import _require_active, _require_platform_admin, _require_platform_or_compliance, has_role
@@ -32,6 +33,7 @@ from .helpers import _principal
 from .live import hub
 from .notify import user_channel
 from .notify_delivery import use_database
+from .notify_events import load_approval, settle_approval
 from .notify_prefs import (
     CATEGORIES,
     OUTSIDE,
@@ -215,6 +217,10 @@ def build_notifications_router(db: Database) -> APIRouter:
                     "update message_mention set read_at = now() where principal_id = %s and message_id = any(%s) and read_at is null",
                     (body.principal_id, seen),
                 )
+            if body.approval_id and body.action == "read":
+                a = load_approval(conn, body.approval_id)
+                if a and a["status"] != "pending":
+                    settle_approval(conn, a, approval_outcome(conn, a).rstrip("."))
             if rows:
                 hub.publish_space_event(user_channel(body.principal_id), "read", conn=conn)
         return {"changed": len(rows)}
