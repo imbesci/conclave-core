@@ -20,6 +20,27 @@ _TOOL_PATTERN_RE = re.compile(r"^[a-z0-9_-]+\.(\*|[a-z0-9_-]+)$")
 _CRON_BOUNDS = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
 _VALID_AGENT_ROLES = {"lead", "analyst", "researcher", "reviewer"}
 _VALID_BARRIERS = {"public", "private"}
+_BARRIER_RE = re.compile(r"^[a-z0-9][a-z0-9:_-]{0,63}$")
+
+
+def is_valid_barrier(value: str | None) -> bool:
+    if value is None:
+        return True
+    cleaned = value.strip().lower()
+    return bool(cleaned) and cleaned != "none" and bool(_BARRIER_RE.fullmatch(cleaned))
+
+
+def barrier_conflicts(conn) -> set[tuple[str, str]]:
+    """Load configured ethical-wall conflict pairs from DB (always includes default private <-> public)."""
+    pairs: set[tuple[str, str]] = {("private", "public")}
+    # Never swallow a read error here: missing pairs would let someone through a configured wall.
+    for r in conn.execute("select barrier_a, barrier_b from barrier_conflict").fetchall():
+        a, b = str(r["barrier_a"]).strip().lower(), str(r["barrier_b"]).strip().lower()
+        if a and b and a != b:
+            pairs.add((a, b) if a < b else (b, a))
+    return pairs
+
+
 _NEVER_REPLAY_SAFE = {
     "sandbox.exec",
     "sandbox.python",
@@ -162,7 +183,9 @@ def can_view_playbook(conn, pb: dict, viewer: str) -> bool:
                 if r["barrier"]
             ]
             crossed = has_active_wall_crossing(conn, viewer, sp["space_id"])
-            if qualifies and authorize_join(person, sp, barriers, qualifies, has_wall_crossing=crossed).allowed:
+            if qualifies and authorize_join(
+                person, sp, barriers, qualifies, has_wall_crossing=crossed, conflict_pairs=barrier_conflicts(conn)
+            ).allowed:
                 return True
         return False
     if pb["division_id"]:
@@ -177,10 +200,11 @@ def can_view_playbook(conn, pb: dict, viewer: str) -> bool:
 
 def _effective_policy_tools(tool: str, args: dict[str, Any]) -> list[str]:
     """Expand capability-equivalent sandbox tools so policies on `sandbox.export` or `sandbox.load_data`
-    cannot be bypassed via Office creation/mutation/inspection tools (H2)."""
+    cannot be bypassed via Office creation/mutation/inspection or snapshot tools (H2)."""
     tools = [tool]
-    if tool in ("sandbox.office_create", "sandbox.office_mutate", "sandbox.render_deliverable") and args.get(
-        "export_artifact", True
+    if tool == "sandbox.snapshot" or (
+        tool in ("sandbox.office_create", "sandbox.office_mutate", "sandbox.render_deliverable")
+        and args.get("export_artifact", True)
     ):
         tools.append("sandbox.export")
     if tool in ("sandbox.office_inspect", "sandbox.office_export_html", "sandbox.office_mutate") and args.get(

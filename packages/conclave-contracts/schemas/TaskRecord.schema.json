@@ -75,6 +75,11 @@
       ],
       "default": null,
       "title": "Token Budget"
+    },
+    "usage": {
+      "additionalProperties": true,
+      "title": "Usage",
+      "type": "object"
     }
   },
   "required": [

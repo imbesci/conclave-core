@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 
 from .compliance import expire_wall_crossings, has_active_wall_crossing
 from .config_api import check_tool_policy_allowed, has_role
+from .config_common import barrier_conflicts
 from .epochs import epoch_info
 
 AgentsOrCoreCaller = require_caller_roles(
@@ -105,7 +106,9 @@ def _viewer_divisions(conn, viewer: str, person: dict | None = None) -> set[str]
             if r["barrier"]
         ]
         crossed = has_active_wall_crossing(conn, viewer, sp["space_id"])
-        if authorize_join(person, sp, barriers, qualifies, has_wall_crossing=crossed).allowed:
+        if authorize_join(
+            person, sp, barriers, qualifies, has_wall_crossing=crossed, conflict_pairs=barrier_conflicts(conn)
+        ).allowed:
             divs.add(sp["division_id"])
     return divs
 

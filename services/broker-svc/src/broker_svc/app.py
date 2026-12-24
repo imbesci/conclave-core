@@ -101,6 +101,10 @@ def mint(req: TaskTokenRequest, _=ServiceCaller) -> TaskTokenResponse:
                     )
                     if del_row:
                         removed_any = True
+                        conn.execute(
+                            "update channel_binding set enabled = false, updated_at = now() where space_id = %s and created_by = %s and deleted_at is null",
+                            (task["space_id"], wc["principal_id"]),
+                        )
                 if removed_any and space and space["kind"] == "private":
                     # Rotate epoch cleanly with end_reason='revocation' and post notice (N7).
                     cur_ep = space["current_epoch"]
@@ -151,6 +155,21 @@ def mint(req: TaskTokenRequest, _=ServiceCaller) -> TaskTokenResponse:
                             ),
                         ),
                     )
+                    conn.execute(
+                        "select pg_notify('conclave_live', %s)",
+                        (
+                            json.dumps(
+                                {
+                                    "type": "space_event",
+                                    "kind": "epoch_rotated",
+                                    "space_id": space["space_id"],
+                                    "epoch": nxt,
+                                    "origin": "broker-svc",
+                                },
+                                separators=(",", ":"),
+                            ),
+                        ),
+                    )
                 task = conn.execute("select * from task where task_id = %s", (req.task_id,)).fetchone()
                 epoch = conn.execute(
                     "select * from epoch where space_id = %s and epoch = %s",
@@ -166,6 +185,9 @@ def mint(req: TaskTokenRequest, _=ServiceCaller) -> TaskTokenResponse:
             denial = f"{req.tool} is outside this agent's scope"
         elif not authorize_tool(requester, req.tool):
             denial = f"{task['requested_by']} may not use {req.tool}"
+        eff_tools = [req.tool]
+        if req.tool == "sandbox.snapshot":
+            eff_tools.append("sandbox.export")
         if not denial:
             # Enforce live platform kill-switches, connector rollout scopes, and division tool ceilings.
             pc = conn.execute("select * from platform_config order by version desc limit 1").fetchone()
@@ -174,7 +196,11 @@ def mint(req: TaskTokenRequest, _=ServiceCaller) -> TaskTokenResponse:
                     denial = "outbound actions are frozen by platform policy"
                 elif server in (pc.get("disabled_servers") or []):
                     denial = f"server {server} is disabled by platform policy"
-                elif any(tool_matches(p, req.tool) for p in (pc.get("disabled_tools") or [])):
+                elif any(
+                    tool_matches(p, t_name)
+                    for p in (pc.get("disabled_tools") or [])
+                    for t_name in eff_tools
+                ):
                     denial = f"{req.tool} is disabled by platform policy"
         if not denial:
             space_row = conn.execute("select space_id, division_id from space where space_id = %s", (task["space_id"],)).fetchone()
@@ -189,7 +215,9 @@ def mint(req: TaskTokenRequest, _=ServiceCaller) -> TaskTokenResponse:
                     denial = f"connector {server} is not enabled for this space"
             if not denial and div_id:
                 div = conn.execute("select enabled_tools from division where division_id = %s", (div_id,)).fetchone()
-                if div and div["enabled_tools"] and not any(tool_matches(p, req.tool) for p in div["enabled_tools"]):
+                if div and div["enabled_tools"] and not all(
+                    any(tool_matches(p, t_name) for p in div["enabled_tools"]) for t_name in eff_tools
+                ):
                     denial = f"{req.tool} is disabled for division {div_id}"
         if denial:
             _deny(conn, jti, req, audience, denial)

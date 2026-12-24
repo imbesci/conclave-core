@@ -6,13 +6,17 @@
 // Anyone may join a space unless a rule below forbids it.
 permit (principal, action == Action::"JoinSpace", resource);
 
-// Information barriers: private-side and public-side staff never share a space without an active
-// compliance-approved, time-bounded wall-crossing for that exact person and space.
+// Information barriers: incompatible barrier compartments (including default private-side vs
+// public-side, plus any firm-configured multi-compartment deal walls) never share a space without
+// an active compliance-approved, time-bounded wall-crossing for that exact person and space.
 forbid (principal, action == Action::"JoinSpace", resource)
 when { principal.barrier == "private" && resource.barriers.contains("public") && !context.has_wall_crossing };
 
 forbid (principal, action == Action::"JoinSpace", resource)
 when { principal.barrier == "public" && resource.barriers.contains("private") && !context.has_wall_crossing };
+
+forbid (principal, action == Action::"JoinSpace", resource)
+when { context.barrier_conflict && !context.has_wall_crossing };
 
 // Division spaces admit only people who meet the declared admission policy (evaluated in code, passed in context).
 forbid (principal, action == Action::"JoinSpace", resource)

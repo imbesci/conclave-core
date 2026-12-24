@@ -288,6 +288,14 @@ def build_platform_config_router(db: Database) -> APIRouter:
                 conn.execute("select 1 from provider_secret where provider = 'openrouter'").fetchone()
                 is not None
             )
+            div_rows = conn.execute(
+                "select division_id, token_budget_per_task from division"
+            ).fetchall()
+            division_budgets = {
+                r["division_id"]: int(r["token_budget_per_task"])
+                for r in div_rows
+                if r.get("token_budget_per_task")
+            }
         return {
             "version": pc["version"],
             "model_provider": pc.get("model_provider", ""),
@@ -301,6 +309,7 @@ def build_platform_config_router(db: Database) -> APIRouter:
             "export_deny_regex": pc["export_deny_regex"],
             "connectors": connectors,
             "replay_safe_tools": replay_safe,
+            "division_budgets": division_budgets,
         }
 
     # ------------------------------------------------------------ connector registry

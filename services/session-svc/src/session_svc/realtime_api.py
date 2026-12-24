@@ -45,6 +45,7 @@ class StreamEventIn(BaseModel):
     error: str | None = Field(default=None, max_length=1200)
     steer_id: str | None = Field(default=None, max_length=120)
     author: str | None = Field(default=None, max_length=120)
+    mode: Literal["steer", "follow_up"] | None = None
     applied: bool | None = None
 
 
@@ -99,7 +100,7 @@ def build_realtime_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             # FOR SHARE serializes cleanly against deliver()/set_status() exclusive task UPDATEs (M9).
             t = conn.execute(
-                "select task_id, root_task_id, space_id, epoch, status from task where task_id = %s for share",
+                "select task_id, root_task_id, space_id, epoch, status, thread_root_id from task where task_id = %s for share",
                 (task_id,),
             ).fetchone()
             if not t:
@@ -123,6 +124,7 @@ def build_realtime_router(db: Database) -> APIRouter:
                 kind=body.kind,
                 seq=body.seq,
                 role=body.role,
+                thread_root_id=t.get("thread_root_id"),
                 text=body.text,
                 delta=body.delta,
                 thinking=body.thinking,
@@ -136,6 +138,7 @@ def build_realtime_router(db: Database) -> APIRouter:
                 error=body.error,
                 steer_id=body.steer_id,
                 author=body.author,
+                mode=body.mode,
                 applied=body.applied,
                 conn=conn,
             )

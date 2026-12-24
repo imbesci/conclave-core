@@ -10,7 +10,13 @@ from typing import Any
 
 from conclave_db import Database
 from conclave_labels import label_set_readable
-from conclave_policy import authorize_join, groups_of, meets_admission, viewer_permitted
+from conclave_policy import (
+    authorize_join,
+    canonical_barrier_pair,
+    groups_of,
+    meets_admission,
+    viewer_permitted,
+)
 from conclave_service import EdgeOrCoreCaller, ServiceCaller, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -148,6 +154,13 @@ class WallCrossingDecision(BaseModel):
 
 class RevokeIn(BaseModel):
     revoked_by: str
+
+
+class BarrierConflictIn(BaseModel):
+    actor: str
+    barrier_a: str = Field(min_length=1, max_length=64)
+    barrier_b: str = Field(min_length=1, max_length=64)
+    description: str = Field(default="", max_length=500)
 
 
 class ReleaseIn(BaseModel):
@@ -292,7 +305,16 @@ def build_compliance_router(db: Database) -> APIRouter:
                         if space["kind"] == "division"
                         else True
                     )
-                    if authorize_join(person, space, barriers, qualifies, has_wall_crossing=True).allowed:
+                    from .config_common import barrier_conflicts
+
+                    if authorize_join(
+                        person,
+                        space,
+                        barriers,
+                        qualifies,
+                        has_wall_crossing=True,
+                        conflict_pairs=barrier_conflicts(conn),
+                    ).allowed:
                         if space["kind"] == "division":
                             conn.execute(
                                 "insert into space_member values (%s, %s, %s)",
@@ -869,5 +891,59 @@ def build_compliance_router(db: Database) -> APIRouter:
             "edges": edges,
             "labels": list(label_map.values()) if is_comp else None,
         }
+
+    # ------------------------------------------------- multi-compartment ethical walls
+
+    @router.get("/v1/barriers/conflicts")
+    def list_barrier_conflicts(viewer: str | None = None, _=EdgeOrCoreCaller) -> list[dict]:
+        with db.tx() as conn:
+            if viewer:
+                from .config_common import has_role
+
+                if not (has_role(conn, viewer, "compliance_admin") or has_role(conn, viewer, "platform_admin")):
+                    raise HTTPException(403, "compliance_admin or platform_admin role required")
+            return conn.execute(
+                "select barrier_a, barrier_b, description, created_by, created_at from barrier_conflict order by barrier_a, barrier_b"
+            ).fetchall()
+
+    @router.post("/v1/barriers/conflicts")
+    def upsert_barrier_conflict(body: BarrierConflictIn, _=EdgeOrCoreCaller) -> dict:
+        from .config_common import is_valid_barrier
+
+        if not is_valid_barrier(body.barrier_a) or not is_valid_barrier(body.barrier_b):
+            raise HTTPException(400, "invalid barrier compartment identifier")
+        a, b = canonical_barrier_pair(body.barrier_a, body.barrier_b)
+        if a == b:
+            raise HTTPException(400, "a barrier compartment cannot conflict with itself")
+        with db.tx() as conn:
+            _require_compliance(conn, body.actor)
+            conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))
+            row = conn.execute(
+                """
+                insert into barrier_conflict (barrier_a, barrier_b, description, created_by)
+                values (%s, %s, %s, %s)
+                on conflict (barrier_a, barrier_b) do update
+                  set description = excluded.description
+                returning barrier_a, barrier_b, description, created_by, created_at
+                """,
+                (a, b, body.description.strip(), body.actor),
+            ).fetchone()
+        return row
+
+    @router.delete("/v1/barriers/conflicts")
+    def delete_barrier_conflict(actor: str, barrier_a: str, barrier_b: str, _=EdgeOrCoreCaller) -> dict:
+        a, b = canonical_barrier_pair(barrier_a, barrier_b)
+        if (a, b) == ("private", "public"):
+            raise HTTPException(403, "cannot remove the default private/public ethical wall")
+        with db.tx() as conn:
+            _require_compliance(conn, actor)
+            conn.execute("select set_config('conclave.actor', %s, true)", (actor,))
+            deleted = conn.execute(
+                "delete from barrier_conflict where barrier_a = %s and barrier_b = %s returning barrier_a",
+                (a, b),
+            ).fetchone()
+            if not deleted:
+                raise HTTPException(404, "unknown barrier conflict")
+        return {"deleted": True, "barrier_a": a, "barrier_b": b}
 
     return router

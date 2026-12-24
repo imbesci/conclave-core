@@ -12,6 +12,7 @@ from conclave_service import new_id, require_caller_roles
 from fastapi import HTTPException
 
 from .compliance import has_active_wall_crossing
+from .config_common import barrier_conflicts
 from .epochs import start_new_epoch
 
 _AgentsOrCoreCaller = require_caller_roles(
@@ -57,7 +58,12 @@ def _rescope_principal_spaces(
             if barrier_changed and person:
                 crossed = has_active_wall_crossing(conn, principal_id, space["space_id"])
                 barrier_ok = authorize_join(
-                    person, space, other_barriers, qualifies, has_wall_crossing=crossed
+                    person,
+                    space,
+                    other_barriers,
+                    qualifies,
+                    has_wall_crossing=crossed,
+                    conflict_pairs=barrier_conflicts(conn),
                 ).allowed
             if not qualifies or not barrier_ok:
                 from .bridge import disable_bindings_for_removed_member
@@ -76,7 +82,14 @@ def _rescope_principal_spaces(
             continue
         if space["kind"] == "private" and barrier_changed and person:
             crossed = has_active_wall_crossing(conn, principal_id, space["space_id"])
-            if not authorize_join(person, space, other_barriers, True, has_wall_crossing=crossed).allowed:
+            if not authorize_join(
+                person,
+                space,
+                other_barriers,
+                True,
+                has_wall_crossing=crossed,
+                conflict_pairs=barrier_conflicts(conn),
+            ).allowed:
                 from .bridge import disable_bindings_for_removed_member
 
                 conn.execute(
@@ -164,6 +177,43 @@ def _space_barriers(conn, space_id: str) -> list[str]:
     ]
 
 
+def check_cross_division_room_allowed(
+    conn, member_ids: list[str], *, space_id: str | None = None
+) -> tuple[bool, str | None]:
+    """Enforce ``division.allow_cross_division_rooms = false`` on private multi-person rooms.
+
+    Distinguishes division membership using each division's distinctive groups (excluding firmwide groups
+    shared across multiple divisions, e.g. ``research``), so teammates within the same restricted division
+    can always collaborate while cross-division rooms are blocked unless a wall-crossing covers the invitee.
+    """
+    unique_members = list(dict.fromkeys(m for m in member_ids if m))
+    if len(unique_members) < 2:
+        return True, None
+    divs = conn.execute(
+        "select division_id, group_ids, allow_cross_division_rooms from division"
+    ).fetchall()
+    restricted = [d for d in divs if not d.get("allow_cross_division_rooms", True)]
+    if not restricted:
+        return True, None
+    group_freq: dict[str, int] = {}
+    for d in divs:
+        for g in set(d.get("group_ids") or []):
+            group_freq[g] = group_freq.get(g, 0) + 1
+    member_groups = {pid: groups_of(conn, pid) for pid in unique_members}
+    for d in restricted:
+        all_g = set(d.get("group_ids") or [])
+        if not all_g:
+            continue
+        distinctive = {g for g in all_g if group_freq.get(g, 0) == 1} or all_g
+        in_div = {pid for pid in unique_members if member_groups[pid] & distinctive}
+        out_div = [pid for pid in unique_members if pid not in in_div]
+        if in_div and out_div:
+            if space_id and all(has_active_wall_crossing(conn, pid, space_id) for pid in out_div):
+                continue
+            return False, "cross-division private rooms are disabled by division policy"
+    return True, None
+
+
 def _admit(conn, space: dict, principal_id: str) -> None:
     """Admission: active user check + Cedar barrier rules (with active wall-crossings) + declared division admission."""
     person = _principal(conn, principal_id)
@@ -182,7 +232,14 @@ def _admit(conn, space: dict, principal_id: str) -> None:
         else True
     )
     crossed = has_active_wall_crossing(conn, principal_id, space["space_id"])
-    decision = authorize_join(person, space, barriers, qualifies, has_wall_crossing=crossed)
+    decision = authorize_join(
+        person,
+        space,
+        barriers,
+        qualifies,
+        has_wall_crossing=crossed,
+        conflict_pairs=barrier_conflicts(conn),
+    )
     if not decision.allowed:
         raise HTTPException(
             403, {"error": "admission_denied", "principal_id": principal_id, "reason": decision.reason}

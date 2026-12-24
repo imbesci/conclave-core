@@ -63,6 +63,7 @@ class TaskRecord(BaseModel):
     status: str
     created_at: datetime | None = None
     token_budget: int | None = None
+    usage: dict[str, Any] = Field(default_factory=dict)
 
 
 class TaskTokenRequest(BaseModel):

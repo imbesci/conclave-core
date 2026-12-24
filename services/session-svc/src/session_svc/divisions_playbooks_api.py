@@ -19,7 +19,6 @@ from .config_common import (
     _SLUG_RE,
     _SPACE_ID_RE,
     _VALID_AGENT_ROLES,
-    _VALID_BARRIERS,
     _is_internal_system_caller,
     _pattern_covered,
     _require_active,
@@ -27,8 +26,10 @@ from .config_common import (
     _require_platform_or_compliance,
     _validate_cron,
     _validate_timezone,
+    barrier_conflicts,
     can_view_playbook,
     has_role,
+    is_valid_barrier,
     latest_platform_config,
 )
 from .epochs import start_new_epoch
@@ -310,11 +311,12 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             if body.barriers is None:
                 barriers = default_barriers
             else:
-                if any(b not in _VALID_BARRIERS for b in body.barriers):
+                if any(not is_valid_barrier(b) for b in body.barriers):
                     raise HTTPException(400, "invalid barrier value")
-                if not is_comp and sorted(set(body.barriers)) != sorted(set(default_barriers)):
+                norm_barriers = sorted({b.strip().lower() for b in body.barriers if b})
+                if not is_comp and norm_barriers != sorted(set(default_barriers)):
                     raise HTTPException(403, "only compliance_admin may customize space barriers")
-                barriers = sorted(set(body.barriers))
+                barriers = norm_barriers
             # Prevent division_admin from creating a space that relaxes division/platform strict mode.
             div_row = conn.execute(
                 "select label_mode from division where division_id = %s", (division_id,)
@@ -339,7 +341,9 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             )
             space = conn.execute("select * from space where space_id = %s for update", (sid,)).fetchone()
             qualifies = meets_admission(groups_of(conn, body.actor), body.admission)
-            if qualifies and authorize_join(actor, space, [], qualifies, has_wall_crossing=False).allowed:
+            if qualifies and authorize_join(
+                actor, space, [], qualifies, has_wall_crossing=False, conflict_pairs=barrier_conflicts(conn)
+            ).allowed:
                 conn.execute("insert into space_member values (%s, %s, 1)", (sid, body.actor))
             info = start_new_epoch(conn, space, None)
         return {"space_id": sid, "epoch": info["epoch"], "division_id": division_id}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from conclave_db import Database
@@ -11,8 +12,9 @@ from conclave_labels import label_set_readable
 from conclave_policy import viewer_permitted
 from conclave_service import EdgeOrCoreCaller, ServiceCaller, new_id
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from .approval_engine import expire_pending_approvals
 from .bridge import dispatch_pending_bridge_deliveries, publish_approval_to_bridges
 from .compliance import expire_wall_crossings
 from .config_api import (
@@ -29,11 +31,13 @@ class ApprovalIn(BaseModel):
     tool: str
     args_digest: str
     summary: dict
+    ttl_minutes: int | None = Field(default=None, ge=1, le=43200)
 
 
 class DecisionIn(BaseModel):
     principal_id: str
     allow: bool
+    reason: str | None = Field(default=None, max_length=1000)
 
 
 _PG_REGEX_META_RE = re.compile(r"([\\.^$|?*+()\[\]{}])")
@@ -55,55 +59,64 @@ def _mention_regex(principal_id: str, display_name: str | None) -> str:
     return rf"(?:^|[^[:alnum:]_.+@-])@(?:{alt})(?![[:alnum:]_@]|[.+@-][[:alnum:]_])"
 
 
-def _decide_approval_in_tx(conn, approval_id: str, principal_id: str, allow: bool) -> dict:
-    from datetime import UTC, datetime
-
+def _decide_approval_in_tx(
+    conn, approval_id: str, principal_id: str, allow: bool, *, reason: str | None = None
+) -> dict:
+    expire_pending_approvals(conn, approval_id=approval_id)
     row = conn.execute(
         "select * from approval where approval_id = %s for update", (approval_id,)
     ).fetchone()
     if not row:
         raise HTTPException(404, "unknown approval")
+    if row["status"] == "expired":
+        raise HTTPException(409, "approval has expired")
     if row["status"] != "pending":
         return row
     task = _task(conn, row["task_id"])
     if task["status"] != "running":
         raise HTTPException(409, f"cannot decide approval for task in status {task['status']!r}")
-    ok, reason = can_decide_approval_stage(conn, row, principal_id)
+    ok, deny_reason = can_decide_approval_stage(conn, row, principal_id)
     if not ok:
-        raise HTTPException(403, reason or "not authorized to decide this approval stage")
+        raise HTTPException(403, deny_reason or "not authorized to decide this approval stage")
+    clean_reason = reason.strip()[:1000] if isinstance(reason, str) and reason.strip() else None
     stages = list(row.get("stages") or [])
     idx = int(row.get("current_stage") or 0)
     if not stages:
         status = "approved" if allow else "declined"
         updated = conn.execute(
-            "update approval set status = %s, decided_at = now() where approval_id = %s returning *",
-            (status, approval_id),
+            "update approval set status = %s, decision_reason = %s, decided_at = now() where approval_id = %s returning *",
+            (status, clean_reason, approval_id),
         ).fetchone()
     else:
         now_iso = datetime.now(UTC).isoformat()
-        stages[idx] = {
+        stage_entry = {
             **stages[idx],
             "status": "approved" if allow else "declined",
             "decided_by": principal_id,
             "decided_at": now_iso,
         }
+        if clean_reason:
+            stage_entry["reason"] = clean_reason
+        stages[idx] = stage_entry
         if not allow:
             updated = conn.execute(
-                """update approval set status = 'declined', stages = %s, decided_at = now()
+                """update approval set status = 'declined', stages = %s, decision_reason = %s, decided_at = now()
                    where approval_id = %s returning *""",
-                (json.dumps(stages), approval_id),
+                (json.dumps(stages), clean_reason, approval_id),
             ).fetchone()
         elif idx + 1 < len(stages):
             updated = conn.execute(
-                """update approval set stages = %s, current_stage = %s
+                """update approval set stages = %s, current_stage = %s,
+                       decision_reason = coalesce(%s, decision_reason)
                    where approval_id = %s returning *""",
-                (json.dumps(stages), idx + 1, approval_id),
+                (json.dumps(stages), idx + 1, clean_reason, approval_id),
             ).fetchone()
         else:
             updated = conn.execute(
-                """update approval set status = 'approved', stages = %s, current_stage = %s, decided_at = now()
+                """update approval set status = 'approved', stages = %s, current_stage = %s,
+                       decision_reason = coalesce(%s, decision_reason), decided_at = now()
                    where approval_id = %s returning *""",
-                (json.dumps(stages), len(stages), approval_id),
+                (json.dumps(stages), len(stages), clean_reason, approval_id),
             ).fetchone()
     return updated
 
@@ -151,10 +164,14 @@ def build_approvals_router(db: Database) -> APIRouter:
             if stages_init and "stages" not in summary_doc:
                 summary_doc["stages"] = stages_init
                 summary_doc["matched_policies"] = [p["name"] for p in ev["matched_policies"]]
+            expire_pending_approvals(conn, space_id=task["space_id"])
+            policy_ttl = int(ev.get("ttl_minutes") or 4320)
+            eff_ttl = min(policy_ttl, body.ttl_minutes) if body.ttl_minutes else policy_ttl
+            expires_at = datetime.now(UTC) + timedelta(minutes=eff_ttl)
             row = conn.execute(
                 """
-                insert into approval (approval_id, task_id, approver, tool, args_digest, summary, policy_id, stages, current_stage)
-                values (%s, %s, %s, %s, %s, %s, %s, %s, 0)
+                insert into approval (approval_id, task_id, approver, tool, args_digest, summary, policy_id, stages, current_stage, expires_at)
+                values (%s, %s, %s, %s, %s, %s, %s, %s, 0, %s)
                 on conflict (task_id, tool, args_digest) do update set summary = approval.summary
                 returning *
                 """,
@@ -167,6 +184,7 @@ def build_approvals_router(db: Database) -> APIRouter:
                     json.dumps(summary_doc),
                     policy_id,
                     json.dumps(stages_init),
+                    expires_at,
                 ),
             ).fetchone()
             row = ensure_approval_satisfies_stages(
@@ -184,6 +202,8 @@ def build_approvals_router(db: Database) -> APIRouter:
                 card_summary = {k: v for k, v in summary_doc.items() if k != "body"}
                 if row.get("stages"):
                     card_summary["stages"] = row["stages"]
+                if row.get("expires_at"):
+                    card_summary["expires_at"] = row["expires_at"].isoformat()
                 card_body = json.dumps({"approval_id": row["approval_id"], "approver": approver, **card_summary})
                 if not existing_msg:
                     conn.execute(
@@ -219,16 +239,20 @@ def build_approvals_router(db: Database) -> APIRouter:
     @router.get("/v1/approvals/{approval_id}")
     def get_approval(approval_id: str, viewer: str | None = None, _=ServiceCaller) -> dict:
         with db.tx() as conn:
+            expire_pending_approvals(conn, approval_id=approval_id)
             row = conn.execute("select * from approval where approval_id = %s", (approval_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "unknown approval")
             if viewer and row["approver"] != viewer:
                 ok_stage, _ = can_decide_approval_stage(conn, row, viewer)
+                decided_stage = any(
+                    isinstance(st, dict) and st.get("decided_by") == viewer for st in (row.get("stages") or [])
+                )
                 p = conn.execute(
                     "select is_compliance, active from principal where principal_id = %s", (viewer,)
                 ).fetchone()
                 is_comp = bool(p and p["is_compliance"] and p.get("active", True))
-                if not ok_stage and not is_comp:
+                if not ok_stage and not decided_stage and not is_comp:
                     raise HTTPException(403, "only an authorized approver may inspect this approval draft")
             return row
 
@@ -236,6 +260,7 @@ def build_approvals_router(db: Database) -> APIRouter:
     @router.get("/v1/approvals")
     def list_approvals(principal_id: str, status: str = "pending", _=ServiceCaller) -> list[dict]:
         with db.tx() as conn:
+            expire_pending_approvals(conn)
             rows = conn.execute(
                 """
                 select a.*, t.space_id, t.status as task_status, s.name as space_name
@@ -248,7 +273,15 @@ def build_approvals_router(db: Database) -> APIRouter:
                 (status, status),
             ).fetchall()
             if status != "pending":
-                return [r for r in rows if r["approver"] == principal_id]
+                return [
+                    r
+                    for r in rows
+                    if r["approver"] == principal_id
+                    or any(
+                        isinstance(st, dict) and st.get("decided_by") == principal_id
+                        for st in (r.get("stages") or [])
+                    )
+                ]
             eligible: list[dict] = []
             for r in rows:
                 ok, _ = can_decide_approval_stage(conn, r, principal_id)
@@ -263,7 +296,9 @@ def build_approvals_router(db: Database) -> APIRouter:
             prev = conn.execute(
                 "select status, current_stage from approval where approval_id = %s", (approval_id,)
             ).fetchone()
-            updated = _decide_approval_in_tx(conn, approval_id, body.principal_id, body.allow)
+            updated = _decide_approval_in_tx(
+                conn, approval_id, body.principal_id, body.allow, reason=body.reason
+            )
             # M3: Only emit approval_update bridge cards when status/stage actually transitioned!
             if not prev or prev["status"] != updated["status"] or prev["current_stage"] != updated.get("current_stage"):
                 task = _task(conn, updated["task_id"])
@@ -278,14 +313,13 @@ def build_approvals_router(db: Database) -> APIRouter:
 
     @router.get("/v1/inbox")
     def inbox(principal_id: str, _=ServiceCaller) -> dict:
-        """Cross-space inbox: pending approvals (including multi-stage), recently finished tasks, and mentions."""
+        """Cross-space inbox: pending approvals (including multi-stage & peer 4-eyes), recently finished tasks, and mentions."""
         with db.tx() as conn:
             person = _principal(conn, principal_id)
             if not person.get("active", True):
                 raise HTTPException(403, "account is inactive")
-            if not person.get("active", True):
-                raise HTTPException(403, "account is inactive")
             expire_wall_crossings(conn, principal_id=principal_id)
+            expire_pending_approvals(conn)
             mine = viewer_permitted(conn, principal_id)
             # Pass2-#27: Filter candidate approvals BEFORE limiting so >50 firmwide approvals never hide mine!
             is_comp_approver = bool(person.get("is_compliance")) or has_role(conn, principal_id, "compliance_admin")
@@ -300,7 +334,7 @@ def build_approvals_router(db: Database) -> APIRouter:
                 all_pending = conn.execute(
                     """
                     select a.approval_id, a.task_id, a.approver, a.tool, a.summary, a.status, a.stages, a.current_stage,
-                           a.created_at, t.space_id, s.name as space_name, s.kind as space_kind
+                           a.expires_at, a.decision_reason, a.created_at, t.space_id, s.name as space_name, s.kind as space_kind
                     from approval a
                     join task t using (task_id)
                     join space s using (space_id)
@@ -313,7 +347,7 @@ def build_approvals_router(db: Database) -> APIRouter:
                 all_pending = conn.execute(
                     """
                     select a.approval_id, a.task_id, a.approver, a.tool, a.summary, a.status, a.stages, a.current_stage,
-                           a.created_at, t.space_id, s.name as space_name, s.kind as space_kind
+                           a.expires_at, a.decision_reason, a.created_at, t.space_id, s.name as space_name, s.kind as space_kind
                     from approval a
                     join task t using (task_id)
                     join space s using (space_id)
@@ -327,26 +361,50 @@ def build_approvals_router(db: Database) -> APIRouter:
                           where st->>'role' = 'division_admin'
                             and st->>'division_id' = any(%s)
                         )
+                        or (
+                          exists (
+                            select 1
+                            from jsonb_array_elements(coalesce(a.stages, '[]'::jsonb)) st
+                            where st->>'role' = 'peer'
+                          )
+                          and exists (
+                            select 1 from space_member sm
+                            where sm.space_id = t.space_id and sm.principal_id = %s
+                          )
+                        )
                       )
                     order by a.created_at desc
                     limit 200
                     """,
-                    (principal_id, div_admin_scopes, div_admin_scopes),
+                    (principal_id, div_admin_scopes, div_admin_scopes, principal_id),
                 ).fetchall()
             else:
                 all_pending = conn.execute(
                     """
                     select a.approval_id, a.task_id, a.approver, a.tool, a.summary, a.status, a.stages, a.current_stage,
-                           a.created_at, t.space_id, s.name as space_name, s.kind as space_kind
+                           a.expires_at, a.decision_reason, a.created_at, t.space_id, s.name as space_name, s.kind as space_kind
                     from approval a
                     join task t using (task_id)
                     join space s using (space_id)
                     where a.status = 'pending' and t.status = 'running'
-                      and a.approver = %s
+                      and (
+                        a.approver = %s
+                        or (
+                          exists (
+                            select 1
+                            from jsonb_array_elements(coalesce(a.stages, '[]'::jsonb)) st
+                            where st->>'role' = 'peer'
+                          )
+                          and exists (
+                            select 1 from space_member sm
+                            where sm.space_id = t.space_id and sm.principal_id = %s
+                          )
+                        )
+                      )
                     order by a.created_at desc
-                    limit 50
+                    limit 100
                     """,
-                    (principal_id,),
+                    (principal_id, principal_id),
                 ).fetchall()
             approvals = [a for a in all_pending if can_decide_approval_stage(conn, a, principal_id)[0]][:20]
             finished_rows = conn.execute(

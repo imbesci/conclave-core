@@ -491,33 +491,88 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     return {"turns": [], "truncated": False}
             thread_root = task.get("thread_root_id")
             if thread_root:
-                rows = conn.execute(
+                root_meta = conn.execute(
                     """
-                    select m.message_id, m.kind, m.author, m.body, m.label_ids, m.task_id, m.created_at,
-                           coalesce(p.display_name, m.author) as author_name,
-                           ht.status as msg_task_status
-                    from message m
-                    left join principal p on p.principal_id = m.author
-                    left join task ht on ht.task_id = m.task_id
-                    where m.space_id = %s
-                      and m.epoch = %s
-                      and m.kind in ('chat', 'task', 'agent')
-                      and (m.message_id = %s or m.thread_root_id = %s)
-                      and coalesce(m.task_id, '') not in (%s, %s)
-                      and m.created_at <= %s
-                    order by m.created_at desc
-                    limit 48
+                    select message_id, created_at
+                    from message
+                    where message_id = %s
+                      and space_id = %s
+                      and epoch = %s
+                      and created_at <= %s
                     """,
-                    (
-                        space["space_id"],
-                        task["epoch"],
-                        thread_root,
-                        thread_root,
-                        task["task_id"],
-                        task["root_task_id"],
-                        task["created_at"],
-                    ),
-                ).fetchall()
+                    (thread_root, space["space_id"], task["epoch"], task["created_at"]),
+                ).fetchone()
+                if root_meta:
+                    # Include thread replies AND prior top-level session turns up to (and including) the root message,
+                    # excluding any main-feed turns posted after the root message. Prioritize thread replies first,
+                    # then the root message and earlier session turns so `chosen.reverse()` yields chronological order.
+                    rows = conn.execute(
+                        """
+                        select m.message_id, m.kind, m.author, m.body, m.label_ids, m.task_id, m.created_at,
+                               coalesce(p.display_name, m.author) as author_name,
+                               ht.status as msg_task_status
+                        from message m
+                        left join principal p on p.principal_id = m.author
+                        left join task ht on ht.task_id = m.task_id
+                        where m.space_id = %s
+                          and m.epoch = %s
+                          and m.kind in ('chat', 'task', 'agent')
+                          and (
+                            m.thread_root_id = %s
+                            or (
+                              m.thread_root_id is null
+                              and (
+                                m.created_at < %s
+                                or (m.created_at = %s and m.message_id <= %s)
+                              )
+                            )
+                          )
+                          and coalesce(m.task_id, '') not in (%s, %s)
+                          and m.created_at <= %s
+                        order by coalesce(m.thread_root_id = %s, false) desc, m.created_at desc, m.message_id desc
+                        limit 64
+                        """,
+                        (
+                            space["space_id"],
+                            task["epoch"],
+                            thread_root,
+                            root_meta["created_at"],
+                            root_meta["created_at"],
+                            root_meta["message_id"],
+                            task["task_id"],
+                            task["root_task_id"],
+                            task["created_at"],
+                            thread_root,
+                        ),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        select m.message_id, m.kind, m.author, m.body, m.label_ids, m.task_id, m.created_at,
+                               coalesce(p.display_name, m.author) as author_name,
+                               ht.status as msg_task_status
+                        from message m
+                        left join principal p on p.principal_id = m.author
+                        left join task ht on ht.task_id = m.task_id
+                        where m.space_id = %s
+                          and m.epoch = %s
+                          and m.kind in ('chat', 'task', 'agent')
+                          and (m.message_id = %s or m.thread_root_id = %s)
+                          and coalesce(m.task_id, '') not in (%s, %s)
+                          and m.created_at <= %s
+                        order by m.created_at desc
+                        limit 48
+                        """,
+                        (
+                            space["space_id"],
+                            task["epoch"],
+                            thread_root,
+                            thread_root,
+                            task["task_id"],
+                            task["root_task_id"],
+                            task["created_at"],
+                        ),
+                    ).fetchall()
             else:
                 rows = conn.execute(
                     """

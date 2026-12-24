@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .config_api import principal_roles
+from .config_common import is_valid_barrier
 from .helpers import _advisory_lock_key, _ensure_personal_space, _rescope_principal_spaces
 
 
@@ -73,6 +74,8 @@ def build_principals_router(db: Database) -> APIRouter:
     def upsert_principal(body: PrincipalIn, _=EdgeOrCoreCaller) -> dict:
         if body.principal_id.startswith("svc:"):
             raise HTTPException(403, "service principals cannot be modified via /v1/principals")
+        if body.barrier is not None and not is_valid_barrier(body.barrier):
+            raise HTTPException(400, f"invalid barrier class {body.barrier!r}")
         with db.tx() as conn:
             # Global lock order (M3): lock spaces in ascending space_id order FIRST, then principal FOR NO KEY UPDATE!
             conn.execute(
@@ -203,7 +206,7 @@ def build_principals_router(db: Database) -> APIRouter:
             raise HTTPException(403, "service principals cannot authenticate via Entra ID")
         if not ext_oid:
             raise HTTPException(401, "external_oid is required for Entra ID sign-in")
-        if body.sync_barrier and body.barrier not in (None, "public", "private"):
+        if body.sync_barrier and not is_valid_barrier(body.barrier):
             raise HTTPException(400, f"invalid barrier class {body.barrier!r}")
 
         # Deterministic advisory locks prevent first-sign-in unique collisions and concurrent sync races without

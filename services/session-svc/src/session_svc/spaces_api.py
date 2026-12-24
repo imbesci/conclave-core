@@ -7,15 +7,26 @@ from typing import Any, Literal
 
 from conclave_contracts import EpochInfo
 from conclave_db import Database
-from conclave_policy import authorize_join, groups_of, meets_admission
+from conclave_labels import label_set_readable
+from conclave_policy import authorize_join, groups_of, meets_admission, viewer_permitted
 from conclave_service import EdgeOrCoreCaller, ServiceCaller, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .bridge import disable_bindings_for_removed_member
 from .compliance import expire_wall_crossings, has_active_wall_crossing
+from .config_common import barrier_conflicts, is_valid_barrier
 from .epochs import epoch_info, members, start_new_epoch
-from .helpers import _admit, _advisory_lock_key, _event, _principal, _space, _space_barriers
+from .helpers import (
+    _admit,
+    _advisory_lock_key,
+    _event,
+    _principal,
+    _space,
+    _space_barriers,
+    check_cross_division_room_allowed,
+)
+from .uploads import _division_upload_labels
 
 
 class SpaceIn(BaseModel):
@@ -40,6 +51,12 @@ class SpaceUpdateIn(BaseModel):
     archived: bool | None = None
 
 
+class SpaceForkIn(BaseModel):
+    actor: str = Field(min_length=1, max_length=120)
+    up_to_message_id: str = Field(min_length=1, max_length=120)
+    name: str | None = Field(default=None, max_length=120)
+
+
 class MemberIn(BaseModel):
     principal_id: str
     added_by: str
@@ -57,23 +74,39 @@ def build_spaces_router(db: Database) -> APIRouter:
 
     @router.post("/v1/spaces/check-invite")
     def check_invite(body: CheckInviteIn, _=ServiceCaller) -> dict:
-        """Check ONLY Cedar barrier rules for a specific invite (never accepts arbitrary colleague lists)."""
+        """Check Cedar barrier rules and cross-division room policy for a specific invite (never accepts arbitrary colleague lists)."""
         with db.tx() as conn:
             candidate = _principal(conn, body.candidate)
             if body.space_id:
                 expire_wall_crossings(conn, space_id=body.space_id, principal_id=body.candidate)
                 space = _space(conn, body.space_id)
-                if body.inviter not in members(conn, body.space_id):
+                current_mems = members(conn, body.space_id)
+                if body.inviter not in current_mems:
                     raise HTTPException(403, "inviter is not a member of this space")
                 barriers = _space_barriers(conn, body.space_id)
                 crossed = has_active_wall_crossing(conn, body.candidate, body.space_id)
+                proposed = [*current_mems, body.candidate]
             else:
                 # When starting a new room, check ONLY against the inviter (never arbitrary caller-supplied pairs).
                 space = {"space_id": "new-room", "kind": "private", "barriers": []}
                 inv = _principal(conn, body.inviter)
                 barriers = [inv["barrier"]] if inv.get("barrier") else []
                 crossed = False
-            decision = authorize_join(candidate, space, barriers, True, has_wall_crossing=crossed)
+                proposed = [body.inviter, body.candidate]
+            decision = authorize_join(
+                candidate,
+                space,
+                barriers,
+                True,
+                has_wall_crossing=crossed,
+                conflict_pairs=barrier_conflicts(conn),
+            )
+            if decision.allowed and space["kind"] == "private":
+                cross_ok, cross_reason = check_cross_division_room_allowed(
+                    conn, proposed, space_id=body.space_id
+                )
+                if not cross_ok:
+                    return {"allowed": False, "reason": cross_reason, "wall_crossed": crossed}
         return {"allowed": decision.allowed, "reason": decision.reason, "wall_crossed": crossed}
 
 
@@ -106,12 +139,19 @@ def build_spaces_router(db: Database) -> APIRouter:
 
         if body.kind == "division" and (not body.admission or any(not alt for alt in body.admission)):
             raise HTTPException(400, "division space admission alternatives cannot be empty")
+        if any(not is_valid_barrier(b) for b in body.barriers):
+            raise HTTPException(400, "invalid barrier compartment identifier")
         space_id = body.space_id or new_id("sp")
         with db.tx() as conn:
             if body.space_id and conn.execute(
                 "select 1 from space where space_id = %s", (space_id,)
             ).fetchone():
                 raise HTTPException(409, "space_id already exists")
+            initial_members = list(dict.fromkeys([body.created_by, *body.members]))
+            if body.kind == "private":
+                cross_ok, cross_reason = check_cross_division_room_allowed(conn, initial_members)
+                if not cross_ok:
+                    raise HTTPException(403, {"error": "admission_denied", "reason": cross_reason})
             conn.execute(
                 """insert into space (space_id, kind, name, created_by, admission, barriers, division_id, label_mode, title_customized)
                    values (%s, %s, %s, %s, %s, %s, %s, %s, true)""",
@@ -127,12 +167,344 @@ def build_spaces_router(db: Database) -> APIRouter:
                 ),
             )
             space = _space(conn, space_id, for_update=True)
-            for pid in dict.fromkeys([body.created_by, *body.members]):
+            for pid in initial_members:
                 _admit(conn, space, pid)
                 conn.execute("insert into space_member values (%s, %s, 1)", (space_id, pid))
             info = start_new_epoch(conn, space, None)
             _event(conn, space_id, info["epoch"], f"Space created by {body.created_by}")
         return {"space_id": space_id, "epoch": info["epoch"]}
+
+
+    @router.post("/v1/spaces/{space_id}/fork", status_code=201)
+    def fork_space(space_id: str, body: SpaceForkIn, _=EdgeOrCoreCaller) -> dict:
+        """Fork visible top-level messages, files, and pinned context up to `up_to_message_id` into a new personal session.
+
+        Security invariants:
+        * Actor must be an active current member of `space_id` and permitted to read `up_to_message_id`.
+        * Private-room newcomers cannot copy pre-join epoch messages, files, or memories.
+        * Compliance-released `no_reshare` items are never copied.
+        * All copied messages, artifacts, and memories preserve full IFC `label_ids` (plus division admission labels
+          when forking out of a division space) so no label laundering is possible.
+        """
+        with db.tx() as conn:
+            expire_wall_crossings(conn, space_id=space_id, principal_id=body.actor)
+            actor_row = _principal(conn, body.actor)
+            if not actor_row.get("active", True):
+                raise HTTPException(403, "account is inactive")
+            source = _space(conn, space_id, for_update=False)
+            mem = conn.execute(
+                "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+                (space_id, body.actor),
+            ).fetchone()
+            if not mem:
+                raise HTTPException(404, "unknown space")
+            min_epoch = int(mem["joined_epoch"]) if source["kind"] == "private" else 0
+            mine = viewer_permitted(conn, body.actor)
+            target = conn.execute(
+                """
+                select * from message
+                where message_id = %s and space_id = %s and epoch >= %s and thread_root_id is null
+                """,
+                (body.up_to_message_id, space_id, min_epoch),
+            ).fetchone()
+            if not target or not label_set_readable(target["label_ids"], mine):
+                raise HTTPException(404, "unknown message")
+            target_body = target["body"] if isinstance(target.get("body"), dict) else {}
+            if target_body.get("released") or target_body.get("no_reshare"):
+                raise HTTPException(403, "Compliance-released items marked no-reshare cannot be forked.")
+
+            div_labels = _division_upload_labels(conn, source) if source["kind"] == "division" else []
+            if div_labels and not label_set_readable(div_labels, mine):
+                raise HTTPException(403, "insufficient entitlements to fork this division space")
+
+            custom_name = (body.name or "").strip()[:120]
+            if custom_name:
+                clean_name = custom_name
+                title_custom = True
+            else:
+                clean_name = f"Diverged · {source['name']}"[:120]
+                title_custom = False
+
+            new_space_id = new_id("ps")
+            conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))
+            conn.execute(
+                """insert into space (space_id, kind, name, created_by, title_customized)
+                   values (%s, 'personal', %s, %s, %s)""",
+                (new_space_id, clean_name, body.actor, title_custom),
+            )
+            new_space = _space(conn, new_space_id, for_update=True)
+            _admit(conn, new_space, body.actor)
+            conn.execute("insert into space_member values (%s, %s, 1)", (new_space_id, body.actor))
+            info = start_new_epoch(conn, new_space, None)
+            new_permitted = set(info["permitted_label_ids"])
+
+            # 1. Copy visible artifacts up to target timestamp (preserving versions, chunks, and IFC labels).
+            src_artifacts = conn.execute(
+                """
+                select * from artifact
+                where space_id = %s and epoch >= %s and created_at <= %s
+                order by created_at asc, version asc, artifact_id asc
+                """,
+                (space_id, min_epoch, target["created_at"]),
+            ).fetchall()
+            old_art_to_new: dict[str, str] = {}
+            old_series_to_new: dict[str, str] = {}
+            for art in src_artifacts:
+                art_labels = sorted(set(art["label_ids"] or []) | set(div_labels))
+                if not label_set_readable(art_labels, new_permitted):
+                    continue
+                new_art_id = new_id("art")
+                old_art_to_new[art["artifact_id"]] = new_art_id
+                new_series_id = old_series_to_new.setdefault(art["series_id"], new_art_id)
+                new_parent_id = old_art_to_new.get(art["parent_artifact_id"]) if art.get("parent_artifact_id") else None
+                conn.execute(
+                    """
+                    insert into artifact (
+                        artifact_id, space_id, epoch, task_id, label_ids, uri, kind, name, size_bytes,
+                        uploaded_by, page_count, meta, series_id, version, parent_artifact_id,
+                        title, mime_type, content_sha256, render_mode, inline_content, created_at
+                    )
+                    values (%s, %s, 1, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        new_art_id,
+                        new_space_id,
+                        art_labels,
+                        art["uri"],
+                        art["kind"],
+                        art["name"],
+                        art["size_bytes"],
+                        art.get("uploaded_by"),
+                        art.get("page_count"),
+                        json.dumps(art.get("meta") or {}),
+                        new_series_id,
+                        int(art.get("version") or 1),
+                        new_parent_id,
+                        art.get("title") or art["name"],
+                        art.get("mime_type") or "",
+                        art.get("content_sha256") or "",
+                        art.get("render_mode") or "",
+                        art.get("inline_content"),
+                        art["created_at"],
+                    ),
+                )
+                chunks = conn.execute(
+                    """
+                    select page, ord, heading, text
+                    from space_file_chunk
+                    where artifact_id = %s
+                    order by ord asc
+                    """,
+                    (art["artifact_id"],),
+                ).fetchall()
+                for ch in chunks:
+                    conn.execute(
+                        """
+                        insert into space_file_chunk (chunk_id, artifact_id, space_id, epoch, page, ord, heading, text)
+                        values (%s, %s, %s, 1, %s, %s, %s, %s)
+                        """,
+                        (
+                            f"{new_art_id}#{int(ch['ord'])}",
+                            new_art_id,
+                            new_space_id,
+                            ch["page"],
+                            int(ch["ord"]),
+                            ch["heading"],
+                            ch["text"],
+                        ),
+                    )
+
+            def _rewrite_artifact_refs(raw_list: Any) -> list[dict[str, Any]]:
+                if not isinstance(raw_list, list):
+                    return []
+                out: list[dict[str, Any]] = []
+                for item in raw_list:
+                    if not isinstance(item, dict):
+                        continue
+                    aid = item.get("artifact_id")
+                    if isinstance(aid, str) and aid in old_art_to_new:
+                        mapped = {**item, "artifact_id": old_art_to_new[aid]}
+                        if isinstance(item.get("series_id"), str) and item["series_id"] in old_series_to_new:
+                            mapped["series_id"] = old_series_to_new[item["series_id"]]
+                        out.append(mapped)
+                return out
+
+            # 2. Copy visible top-level messages up to (and including) up_to_message_id.
+            src_msgs = conn.execute(
+                """
+                select m.*, coalesce(p.display_name, m.author) as author_name
+                from message m
+                left join principal p on p.principal_id = m.author
+                where m.space_id = %s
+                  and m.thread_root_id is null
+                  and m.epoch >= %s
+                  and (
+                    m.created_at < %s
+                    or (m.created_at = %s and m.message_id <= %s)
+                  )
+                  and m.kind in ('chat', 'task', 'agent')
+                order by m.created_at asc, m.message_id asc
+                """,
+                (space_id, min_epoch, target["created_at"], target["created_at"], target["message_id"]),
+            ).fetchall()
+
+            task_prompts: dict[str, str] = {}
+            for m in src_msgs:
+                if m["kind"] == "task" and m.get("task_id") and isinstance(m.get("body"), dict):
+                    p_txt = str(m["body"].get("prompt") or "").strip()
+                    if p_txt:
+                        task_prompts[m["task_id"]] = p_txt
+
+            old_msg_to_new: dict[str, str] = {}
+            for m in src_msgs:
+                m_body = m["body"] if isinstance(m["body"], dict) else {}
+                if m_body.get("released") or m_body.get("no_reshare"):
+                    continue
+                m_labels = sorted(set(m["label_ids"] or []) | set(div_labels))
+                if not label_set_readable(m_labels, new_permitted):
+                    continue
+
+                new_msg_id = new_id("msg")
+                old_msg_to_new[m["message_id"]] = new_msg_id
+
+                if m["kind"] == "task":
+                    # Store copied task prompts as regular chat turns so they render cleanly without
+                    # cross-space task lookups and seamlessly feed multi-turn history in the forked session.
+                    prompt_text = str(m_body.get("prompt") or m_body.get("text") or "").strip()
+                    new_body: dict[str, Any] = {
+                        "text": prompt_text,
+                        "author_name": m["author_name"],
+                        "forked_from_space_id": space_id,
+                        "forked_from_message_id": m["message_id"],
+                    }
+                    if m_body.get("role"):
+                        new_body["role"] = m_body["role"]
+                    rewritten_atts = _rewrite_artifact_refs(m_body.get("attachments"))
+                    if rewritten_atts:
+                        new_body["attachments"] = rewritten_atts
+                    new_kind = "chat"
+                elif m["kind"] == "agent":
+                    new_body = {
+                        k: v
+                        for k, v in m_body.items()
+                        if k
+                        not in {
+                            "playbook_id",
+                            "playbook_run_id",
+                            "previous_run_id",
+                            "playbook_slug",
+                            "playbook_name",
+                            "playbook_diff",
+                            "material_change",
+                        }
+                    }
+                    if "artifacts" in new_body:
+                        new_body["artifacts"] = _rewrite_artifact_refs(new_body.get("artifacts"))
+                    if m.get("task_id") and m["task_id"] in task_prompts and not new_body.get("origin_prompt"):
+                        new_body["origin_prompt"] = task_prompts[m["task_id"]]
+                    new_body["forked_from_space_id"] = space_id
+                    new_body["forked_from_message_id"] = m["message_id"]
+                    new_body["untrusted"] = True
+                    new_kind = "agent"
+                else:
+                    new_body = {**m_body}
+                    if "attachments" in new_body:
+                        new_body["attachments"] = _rewrite_artifact_refs(new_body.get("attachments"))
+                    if isinstance(new_body.get("artifact_id"), str):
+                        if new_body["artifact_id"] in old_art_to_new:
+                            new_body["artifact_id"] = old_art_to_new[new_body["artifact_id"]]
+                        else:
+                            new_body.pop("artifact_id", None)
+                    new_body["author_name"] = new_body.get("author_name") or m["author_name"]
+                    new_body["forked_from_space_id"] = space_id
+                    new_body["forked_from_message_id"] = m["message_id"]
+                    new_kind = "chat"
+
+                conn.execute(
+                    """
+                    insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id, created_at)
+                    values (%s, %s, 1, %s, %s, %s, %s, null, %s)
+                    """,
+                    (
+                        new_msg_id,
+                        new_space_id,
+                        m["author"],
+                        new_kind,
+                        json.dumps(new_body),
+                        m_labels,
+                        m["created_at"],
+                    ),
+                )
+
+            # 3. Copy visible pinned room memories anchored to any copied message OR standalone notes created up to cutoff.
+            copied_src_msg_ids = list(old_msg_to_new.keys())
+            src_mems = conn.execute(
+                """
+                select * from memory
+                where space_id = %s
+                  and epoch >= %s
+                  and (
+                    (source_message_id is not null and source_message_id = any(%s))
+                    or (source_message_id is null and created_at <= %s)
+                  )
+                order by created_at asc
+                """,
+                (space_id, min_epoch, copied_src_msg_ids, target["created_at"]),
+            ).fetchall()
+            copied_mem_count = 0
+            for mem_row in src_mems:
+                mem_labels = sorted(set(mem_row["label_ids"] or []) | set(div_labels))
+                if not label_set_readable(mem_labels, new_permitted):
+                    continue
+                new_mem_id = new_id("mem")
+                mapped_src_msg = (
+                    old_msg_to_new.get(mem_row["source_message_id"]) if mem_row.get("source_message_id") else None
+                )
+                conn.execute(
+                    """
+                    insert into memory (
+                        memory_id, space_id, epoch, task_id, source_message_id,
+                        label_ids, title, body, created_by, pinned, untrusted, truncated, created_at
+                    )
+                    values (%s, %s, 1, null, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        new_mem_id,
+                        new_space_id,
+                        mapped_src_msg,
+                        mem_labels,
+                        mem_row["title"],
+                        mem_row["body"],
+                        mem_row["created_by"],
+                        bool(mem_row.get("pinned", True)),
+                        bool(mem_row.get("untrusted", False)),
+                        bool(mem_row.get("truncated", False)),
+                        mem_row["created_at"],
+                    ),
+                )
+                copied_mem_count += 1
+
+            _event(
+                conn,
+                new_space_id,
+                info["epoch"],
+                f"Diverged from {source['name']} · {len(old_msg_to_new)} message{'s' if len(old_msg_to_new) != 1 else ''} carried over",
+                kind_detail="forked",
+                source_space_id=space_id,
+                up_to_message_id=body.up_to_message_id,
+            )
+
+        return {
+            "space_id": new_space_id,
+            "epoch": info["epoch"],
+            "kind": "personal",
+            "name": clean_name,
+            "copied_messages": len(old_msg_to_new),
+            "copied_artifacts": len(old_art_to_new),
+            "copied_memories": copied_mem_count,
+            "source_space_id": space_id,
+            "up_to_message_id": body.up_to_message_id,
+        }
 
 
     @router.patch("/v1/spaces/{space_id}")
@@ -254,7 +626,14 @@ def build_spaces_router(db: Database) -> APIRouter:
                     continue
                 barriers = _space_barriers(conn, r["space_id"])
                 crossed = has_active_wall_crossing(conn, principal_id, r["space_id"])
-                if not authorize_join(person, r, barriers, qualifies, has_wall_crossing=crossed).allowed:
+                if not authorize_join(
+                    person,
+                    r,
+                    barriers,
+                    qualifies,
+                    has_wall_crossing=crossed,
+                    conflict_pairs=barrier_conflicts(conn),
+                ).allowed:
                     continue
                 joinable.append(
                     {
@@ -311,6 +690,19 @@ def build_spaces_router(db: Database) -> APIRouter:
             ).fetchone():
                 return {"space_id": space_id, "epoch": space["current_epoch"], "changed": False}
             _admit(conn, space, body.principal_id)
+            if space["kind"] == "private":
+                cross_ok, cross_reason = check_cross_division_room_allowed(
+                    conn, [*members(conn, space_id), body.principal_id], space_id=space_id
+                )
+                if not cross_ok:
+                    raise HTTPException(
+                        403,
+                        {
+                            "error": "admission_denied",
+                            "principal_id": body.principal_id,
+                            "reason": cross_reason,
+                        },
+                    )
             name = _principal(conn, body.principal_id)["display_name"]
             if space["kind"] == "division":
                 conn.execute(

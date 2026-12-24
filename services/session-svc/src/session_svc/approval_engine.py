@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from conclave_contracts import server_of_tool, tool_matches
@@ -106,6 +107,7 @@ def evaluate_approval_policies(
     matched: list[dict[str, Any]] = []
     combined_stages: list[dict[str, Any]] = []
     seen_stage_keys: set[tuple[str, str]] = set()
+    ttl_candidates: list[int] = []
 
     for pol in policies:
         if not any(tool_matches(pol["tool_pattern"], t_name) for t_name in effective_tools):
@@ -124,6 +126,8 @@ def evaluate_approval_policies(
             continue
 
         matched.append({"policy_id": pol["policy_id"], "name": pol["name"], "owner_tier": pol["owner_tier"]})
+        if pol.get("ttl_minutes"):
+            ttl_candidates.append(int(pol["ttl_minutes"]))
         for st in pol["stages"] or []:
             role = str(st.get("role") or "requester")
             div = str(st.get("division_id") or pol["division_id"] or space.get("division_id") or "*")
@@ -139,7 +143,37 @@ def evaluate_approval_policies(
         "matched_policies": matched,
         "stages": combined_stages,
         "touched_groups": sorted(touched_groups),
+        "ttl_minutes": min(ttl_candidates) if ttl_candidates else 4320,
     }
+
+
+def expire_pending_approvals(
+    conn, *, approval_id: str | None = None, space_id: str | None = None
+) -> list[str]:
+    """Transition any pending approvals whose ``expires_at`` has passed into ``status = 'expired'``."""
+    if approval_id:
+        rows = conn.execute(
+            """update approval set status = 'expired', decided_at = now()
+               where approval_id = %s and status = 'pending' and expires_at is not null and expires_at <= now()
+               returning approval_id""",
+            (approval_id,),
+        ).fetchall()
+    elif space_id:
+        rows = conn.execute(
+            """update approval a set status = 'expired', decided_at = now()
+               from task t
+               where a.task_id = t.task_id and t.space_id = %s
+                 and a.status = 'pending' and a.expires_at is not null and a.expires_at <= now()
+               returning a.approval_id""",
+            (space_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """update approval set status = 'expired', decided_at = now()
+               where status = 'pending' and expires_at is not null and expires_at <= now()
+               returning approval_id"""
+        ).fetchall()
+    return [r["approval_id"] for r in rows]
 
 
 def _args_digest(args: dict[str, Any]) -> str:
@@ -164,7 +198,7 @@ def ensure_approval_satisfies_stages(
     Prevents a stale 1-stage approval from being reused after reading restricted labels or activating a stricter
     multi-stage Compliance/Platform/Division policy (H4).
     """
-    if row["status"] in ("declined", "cancelled") or not required_stages:
+    if row["status"] in ("declined", "cancelled", "expired") or not required_stages:
         return row
     cur_stages: list[dict[str, Any]] = list(row.get("stages") or [])
     if not cur_stages:
@@ -266,6 +300,22 @@ def can_decide_approval_stage(conn, approval: dict, principal_id: str) -> tuple[
             False,
             "separation of duties: second-stage approver must differ from requester and prior approvers",
         )
+    if role == "peer":
+        space_id = approval.get("space_id")
+        if not space_id:
+            t_row = conn.execute(
+                "select space_id from task where task_id = %s", (approval["task_id"],)
+            ).fetchone()
+            space_id = t_row["space_id"] if t_row else None
+        if not space_id:
+            return False, "stage requires a peer room member"
+        is_mem = conn.execute(
+            "select 1 from space_member where space_id = %s and principal_id = %s",
+            (space_id, principal_id),
+        ).fetchone()
+        if not is_mem:
+            return False, "stage requires 4-eyes approval from another member of this space"
+        return True, None
     if role == "compliance":
         if not has_role(conn, principal_id, "compliance_admin"):
             return False, "stage requires Compliance officer authority"
@@ -279,7 +329,7 @@ def can_decide_approval_stage(conn, approval: dict, principal_id: str) -> tuple[
 
 
 class ApprovalStageSpec(BaseModel):
-    role: Literal["requester", "division_admin", "compliance"]
+    role: Literal["requester", "peer", "division_admin", "compliance"]
     division_id: str | None = None
 
 
@@ -297,6 +347,7 @@ class ApprovalPolicyIn(BaseModel):
     label_groups: list[str] = Field(default_factory=list)
     arg_rules: dict[str, Any] = Field(default_factory=dict)
     stages: list[ApprovalStageSpec] = Field(min_length=1, max_length=4)
+    ttl_minutes: int = Field(default=4320, ge=1, le=43200)
     enabled: bool = True
 
 
@@ -448,15 +499,15 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 """
                 insert into approval_policy (
                   policy_id, name, description, owner_tier, division_id, space_kind, space_id,
-                  tool_pattern, require_when_untrusted_only, label_groups, arg_rules, stages, enabled, created_by
+                  tool_pattern, require_when_untrusted_only, label_groups, arg_rules, stages, ttl_minutes, enabled, created_by
                 )
-                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 on conflict (policy_id) do update
                   set name = excluded.name, description = excluded.description, space_kind = excluded.space_kind,
                       space_id = excluded.space_id, tool_pattern = excluded.tool_pattern,
                       require_when_untrusted_only = excluded.require_when_untrusted_only,
                       label_groups = excluded.label_groups, arg_rules = excluded.arg_rules,
-                      stages = excluded.stages, enabled = excluded.enabled,
+                      stages = excluded.stages, ttl_minutes = excluded.ttl_minutes, enabled = excluded.enabled,
                       version = approval_policy.version + 1, updated_at = now()
                 returning *
                 """,
@@ -473,6 +524,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                     body.label_groups,
                     json.dumps(body.arg_rules),
                     stages_json,
+                    body.ttl_minutes,
                     body.enabled,
                     body.actor,
                 ),
@@ -503,6 +555,29 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 "update approval_policy set enabled = %s, version = version + 1, updated_at = now() where policy_id = %s returning *",
                 (body.enabled, policy_id),
             ).fetchone()
+
+    @router.delete("/v1/approval-policies/{policy_id}")
+    def delete_approval_policy(policy_id: str, actor: str, _=EdgeOrCoreCaller) -> dict:
+        with db.tx() as conn:
+            _require_active(conn, actor)
+            pol = conn.execute(
+                "select * from approval_policy where policy_id = %s for update", (policy_id,)
+            ).fetchone()
+            if not pol:
+                raise HTTPException(404, "unknown approval policy")
+            if pol["owner_tier"] == "compliance":
+                if not has_role(conn, actor, "compliance_admin"):
+                    raise HTTPException(403, "only compliance_admin may delete a compliance policy")
+            elif pol["owner_tier"] == "platform":
+                _require_platform_admin(conn, actor)
+            else:
+                if not (
+                    has_role(conn, actor, "division_admin", pol["division_id"] or "*")
+                    or has_role(conn, actor, "compliance_admin")
+                ):
+                    raise HTTPException(403, "division_admin or compliance_admin required")
+            conn.execute("delete from approval_policy where policy_id = %s", (policy_id,))
+        return {"deleted": True, "policy_id": policy_id}
 
     @router.post("/v1/policies/simulate-approval")
     def simulate_approval(body: SimulateApprovalIn, _=EdgeOrCoreCaller) -> dict:
@@ -693,10 +768,13 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 full_summary["body"] = str(canon["body"])
 
             policy_id = ev["matched_policies"][0]["policy_id"]
+            expire_pending_approvals(conn, space_id=task["space_id"])
+            ttl_min = int(ev.get("ttl_minutes") or 4320)
+            expires_at = datetime.now(UTC) + timedelta(minutes=ttl_min)
             row = conn.execute(
                 """
-                insert into approval (approval_id, task_id, approver, tool, args_digest, summary, policy_id, stages, current_stage)
-                values (%s, %s, %s, %s, %s, %s, %s, %s, 0)
+                insert into approval (approval_id, task_id, approver, tool, args_digest, summary, policy_id, stages, current_stage, expires_at)
+                values (%s, %s, %s, %s, %s, %s, %s, %s, 0, %s)
                 on conflict (task_id, tool, args_digest) do update set summary = approval.summary
                 returning *
                 """,
@@ -709,6 +787,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                     json.dumps(full_summary, default=str),
                     policy_id,
                     json.dumps(stages_init),
+                    expires_at,
                 ),
             ).fetchone()
             row = ensure_approval_satisfies_stages(
@@ -729,6 +808,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                         "approver": approver,
                         **compact_summary,
                         "stages": row["stages"],
+                        "expires_at": row["expires_at"].isoformat() if row.get("expires_at") else None,
                     }
                 )
                 if not existing_msg:
@@ -764,11 +844,12 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                     "approval_id": row["approval_id"],
                     "approver": approver,
                     "stages": row["stages"],
+                    "expires_at": row["expires_at"].isoformat() if row.get("expires_at") else None,
                     "matched_policies": ev["matched_policies"],
                 }
             else:
                 res_out = {
-                    "status": "approved" if row["status"] == "approved" else "declined",
+                    "status": "approved" if row["status"] == "approved" else ("expired" if row["status"] == "expired" else "declined"),
                     "approval_id": row["approval_id"],
                     "stages": row["stages"],
                     "matched_policies": ev["matched_policies"],

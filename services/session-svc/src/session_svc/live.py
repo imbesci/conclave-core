@@ -40,6 +40,7 @@ class TaskStreamDraft:
     space_id: str
     epoch: int
     role: str = "lead"
+    thread_root_id: str | None = None
     text: str = ""
     thinking: str = ""
     activities: list[dict[str, Any]] = field(default_factory=list)
@@ -48,7 +49,7 @@ class TaskStreamDraft:
     updated_at: float = field(default_factory=time.monotonic)
 
     def snapshot(self) -> dict[str, Any]:
-        return {
+        snap: dict[str, Any] = {
             "type": "stream",
             "kind": "snapshot",
             "task_id": self.task_id,
@@ -61,6 +62,9 @@ class TaskStreamDraft:
             "steers": list(self.steers),
             "seq": self.seq,
         }
+        if self.thread_root_id:
+            snap["thread_root_id"] = self.thread_root_id
+        return snap
 
 
 @dataclass
@@ -122,6 +126,32 @@ class LiveHub:
                                 if not sid:
                                     continue
                                 ptype = payload.get("type")
+                                if ptype == "spillover":
+                                    frame_id = str(payload.get("frame_id") or "")
+                                    if not frame_id:
+                                        continue
+                                    try:
+                                        row = conn.execute(
+                                            "select payload from live_frame_spillover where frame_id = %s",
+                                            (frame_id,),
+                                        ).fetchone()
+                                    except psycopg.Error as exc:
+                                        log.debug("failed to load spillover frame %s: %s", frame_id, exc)
+                                        continue
+                                    if not row:
+                                        continue
+                                    spilled = row[0] if not isinstance(row, dict) else row.get("payload")
+                                    if isinstance(spilled, str):
+                                        try:
+                                            spilled = json.loads(spilled)
+                                        except (json.JSONDecodeError, TypeError):
+                                            continue
+                                    if not isinstance(spilled, dict):
+                                        continue
+                                    payload = spilled
+                                    payload.pop("origin", None)
+                                    sid = payload.get("space_id") or sid
+                                    ptype = payload.get("type")
                                 if ptype == "presence_op":
                                     self._apply_presence_local(
                                         sid,
@@ -455,8 +485,11 @@ class LiveHub:
                 space_id=space_id,
                 epoch=int(event.get("epoch") or 0),
                 role=str(event.get("role") or "lead"),
+                thread_root_id=str(event["thread_root_id"]) if event.get("thread_root_id") else None,
             )
             self._drafts[space_id][task_id] = draft
+        elif event.get("thread_root_id") and not draft.thread_root_id:
+            draft.thread_root_id = str(event["thread_root_id"])
 
         seq = int(event.get("seq") or 0)
         # Reject duplicate or out-of-order token/thinking frames (seq <= draft.seq) so deltas are strictly idempotent (H2).
@@ -527,6 +560,7 @@ class LiveHub:
                             "steer_id": steer_id,
                             "author": str(event.get("author") or ""),
                             "text": str(event.get("text") or "")[:2000],
+                            **({"mode": str(event["mode"])} if event.get("mode") else {}),
                             "applied": applied,
                         }
                     )
@@ -554,6 +588,29 @@ class LiveHub:
             raw = json.dumps(tagged, separators=(",", ":"))
             if len(raw.encode("utf-8")) <= 7000:
                 conn.execute("select pg_notify(%s, %s)", (NOTIFY_CHANNEL, raw))
+            else:
+                # Spill frames >7KB to transient UNLOGGED storage and notify peers by frame_id so
+                # multi-replica EKS deployments never silently drop large stream payloads.
+                frame_id = f"lf_{uuid.uuid4().hex[:20]}"
+                space_id = str(event.get("space_id") or "")
+                conn.execute(
+                    "insert into live_frame_spillover (frame_id, space_id, payload) values (%s, %s, %s::jsonb)",
+                    (frame_id, space_id, raw),
+                )
+                # Keep spillover table tiny by pruning expired transient frames (> 60s).
+                conn.execute(
+                    "delete from live_frame_spillover where created_at < now() - interval '60 seconds'"
+                )
+                pointer = json.dumps(
+                    {
+                        "type": "spillover",
+                        "frame_id": frame_id,
+                        "space_id": space_id,
+                        "origin": self.origin_id,
+                    },
+                    separators=(",", ":"),
+                )
+                conn.execute("select pg_notify(%s, %s)", (NOTIFY_CHANNEL, pointer))
         except (psycopg.Error, TypeError, ValueError) as exc:
             log.debug("pg_notify skipped: %s", exc)
 
@@ -566,6 +623,7 @@ class LiveHub:
         kind: str,
         seq: int = 0,
         role: str = "lead",
+        thread_root_id: str | None = None,
         text: str | None = None,
         delta: str | None = None,
         thinking: str | None = None,
@@ -580,6 +638,7 @@ class LiveHub:
         error: str | None = None,
         steer_id: str | None = None,
         author: str | None = None,
+        mode: str | None = None,
         applied: bool | None = None,
         conn=None,
     ) -> dict[str, Any]:
@@ -592,6 +651,8 @@ class LiveHub:
             "seq": seq,
             "role": role,
         }
+        if thread_root_id:
+            event["thread_root_id"] = thread_root_id
         if text is not None:
             event["text"] = text[:MAX_DRAFT_CHARS]
         if delta is not None:
@@ -620,6 +681,8 @@ class LiveHub:
             event["steer_id"] = steer_id
         if author is not None:
             event["author"] = author[:120]
+        if mode is not None:
+            event["mode"] = mode[:32]
         if applied is not None:
             event["applied"] = bool(applied)
 

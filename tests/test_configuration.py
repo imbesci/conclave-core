@@ -899,3 +899,99 @@ def test_h2_office_tools_inherit_export_and_load_data_policies_and_card_fields(a
         s.patch(f"/v1/approval-policies/{pol_exp['policy_id']}", json={"actor": "cfg_comp", "enabled": False}).raise_for_status()
         s.patch(f"/v1/approval-policies/{pol_load['policy_id']}", json={"actor": "cfg_comp", "enabled": False}).raise_for_status()
         s.post(f"/v1/tasks/{t['task_id']}/status", json={"status": "done"}).raise_for_status()
+
+
+def test_admin_delete_policy_rbac_division_space_metadata_and_bridge_patch(apps, cfg_world):
+    """Verify delete approval policy RBAC, admin division-space admission metadata, and bridge edit PATCH."""
+    s = apps["session"]
+    # 1. Compliance creates a compliance policy; division & platform admins CANNOT delete it; compliance CAN.
+    comp_pol = s.post(
+        "/v1/approval-policies",
+        json={
+            "actor": "cfg_comp",
+            "name": "Temp Compliance Gate",
+            "owner_tier": "compliance",
+            "tool_pattern": "actions.email_send",
+            "stages": [{"role": "compliance"}],
+        },
+    ).json()
+    assert (
+        s.delete(f"/v1/approval-policies/{comp_pol['policy_id']}", params={"actor": "cfg_div"}).status_code
+        == 403
+    )
+    assert (
+        s.delete(f"/v1/approval-policies/{comp_pol['policy_id']}", params={"actor": "cfg_plat"}).status_code
+        == 403
+    )
+    del_ok = s.delete(f"/v1/approval-policies/{comp_pol['policy_id']}", params={"actor": "cfg_comp"})
+    assert del_ok.status_code == 200 and del_ok.json()["deleted"] is True
+    assert all(
+        p["policy_id"] != comp_pol["policy_id"]
+        for p in s.get("/v1/approval-policies", params={"viewer": "cfg_comp"}).json()
+    )
+
+    # 2. Division admin CAN create and delete their own division policy.
+    div_pol = s.post(
+        "/v1/approval-policies",
+        json={
+            "actor": "cfg_div",
+            "name": "Temp Division Gate",
+            "owner_tier": "division",
+            "division_id": "div_credit",
+            "tool_pattern": "sandbox.export",
+            "stages": [{"role": "requester"}],
+        },
+    ).json()
+    assert (
+        s.delete(f"/v1/approval-policies/{div_pol['policy_id']}", params={"actor": "cfg_plat"}).status_code
+        == 403
+    )
+    assert (
+        s.delete(f"/v1/approval-policies/{div_pol['policy_id']}", params={"actor": "cfg_div"}).status_code
+        == 200
+    )
+
+    # 3. /v1/admin/division-spaces returns admission, barriers, and label_mode so admins see active space policies.
+    sp_resp = s.post(
+        "/v1/divisions/div_credit/spaces",
+        json={"actor": "cfg_div", "name": "Credit Metadata Desk", "admission": [["cfg-cr"]]},
+    )
+    assert sp_resp.status_code == 200, sp_resp.text
+    sp = sp_resp.json()
+    adm_spaces = s.get("/v1/admin/division-spaces", params={"viewer": "cfg_div"}).json()
+    found_sp = next((x for x in adm_spaces if x["space_id"] == sp["space_id"]), None)
+    assert found_sp is not None
+    assert found_sp["admission"] == [["cfg-cr"]]
+    assert isinstance(found_sp["barriers"], list)
+    assert "label_mode" in found_sp
+
+    # 4. PATCH /v1/channel-bindings/{id} updates external_channel_name & webhook_url (enforcing HTTPS/SSRF guard).
+    b = s.post(
+        "/v1/channel-bindings",
+        json={
+            "actor": "cfg_div",
+            "space_id": sp["space_id"],
+            "provider": "slack",
+            "external_channel_id": "C998877",
+            "external_channel_name": "#old-desk",
+        },
+    ).json()
+    patched = s.patch(
+        f"/v1/channel-bindings/{b['binding_id']}",
+        json={
+            "actor": "cfg_div",
+            "external_channel_name": "#credit-desk-renamed",
+            "webhook_url": "https://hooks.slack.com/services/T000/B000/XXX",
+            "post_agent_answers": False,
+        },
+    )
+    assert patched.status_code == 200
+    assert patched.json()["external_channel_name"] == "#credit-desk-renamed"
+    assert patched.json()["webhook_url"] == "https://hooks.slack.com/services/T000/B000/XXX"
+    assert patched.json()["post_agent_answers"] is False
+    bad_ssrf = s.patch(
+        f"/v1/channel-bindings/{b['binding_id']}",
+        json={"actor": "cfg_div", "webhook_url": "http://127.0.0.1/evil"},
+    )
+    assert bad_ssrf.status_code == 400
+    s.delete(f"/v1/channel-bindings/{b['binding_id']}", params={"actor": "cfg_div"}).raise_for_status()

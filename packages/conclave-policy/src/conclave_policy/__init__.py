@@ -1,5 +1,12 @@
 from .catalog import intern_label, load_catalog
-from .cedar import AdmissionDecision, authorize_join, authorize_tool, tool_writes
+from .cedar import (
+    AdmissionDecision,
+    authorize_join,
+    authorize_tool,
+    canonical_barrier_pair,
+    has_barrier_conflict,
+    tool_writes,
+)
 from .scope import (
     EpochScope,
     compute_scope,
@@ -17,11 +24,13 @@ __all__ = [
     "EpochScope",
     "authorize_join",
     "authorize_tool",
+    "canonical_barrier_pair",
     "compute_scope",
     "effective_label_mode",
     "effective_platform_label_mode",
     "flow_allowed",
     "groups_of",
+    "has_barrier_conflict",
     "intern_label",
     "label_mode",
     "load_catalog",

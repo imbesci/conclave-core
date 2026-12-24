@@ -741,6 +741,8 @@ class ChannelBindingIn(BaseModel):
 class ChannelBindingPatchIn(BaseModel):
     actor: str
     enabled: bool | None = None
+    external_channel_name: str | None = Field(default=None, max_length=120)
+    webhook_url: str | None = Field(default=None, max_length=500)
     allowed_external_users: dict[str, str] | None = None
     post_agent_answers: bool | None = None
     post_approvals: bool | None = None
@@ -956,6 +958,7 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
             rows = conn.execute(
                 """
                 select s.space_id, s.kind, s.name, s.current_epoch, s.division_id,
+                       s.admission, s.barriers, s.label_mode,
                        exists(select 1 from space_member m where m.space_id = s.space_id and m.principal_id = %s) as member
                 from space s
                 where s.kind = 'division'
@@ -1026,10 +1029,18 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                 if body.allowed_external_users is not None
                 else row["allowed_external_users"]
             )
+            next_name = (
+                body.external_channel_name.strip() or row["external_channel_id"]
+                if body.external_channel_name is not None
+                else None
+            )
+            next_webhook = _validate_webhook_url(body.webhook_url) if body.webhook_url is not None else None
             updated = conn.execute(
                 """
                 update channel_binding
                 set enabled = coalesce(%s, enabled),
+                    external_channel_name = coalesce(%s, external_channel_name),
+                    webhook_url = coalesce(%s, webhook_url),
                     allowed_external_users = %s,
                     post_agent_answers = coalesce(%s, post_agent_answers),
                     post_approvals = coalesce(%s, post_approvals),
@@ -1039,6 +1050,8 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                 """,
                 (
                     body.enabled,
+                    next_name,
+                    next_webhook,
                     json.dumps(user_map),
                     body.post_agent_answers,
                     body.post_approvals,

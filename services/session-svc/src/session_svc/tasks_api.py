@@ -220,6 +220,7 @@ def _post_task_message_in_tx(conn, *, space_id: str, epoch: int, author: str, ta
 
 class StatusIn(BaseModel):
     status: Literal["done", "cancelled", "failed"]
+    usage: dict[str, Any] | None = None
 
 
 class ReadItem(BaseModel):
@@ -253,6 +254,7 @@ class DeliverIn(BaseModel):
     body: dict
     author: str = "agent:lead"
     failed: bool = False
+    usage: dict[str, Any] | None = None
 
 
 def build_tasks_router(db: Database) -> APIRouter:
@@ -352,7 +354,7 @@ def build_tasks_router(db: Database) -> APIRouter:
             )
             raw_approvals = (
                 conn.execute(
-                    "select approval_id, task_id, approver, tool, summary, status, policy_id, stages, current_stage, created_at, decided_at from approval where task_id = any(%s) order by created_at",
+                    "select approval_id, task_id, approver, tool, summary, status, policy_id, stages, current_stage, expires_at, decision_reason, created_at, decided_at from approval where task_id = any(%s) order by created_at",
                     ([c["task_id"] for c in children],),
                 ).fetchall()
                 if (can_read_context or viewer_is_comp)
@@ -374,6 +376,11 @@ def build_tasks_router(db: Database) -> APIRouter:
             ep = epoch_info(conn, task["space_id"], task["epoch"])
             # Only expose sources if the viewer can read the task's entire label set.
             sources = _task_sources(conn, task["root_task_id"]) if can_read_context else []
+            token_mints = conn.execute(
+                """select jti, task_id, audience, tool, decision, reason, created_at
+                   from token_mint_log where task_id = any(%s) order by created_at""",
+                ([c["task_id"] for c in children],),
+            ).fetchall()
         return {
             "task": task,
             "prompt": (prompt_msg["body"].get("prompt") if prompt_msg else None),
@@ -383,6 +390,8 @@ def build_tasks_router(db: Database) -> APIRouter:
             "sources": sources,
             "artifacts": artifacts,
             "approvals": approvals,
+            "token_mints": token_mints,
+            "usage": task.get("usage") or {},
         }
 
 
@@ -399,7 +408,7 @@ def build_tasks_router(db: Database) -> APIRouter:
             min_epoch = member["joined_epoch"] if space["kind"] == "private" else 0
             return conn.execute(
                 """
-                select t.task_id, t.epoch, t.requested_by, t.agent_role, t.status, t.created_at, t.ended_at,
+                select t.task_id, t.epoch, t.requested_by, t.agent_role, t.status, t.usage, t.created_at, t.ended_at,
                        (select m.body->>'prompt' from message m where m.task_id = t.task_id and m.kind = 'task' order by m.created_at limit 1) as prompt
                 from task t
                 where t.space_id = %s and t.parent_task_id is null and t.epoch >= %s
@@ -429,6 +438,11 @@ def build_tasks_router(db: Database) -> APIRouter:
                     "update task set status = %s, ended_at = now() where task_id = any(%s) and status = 'running'",
                     (body.status, tree_ids),
                 )
+                if body.usage:
+                    conn.execute(
+                        "update task set usage = %s::jsonb where task_id = %s",
+                        (json.dumps(body.usage, default=str), task_id),
+                    )
                 root_row = tree_rows[0]
                 hub.clear_task(
                     root_row["space_id"],
@@ -528,6 +542,8 @@ def build_tasks_router(db: Database) -> APIRouter:
             enriched_body = {**payload.body}
             if sources and "sources" not in enriched_body:
                 enriched_body["sources"] = sources
+            if payload.usage and "usage" not in enriched_body:
+                enriched_body["usage"] = payload.usage
             same_epoch = space["current_epoch"] == task["epoch"]
             permitted = set(info["permitted_label_ids"]) if info else set()
             if same_epoch:
@@ -698,10 +714,16 @@ def build_tasks_router(db: Database) -> APIRouter:
                         "label_ids": label_ids,
                     }
             if blocked_exc is None:
-                conn.execute(
-                    "update task set status = %s, ended_at = now() where task_id = %s and status = 'running'",
-                    (final_task_status, task_id),
-                )
+                if payload.usage:
+                    conn.execute(
+                        "update task set status = %s, usage = %s::jsonb, ended_at = now() where task_id = %s and status = 'running'",
+                        (final_task_status, json.dumps(payload.usage, default=str), task_id),
+                    )
+                else:
+                    conn.execute(
+                        "update task set status = %s, ended_at = now() where task_id = %s and status = 'running'",
+                        (final_task_status, task_id),
+                    )
                 hub.clear_task(space["space_id"], task_id, task["epoch"], terminal=True, conn=conn)
                 if result and result.get("space_id"):
                     hub.publish_space_event(result["space_id"], "message", epoch=task["epoch"], task_id=task_id, conn=conn)

@@ -26,7 +26,7 @@ from urllib.parse import urlparse
 import httpx
 from conclave_db import Database
 from conclave_service import EdgeOrCoreCaller, new_id
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 
 log = logging.getLogger("conclave.audit")
 GENESIS_HASH = "sha256:" + ("0" * 64)
@@ -384,6 +384,54 @@ def verify_audit_chain(db: Database, *, verify_blobs: bool = True) -> dict[str, 
     return {"valid": True, "checked": checked, "head_hash": expected_prev}
 
 
+def _require_compliance_actor(conn, actor: str | None) -> None:
+    if not actor:
+        raise HTTPException(403, "compliance_admin actor required")
+    row = conn.execute(
+        "select active, is_compliance from principal where principal_id = %s", (actor,)
+    ).fetchone()
+    if not row or not row.get("active", True):
+        raise HTTPException(403, "account is inactive")
+    if row.get("is_compliance"):
+        return
+    has_comp = conn.execute(
+        "select 1 from principal_role where principal_id = %s and role = 'compliance_admin' limit 1",
+        (actor,),
+    ).fetchone()
+    if not has_comp:
+        raise HTTPException(403, "compliance_admin role required")
+
+
+def _sanitize_audit_record(
+    stream: str,
+    record: Any,
+    private_or_personal_spaces: set[str],
+    released_msg_ids: set[str],
+) -> Any:
+    """Preserve zero-god-mode on personal/private workspace content inside Compliance Investigation queries."""
+    if not isinstance(record, dict):
+        return record
+    out = dict(record)
+    out.pop("signing_secret", None)
+    sid = str(out.get("space_id") or "")
+    if stream == "message" and sid in private_or_personal_spaces:
+        mid = str(out.get("message_id") or "")
+        if mid not in released_msg_ids and isinstance(out.get("body"), dict):
+            redacted_body = {
+                k: v
+                for k, v in out["body"].items()
+                if k not in ("text", "prompt", "body", "preview", "origin_prompt")
+            }
+            redacted_body["_redacted"] = True
+            out["body"] = redacted_body
+    elif stream == "memory" and sid in private_or_personal_spaces:
+        out.pop("body", None)
+        out["_redacted"] = True
+    elif stream == "artifact" and sid in private_or_personal_spaces:
+        out.pop("inline_content", None)
+    return out
+
+
 def build_audit_router(db: Database) -> APIRouter:
     router = APIRouter()
 
@@ -398,6 +446,179 @@ def build_audit_router(db: Database) -> APIRouter:
     @router.get("/v1/audit/verify")
     def verify_exports(verify_blobs: bool = True, _=EdgeOrCoreCaller) -> dict:
         return verify_audit_chain(db, verify_blobs=verify_blobs)
+
+    @router.get("/v1/audit/events")
+    def query_audit_events(
+        actor: str,
+        stream: str | None = None,
+        op: str | None = None,
+        record_id: str | None = None,
+        q: str | None = None,
+        exported: bool | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        _=EdgeOrCoreCaller,
+    ) -> dict:
+        """Compliance-scoped investigation query over WORM audit_event (zero private/personal content leakage)."""
+        cap = max(1, min(limit, 250))
+        off = max(0, offset)
+        with db.tx() as conn:
+            _require_compliance_actor(conn, actor)
+            clauses: list[str] = []
+            params: list[Any] = []
+            if stream:
+                clauses.append("stream = %s")
+                params.append(stream)
+            if op:
+                clauses.append("op = %s")
+                params.append(op.upper())
+            if record_id:
+                clauses.append("record_id = %s")
+                params.append(record_id)
+            if exported is not None:
+                clauses.append("exported = %s")
+                params.append(exported)
+            if q and q.strip():
+                clauses.append(
+                    """(
+                        record_id ilike %s
+                        or stream ilike %s
+                        or coalesce(record->>'space_id', '') ilike %s
+                        or coalesce(record->>'task_id', '') ilike %s
+                        or (
+                            not (
+                                stream in ('message', 'memory', 'artifact')
+                                and coalesce(record->>'space_id', '') in (
+                                    select space_id from space where kind in ('personal', 'private')
+                                )
+                            )
+                            and record::text ilike %s
+                        )
+                    )"""
+                )
+                pat = f"%{q.strip()}%"
+                params.extend([pat, pat, pat, pat, pat])
+            where = f"where {' and '.join(clauses)}" if clauses else ""
+            rows = conn.execute(
+                f"""select seq, stream, record_id, op, record, exported, recorded_at
+                    from audit_event {where}
+                    order by seq desc limit %s offset %s""",
+                (*params, cap, off),
+            ).fetchall()
+            streams = [
+                r["stream"]
+                for r in conn.execute("select distinct stream from audit_event order by stream").fetchall()
+            ]
+            # Redact personal/private message bodies to uphold zero-god-mode (except released items).
+            priv_spaces = {
+                r["space_id"]
+                for r in conn.execute(
+                    "select space_id from space where kind in ('personal', 'private')"
+                ).fetchall()
+            }
+            released_msgs = {
+                r["mid"]
+                for r in conn.execute(
+                    """select source_message_id as mid from release_request where source_message_id is not null
+                       union select released_message_id as mid from release_request where released_message_id is not null"""
+                ).fetchall()
+            }
+            items = [
+                {
+                    "seq": r["seq"],
+                    "stream": r["stream"],
+                    "record_id": r["record_id"],
+                    "op": r["op"],
+                    "exported": r["exported"],
+                    "recorded_at": r["recorded_at"],
+                    "record": _sanitize_audit_record(r["stream"], r["record"], priv_spaces, released_msgs),
+                }
+                for r in rows
+            ]
+        return {"events": items, "streams": streams, "limit": cap, "offset": off}
+
+    @router.get("/v1/audit/token-mints")
+    def query_token_mints(
+        actor: str,
+        task_id: str | None = None,
+        tool: str | None = None,
+        decision: str | None = None,
+        principal_id: str | None = None,
+        space_id: str | None = None,
+        limit: int = 100,
+        _=EdgeOrCoreCaller,
+    ) -> dict:
+        """Compliance-scoped investigation query over KMS broker token_mint_log (maze view)."""
+        cap = max(1, min(limit, 250))
+        with db.tx() as conn:
+            _require_compliance_actor(conn, actor)
+            clauses: list[str] = []
+            params: list[Any] = []
+            if task_id:
+                clauses.append("(m.task_id = %s or t.root_task_id = %s)")
+                params.extend([task_id, task_id])
+            if tool:
+                clauses.append("m.tool ilike %s")
+                params.append(f"%{tool.strip()}%")
+            if decision in ("allowed", "denied"):
+                clauses.append("m.decision = %s")
+                params.append(decision)
+            if principal_id:
+                clauses.append("t.requested_by = %s")
+                params.append(principal_id)
+            if space_id:
+                clauses.append("t.space_id = %s")
+                params.append(space_id)
+            where = f"where {' and '.join(clauses)}" if clauses else ""
+            rows = conn.execute(
+                f"""select m.jti, m.task_id, t.root_task_id, t.space_id, t.epoch, t.requested_by, t.agent_role,
+                           m.audience, m.tool, m.decision, m.reason, m.created_at
+                    from token_mint_log m
+                    left join task t on t.task_id = m.task_id
+                    {where}
+                    order by m.created_at desc
+                    limit %s""",
+                (*params, cap),
+            ).fetchall()
+            summary = conn.execute(
+                """select count(*) filter (where decision = 'allowed')::int as allowed,
+                          count(*) filter (where decision = 'denied')::int as denied
+                   from token_mint_log"""
+            ).fetchone()
+        return {"mints": rows, "summary": summary or {"allowed": 0, "denied": 0}}
+
+    @router.get("/v1/audit/entitlements")
+    def query_entitlement_events(
+        actor: str,
+        principal_id: str | None = None,
+        group_id: str | None = None,
+        op: str | None = None,
+        limit: int = 100,
+        _=EdgeOrCoreCaller,
+    ) -> dict:
+        """Compliance-scoped investigation query over IdP/SCIM entitlement_event history."""
+        cap = max(1, min(limit, 250))
+        with db.tx() as conn:
+            _require_compliance_actor(conn, actor)
+            clauses: list[str] = []
+            params: list[Any] = []
+            if principal_id:
+                clauses.append("principal_id = %s")
+                params.append(principal_id)
+            if group_id:
+                clauses.append("group_id = %s")
+                params.append(group_id)
+            if op in ("add", "remove"):
+                clauses.append("op = %s")
+                params.append(op)
+            where = f"where {' and '.join(clauses)}" if clauses else ""
+            rows = conn.execute(
+                f"""select id as event_id, principal_id, group_id, op, received_at
+                    from entitlement_event {where}
+                    order by id desc limit %s""",
+                (*params, cap),
+            ).fetchall()
+        return {"events": rows}
 
     return router
 
