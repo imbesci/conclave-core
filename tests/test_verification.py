@@ -311,6 +311,37 @@ def test_an_email_with_nothing_wrong_passes_and_rooms_without_the_rule_are_uncha
     assert v.decide(apr, world["ada"]).json()["status"] == "approved"
 
 
+def test_fenced_and_unclosed_code_blocks_cannot_bypass_email_verification_gate(v, world):
+    room = v.room(world["ada"], world["bo"], mode="required")
+    fenced = "Summary table:\n```\nNorthwind leverage is 9.9x and EBITDA is $999M.\n```\n"
+    _, apr = v.email(room, world["ada"], fenced)
+    v.run("verify-run")
+    assert v.decide(apr, world["ada"]).status_code == 409
+    assert len(v.gate(apr, world["ada"]).json()["claims"]) >= 1
+
+    unclosed = "Summary:\n~~~\nNorthwind leverage is 9.9x and EBITDA is $999M.\n"
+    _, apr2 = v.email(room, world["ada"], unclosed)
+    v.run("verify-run")
+    assert v.decide(apr2, world["ada"]).status_code == 409
+    assert len(v.gate(apr2, world["ada"]).json()["claims"]) >= 1
+
+    # Even an already-stored pre-fix 0-claim check on fenced text cannot pass the gate.
+    with v.db.tx() as conn:
+        conn.execute(
+            """update content_check set status = 'done', claims_total = 0, claims_passed = 0
+               where subject_kind = 'approval' and subject_id = %s and current""",
+            (apr["approval_id"],),
+        )
+        conn.execute(
+            """delete from content_claim where check_id in (
+                 select check_id from content_check where subject_kind = 'approval' and subject_id = %s and current)""",
+            (apr["approval_id"],),
+        )
+    assert v.decide(apr, world["ada"]).status_code == 409
+    for c in v.s.post("/v1/launches/claim", json={"limit": 20}).json():
+        v.s.post(f"/v1/tasks/{c['task_id']}/result", json={"error": "stop"})
+
+
 def test_the_rule_covers_what_was_already_waiting_or_approved_and_turning_it_off_frees_nothing(v, world):
     room = v.room(world["ada"])
     _task, waiting = v.email(room, world["ada"], "Net leverage is 4.9x.")

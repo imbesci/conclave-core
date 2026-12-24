@@ -66,6 +66,17 @@ def test_table_first_column_claims_are_not_skipped():
     assert any("2035" in t for t in texts)
 
 
+def test_fenced_and_unclosed_blocks_cannot_hide_claims():
+    fenced = "Summary table:\n```\nNorthwind leverage is 9.9x and EBITDA is $999M.\n```\n"
+    assert len(split_claims(fenced)) == 1
+    assert len(split_claims(fenced, include_fenced=True)) == 1
+    unclosed = "Summary:\n~~~\nNorthwind leverage is 9.9x.\nEBITDA is $999M."
+    assert len(split_claims(unclosed)) == 2
+    plain_code = "```\nx = 500\n```\n"
+    assert split_claims(plain_code) == []
+    assert len(split_claims(plain_code, include_fenced=True)) == 1
+
+
 @pytest.mark.parametrize(
     "answer",
     [

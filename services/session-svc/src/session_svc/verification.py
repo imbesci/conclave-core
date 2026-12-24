@@ -264,6 +264,10 @@ def _fail(conn, check_id: str, why: str) -> None:
     )
 
 
+def _include_fenced(check: dict) -> bool:
+    return check["subject_kind"] in ("approval", "release") or bool(check.get("required"))
+
+
 def _first_pass(conn, check: dict) -> None:
     """Split the content into claims, settle what the rules can, and hand the rest to one agent run."""
     content = _CONTENT[check["subject_kind"]](conn, check["subject_id"])
@@ -272,7 +276,11 @@ def _first_pass(conn, check: dict) -> None:
         return
     text, _, attached = content
     sources = run_sources(conn, check["root_task_id"]) if check["root_task_id"] else []
-    claims = split_claims(text, {i for s in sources for i in (s.object_ref, s.artifact_id, s.doc.split(":", 1)[-1]) if i})
+    claims = split_claims(
+        text,
+        {i for s in sources for i in (s.object_ref, s.artifact_id, s.doc.split(":", 1)[-1]) if i},
+        include_fenced=_include_fenced(check),
+    )
     for name in attached:
         claims.append(Claim(len(claims) + 1, len(text), len(text), f"Attached file: {name}", "file"))
     known = ready(sources)
@@ -442,7 +450,10 @@ def _agent_done(conn, o: Outcome) -> None:
     # Re-split the same text rather than trust stored fragments: the figures and dates of each claim come from here.
     text, _, _ = content
     ids = {i for s in earlier for i in (s.object_ref, s.artifact_id, s.doc.split(":", 1)[-1]) if i}
-    claims = {(_utf16(text, c.start), _utf16(text, c.end)): c for c in split_claims(text, ids)}
+    claims = {
+        (_utf16(text, c.start), _utf16(text, c.end)): c
+        for c in split_claims(text, ids, include_fenced=_include_fenced(check))
+    }
     locate = _locator([*mine, *earlier])
     answers = {a["n"]: a for a in reversed(o.result.get("claims") or [])}
     waiting = conn.execute(

@@ -16,10 +16,12 @@ from conclave_policy import viewer_permitted
 from conclave_service import new_id
 from fastapi import HTTPException
 
+from .claims import split_claims
 from .config_common import canonical_tool_args, has_role
 from .helpers import _context_label_set, _task
 from .jobs import periodic
 from .verification import (
+    _CONTENT,
     PASSING,
     check_message,
     check_summary,
@@ -174,6 +176,11 @@ def _problem(conn, kind: str, subject_id: str, sha: str) -> tuple[str, str] | No
     if open_:
         what = "1 claim isn't" if open_ == 1 else f"{open_} claims aren't"
         return "needs_look", f"{what} backed by a source. Accept each one with a reason, or send it back."
+    if kind in ("approval", "release") and check["claims_total"] == 0:
+        # Guard existing pre-fix 0-claim checks (e.g. content wrapped in a markdown fence) from auto-passing.
+        content = _CONTENT[kind](conn, subject_id)
+        if content and split_claims(content[0], include_fenced=True):
+            return "waiting", "The checking rules changed since this was checked. Check it again before approving."
     return None
 
 

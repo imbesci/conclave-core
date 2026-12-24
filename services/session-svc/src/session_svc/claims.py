@@ -114,12 +114,17 @@ class Finding:
     note: str = ""
 
 
-def split_claims(text: str, known_ids: Iterable[str] = ()) -> list[Claim]:
+def split_claims(text: str, known_ids: Iterable[str] = (), *, include_fenced: bool = False) -> list[Claim]:
     """The claims in ``text`` with the character range of each. ``known_ids`` are the sources the run read: a sentence
-    naming one is a claim even without a figure."""
+    naming one is a claim even without a figure.
+
+    When ``include_fenced`` is True (always used for outbound emails and releases), every fenced block is checked so
+    fences cannot hide claims. Even when False, unclosed fences never drop trailing text and closed fences with prose
+    tags, tables, dates, quotes, or unit/currency figures are still checked.
+    """
     ids = sorted({i for i in known_ids if len(i) >= 4}, key=len, reverse=True)
     out: list[Claim] = []
-    for start, end, kind, context in _blocks(text):
+    for start, end, kind, context in _blocks(text, include_fenced=include_fenced):
         claim = _claim(text, start, end, kind, context, ids)
         if claim is None:
             continue
@@ -131,7 +136,20 @@ def split_claims(text: str, known_ids: Iterable[str] = ()) -> list[Claim]:
     return out
 
 
-def _blocks(text: str) -> Iterable[tuple[int, int, str, str]]:
+_PROSE_FENCE_TAGS = frozenset({"chart", "csv", "tsv", "table", "markdown", "md", "text", "txt", "plain"})
+
+
+def _fence_has_claims(tag: str, body: str) -> bool:
+    if tag.casefold() in _PROSE_FENCE_TAGS:
+        return True
+    if any(f.has_unit or f.has_currency for f in figures_in(body)):
+        return True
+    if dates_in(body) or _QUOTED_RE.search(body):
+        return True
+    return any(_TABLE_RULE_RE.match(ln) for ln in body.split("\n"))
+
+
+def _blocks(text: str, *, include_fenced: bool = False) -> Iterable[tuple[int, int, str, str]]:
     """Sentences, bullets, headings and table cells, in order."""
     lines: list[tuple[int, str]] = []
     pos = 0
@@ -139,6 +157,7 @@ def _blocks(text: str) -> Iterable[tuple[int, int, str, str]]:
         lines.append((pos, line))
         pos += len(line) + 1
     i, para = 0, None  # para: [start, end, kind] of the prose being gathered
+    closing_delims: set[int] = set()
 
     def flush():
         nonlocal para
@@ -149,13 +168,29 @@ def _blocks(text: str) -> Iterable[tuple[int, int, str, str]]:
     while i < len(lines):
         at, line = lines[i]
         stripped = line.strip()
-        fence = re.match(r"\s*(```+|~~~+)", line)
-        if fence:
+        if i in closing_delims:
             yield from flush()
             i += 1
-            while i < len(lines) and not lines[i][1].strip().startswith(fence[1]):
+            continue
+        fence = re.match(r"\s*(```+|~~~+)\s*([A-Za-z0-9_-]*).*$", line)
+        if fence:
+            yield from flush()
+            marker = fence[1]
+            ch, n_mark = marker[0], len(marker)
+            close_re = re.compile(rf"^\s*{re.escape(ch)}{{{n_mark},}}\s*$")
+            j = i + 1
+            while j < len(lines) and not close_re.match(lines[j][1]):
+                j += 1
+            if j >= len(lines):
+                # Unclosed fence: never skip the rest of the message.
                 i += 1
-            i += 1
+                continue
+            inner = "\n".join(ln for _, ln in lines[i + 1 : j])
+            if include_fenced or _fence_has_claims(fence[2] or "", inner):
+                closing_delims.add(j)
+                i += 1
+                continue
+            i = j + 1
             continue
         if "|" in line and i + 1 < len(lines) and "-" in lines[i + 1][1] and _TABLE_RULE_RE.match(lines[i + 1][1]):
             yield from flush()
