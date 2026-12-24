@@ -65,4 +65,4 @@ def http_app(server: MCPServer):
 
 
 def serve(server: MCPServer, port: int) -> None:
-    uvicorn.run(http_app(server), host="0.0.0.0", port=int(os.environ.get("PORT", port)))
+    uvicorn.run(http_app(server), host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", port)))

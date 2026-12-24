@@ -26,6 +26,7 @@ spec:
           {{- if .Values.database.adminSecret }}
           command: ["sh", "-c", 'conclave-db migrate --create-db --url "$ADMIN_URL/{{ .Values.database.name }}"']
           env:
+            - { name: PGSSLMODE, value: require }
             - name: ADMIN_URL
               valueFrom: { secretKeyRef: { name: {{ .Values.database.adminSecret }}, key: url } }
           {{- else }}
