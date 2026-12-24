@@ -683,15 +683,24 @@ def _tick(conn) -> int:
     for m in conn.execute(
         """select m.* from monitor m
            where m.state in ('watching', 'attention')
-             and case when m.retry_at is not null then m.retry_at <= now()
-                      else coalesce(least(m.next_check_at, m.event_due_at) <= now(), false) end
+             and (
+               coalesce(m.event_due_at <= now(), false)
+               or case when m.retry_at is not null then m.retry_at <= now()
+                       else coalesce(m.next_check_at <= now(), false) end
+             )
              and not exists (select 1 from monitor_check c where c.monitor_id = m.monitor_id and c.status = 'running')
-           order by least(m.next_check_at, m.event_due_at, m.retry_at) limit 20 for update of m skip locked"""
+           order by least(coalesce(m.retry_at, m.next_check_at), m.event_due_at) limit 20 for update of m skip locked"""
     ).fetchall():
         if checking(conn, m["monitor_id"]):
             continue
         now = datetime.now(UTC)
-        trigger = "retry" if m["retry_at"] else "event" if m["event_due_at"] and m["event_due_at"] <= now else "schedule"
+        trigger = (
+            "event"
+            if m["event_due_at"] and m["event_due_at"] <= now
+            else "retry"
+            if m["retry_at"] and m["retry_at"] <= now
+            else "schedule"
+        )
         started += start_check(conn, m, trigger) is not None
     return started
 

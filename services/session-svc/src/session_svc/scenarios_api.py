@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 from copy import deepcopy
+from datetime import UTC, datetime
 from typing import Any
 
 from conclave_contracts import EvidenceRef
@@ -34,9 +35,9 @@ from .room_files import active_task, log_reads
 from .stored_files import (
     MAX_CHUNK_CHARS,
     StoredFile,
-    can_save_to_room,
     clean_name,
     require_room_save,
+    room_save_reason,
     save_artifact,
     version_epoch,
 )
@@ -356,7 +357,52 @@ def _serialize_results(model: sm.Model, run: lang.Run) -> list[dict[str, Any]]:
     ]
 
 
-def _serialize_scenario(space: dict, art: dict, versions: list[dict[str, Any]]) -> dict[str, Any]:
+def _record_scenario_export_audit(
+    conn,
+    *,
+    export_id: str,
+    op: str,
+    scenario_id: str,
+    series_id: str,
+    space_id: str,
+    epoch: int,
+    label_ids: list[int],
+    exported_by: str,
+    artifact_id: str | None = None,
+) -> None:
+    """Write a structural-only WORM audit event for every calculator Excel export (download or room save)."""
+    conn.execute("select set_config('conclave.actor', %s, true)", (exported_by,))
+    conn.execute(
+        "insert into audit_event (stream, record_id, op, record) values ('scenario_export', %s, %s, %s)",
+        (
+            export_id,
+            op,
+            json.dumps(
+                {
+                    "export_id": export_id,
+                    "scenario_id": scenario_id,
+                    "series_id": series_id,
+                    "space_id": space_id,
+                    "epoch": epoch,
+                    "label_ids": label_ids,
+                    "exported_by": exported_by,
+                    "actor": exported_by,
+                    "artifact_id": artifact_id,
+                    "created_at": datetime.now(UTC).isoformat(),
+                }
+            ),
+        ),
+    )
+
+
+def _serialize_scenario(
+    conn,
+    space: dict,
+    art: dict,
+    versions: list[dict[str, Any]],
+    *,
+    viewer: str | None = None,
+) -> dict[str, Any]:
     doc = json.loads(art["inline_content"])
     model = sm.load(doc)
     run = model.run()
@@ -375,6 +421,15 @@ def _serialize_scenario(space: dict, art: dict, versions: list[dict[str, Any]]) 
         for f in doc["formulas"]
     ]
     visible_ids = {v["scenario_id"] for v in versions}
+    archived = space.get("archived_at") is not None
+    export_save_reason = room_save_reason(
+        conn,
+        space,
+        int(art["epoch"]),
+        item="this calculator was created",
+        viewer=viewer,
+        label_ids=art.get("label_ids") or [],
+    )
     return {
         "scenario_id": art["artifact_id"],
         "artifact_id": art["artifact_id"],
@@ -384,6 +439,10 @@ def _serialize_scenario(space: dict, art: dict, versions: list[dict[str, Any]]) 
         "latest_scenario_id": versions[0]["scenario_id"] if versions else art["artifact_id"],
         "space_id": space["space_id"],
         "space_name": space["name"],
+        "archived": archived,
+        "can_edit": not archived,
+        "can_save_export": not export_save_reason,
+        "export_save_reason": export_save_reason,
         "title": doc["title"],
         "description": doc.get("description", ""),
         "document": doc,
@@ -572,6 +631,7 @@ class ExportExcelIn(BaseModel):
     file: StoredFile
     note: str = Field(default="", max_length=500)
     post_message: bool = True
+    export_id: str | None = Field(default=None, max_length=64)
 
 
 class AgentScenarioCreateIn(BaseModel):
@@ -724,7 +784,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 post_message=body.post_message,
             )
             versions = _visible_versions(conn, space, mem, art["series_id"], mine)
-            return {**_serialize_scenario(space, art, versions), "warnings": warnings}
+            return {**_serialize_scenario(conn, space, art, versions, viewer=body.created_by), "warnings": warnings}
 
     @router.get("/v1/scenarios/{scenario_id}")
     def get_scenario(scenario_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict[str, Any]:
@@ -732,7 +792,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             space, mem, art, mine = _require_viewer_scenario(conn, scenario_id, viewer)
             versions = _visible_versions(conn, space, mem, art["series_id"], mine)
-            return _serialize_scenario(space, art, versions)
+            return _serialize_scenario(conn, space, art, versions, viewer=viewer)
 
     @router.post("/v1/scenarios/{scenario_id}/versions", status_code=201)
     def save_human_scenario_version(
@@ -785,7 +845,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 post_message=body.post_message,
             )
             versions = _visible_versions(conn, space, mem, art["series_id"], mine)
-            return {**_serialize_scenario(space, art, versions), "warnings": warnings}
+            return {**_serialize_scenario(conn, space, art, versions, viewer=body.saved_by), "warnings": warnings}
 
     @router.post("/v1/scenarios/{scenario_id}/workbook-plan")
     def build_workbook_plan(
@@ -802,11 +862,34 @@ def build_scenarios_router(db: Database) -> APIRouter:
             except sm.ScenarioProblems as exc:
                 raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
             plan = xlsx.workbook(model, checked)
+            save_reason = room_save_reason(
+                conn,
+                space,
+                int(art["epoch"]),
+                item="this calculator was created",
+                viewer=body.viewer,
+                label_ids=art["label_ids"] or [],
+            )
+            export_id = new_id("scx")
+            _record_scenario_export_audit(
+                conn,
+                export_id=export_id,
+                op="insert",
+                scenario_id=art["artifact_id"],
+                series_id=art["series_id"],
+                space_id=space["space_id"],
+                epoch=int(art["epoch"]),
+                label_ids=sorted(art["label_ids"] or []),
+                exported_by=body.viewer,
+                artifact_id=None,
+            )
             return {
+                "export_id": export_id,
                 "scenario_id": art["artifact_id"],
                 "space_id": space["space_id"],
                 "epoch": int(space["current_epoch"]),
-                "can_save": can_save_to_room(conn, space, int(art["epoch"])),
+                "can_save": not save_reason,
+                "save_reason": save_reason,
                 "title": doc["title"],
                 "filename": _excel_filename(doc["title"]),
                 "plan": plan,
@@ -817,7 +900,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
         scenario_id: str, body: ExportExcelIn, _=EdgeOrCoreCaller
     ) -> dict[str, Any]:
         """Register the Edge-generated .xlsx workbook as a room artifact inheriting the calculator's labels."""
-        _reject_nul(scenario_id, body.saved_by, body.note, body.file.model_dump())
+        _reject_nul(scenario_id, body.saved_by, body.note, body.export_id, body.file.model_dump())
         with db.tx() as conn:
             space, _mem, art, _mine = _require_viewer_scenario(conn, scenario_id, body.saved_by)
             require_room_save(
@@ -831,7 +914,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 if body.post_message
                 else None
             )
-            return save_artifact(
+            saved = save_artifact(
                 conn,
                 body.file,
                 space=space,
@@ -843,6 +926,19 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 source={"feature": "scenario", "ref": art["artifact_id"], "series_id": art["series_id"]},
                 message=msg,
             )
+            _record_scenario_export_audit(
+                conn,
+                export_id=body.export_id or new_id("scx"),
+                op="update" if body.export_id else "insert",
+                scenario_id=art["artifact_id"],
+                series_id=art["series_id"],
+                space_id=space["space_id"],
+                epoch=int(saved["epoch"]),
+                label_ids=sorted(saved["label_ids"] or []),
+                exported_by=body.saved_by,
+                artifact_id=saved["artifact_id"],
+            )
+            return saved
 
     # ------------------------------------------------------------------ agent routes
 

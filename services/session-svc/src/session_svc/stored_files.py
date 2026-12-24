@@ -58,19 +58,41 @@ def version_epoch(space: dict, base_epoch: int | None) -> int:
     return cur
 
 
-def can_save_to_room(conn, space: dict, *source_epochs: int) -> bool:
+def room_save_reason(
+    conn,
+    space: dict,
+    *source_epochs: int,
+    item: str = "this was created",
+    viewer: str | None = None,
+    label_ids: Iterable[int] = (),
+) -> str:
+    """One plain sentence explaining why an export can't be saved in ``space``, or ``""`` when saving is allowed."""
+    from .uploads import _division_upload_labels, _room_file_min_epoch
+
+    if space.get("archived_at") is not None:
+        return "This room is archived, so the Excel file can't be saved in the room."
+    if source_epochs and min(int(e) for e in source_epochs) < _room_file_min_epoch(conn, space):
+        return f"Someone joined this room after {item}, so the Excel file can't be saved in the room."
+    if viewer is not None:
+        lids = sorted({*label_ids, *_division_upload_labels(conn, space)})
+        if not label_set_readable(lids, viewer_permitted(conn, viewer)):
+            return "Your current access doesn't allow saving a copy in this room."
+    return ""
+
+
+def can_save_to_room(
+    conn,
+    space: dict,
+    *source_epochs: int,
+    viewer: str | None = None,
+    label_ids: Iterable[int] = (),
+) -> bool:
     """Whether material from ``source_epochs`` may be saved into ``space`` at its current epoch.
 
     Saving into a private room at its current epoch makes the result readable by everyone in the room now, so anything
     built from an earlier epoch (before the newest current member joined) must not be saved back into the room.
     """
-    from .uploads import _room_file_min_epoch
-
-    if space.get("archived_at") is not None:
-        return False
-    if not source_epochs:
-        return True
-    return min(int(e) for e in source_epochs) >= _room_file_min_epoch(conn, space)
+    return not room_save_reason(conn, space, *source_epochs, viewer=viewer, label_ids=label_ids)
 
 
 def require_room_save(conn, space: dict, *source_epochs: int, detail: str = "") -> None:
@@ -78,7 +100,7 @@ def require_room_save(conn, space: dict, *source_epochs: int, detail: str = "") 
     from .uploads import _room_file_min_epoch
 
     if space.get("archived_at") is not None:
-        raise HTTPException(409, "This session is archived.")
+        raise HTTPException(409, "This room is archived, so the Excel file can't be saved in the room.")
     if source_epochs and min(int(e) for e in source_epochs) < _room_file_min_epoch(conn, space):
         raise HTTPException(
             409,

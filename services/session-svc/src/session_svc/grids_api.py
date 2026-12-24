@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 
 from .file_text import text_status
 from .grid_checks import Checked
-from .grid_export import build_grid_export_router
+from .grid_export import build_grid_export_router, grid_export_save_reason
 from .grid_questions import Question, display_value, parse_answer
 from .grid_read import (
     MAX_COLUMNS,
@@ -290,15 +290,20 @@ def build_grids_router(db: Database) -> APIRouter:
             grid, space, reader = open_grid(conn, grid_id, viewer)
             working = agents_can_work(conn, grid, space)
             archived = space.get("archived_at") is not None
+            cols = columns_of(conn, grid_id, reader)
+            export_save_reason = grid_export_save_reason(conn, grid, space, reader, columns=cols)
             return {
                 **{k: grid[k] for k in ("grid_id", "space_id", "title", "created_by", "created_at", "updated_at")},
                 "space_name": space["name"],
                 "space_kind": space["kind"],
-                "columns": [public_column(c) for c in columns_of(conn, grid_id, reader)],
+                "columns": [public_column(c) for c in cols],
                 "progress": progress(conn, grid_id, reader),
+                "archived": archived,
                 "can_delete": grid["created_by"] == viewer,
                 "can_edit": not archived,
                 "can_ask": working and not archived,
+                "can_save_export": not export_save_reason,
+                "export_save_reason": export_save_reason,
                 "notice": "" if working else AGENTS_LOCKED_OUT,
                 "limits": {"files": MAX_ROWS, "questions": MAX_COLUMNS},
             }
