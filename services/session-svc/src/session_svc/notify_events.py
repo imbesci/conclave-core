@@ -81,9 +81,20 @@ def _on_message(conn, e: dict) -> None:
     if not m or m["kind"] not in ("chat", "task") or m["space_kind"] == "personal":
         return
     text = str(m["body"].get("text") or m["body"].get("prompt") or "")
+    eff_epoch = int(m["epoch"])
+    eff_labels = sorted(set(m["label_ids"] or []))
+    if m["thread_root_id"]:
+        # A reply in a thread older than someone's membership (or carrying extra labels) stays unknown to them.
+        root = conn.execute(
+            "select epoch, label_ids from message where space_id = %s and message_id = %s",
+            (m["space_id"], m["thread_root_id"]),
+        ).fetchone()
+        if root:
+            eff_epoch = min(eff_epoch, int(root["epoch"]))
+            eff_labels = sorted(set(eff_labels) | set(root["label_ids"] or []))
     author, room, link = _name(conn, m["author"]), m["space_name"], f"/spaces/{m['space_id']}/messages/{m['message_id']}"
     common: dict[str, Any] = {
-        "body": text[:400], "link": link, "space_id": m["space_id"], "epoch": m["epoch"], "label_ids": m["label_ids"],
+        "body": text[:400], "link": link, "space_id": m["space_id"], "epoch": eff_epoch, "label_ids": eff_labels,
     }
     source = {"message_id": m["message_id"], "thread_root_id": m["thread_root_id"], "actor": m["author"]}
     people: list[dict] = []
@@ -93,14 +104,14 @@ def _on_message(conn, e: dict) -> None:
                join space s using (space_id)
                where m.space_id = %s and p.principal_id <> %s and p.active and not p.is_service
                  and (s.kind <> 'private' or m.joined_epoch <= %s)""",
-            (m["space_id"], m["author"], m["epoch"]),
+            (m["space_id"], m["author"], eff_epoch),
         ).fetchall()
-    named = _can_read(conn, mentioned(text, people), m["label_ids"])
+    named = _can_read(conn, mentioned(text, people), eff_labels)
     for pid in named:
         conn.execute(
             """insert into message_mention (message_id, principal_id, space_id, epoch, label_ids, in_thread, created_at)
                values (%s, %s, %s, %s, %s, %s, %s) on conflict do nothing""",
-            (m["message_id"], pid, m["space_id"], m["epoch"], m["label_ids"], bool(m["thread_root_id"]), m["created_at"]),
+            (m["message_id"], pid, m["space_id"], eff_epoch, eff_labels, bool(m["thread_root_id"]), m["created_at"]),
         )
     notify(
         conn, named, kind="mention", title=f"{author} mentioned you in {room}",
@@ -117,7 +128,7 @@ def _on_message(conn, e: dict) -> None:
             ).fetchall()
         ]
         notify(
-            conn, _can_read(conn, [p for p in in_thread if p not in (m["author"], *named)], m["label_ids"]),
+            conn, _can_read(conn, [p for p in in_thread if p not in (m["author"], *named)], eff_labels),
             kind="reply", title=f"{author} replied to you in {room}",
             safe_title=f"{author} replied to you in {room}", source=source,
             dedupe_key=f"reply:{m['message_id']}", group_key=f"reply:{m['thread_root_id']}",
@@ -127,8 +138,11 @@ def _on_message(conn, e: dict) -> None:
 
 def _on_comment(conn, e: dict) -> None:
     c = conn.execute(
-        """select c.*, s.name as space_name, a.name as file_name, a.uploaded_by, a.task_id, a.label_ids as file_labels
+        """select c.*, s.name as space_name, a.name as file_name, a.uploaded_by, a.task_id,
+                  a.epoch as file_epoch, a.label_ids as file_labels,
+                  root.epoch as root_epoch, root.label_ids as root_labels
            from artifact_comment c join space s on s.space_id = c.space_id join artifact a on a.artifact_id = c.artifact_id
+           left join artifact_comment root on root.comment_id = c.parent_comment_id
            where c.comment_id = %s""",
         (e["ref_id"],),
     ).fetchone()
@@ -155,13 +169,15 @@ def _on_comment(conn, e: dict) -> None:
             (c["space_id"], c["comment_id"], c["comment_id"]),
         ).fetchall()
     }
-    labels = sorted(set(c["label_ids"]) | set(c["file_labels"]))
+    eff_epoch = min(int(c["epoch"]), int(c["file_epoch"]), int(c["root_epoch"]) if c["root_epoch"] is not None else int(c["epoch"]))
+    labels = sorted(set(c["label_ids"] or []) | set(c["file_labels"] or []) | set(c["root_labels"] or []))
     author = _name(conn, c["author"])
     to = [p for p in ([owner] if owner else []) + earlier if p != c["author"] and p not in told]
     notify(
         conn, _can_read(conn, to, labels), kind="comment", title=f"{author} commented on {c['file_name']}",
         safe_title=f"{author} commented on a file in {c['space_name']}", body=c["body"][:400],
-        link=f"/spaces/{c['space_id']}/artifacts/{c['artifact_id']}", space_id=c["space_id"], epoch=c["epoch"],
+        link=f"/spaces/{c['space_id']}/artifacts/{c['artifact_id']}?comment={c['parent_comment_id'] or c['comment_id']}",
+        space_id=c["space_id"], epoch=eff_epoch,
         label_ids=labels, dedupe_key=f"comment:{c['comment_id']}", group_key=f"comment:{c['series_id']}",
         group_title=f"{{n}} new comments on {c['file_name']}",
         source={"comment_id": c["comment_id"], "artifact_id": c["artifact_id"], "series_id": c["series_id"], "actor": c["author"]},

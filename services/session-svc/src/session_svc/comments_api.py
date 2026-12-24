@@ -156,13 +156,14 @@ def build_comments_router(db: Database) -> APIRouter:
                 conn,
                 seers,
                 kind="mention",
-                title=f"{who['display_name']} mentioned you in a comment",
+                title=f"{who['display_name']} mentioned you in a comment on {art.get('title') or art['name']}",
+                safe_title=f"{who['display_name']} mentioned you in a comment in {space['name']}",
                 body=f"{art.get('title') or art['name']}: {row['body']}",
                 link=f"/spaces/{space['space_id']}/artifacts/{art['artifact_id']}?comment={row['parent_comment_id'] or row['comment_id']}",
                 space_id=space["space_id"],
-                epoch=row["epoch"],
-                label_ids=row["label_ids"],
-                source={"feature": "comment", "ref": row["comment_id"], "artifact_id": art["artifact_id"]},
+                epoch=where["since"],
+                label_ids=sorted(set(where["labels"] or [])),
+                source={"feature": "comment", "ref": row["comment_id"], "comment_id": row["comment_id"], "artifact_id": art["artifact_id"]},
                 dedupe_key=f"mention:{row['comment_id']}",
             )
 
