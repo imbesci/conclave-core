@@ -33,6 +33,8 @@ from .config_common import (
 )
 from .epochs import start_new_epoch
 
+DEFAULT_TOKEN_BUDGET_PER_TASK = 1_000_000
+
 
 class DivisionIn(BaseModel):
     division_id: str
@@ -40,7 +42,8 @@ class DivisionIn(BaseModel):
     group_ids: list[str] = Field(default_factory=list)
     enabled_tools: list[str] = Field(default_factory=list)
     label_mode: Literal["per_person", "strict"] = "per_person"
-    token_budget_per_task: int = Field(default=200000, ge=1000, le=5000000)
+    # Left out: a new division gets the default, and an existing one keeps the limit an admin set.
+    token_budget_per_task: int | None = Field(default=None, ge=1000, le=5000000)
     max_concurrent_tasks_per_room: int = Field(default=4, ge=1, le=50)
     allow_cross_division_rooms: bool = True
     actor: str = "system"
@@ -112,13 +115,13 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                   division_id, display_name, group_ids, enabled_tools, label_mode,
                   token_budget_per_task, max_concurrent_tasks_per_room, allow_cross_division_rooms
                 )
-                values (%s, %s, %s, %s, %s, %s, %s, %s)
+                values (%s, %s, %s, %s, %s, coalesce(%s::int, %s), %s, %s)
                 on conflict (division_id) do update
                   set display_name = excluded.display_name,
                       group_ids = excluded.group_ids,
                       enabled_tools = excluded.enabled_tools,
                       label_mode = excluded.label_mode,
-                      token_budget_per_task = excluded.token_budget_per_task,
+                      token_budget_per_task = coalesce(%s::int, division.token_budget_per_task),
                       max_concurrent_tasks_per_room = excluded.max_concurrent_tasks_per_room,
                       allow_cross_division_rooms = excluded.allow_cross_division_rooms,
                       updated_at = now()
@@ -131,8 +134,10 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                     body.enabled_tools,
                     body.label_mode,
                     body.token_budget_per_task,
+                    DEFAULT_TOKEN_BUDGET_PER_TASK,
                     body.max_concurrent_tasks_per_room,
                     body.allow_cross_division_rooms,
+                    body.token_budget_per_task,
                 ),
             ).fetchone()
         return row
