@@ -288,38 +288,54 @@ def test_governance_membership_late_joiner_revoked_label_and_excel_export_labels
     exp_art = exp.json()
     assert world["lbl_secret"] in exp_art["label_ids"]
 
-    # Late joiner (`late`) joins private room at epoch 2 -> cannot see epoch 1 scenario,
-    # and saving an export or new version of the pre-join scenario into the room is refused (409)!
+    # Late joiner (`late`) joins private room at epoch 2 -> cannot see epoch 1 scenario.
+    # Saving an Excel export into the room is still refused (409, "download it instead"),
+    # while saving a new version of the calculator keeps epoch 1 so Ana sees v2 and `late` still sees nothing!
     s.post(
         f"/v1/spaces/{world['solo']}/members",
         json={"principal_id": world["late"], "added_by": world["ana"]},
     ).raise_for_status()
     assert s.get(f"/v1/scenarios/{sc_id}", params={"viewer": world["late"]}).status_code == 404
     assert s.get(f"/v1/spaces/{world['solo']}/scenarios", params={"viewer": world["late"]}).json() == []
-    assert (
-        s.post(
-            f"/v1/scenarios/{sc_id}/export-excel",
-            json={
-                "saved_by": world["ana"],
-                "file": {
-                    "uri": "file:///tmp/secret-model-2.xlsx",
-                    "name": "Secret Deal Model.xlsx",
-                    "kind": "xlsx",
-                    "size_bytes": 123,
-                    "chunks": [{"text": "Interest cover 3.56x"}],
-                },
-                "post_message": True,
+    exp_blocked = s.post(
+        f"/v1/scenarios/{sc_id}/export-excel",
+        json={
+            "saved_by": world["ana"],
+            "file": {
+                "uri": "file:///tmp/secret-model-2.xlsx",
+                "name": "Secret Deal Model.xlsx",
+                "kind": "xlsx",
+                "size_bytes": 123,
+                "chunks": [{"text": "Interest cover 3.56x"}],
             },
-        ).status_code
-        == 409
+            "post_message": True,
+        },
     )
-    assert (
-        s.post(
-            f"/v1/scenarios/{sc_id}/versions",
-            json={"saved_by": world["ana"], "defaults": {"ebitda": 150}, "note": "Updated after late join"},
-        ).status_code
-        == 409
+    assert exp_blocked.status_code == 409
+    assert "download it instead" in exp_blocked.json()["detail"].lower()
+
+    v2_resp = s.post(
+        f"/v1/scenarios/{sc_id}/versions",
+        json={
+            "saved_by": world["ana"],
+            "defaults": {"ebitda": 150},
+            "note": "Updated after late join",
+            "post_message": True,
+        },
     )
+    assert v2_resp.status_code == 201, v2_resp.text
+    v2 = v2_resp.json()
+    assert v2["version"] == 2 and v2["latest_scenario_id"] == v2["scenario_id"]
+    assert s.get(f"/v1/scenarios/{v2['scenario_id']}", params={"viewer": world["ana"]}).status_code == 200
+    assert s.get(f"/v1/spaces/{world['solo']}/scenarios", params={"viewer": world["ana"]}).json()[0]["scenario_id"] == v2["scenario_id"]
+    # Late joiner sees NOTHING of v2: 404 on scenario, empty list, no chat message, no search hit!
+    assert s.get(f"/v1/scenarios/{v2['scenario_id']}", params={"viewer": world["late"]}).status_code == 404
+    assert s.get(f"/v1/spaces/{world['solo']}/scenarios", params={"viewer": world["late"]}).json() == []
+    assert [m for m in s.get(f"/v1/spaces/{world['solo']}/messages", params={"viewer": world["late"]}).json() if m["kind"] == "chat"] == []
+    late_srch = s.post("/v1/search", params={"viewer": world["late"]}, json={"q": "Secret Deal Model"}).json()
+    assert all(not g["items"] for g in late_srch["groups"])
+    ana_srch = s.post("/v1/search", params={"viewer": world["ana"]}, json={"q": "Secret Deal Model"}).json()
+    assert any(h["id"] == v2["scenario_id"] for g in ana_srch["groups"] for h in g["items"])
 
     # Create a credit-only scenario in `room` (where both ana and ben are members), then revoke ben's `g_credit`!
     t2 = s.post(

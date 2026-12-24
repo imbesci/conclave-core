@@ -16,7 +16,7 @@ from . import events
 from .jobs import periodic
 from .monitor_checks import BURST, mentions, quote_naming, raise_alerts
 from .monitor_readings import distinctive_words, names_subject
-from .monitor_store import newest_member_epoch
+from .monitor_store import newest_member_epoch, reading_floor
 from .uploads import _escape_ilike
 
 MAX_PENDING = 50
@@ -94,7 +94,7 @@ def _file_event(conn, e: dict, noticed: dict[str, dict[str, Any]]) -> bool:
     uploaded = art["uploaded_by"] is not None and art["task_id"] is None and art["version"] == 1
     due, seen = [], {}
     for m in monitors:
-        if m["epoch"] > art["epoch"] and art["space_kind"] == "private":
+        if reading_floor(conn, m, art["space_kind"]) > art["epoch"]:
             continue
         named = []
         for s in m["subjects"]:

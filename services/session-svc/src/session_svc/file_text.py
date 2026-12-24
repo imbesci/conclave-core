@@ -181,7 +181,14 @@ def build_file_text_router(db: Database) -> APIRouter:
             ).fetchall():
                 conn.execute("delete from space_file_chunk where artifact_id = %s", (lost["artifact_id"],))
                 _announce(conn, lost, "failed")
-                hub.publish_space_event(lost["space_id"], "file_text", epoch=lost["epoch"], conn=conn)
+                hub.publish_space_event(
+                    lost["space_id"],
+                    "file_text",
+                    epoch=lost["epoch"],
+                    vis_epoch=lost["epoch"],
+                    vis_labels=lost["label_ids"],
+                    conn=conn,
+                )
             row = conn.execute(
                 """
                 select f.artifact_id from file_text f
@@ -203,11 +210,18 @@ def build_file_text_router(db: Database) -> APIRouter:
             )
             conn.execute("delete from space_file_chunk where artifact_id = %s", (row["artifact_id"],))
             art = conn.execute(
-                "select artifact_id, space_id, epoch, uri, name, kind, size_bytes from artifact where artifact_id = %s",
+                "select artifact_id, space_id, epoch, label_ids, uri, name, kind, size_bytes from artifact where artifact_id = %s",
                 (row["artifact_id"],),
             ).fetchone()
-            hub.publish_space_event(art["space_id"], "file_text", epoch=art["epoch"], conn=conn)
-            return {"file": {**art, "claim": claim}}
+            hub.publish_space_event(
+                art["space_id"],
+                "file_text",
+                epoch=art["epoch"],
+                vis_epoch=art["epoch"],
+                vis_labels=art["label_ids"],
+                conn=conn,
+            )
+            return {"file": {k: v for k, v in art.items() if k != "label_ids"} | {"claim": claim}}
 
     def _claimed(conn, artifact_id: str, claim: str) -> tuple[dict, dict]:
         row = conn.execute("select * from file_text where artifact_id = %s for update", (artifact_id,)).fetchone()
@@ -247,7 +261,14 @@ def build_file_text_router(db: Database) -> APIRouter:
                 (body.page_count, json.dumps(body.meta).replace("\\u0000", ""), artifact_id),
             )
             _announce(conn, art, state)
-            hub.publish_space_event(art["space_id"], "file_text", epoch=art["epoch"], conn=conn)
+            hub.publish_space_event(
+                art["space_id"],
+                "file_text",
+                epoch=art["epoch"],
+                vis_epoch=art["epoch"],
+                vis_labels=art["label_ids"],
+                conn=conn,
+            )
             return {"state": state}
 
     @router.post("/v1/file-text/{artifact_id}/fail")
@@ -269,7 +290,14 @@ def build_file_text_router(db: Database) -> APIRouter:
                 if body.discard:
                     conn.execute("update artifact set uri = '' where artifact_id = %s", (artifact_id,))
                 _announce(conn, art, "failed")
-                hub.publish_space_event(art["space_id"], "file_text", epoch=art["epoch"], conn=conn)
+                hub.publish_space_event(
+                    art["space_id"],
+                    "file_text",
+                    epoch=art["epoch"],
+                    vis_epoch=art["epoch"],
+                    vis_labels=art["label_ids"],
+                    conn=conn,
+                )
                 return {"state": "failed", "delete_bytes": body.discard and not shared}
             return {"state": "waiting", "delete_bytes": False}
 
@@ -353,7 +381,14 @@ def build_file_text_router(db: Database) -> APIRouter:
                      where file_text.state in ('ready', 'no_text', 'failed')""",
                 (artifact_id, space_id),
             )
-            hub.publish_space_event(space_id, "file_text", epoch=art["epoch"], conn=conn)
+            hub.publish_space_event(
+                space_id,
+                "file_text",
+                epoch=art["epoch"],
+                vis_epoch=art["epoch"],
+                vis_labels=art["label_ids"],
+                conn=conn,
+            )
             return text_status(conn, artifact_id)
 
     return router

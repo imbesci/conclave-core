@@ -179,11 +179,16 @@ def test_comments_stay_hidden_from_outsiders_late_joiners_and_missing_labels(app
     assert _comment(s, room, art, world["dee"], "hello").status_code == 404
     s.post(f"/v1/spaces/{room}/members", json={"principal_id": world["cy"], "added_by": world["ada"]}).raise_for_status()
     assert _comments(s, room, art, world["cy"]) == 404
-    # A reply and a new version after Cy joined: the version is visible, the older comment and its reply are not.
+    # A reply and a new version after Cy joined keep the base version's epoch: Ada/Bo see them, Cy sees nothing.
     _comment(s, room, art, world["bo"], f"@{world['cy']} what do you think?", reply_to=root)
-    v2 = s.post(f"/v1/spaces/{room}/artifacts/{art}/edits", json={"actor": world["ada"], "content": NOTE + "\nMore.\n"}).json()["artifact_id"]
-    assert _comments(s, room, v2, world["cy"]) == []
+    v2_resp = s.post(f"/v1/spaces/{room}/artifacts/{art}/edits", json={"actor": world["ada"], "content": NOTE + "\nMore.\n"})
+    assert v2_resp.status_code == 201, v2_resp.text
+    v2 = v2_resp.json()["artifact_id"]
+    assert v2_resp.json()["epoch"] == 1
+    assert _comments(s, room, v2, world["cy"]) == 404
+    assert s.get(f"/v1/spaces/{room}/artifacts/{v2}/detail", params={"viewer": world["cy"]}).status_code == 404
     assert len(_comments(s, room, v2, world["ada"])) == 1
+    assert len(_comments(s, room, v2, world["bo"])) == 1
     from session_svc.app import db
 
     with db.tx() as conn:
@@ -747,3 +752,125 @@ def test_stored_html_and_office_reviews_run_full_document_dlp(apps, world):
     assert res2["status"] == "failed" and res2["artifact_id"] is None
     end2 = _review(s, room, rev2["review_id"], world["ada"])
     assert end2["status"] == "failed" and "credential" in (end2["error"] or "").lower()
+
+
+def test_private_room_new_versions_preserve_base_epoch_across_edits_uploads_and_consumers(apps, world):
+    """Leftover #13: after someone joins a private room, existing members can keep editing and uploading new versions
+    of older files, keeping the base epoch on the version, message, notifications, search, unread, activity, and conflicts."""
+    from session_svc.app import db
+    from session_svc.brief import build_brief
+    from session_svc.jobs import run_job
+
+    s = apps["session"]
+    tag = world["tag"]
+    room = _room(s, world, "ada", "bo")
+    token_edit = f"ZEPHYR_DIRECT_{tag}"
+    token_upload = f"ZEPHYR_UPLOAD_{tag}"
+
+    doc = _make(s, room, world["ada"], NOTE, "markdown", "Prejoin Memo")
+    doc_id = doc["artifact_id"]
+    up = _stored(s, room, world["ada"], "Prejoin Deck.docx", "docx")
+    up_id = up["artifact_id"]
+
+    # Cy joins at epoch 2.
+    s.post(f"/v1/spaces/{room}/members", json={"principal_id": world["cy"], "added_by": world["ada"]}).raise_for_status()
+    s.post(f"/v1/spaces/{room}/read-state", json={"principal_id": world["bo"]}).raise_for_status()
+    s.post(f"/v1/spaces/{room}/read-state", json={"principal_id": world["cy"]}).raise_for_status()
+
+    cy_spaces_before = {sp["space_id"]: sp for sp in s.get("/v1/spaces", params={"principal_id": world["cy"]}).json()}
+    cy_activity_before = cy_spaces_before[room]["last_activity_at"]
+    run_job(db, "notification-events")
+
+    # 1. Direct edit by Ada keeps epoch 1; Bo sees it and conflict check catches stale v1; Cy sees nothing.
+    edit_v2 = s.post(
+        f"/v1/spaces/{room}/artifacts/{doc_id}/edits",
+        json={"actor": world["ada"], "content": NOTE + f"\n{token_edit}\n", "note": f"Updated @{world['bo']} @{world['cy']}"},
+    )
+    assert edit_v2.status_code == 201, edit_v2.text
+    v2 = edit_v2.json()
+    assert v2["version"] == 2 and v2["epoch"] == 1
+    # Bo saving against stale v1 gets 409 newer_version pointing to v2!
+    stale = s.post(
+        f"/v1/spaces/{room}/artifacts/{doc_id}/edits",
+        json={"actor": world["bo"], "content": NOTE + "\nBo's conflicting line\n"},
+    )
+    assert stale.status_code == 409 and stale.json()["detail"]["artifact_id"] == v2["artifact_id"]
+
+    # 2. Uploading a new version of an older binary file keeps epoch 1 too (and conflict check works).
+    up_v2 = s.post(
+        f"/v1/spaces/{room}/artifacts/{up_id}/versions",
+        json={
+            "uploaded_by": world["ada"],
+            "uri": f"file:///tmp/up_v2_{tag}.docx",
+            "name": "Prejoin Deck.docx",
+            "kind": "docx",
+            "size_bytes": 128,
+            "chunks": [{"ord": 0, "page": 1, "heading": "Summary", "text": f"New figure {token_upload}"}],
+            "note": "Uploaded v2",
+            "post_message": True,
+            "only_if_latest": True,
+        },
+    )
+    assert up_v2.status_code == 201, up_v2.text
+    assert up_v2.json()["version"] == 2 and up_v2.json()["epoch"] == 1
+    assert (
+        s.post(
+            f"/v1/spaces/{room}/artifacts/{up_id}/versions",
+            json={
+                "uploaded_by": world["bo"],
+                "uri": f"file:///tmp/up_v2_stale_{tag}.docx",
+                "name": "Prejoin Deck.docx",
+                "kind": "docx",
+                "size_bytes": 128,
+                "chunks": [{"ord": 0, "page": 1, "heading": "Summary", "text": "stale"}],
+                "only_if_latest": True,
+            },
+        ).status_code
+        == 409
+    )
+
+    while run_job(db, "notification-events"):
+        pass
+
+    # Ada & Bo see both v2s in detail, list_artifacts, search, unread, and brief.
+    for viewer in (world["ada"], world["bo"]):
+        det = s.get(f"/v1/spaces/{room}/artifacts/{v2['artifact_id']}/detail", params={"viewer": viewer})
+        assert det.status_code == 200 and [x["version"] for x in det.json()["versions"]] == [2, 1]
+        srch = s.post("/v1/search", params={"viewer": viewer}, json={"q": token_edit}).json()
+        assert any(h["id"] == v2["artifact_id"] for g in srch["groups"] for h in g["items"])
+        srch_up = s.post("/v1/search", params={"viewer": viewer}, json={"q": token_upload}).json()
+        assert any(h["id"] == up_v2.json()["artifact_id"] for g in srch_up["groups"] for h in g["items"])
+
+    # Bo got unread messages & mention; Cy has 0 unread, 0 messages, 0 search hits, 0 brief mentions, unchanged activity!
+    bo_unread = {r["space_id"]: r for r in s.get("/v1/unread", params={"principal_id": world["bo"]}).json()["rooms"]}
+    cy_unread = {r["space_id"]: r for r in s.get("/v1/unread", params={"principal_id": world["cy"]}).json()["rooms"]}
+    assert bo_unread[room]["unread"] >= 2 and bo_unread[room]["mentions"] >= 1
+    assert cy_unread.get(room, {}).get("unread", 0) == 0 and cy_unread.get(room, {}).get("mentions", 0) == 0
+
+    cy_spaces_after = {sp["space_id"]: sp for sp in s.get("/v1/spaces", params={"principal_id": world["cy"]}).json()}
+    assert cy_spaces_after[room]["last_activity_at"] == cy_activity_before
+    assert s.get(f"/v1/spaces/{room}/artifacts/{v2['artifact_id']}/detail", params={"viewer": world["cy"]}).status_code == 404
+    assert s.get(f"/v1/spaces/{room}/artifacts/{up_v2.json()['artifact_id']}/detail", params={"viewer": world["cy"]}).status_code == 404
+    assert s.get(f"/v1/spaces/{room}/artifacts", params={"viewer": world["cy"]}).json() == []
+    assert [m for m in s.get(f"/v1/spaces/{room}/messages", params={"viewer": world["cy"]}).json() if m["kind"] == "chat"] == []
+    for tok in (token_edit, token_upload):
+        cy_srch = s.post("/v1/search", params={"viewer": world["cy"]}, json={"q": tok}).json()
+        assert all(not g["items"] for g in cy_srch["groups"])
+    with db.tx() as conn:
+        cy_brief = build_brief(conn, world["cy"])
+        assert token_edit not in str(cy_brief) and token_upload not in str(cy_brief)
+        assert not conn.execute(
+            "select 1 from notification where principal_id = %s and space_id = %s", (world["cy"], room)
+        ).fetchone()
+
+    # 3. After Cy leaves (epoch 3, min_epoch back to 1), applying comments on v2 (epoch 1) keeps epoch 1 on v3!
+    s.delete(f"/v1/spaces/{room}/members/{world['cy']}").raise_for_status()
+    c_post = _comment(s, room, v2["artifact_id"], world["bo"], "Change 4.2x to 4.9x", TEXT)
+    assert c_post.status_code == 201 and c_post.json()["epoch"] == 1
+    rid = _apply(s, room, v2["artifact_id"], world["ada"], [c_post.json()["comment_id"]]).json()["review_id"]
+    _answer(s, rid, [{"comment": 1, "edits": [{"ref": "L3", "old": "4.2x", "new": "4.9x"}]}])
+    end = _review(s, room, rid, world["ada"])
+    assert end["status"] == "done" and end["new_version"] == 3
+    with db.tx() as conn:
+        v3_row = conn.execute("select epoch from artifact where artifact_id = %s", (end["new_artifact_id"],)).fetchone()
+        assert v3_row["epoch"] == 1

@@ -38,6 +38,7 @@ from .stored_files import (
     clean_name,
     require_room_save,
     save_artifact,
+    version_epoch,
 )
 from .uploads import _division_upload_labels, _room_file_min_epoch
 from .viewer_access import room_scope, visible_artifact_scope
@@ -269,7 +270,12 @@ def _insert_scenario_version(
             """,
             (message_id, space["space_id"], epoch, actor_id, json.dumps(msg_body), label_ids),
         )
-    hub.publish_space_event(space["space_id"], "artifact", epoch=epoch, conn=conn)
+        hub.publish_space_event(
+            space["space_id"], "message", epoch=epoch, vis_epoch=epoch, vis_labels=label_ids, conn=conn
+        )
+    hub.publish_space_event(
+        space["space_id"], "artifact", epoch=epoch, vis_epoch=epoch, vis_labels=label_ids, conn=conn
+    )
     return {**dict(row), "_message_id": message_id}
 
 
@@ -732,10 +738,8 @@ def build_scenarios_router(db: Database) -> APIRouter:
         )
         with db.tx() as conn:
             space, mem, parent, mine = _require_viewer_scenario(conn, scenario_id, body.saved_by)
-            require_room_save(
-                conn, space, int(parent["epoch"]),
-                detail="Someone joined this room after this calculator was created, so a new version can't be saved into it.",
-            )
+            if space.get("archived_at") is not None:
+                raise HTTPException(409, "This session is archived.")
             actor = _principal(conn, body.saved_by)
             parent_doc = json.loads(parent["inline_content"])
             merged = _merge_human_changes(parent_doc, body, actor)
@@ -751,10 +755,11 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 raise HTTPException(403, "you can't save a version built from sources you can't read")
 
             parent_meta = parent["meta"] if isinstance(parent["meta"], dict) else {}
+            target_epoch = version_epoch(space, int(parent["epoch"]))
             art = _insert_scenario_version(
                 conn,
                 space=space,
-                epoch=int(space["current_epoch"]),
+                epoch=target_epoch,
                 doc=doc,
                 model=model,
                 label_ids=lids,
@@ -804,7 +809,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
             space, _mem, art, _mine = _require_viewer_scenario(conn, scenario_id, body.saved_by)
             require_room_save(
                 conn, space, int(art["epoch"]),
-                detail="Someone joined this room after this calculator was created, so the Excel export can't be saved into it.",
+                detail="Someone joined this room after this calculator was created, so the Excel export can't be saved into it. Download it instead.",
             )
             title = f"{art['title'] or 'Calculator'} (Excel)"
             note = body.note.strip()

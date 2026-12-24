@@ -103,7 +103,7 @@ def build_grid_export_router(db: Database) -> APIRouter:
             source_epoch = min(int(grid["epoch"]), int(export["epoch"]))
             require_room_save(
                 conn, space, source_epoch,
-                detail="Someone joined this room after this grid was made, so the file wasn't added to it.",
+                detail="Someone joined this room after this grid was made, so the file wasn't added to it. Download it instead.",
             )
             last = conn.execute(
                 """select a.* from grid_export x join artifact a on a.artifact_id = x.artifact_id

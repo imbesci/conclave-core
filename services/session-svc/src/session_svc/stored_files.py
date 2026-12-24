@@ -46,6 +46,18 @@ def clean_name(name: str, fallback: str = "file") -> str:
     return _SAFE_NAME_RE.sub("_", name).strip(" .")[:180] or fallback
 
 
+def version_epoch(space: dict, base_epoch: int | None) -> int:
+    """Epoch for a new version based on an existing item.
+
+    In a private room, revising an item created before newer members joined keeps the base version's epoch
+    (never above ``current_epoch``), so late joiners still see nothing while existing readers see the new version.
+    """
+    cur = int(space["current_epoch"])
+    if space["kind"] == "private" and base_epoch is not None:
+        return min(cur, int(base_epoch))
+    return cur
+
+
 def can_save_to_room(conn, space: dict, *source_epochs: int) -> bool:
     """Whether material from ``source_epochs`` may be saved into ``space`` at its current epoch.
 
@@ -100,10 +112,13 @@ def save_artifact(
     from .artifacts_api import infer_mime_type, infer_render_mode
     from .uploads import _division_upload_labels
 
+    if space.get("archived_at") is not None:
+        raise HTTPException(409, "This session is archived.")
     if source_epoch is not None:
         require_room_save(conn, space, source_epoch)
 
-    space_id, epoch = space["space_id"], int(space["current_epoch"])
+    space_id = space["space_id"]
+    epoch = version_epoch(space, int(revises["epoch"])) if revises is not None else int(space["current_epoch"])
     lids = sorted({*label_ids, *_division_upload_labels(conn, space), *((revises or {}).get("label_ids") or [])})
     if not label_set_readable(lids, viewer_permitted(conn, saved_by)):
         raise HTTPException(403, "you can't save a file built from sources you can't read")
@@ -168,7 +183,10 @@ def save_artifact(
                values (%s, %s, %s, %s, 'chat', %s, %s)""",
             (message_id, space_id, epoch, saved_by, json.dumps({"text": message, "attachments": [saved]}), lids),
         )
-    hub.publish_space_event(space_id, "artifact", epoch=epoch, conn=conn)
+        hub.publish_space_event(
+            space_id, "message", epoch=epoch, vis_epoch=epoch, vis_labels=lids, conn=conn
+        )
+    hub.publish_space_event(space_id, "artifact", epoch=epoch, vis_epoch=epoch, vis_labels=lids, conn=conn)
     return {
         **saved,
         "space_id": space_id,

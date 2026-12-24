@@ -19,6 +19,7 @@ from .config_api import has_role
 from .live import hub
 from .mentions import parse_mentions, room_people, who_can_see
 from .notify import notify
+from .stored_files import version_epoch
 
 MAX_COMMENTS = 200
 MAX_REPLIES = 100
@@ -197,6 +198,7 @@ def build_comments_router(db: Database) -> APIRouter:
                 raise HTTPException(409, "this session is archived; unarchive it to comment")
             labels = set(art["label_ids"] or [])
             parent_id = None
+            comment_epoch = version_epoch(space, int(art["epoch"]))
             if body.reply_to:
                 # Replies sit under the first comment, on the version it was written on.
                 parent = _one(conn, space, art, mem, mine, body.reply_to)
@@ -208,6 +210,8 @@ def build_comments_router(db: Database) -> APIRouter:
                     raise HTTPException(409, "this comment has too many replies; start a new one")
                 on = parent["artifact_id"]
                 labels |= {*(parent["label_ids"] or []), *(parent["parent_label_ids"] or [])}
+                if space["kind"] == "private":
+                    comment_epoch = min(comment_epoch, int(parent["epoch"]), int(parent["parent_epoch"]))
                 stored = "{}"
             else:
                 on = artifact_id
@@ -220,6 +224,7 @@ def build_comments_router(db: Database) -> APIRouter:
                     raise HTTPException(400, "comment anchor metadata exceeds 1 KB limit")
             text = body.body.strip()
             people, _role = parse_mentions(text, room_people(conn, space_id))
+            sorted_labels = sorted(labels)
             conn.execute("select set_config('conclave.actor', %s, true)", (body.author,))
             row = conn.execute(
                 """
@@ -229,12 +234,14 @@ def build_comments_router(db: Database) -> APIRouter:
                 returning *
                 """,
                 (
-                    new_id("cmt"), on, art["series_id"], space_id, int(space["current_epoch"]), sorted(labels),
+                    new_id("cmt"), on, art["series_id"], space_id, comment_epoch, sorted_labels,
                     body.author, stored, text, parent_id, people,
                 ),
             ).fetchone()
             _tell(conn, space, art, row, people)
-            hub.publish_space_event(space_id, "comment", epoch=int(space["current_epoch"]), conn=conn)
+            hub.publish_space_event(
+                space_id, "comment", epoch=comment_epoch, vis_epoch=comment_epoch, vis_labels=sorted_labels, conn=conn
+            )
             return _shown(conn, row)
 
     @router.patch("/v1/spaces/{space_id}/artifacts/{artifact_id}/comments/{comment_id}")
@@ -282,7 +289,15 @@ def build_comments_router(db: Database) -> APIRouter:
                     """,
                     (body.status, body.actor if done else None, done, done, comment_id),
                 ).fetchone()
-            hub.publish_space_event(space_id, "comment", epoch=int(space["current_epoch"]), conn=conn)
+            ev_epoch = (
+                min(version_epoch(space, int(art["epoch"])), int(c["epoch"]))
+                if space["kind"] == "private"
+                else int(space["current_epoch"])
+            )
+            ev_labels = sorted(set(c["label_ids"] or []) | set(art["label_ids"] or []))
+            hub.publish_space_event(
+                space_id, "comment", epoch=ev_epoch, vis_epoch=ev_epoch, vis_labels=ev_labels, conn=conn
+            )
             return _shown(conn, row)
 
     @router.delete("/v1/spaces/{space_id}/artifacts/{artifact_id}/comments/{comment_id}")
@@ -302,7 +317,15 @@ def build_comments_router(db: Database) -> APIRouter:
             conn.execute(
                 "delete from notification where dedupe_key = %s and space_id = %s", (f"mention:{comment_id}", space_id)
             )
-            hub.publish_space_event(space_id, "comment", epoch=int(space["current_epoch"]), conn=conn)
+            ev_epoch = (
+                min(version_epoch(space, int(art["epoch"])), int(c["epoch"]))
+                if space["kind"] == "private"
+                else int(space["current_epoch"])
+            )
+            ev_labels = sorted(set(c["label_ids"] or []) | set(art["label_ids"] or []))
+            hub.publish_space_event(
+                space_id, "comment", epoch=ev_epoch, vis_epoch=ev_epoch, vis_labels=ev_labels, conn=conn
+            )
         return {"ok": True}
 
     return router

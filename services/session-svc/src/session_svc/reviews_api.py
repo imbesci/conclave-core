@@ -219,8 +219,16 @@ def _mode(art: dict) -> str:
     return effective_render_mode(art.get("render_mode"), art["kind"], art["name"])
 
 
-def _signal(conn, review: dict) -> None:
-    hub.publish_space_event(review["space_id"], "review", epoch=review["epoch"], conn=conn)
+def _signal(conn, review: dict, *, epoch: int | None = None) -> None:
+    ev_epoch = int(review["epoch"]) if epoch is None else min(int(review["epoch"]), int(epoch))
+    hub.publish_space_event(
+        review["space_id"],
+        "review",
+        epoch=ev_epoch,
+        vis_epoch=ev_epoch,
+        vis_labels=list(review.get("label_ids") or []),
+        conn=conn,
+    )
 
 
 def _set(conn, review: dict, status: str, **values: Any) -> dict:
@@ -235,7 +243,10 @@ def _set(conn, review: dict, status: str, **values: Any) -> dict:
     return row
 
 
-def _tell_requester(conn, review: dict, title: str, body: str, artifact_id: str) -> None:
+def _tell_requester(
+    conn, review: dict, title: str, body: str, artifact_id: str, *, epoch: int | None = None
+) -> None:
+    ev_epoch = int(review["epoch"]) if epoch is None else min(int(review["epoch"]), int(epoch))
     notify(
         conn,
         [review["requested_by"]],
@@ -245,7 +256,7 @@ def _tell_requester(conn, review: dict, title: str, body: str, artifact_id: str)
         body=body,
         link=f"/spaces/{review['space_id']}/artifacts/{artifact_id}?review={review['review_id']}",
         space_id=review["space_id"],
-        epoch=review["epoch"],
+        epoch=ev_epoch,
         label_ids=review["label_ids"],
         source={"feature": "review", "ref": review["review_id"], "artifact_id": artifact_id},
         dedupe_key=f"review:{review['review_id']}:{review['status']}:{review['attempts']}",
@@ -339,14 +350,23 @@ def _finish(conn, review: dict, changes: list[dict], *, file: StoredFile | None 
            where comment_id = any(%s) and space_id = %s and status = 'open' and deleted_at is null""",
         (review["requested_by"], saved["artifact_id"], settled, review["space_id"]),
     )
+    ev_epoch = min(int(review["epoch"]), int(saved["epoch"]))
     row = _set(conn, review, "done", changes=changes, new_artifact_id=saved["artifact_id"], lease_until=None, error=None)
     left = len(review["comment_ids"]) - len(settled)
     _tell_requester(
         conn, row, "Your comments were applied",
         f"{art.get('title') or art['name']}, version {saved['version']}" + (f". {left} still open." if left else "."),
         saved["artifact_id"],
+        epoch=ev_epoch,
     )
-    hub.publish_space_event(review["space_id"], "comment", epoch=review["epoch"], conn=conn)
+    hub.publish_space_event(
+        review["space_id"],
+        "comment",
+        epoch=ev_epoch,
+        vis_epoch=ev_epoch,
+        vis_labels=saved["label_ids"],
+        conn=conn,
+    )
     return row
 
 
