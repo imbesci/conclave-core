@@ -1,0 +1,258 @@
+"""Checking an agent's answer against the file itself, and saying in plain words how far to trust it.
+
+The agent proposes an answer with a quote and a page. Nothing here asks a model anything: the quote is looked for in the
+file's own text (on the page given, then everywhere), a wrong page number is put right, and a number or date must
+appear in the quoted words. What the agent says about its own certainty can only lower the result.
+"""
+
+from __future__ import annotations
+
+import itertools
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from .evidence import figure_supported, figures_in, match_quote, normalize
+from .grid_questions import dates_in, display_value, number_claims, parse_answer, spell_out
+
+NOT_FOUND = "Couldn't find this in the document"
+CELL_SEPARATOR = " | "
+_SHEET = re.compile(r"^Sheet: (?P<sheet>.+?)(?: · rows (?P<first>\d+)(?:-\d+)?)?$")
+_ROWS = re.compile(r"\brows (?P<first>\d+)\b")
+_LEVELS = ["low", "medium", "high"]
+
+
+@dataclass
+class Place:
+    """Where a quote was found."""
+
+    chunk: dict
+    match: str  # exact | close
+    source: str  # the text it was matched in
+
+
+@dataclass
+class Checked:
+    stated: bool
+    value: Any = None
+    display: str = ""
+    confidence: str = "low"
+    reasons: list[str] = field(default_factory=list)
+    agent_flag: str = ""
+    check_flag: str = ""
+    evidence: list[dict[str, Any]] = field(default_factory=list)
+
+
+class FileText:
+    """One file's sections, fetched as they are needed and kept for the other answers of the same run."""
+
+    def __init__(self, conn, artifact_id: str) -> None:
+        self.conn, self.artifact_id = conn, artifact_id
+        self._pages: dict[Any, list[dict]] = {}
+
+    def _fetch(self, where: str, args: tuple, order: str = "ord", limit: int = 120) -> list[dict]:
+        return self.conn.execute(
+            f"""select chunk_id, page, ord, heading, text from space_file_chunk
+                where artifact_id = %s and {where} order by {order} limit {limit}""",
+            (self.artifact_id, *args),
+        ).fetchall()
+
+    def page(self, page: int) -> list[dict]:
+        if page not in self._pages:
+            self._pages[page] = self._fetch("page = %s", (page,))
+        return self._pages[page]
+
+    def around(self, ords: list[int]) -> list[dict]:
+        wanted = sorted({o + d for o in ords for d in (-1, 0, 1)})
+        return self._fetch("ord = any(%s)", (wanted,))
+
+    def candidates(self, quote: str, sheet: str | None) -> list[dict]:
+        """The sections most likely to hold ``quote``, with their neighbours, since a quote can run over a break."""
+        terms = list(dict.fromkeys(re.findall(r"[A-Za-z0-9]{2,}", quote)))
+        terms = sorted(terms, key=lambda t: (not any(c.isdigit() for c in t), -len(t)))[:12]
+        if not terms:
+            return []
+        query = " | ".join(terms)
+        hits = self._fetch(
+            "tsv @@ to_tsquery('english', %s) and (%s::text is null or starts_with(heading, 'Sheet: ' || %s))",
+            (query, sheet, sheet, query),
+            order="ts_rank_cd(tsv, to_tsquery('english', %s)) desc, ord",
+            limit=8,
+        )
+        return self.around([h["ord"] for h in hits]) if hits else []
+
+
+def _search(chunks: list[dict], quote: str) -> Place | None:
+    close: Place | None = None
+    for c in chunks:
+        m = match_quote(quote, c["text"])
+        if m == "exact":
+            return Place(c, m, c["text"])
+        if m == "close" and close is None:
+            close = Place(c, m, c["text"])
+    for a, b in itertools.pairwise(chunks):  # over a section break
+        if b["ord"] == a["ord"] + 1:
+            joined = f"{a['text']}\n{b['text']}"
+            if match_quote(quote, joined) == "exact":
+                return Place(a, "exact", joined)
+    return close
+
+
+def find_quote(text: FileText, quote: str, page: int | None = None, sheet: str | None = None) -> Place | None:
+    """Look on the page the agent gave, then through the whole file."""
+    if len(normalize(quote)) < 2:
+        return None
+    if page is not None:
+        found = _search(text.page(page), quote)
+        if found and found.match == "exact":
+            return found
+        nearby = _search(text.page(page - 1) + text.page(page) + text.page(page + 1), quote)
+        if nearby and nearby.match == "exact":
+            return nearby
+        elsewhere = _search(text.candidates(quote, None), quote)
+        return elsewhere if elsewhere and elsewhere.match == "exact" else found or nearby or elsewhere
+    return (sheet and _search(text.candidates(quote, sheet), quote)) or _search(text.candidates(quote, None), quote)
+
+
+# ------------------------------------------------------------------ which cell of a sheet
+def _letter(index: int) -> str:
+    out = ""
+    index += 1
+    while index:
+        index, r = divmod(index - 1, 26)
+        out = chr(65 + r) + out
+    return out
+
+
+def cell_of(place: Place, quote: str, claims: list | None = None) -> tuple[str | None, str | None]:
+    """``(sheet, cell)`` for a quote from a spreadsheet, worked out from its line and position, not from the agent."""
+    heading = place.chunk.get("heading") or ""
+    sheet = _SHEET.match(heading)
+    rows = _ROWS.search(heading)
+    if not rows:
+        return (sheet["sheet"] if sheet else None), None
+    first, name = int(rows["first"]), sheet["sheet"] if sheet else None
+    lines = place.chunk["text"].split("\n")
+    wanted = [normalize(q) for q in quote.split("\n") if q.strip()]
+    for i, line in enumerate(lines):
+        if not wanted or wanted[0] not in normalize(line):
+            continue
+        cells = line.split(CELL_SEPARATOR)
+        if len(wanted) > 1:
+            return name, f"A{first + i}:{_letter(len(cells) - 1)}{first + i + len(wanted) - 1}"
+        inside = [j for j, c in enumerate(cells) if c.strip() and normalize(c) in wanted[0]]
+        if claims:
+            exact = [j for j in inside or range(len(cells)) if any(figure_supported(f, cells[j]) for f in claims)]
+            if exact:
+                return name, f"{_letter(exact[0])}{first + i}"
+        if inside:
+            a, b = f"{_letter(inside[0])}{first + i}", f"{_letter(inside[-1])}{first + i}"
+            return name, a if a == b else f"{a}:{b}"
+        j = next((j for j, c in enumerate(cells) if wanted[0] in normalize(c)), 0)
+        return name, f"{_letter(j)}{first + i}"
+    return name, None
+
+
+# ------------------------------------------------------------------ the check itself
+def _value_in(value: Any, column: dict, source: str) -> bool | None:
+    """Whether the typed value is written in ``source``. ``None`` when that can't be decided by rule."""
+    kind = column["answer_type"]
+    if kind == "number":
+        text = spell_out(source)
+        return any(figure_supported(f, text) for f in number_claims(value, column.get("unit") or "", source))
+    if kind == "date":
+        written = dates_in(source)
+        if str(value) in written or any(d.startswith(f"{value}-") for d in written):
+            return True
+        return len(str(value)) == 4 and re.search(rf"\b{value}\b", source) is not None
+    if kind == "text":
+        figures = [f for f in figures_in(str(value)) if f.has_unit or f.has_currency or abs(f.value) >= 100]
+        if figures and not all(figure_supported(f, spell_out(source)) for f in figures):
+            return False
+    return None
+
+
+def check_answer(text: FileText, column: dict, answer: dict[str, Any], *, task_id: str | None, notice: str = "") -> Checked:
+    """Turn one raw answer into a typed, checked one. Raises ``ValueError`` if it isn't the kind of answer asked for."""
+    said = answer.get("confidence") if answer.get("confidence") in _LEVELS else "medium"
+    flag = str(answer.get("flag") or "").replace("\x00", "").strip()[:300]
+    if flag.casefold().rstrip(".") in ("none", "no", "n/a", "no flag", "not applicable"):
+        flag = ""
+    if not answer.get("stated"):
+        out = Checked(False, None, "Not stated", "medium" if said != "low" else "low", [], flag)
+        out.reasons.append("The agent looked and didn't find this in the file.")
+        if notice:
+            out.confidence = "low"
+            out.reasons.append(f"Part of the file wasn't read, so it could be there. {notice}")
+        return out
+
+    kind, unit = column["answer_type"], column.get("unit") or ""
+    value = parse_answer(answer.get("value"), kind, unit, column.get("options") or [], lenient=True)
+    out = Checked(True, value, display_value(value, kind, unit), said, [], flag)
+    level = _LEVELS.index(said)
+    claims = number_claims(value, unit) if kind == "number" else None
+    places: list[Place] = []
+    missing: list[str] = []
+    moved = False
+    for s in (answer.get("sources") or [])[:3]:
+        quote = str(s.get("quote") or "").replace("\x00", "").strip()[:1000]
+        page = s.get("page") if isinstance(s.get("page"), int) and s["page"] > 0 else None
+        place = find_quote(text, quote, page, str(s.get("sheet") or "").strip()[:200] or None) if quote else None
+        if not place:
+            if quote:
+                missing.append(quote)
+            continue
+        places.append(place)
+        found_page = place.chunk["page"]
+        moved = moved or bool(page and found_page and page != found_page)
+        sheet, cell = cell_of(place, quote, claims)
+        out.evidence.append(
+            {
+                "server": "room_files", "object_ref": place.chunk["chunk_id"], "task_id": task_id,
+                "artifact_id": text.artifact_id, "page": found_page, "sheet": sheet, "cell": cell, "quote": quote,
+            }
+        )  # fmt: skip
+
+    if not places:
+        out.check_flag = NOT_FOUND if missing else "No supporting quote was given"
+        out.confidence = "low"
+        out.reasons.append(
+            "The words the agent quoted aren't in the file." if missing else "The agent gave no words from the file to back this up."
+        )
+        # Keep what was claimed, so a person can see what to look for. It points at the file, not at a passage.
+        out.evidence = [
+            {"server": "room_files", "object_ref": text.artifact_id, "task_id": task_id, "artifact_id": text.artifact_id,
+             "page": None, "sheet": None, "cell": None, "quote": q, "missing": True}
+            for q in missing[:1]
+        ]  # fmt: skip
+        return out
+
+    quoted = "\n".join(e["quote"] for e in out.evidence)
+    if all(p.match == "exact" for p in places):
+        out.reasons.append("The quoted words are in the file.")
+    else:
+        level = min(level, 1)
+        out.reasons.append("The quoted words are in the file with small differences.")
+    if moved:
+        out.reasons.append("The agent gave the wrong page, so the page number was corrected.")
+    if missing:
+        level = min(level, 1)
+        out.reasons.append("One of the quotes couldn't be found and was left out.")
+    noun = {"number": "number", "date": "date"}.get(kind, "figure")
+    supported = _value_in(value, column, quoted)
+    if supported:
+        out.reasons.append(f"The {noun} is in the quoted words.")
+    elif supported is False:
+        if _value_in(value, column, "\n".join(p.source for p in places)):
+            level = min(level, 1)
+            out.reasons.append(f"The {noun} is next to the quoted words, not in them.")
+        else:
+            level = 0
+            out.check_flag = f"The {noun} isn't in the quoted words"
+            out.reasons.append(f"The {noun} isn't in the quoted words, so it may have been worked out or misread.")
+    out.reasons.append(
+        {"high": "The agent was sure of this answer.", "medium": "The agent was fairly sure of this answer.",
+         "low": "The agent was unsure of this answer."}[said]
+    )  # fmt: skip
+    out.confidence = _LEVELS[level]
+    return out

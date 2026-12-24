@@ -1,0 +1,118 @@
+"""What goes into a grid's Excel file, and filing that file in the room.
+
+Core decides what the exporter may see and fixes the file's labels here, when it hands the content over; the edge only
+lays it out. The saved file can't end up with fewer labels than the answers in it.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from conclave_db import Database
+from conclave_service import EdgeOrCoreCaller, new_id
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+
+from .grid_read import MAX_ROWS, can_read, columns_of, open_grid, public_column, read_rows
+from .stored_files import StoredFile, save_artifact
+from .uploads import _room_file_min_epoch
+
+QUOTE_CHARS = 300
+
+
+class ExportIn(BaseModel):
+    viewer: str = Field(min_length=1, max_length=120)
+
+
+class SavedExportIn(BaseModel):
+    viewer: str = Field(min_length=1, max_length=120)
+    file: StoredFile
+
+
+def build_grid_export_router(db: Database) -> APIRouter:
+    router = APIRouter()
+
+    @router.post("/v1/grids/{grid_id}/export")
+    def export_content(grid_id: str, body: ExportIn, _=EdgeOrCoreCaller) -> dict:
+        with db.tx() as conn:
+            grid, space, reader = open_grid(conn, grid_id, body.viewer)
+            columns = columns_of(conn, grid_id, reader)
+            rows = read_rows(conn, grid_id, reader, limit=MAX_ROWS)
+            by_id = {r["row_id"]: r for r in rows}
+            labels = {*grid["label_ids"], *(lid for c in columns for lid in c["label_ids"])}
+            for r in conn.execute(
+                """select r.row_id, r.label_ids || a.label_ids as label_ids from grid_row r join artifact a using (artifact_id)
+                   where r.row_id = any(%s)""",
+                (list(by_id),),
+            ).fetchall():
+                labels |= set(r["label_ids"])
+            for a in conn.execute(
+                """select e.row_id, e.column_id, n.value, n.display, n.evidence, n.reason, n.kind,
+                          coalesce(p.display_name, n.created_by) as by
+                   from grid_cell e join grid_answer n on n.answer_id = coalesce(e.correction_id, e.answer_id)
+                   left join principal p on p.principal_id = n.created_by
+                   where e.row_id = any(%s)""",
+                (list(by_id),),
+            ).fetchall():
+                cell = by_id[a["row_id"]]["cells"].get(a["column_id"])
+                if cell is None:
+                    continue
+                cell |= {"text": a["display"], "value": a["value"]}
+                cell["sources"] = [
+                    {k: (e.get(k) or "")[:QUOTE_CHARS] if k == "quote" else e.get(k) for k in ("quote", "page", "sheet", "cell")}
+                    for e in a["evidence"]
+                    if not e.get("missing")
+                ]
+                if a["kind"] != "agent":
+                    cell |= {"by": a["by"], "reason": a["reason"]}
+            export_id = new_id("gex")
+            conn.execute("select set_config('conclave.actor', %s, true)", (body.viewer,))
+            conn.execute(
+                """insert into grid_export (export_id, grid_id, space_id, epoch, label_ids, exported_by)
+                   values (%s, %s, %s, %s, %s, %s)""",
+                (export_id, grid_id, grid["space_id"], grid["epoch"], sorted(labels), body.viewer),
+            )
+            return {
+                "export_id": export_id,
+                "title": grid["title"],
+                "space_id": grid["space_id"],
+                "space_name": space["name"],
+                "epoch": space["current_epoch"],
+                "can_save": _can_save(conn, grid, space),
+                "columns": [public_column(c) for c in columns],
+                "rows": rows,
+            }
+
+    @router.post("/v1/grids/{grid_id}/exports/{export_id}/saved")
+    def file_export(grid_id: str, export_id: str, body: SavedExportIn, _=EdgeOrCoreCaller) -> dict:
+        """File the finished workbook in the room, as the next version of the last one from this grid."""
+        with db.tx() as conn:
+            grid, space, reader = open_grid(conn, grid_id, body.viewer, lock=True)
+            export = conn.execute(
+                "select * from grid_export where export_id = %s and grid_id = %s and exported_by = %s and artifact_id is null",
+                (export_id, grid_id, body.viewer),
+            ).fetchone()
+            if not export:
+                raise HTTPException(404, "unknown export")
+            if not _can_save(conn, grid, space):
+                raise HTTPException(409, "Someone joined this room after this grid was made, so the file wasn't added to it.")
+            last = conn.execute(
+                """select a.* from grid_export x join artifact a on a.artifact_id = x.artifact_id
+                   where x.grid_id = %s order by a.version desc, a.created_at desc limit 1""",
+                (grid_id,),
+            ).fetchone()
+            usable = last and can_read(reader, last) and last["epoch"] >= _room_file_min_epoch(conn, space)
+            saved = save_artifact(
+                conn, body.file, space=space, saved_by=body.viewer, label_ids=export["label_ids"],
+                revises=last if usable else None, title=f"{grid['title']} (review grid)"[:160],
+                source={"feature": "grid", "ref": grid_id},
+            )  # fmt: skip
+            conn.execute("update grid_export set artifact_id = %s where export_id = %s", (saved["artifact_id"], export_id))
+            return saved
+
+    return router
+
+
+def _can_save(conn, grid: dict[str, Any], space: dict[str, Any]) -> bool:
+    """A file saved now is readable by everyone here now, so a grid from before someone joined can only be downloaded."""
+    return space.get("archived_at") is None and grid["epoch"] >= _room_file_min_epoch(conn, space)

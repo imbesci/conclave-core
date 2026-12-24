@@ -3,7 +3,7 @@
 --    can be waiting, being read, ready, without any text (a scan), or unreadable, and `notice` says what was left out.
 -- 2. `question_set`: reusable lists of questions, private to a person or shared with a space.
 -- 3. `grid` and its columns, rows and cells: many files, the same questions of each. `grid_answer` is append-only: an
---    agent's answer, a person's correction and a person's confirmation are each one row, so nothing is overwritten.
+--    agent's answer, a person's correction or confirmation, and taking one back are each one row, so nothing is overwritten.
 -- 4. `grid_run`: one background agent run for one file and some of its questions.
 -- `changed_txid` lets a reader ask for everything that changed since a snapshot without missing a slow writer's change.
 
@@ -114,7 +114,7 @@ create table if not exists grid_answer (
   epoch       int not null,
   label_ids   int[] not null default '{}',
   attempt     int not null,
-  kind        text not null check (kind in ('agent', 'correction', 'confirmation')),
+  kind        text not null check (kind in ('agent', 'correction', 'confirmation', 'withdrawal')),
   question    text not null default '',            -- as it was asked, since a question can be edited later
   stated      boolean not null default true,       -- false: the document doesn't say
   value       jsonb,
@@ -145,6 +145,7 @@ create table if not exists grid_cell (
   error         text not null default '',
   answer_id     text references grid_answer (answer_id),     -- the latest answer from an agent
   correction_id text references grid_answer (answer_id),     -- what a person put in its place, if anyone did
+  replace_correction boolean not null default false,         -- someone agreed that the next answer replaces it
   flag          text not null default '' check (flag in ('', 'rule', 'agent', 'check')),
   flag_reason   text not null default '',
   changed_txid  xid8 not null default pg_current_xact_id(),
