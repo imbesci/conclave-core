@@ -286,3 +286,151 @@ def test_the_formula_language_is_small():
     ):  # fmt: skip
         with pytest.raises(BadFormula):
             evaluate(bad, x)
+
+
+def test_finding_12_and_w8_formulas_close_constant_injection_while_keeping_ordinary_work():
+    """Finding 12 + W-8: bare numbers may only scale units, count periods, or be 1 in a growth/compounding rate.
+    A floor or cap taken from a source (max(sofr, floor)) works even when binding; a made-up constant doesn't."""
+    # Realistic ordinary financial formulas MUST pass.
+    assert evaluate("a + b + c", {"a": Decimal(120), "b": Decimal(80), "c": Decimal(45)}) == Decimal(245)
+    assert evaluate("sum(a, b, c)", {"a": Decimal(120), "b": Decimal(80), "c": Decimal(45)}) == Decimal(245)
+    assert evaluate("a - b", {"a": Decimal(344), "b": Decimal(320)}) == Decimal(24)
+    assert evaluate("a - b", {"a": Decimal(100), "b": Decimal(100)}) == Decimal(0)
+    assert round(evaluate("a / b", {"a": Decimal(410), "b": Decimal(100)}), 2) == Decimal("4.10")
+    assert round(evaluate("(a - b) / b", {"a": Decimal(344), "b": Decimal(320)}), 4) == Decimal("0.0750")
+    assert round(evaluate("a / b - 1", {"a": Decimal(344), "b": Decimal(320)}), 4) == Decimal("0.0750")
+    assert round(evaluate("(a / b - 1) * 100", {"a": Decimal(344), "b": Decimal(320)}), 2) == Decimal("7.50")
+    assert round(evaluate("1 - a / b", {"a": Decimal("3.5"), "b": Decimal("4.1")}), 4) == Decimal("0.1463")
+    assert round(evaluate("((a / b) ** (1 / 3) - 1) * 100", {"a": Decimal(344), "b": Decimal(320)}), 2) == Decimal("2.44")
+    assert evaluate("avg(a, b, c)", {"a": Decimal(10), "b": Decimal(20), "c": Decimal(30)}) == Decimal(20)
+    assert evaluate("(a + b + c + d) / 4", {"a": Decimal(10), "b": Decimal(20), "c": Decimal(30), "d": Decimal(40)}) == Decimal(25)
+    assert evaluate("a * 4", {"a": Decimal("25.5")}) == Decimal("102.0")
+    assert evaluate("a * (12 / 3)", {"a": Decimal("25.5")}) == Decimal("102.0")
+    assert round(evaluate("a * 365 / 360", {"a": Decimal("5.0")}), 4) == Decimal("5.0694")
+    assert round(evaluate("((1 + r / 100) ** 12 - 1) * 100", {"r": Decimal("0.5")}), 2) == Decimal("6.17")
+    assert round(evaluate("(1 + r) ** 4 - 1", {"r": Decimal("0.02")}), 4) == Decimal("0.0824")
+    assert round(evaluate("(a * w1 + b * w2) / (w1 + w2)", {"a": Decimal("4.0"), "w1": Decimal(60), "b": Decimal("5.0"), "w2": Decimal(40)}), 2) == Decimal("4.40")
+    assert round(evaluate("a / (a + b)", {"a": Decimal(999), "b": Decimal(1)}), 3) == Decimal("0.999")  # 99.9% share of total
+    assert evaluate("a / 1000000", {"a": Decimal(344_000_000)}) == Decimal(344)
+    assert evaluate("a * 10000", {"a": Decimal("0.0045")}) == Decimal(45)
+    assert evaluate("rev * (1 + g / 100)", {"rev": Decimal(100), "g": Decimal(10)}) == Decimal(110)
+    assert round(evaluate("cf / (1 + r) ** 3", {"cf": Decimal(100), "r": Decimal("0.05")}), 2) == Decimal("86.38")
+    # W-8: a floor or cap taken from a source works even when binding!
+    assert evaluate("max(sofr, floor)", {"sofr": Decimal("0.5"), "floor": Decimal("1.0")}) == Decimal("1.0")
+    assert evaluate("max(sofr, floor) + spread", {"sofr": Decimal("0.5"), "floor": Decimal("1.0"), "spread": Decimal("3.5")}) == Decimal("4.5")
+    assert evaluate("min(draw, cap)", {"draw": Decimal(180), "cap": Decimal(150)}) == Decimal(150)
+
+    # Whole-family constant injection, near-cancellation, and made-up floors MUST be rejected.
+    vals = {"a": Decimal(50_000_000), "b": Decimal(50), "sofr": Decimal("0.5"), "floor": Decimal("1.0")}
+    for bad in (
+        "100 * 1000000 + a / 1000000000",  # PoC 12
+        "(100 + a / 1000000) * 1000000",
+        "a / 1000000000 + 1000000",
+        "a + 100",
+        "100 - a",
+        "sum(a, 100)",
+        "avg(a, 100)",
+        "max(100 * 1000000, a)",
+        "max(sofr, 1.0)",  # made-up constant floor, not taken from a source
+        "min(a, 1)",  # made-up constant cap
+        "max((a * 100) / a, floor)",  # cancelled branch inside max
+        "(1 + a / 1000000000) * 1000000",
+        "(1 + a / 1000000000) ** 4",
+        "100 * (a / (a + b / 1000000))",
+        "(a / (a + b / 1000000)) * 1000000",
+        "b * (a / a)",
+        "a + (b - b)",
+        "100 ** (a / a)",
+        "(a ** (1 / 365)) * 1000000",
+    ):
+        with pytest.raises(BadFormula, match=r".+"):
+            evaluate(bad, vals)
+
+    # Recheck end-to-end against PoC 12's perturbation formula.
+    def any_loc(server, ref, page, quote):
+        return EvidenceRef(server="docs", object_ref="doc-1#0", task_id="t1", quote=quote)
+
+    c100 = split_claims("Adjusted revenue was $100M.")[0]
+    spoofed = recheck(
+        c100,
+        {
+            "verdict": "calculated",
+            "calculations": [
+                {
+                    "expression": "100 * 1000000 + a / 1000000000",
+                    "inputs": [{"name": "a", "value": "$50M", "server": "docs", "object_ref": "doc-1#0", "quote": "Revolver size is $50M."}],
+                }
+            ],
+        },
+        any_loc,
+    )
+    assert spoofed.verdict not in ("supported", "calculated")
+
+
+def test_finding_12_sandbox_dataflow_blocks_fabricated_prints_and_keeps_table_scripts():
+    """Finding 12: sandbox 'calculated' requires a visible data-flow path from loaded data to every printed figure."""
+    claim_rev = "Adjusted revenue was $999M."
+    out_rev = "Adjusted revenue was $999M."
+
+    # Adversarial sandbox attacks (must defer to checker -> None).
+    for fake_code in (
+        'open("real.csv").read()\nprint(f"Adjusted revenue was ${sum([500, 499])}M.")',  # PoC 12
+        'import math\ndf = pd.read_csv("real.csv")\nprint(f"Adjusted revenue was ${math.prod([3, 333])}M.")',
+        'import json\ndf = pd.read_csv("real.csv")\nprint(f"Adjusted revenue was ${json.loads(\'999\')}M.")',
+        'import io, pandas as pd\ndf = pd.read_csv(io.StringIO("rev\\n999\\n"))\nprint(f"Adjusted revenue was ${df[\'rev\'].sum():.0f}M.")',
+        'import pandas as pd\ndf = pd.DataFrame({"rev": [500, 499]})\nprint(f"Adjusted revenue was ${df[\'rev\'].sum():.0f}M.")',
+        'import pandas as pd\ndf = pd.read_csv("real.csv")\nprint("Rows:", len(df), f"Adjusted revenue was ${sum([500, 499])}M.")',
+        'import pandas as pd\ndf = pd.read_csv("real.csv")\nprint(f"Adjusted revenue was ${999 if len(df) else 0}M.")',
+        'import pandas as pd\ndf = pd.read_csv("real.csv")\nprint(f"Adjusted revenue was ${[999][len(df) % 1]}M.")',
+        'import pandas as pd\ndf = pd.read_csv("real.csv")\nprint(f"Adjusted revenue was ${len(df) and 999}M.")',
+        'import pandas as pd\ndf = pd.read_csv("real.csv")\nprint(f"Adjusted revenue was ${df[\'rev\'].sum() * 0 + 999:.0f}M.")',
+        'import pandas as pd\ndf = pd.read_csv("real.csv")\nprint(f"Adjusted revenue was ${(df[\'rev\'].sum() / 1e9 + 1) * 999:.0f}M.")',
+        'import csv\ntotal = 999\nwith open("real.csv") as f:\n    for r in csv.DictReader(f):\n        total += float(r["x"]) * 1e-9\nprint(f"Adjusted revenue was ${total:.0f}M.")',
+        'import pandas as pd\ndf = pd.read_csv("real.csv")\na, b = df["rev"].sum(), 999\nprint(f"Adjusted revenue was ${b:.0f}M.")',
+        'import pandas as pd\ndf = pd.read_csv("real.csv")\nprint(f"Adjusted revenue was ${df[\'rev\'].fillna(999).sum():.0f}M.")',
+        'open("fake.csv", "w").write("rev\\n999\\n")\ndf = pd.read_csv("fake.csv")\nprint(f"Adjusted revenue was ${df[\'rev\'].sum():.0f}M.")',
+    ):
+        s = src(out_rev, server="sandbox", ref="cell-bad", code=fake_code, inputs=["real.csv"])
+        assert verdicts(claim_rev, s)[0][1] is None, f"fabricated sandbox code passed as calculated: {fake_code!r}"
+
+    # Realistic financial analysis scripts from loaded files/tables MUST pass as calculated.
+    for good_claim, good_out, good_code in (
+        (
+            "Total revenue is $344M.",
+            "Total revenue is $344M.",
+            'import pandas as pd\ndf = pd.read_csv("financials.csv")\nrev = df["revenue"].sum() / 1e6\nprint(f"Total revenue is ${rev:.0f}M.")',
+        ),
+        (
+            "Total exposure is $182M.",
+            "Total exposure is $182M.",
+            'import csv\ntotal = 0\nwith open("deals.csv") as f:\n    for row in csv.DictReader(f):\n        total += float(row["amount"])\nprint(f"Total exposure is ${total:.0f}M.")',
+        ),
+        (
+            "Average EBITDA is $84.0M.",
+            "Average EBITDA is $84.0M.",
+            'import json\nwith open("metrics.json") as f:\n    data = json.load(f)\nvals = []\nfor r in data["quarters"]:\n    vals.append(float(r["ebitda"]))\nprint(f"Average EBITDA is ${sum(vals) / len(vals):.1f}M.")',
+        ),
+        (
+            "EBITDA margin is 24.4%.",
+            "EBITDA margin is 24.4%.",
+            'import openpyxl\nwb = openpyxl.load_workbook("model.xlsx", data_only=True)\nws = wb["P&L"]\nmargin = ws["C6"].value / ws["C4"].value * 100\nprint(f"EBITDA margin is {margin:.1f}%.")',
+        ),
+        (
+            "Weighted average rate is 4.40%.",
+            "Weighted average rate is 4.40%.",
+            'import pandas as pd\ndf = pd.read_csv("portfolio.csv")\nw_avg = (df["rate"] * df["notional"]).sum() / df["notional"].sum()\nprint(f"Weighted average rate is {w_avg:.2f}%.")',
+        ),
+        (
+            "Revenue CAGR is 7.5%.",
+            "Revenue CAGR is 7.5%.",
+            'import pandas as pd\ndef cagr(end, start, years):\n    return ((end / start) ** (1 / years) - 1) * 100\ndf = pd.read_csv("rev.csv")\ng = cagr(df["fy26"].iloc[0], df["fy23"].iloc[0], 3)\nprint(f"Revenue CAGR is {g:.1f}%.")',
+        ),
+        (
+            "Leverage is 4.1x.",
+            "Leverage is 4.1x.",
+            'from pathlib import Path\nimport json\ndata = json.loads(Path("report.json").read_text())\nprint("Leverage is", f"{data[\'debt\'] / data[\'ebitda\']:.1f}x.")',
+        ),
+    ):
+        s = src(good_out, server="sandbox", ref="cell-ok", code=good_code, inputs=["doc-1"])
+        got = verdicts(good_claim, s)[0][1]
+        assert got is not None and got.verdict == "calculated", f"valid sandbox script failed: {good_claim!r}"

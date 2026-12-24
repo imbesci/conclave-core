@@ -7,10 +7,11 @@ Nothing here calls a model or the database, so the same answer and sources alway
 from __future__ import annotations
 
 import ast
+import builtins
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from decimal import Decimal, DecimalException, InvalidOperation
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from conclave_contracts import EvidenceRef
@@ -411,98 +412,526 @@ def _find(claim: Claim, part: Figure | DateMention | str, passages: Sequence[Rea
     return None
 
 
-def _const_eval(node: ast.AST, env: Mapping[str, Decimal | str]) -> tuple[bool, Decimal | str | None]:
-    """Evaluate a pure-constant Python AST expression (no external variables or I/O)."""
-    if isinstance(node, ast.Constant):
-        if isinstance(node.value, bool):
-            return False, None
-        if isinstance(node.value, (int, float)):
-            try:
-                return True, Decimal(str(node.value))
-            except InvalidOperation:
-                return False, None
-        if isinstance(node.value, str) and len(node.value) <= 400:
-            return True, node.value
-        return False, None
-    if isinstance(node, ast.Name):
-        return (True, env[node.id]) if node.id in env else (False, None)
+_Taint = Literal["none", "data", "ratio", "factor", "factor_pow", "rate"]
+_USABLE_TAINT = frozenset({"data", "ratio", "rate"})
+_PY_BUILTINS = frozenset(dir(builtins))
+_SANDBOX_FORBIDDEN = frozenset({"eval", "exec", "compile", "__import__", "getattr", "globals", "locals", "vars"})
+_SANDBOX_LOADERS = frozenset({
+    "open", "load", "load_workbook", "read_csv", "read_excel", "read_parquet", "read_json", "read_table",
+    "read_fwf", "read_sql", "read_sql_query", "read_html", "read_feather", "read_text", "read_bytes",
+    "loadtxt", "genfromtxt", "connect", "PdfReader", "Document", "Presentation",
+})
+_SANDBOX_STRINGIO = frozenset({"StringIO", "BytesIO"})
+_SANDBOX_SCALES = frozenset(
+    Decimal(str(n))
+    for n in (
+        1, 2, 3, 4, 5, 6, 7, 10, 12, 24, 52, 100, 252, 360, 365,
+        1_000, 10_000, 1_000_000, 1_000_000_000,
+        "0.01", "0.001", "0.0001", "0.000001", "0.000000001",
+    )
+)
+_SANDBOX_RATE_SCALES = frozenset(Decimal(str(n)) for n in (1, 2, 3, 4, 12, 100, 360, 365, 10_000))
+_SANDBOX_MUTATING_METHODS = frozenset({
+    "add", "sub", "mul", "div", "truediv", "floordiv", "radd", "rsub", "rmul", "rdiv",
+    "fillna", "clip", "replace", "assign", "where", "mask", "insert", "apply", "map", "eval", "query",
+})
+_SANDBOX_WRITE_METHODS = frozenset({"write_text", "write_bytes"})
+
+
+def _num_literal(node: ast.AST) -> Decimal | None:
+    if isinstance(node, ast.Constant) and not isinstance(node.value, bool) and isinstance(node.value, (int, float)):
+        try:
+            return Decimal(str(node.value))
+        except InvalidOperation:
+            return None
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-        ok, v = _const_eval(node.operand, env)
-        if ok and isinstance(v, Decimal):
-            return True, (-v if isinstance(node.op, ast.USub) else v)
-        return False, None
-    if isinstance(node, ast.BinOp):
-        ok1, a = _const_eval(node.left, env)
-        ok2, b = _const_eval(node.right, env)
-        if not (ok1 and ok2):
-            return False, None
-        if isinstance(a, Decimal) and isinstance(b, Decimal):
-            try:
-                if isinstance(node.op, ast.Add):
-                    return True, a + b
-                if isinstance(node.op, ast.Sub):
-                    return True, a - b
-                if isinstance(node.op, ast.Mult):
-                    return True, a * b
-                if isinstance(node.op, ast.Div) and b != 0:
-                    return True, a / b
-                if isinstance(node.op, ast.FloorDiv) and b != 0:
-                    return True, a // b
-                if isinstance(node.op, ast.Pow) and abs(b) <= 20 and a >= 0:
-                    return True, a**b
-            except (DecimalException, ZeroDivisionError, OverflowError):
-                return False, None
-        if isinstance(node.op, ast.Add) and isinstance(a, str) and isinstance(b, str) and len(a) + len(b) <= 400:
-            return True, a + b
-        if isinstance(node.op, ast.Mult):
-            if isinstance(a, str) and isinstance(b, Decimal) and b == int(b) and 0 <= int(b) <= 20 and len(a) * int(b) <= 400:
-                return True, a * int(b)
-            if isinstance(b, str) and isinstance(a, Decimal) and a == int(a) and 0 <= int(a) <= 20 and len(b) * int(a) <= 400:
-                return True, b * int(a)
-        return False, None
-    if isinstance(node, ast.JoinedStr):
-        parts: list[str] = []
-        for item in node.values:
-            if isinstance(item, ast.FormattedValue):
-                ok, v = _const_eval(item.value, env)
-                if not ok or v is None:
-                    return False, None
-                parts.append(str(v))
-            else:
-                ok, v = _const_eval(item, env)
-                if not ok or not isinstance(v, str):
-                    return False, None
-                parts.append(v)
-        joined = "".join(parts)
-        return (True, joined) if len(joined) <= 400 else (False, None)
-    if (
+        v = _num_literal(node.operand)
+        return (-v if isinstance(node.op, ast.USub) else v) if v is not None else None
+    return None
+
+
+def _is_plain_str_decoration(node: ast.AST) -> bool:
+    """Plain string literal or digit-free separator decoration like ``'=' * 40``."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return True
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        for a, b in ((node.left, node.right), (node.right, node.left)):
+            if isinstance(a, ast.Constant) and isinstance(a.value, str) and not re.search(r"\d", a.value):
+                n = _num_literal(b)
+                if n is not None and n == int(n) and 0 <= int(n) <= 200:
+                    return True
+    return False
+
+
+def _is_empty_container(node: ast.AST) -> bool:
+    if isinstance(node, (ast.List, ast.Dict, ast.Set)):
+        return not (node.elts if isinstance(node, (ast.List, ast.Set)) else node.keys)
+    return (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
-        and node.func.id in ("str", "int", "float", "round", "abs")
-        and len(node.args) == 1
+        and node.func.id in ("list", "dict", "set")
+        and not node.args
         and not node.keywords
-    ):
-        ok, v = _const_eval(node.args[0], env)
-        if not ok or v is None:
-            return False, None
-        try:
-            if node.func.id == "str":
-                return True, str(v)
-            if node.func.id == "int":
-                return True, Decimal(int(v))
-            if node.func.id == "float":
-                return True, Decimal(str(float(v)))
-            if node.func.id == "round" and isinstance(v, Decimal):
-                return True, round(v)
-            if node.func.id == "abs" and isinstance(v, Decimal):
-                return True, abs(v)
-        except (ValueError, InvalidOperation, OverflowError):
-            return False, None
-    return False, None
+    )
+
+
+def _is_open_write(node: ast.Call) -> bool:
+    name = node.func.id if isinstance(node.func, ast.Name) else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+    if name in _SANDBOX_WRITE_METHODS:
+        return True
+    if name != "open":
+        return False
+    mode_node = node.args[1] if len(node.args) >= 2 else next((kw.value for kw in node.keywords if kw.arg == "mode"), None)
+    if isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str):
+        return any(ch in mode_node.value for ch in ("w", "a", "x", "+"))
+    return False
+
+
+class _SandboxFlow:
+    """Positive data-flow tracker for sandbox Python snippets.
+
+    A figure printed by a sandbox step counts as ``calculated`` only when every computed value printed along the
+    output path traces back to loaded files/tables (or prior-cell data variables) using valid arithmetic — never
+    hardcoded numbers, ``sum([500, 499])``, in-memory ``StringIO``/``DataFrame`` literals, or control-flow laundering.
+    """
+
+    def __init__(self) -> None:
+        self.taint: dict[str, _Taint] = {}
+        self.assigned: set[str] = set()
+        self.imported: set[str] = set()
+        self.zero_vars: set[str] = set()
+        self.one_vars: set[str] = set()
+        self.empty_containers: set[str] = set()
+        self.stringio_vars: set[str] = set()
+        self.aliases: dict[str, str] = {}
+        self.helper_fns: dict[str, ast.FunctionDef] = {}
+        self.rejected = False
+        self.has_tainted_output = False
+
+    def _clone(self) -> _SandboxFlow:
+        c = _SandboxFlow()
+        c.taint = dict(self.taint)
+        c.assigned = set(self.assigned)
+        c.imported = set(self.imported)
+        c.zero_vars = set(self.zero_vars)
+        c.one_vars = set(self.one_vars)
+        c.empty_containers = set(self.empty_containers)
+        c.stringio_vars = set(self.stringio_vars)
+        c.aliases = dict(self.aliases)
+        c.helper_fns = dict(self.helper_fns)
+        return c
+
+    def _canon_key(self, node: ast.AST) -> str:
+        if isinstance(node, ast.Name):
+            cur = node.id
+            seen: set[str] = set()
+            while cur in self.aliases and cur not in seen:
+                seen.add(cur)
+                cur = self.aliases[cur]
+            return f"Name({cur})"
+        return ast.dump(node)
+
+    def _is_stringio_expr(self, node: ast.AST) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in self.stringio_vars
+        if isinstance(node, ast.Call):
+            fn = node.func.id if isinstance(node.func, ast.Name) else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+            return fn in _SANDBOX_STRINGIO
+        return False
+
+    def _set_var(self, name: str, t: _Taint, rhs: ast.AST | None = None) -> None:
+        self.assigned.add(name)
+        self.taint[name] = t
+        self.zero_vars.discard(name)
+        self.one_vars.discard(name)
+        self.empty_containers.discard(name)
+        self.stringio_vars.discard(name)
+        self.aliases.pop(name, None)
+        if rhs is not None:
+            num = _num_literal(rhs)
+            if num == 0:
+                self.zero_vars.add(name)
+            elif num == 1:
+                self.one_vars.add(name)
+            if _is_empty_container(rhs):
+                self.empty_containers.add(name)
+            if self._is_stringio_expr(rhs):
+                self.stringio_vars.add(name)
+            if isinstance(rhs, ast.Name):
+                self.aliases[name] = self.aliases.get(rhs.id, rhs.id)
+
+    def _assign_target(self, target: ast.AST, t: _Taint, rhs: ast.AST | None = None) -> None:
+        if isinstance(target, ast.Name):
+            self._set_var(target.id, t, rhs)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            if isinstance(rhs, (ast.Tuple, ast.List)) and len(rhs.elts) == len(target.elts):
+                for elt_t, elt_r in zip(target.elts, rhs.elts, strict=True):
+                    self._assign_target(elt_t, self.eval_expr(elt_r), elt_r)
+            else:
+                for elt in target.elts:
+                    self._assign_target(elt, t)
+        elif isinstance(target, ast.Starred):
+            self._assign_target(target.value, t)
+        elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+            vname = target.value.id
+            if t in _USABLE_TAINT and (vname in self.empty_containers or self.taint.get(vname) in _USABLE_TAINT):
+                self.taint[vname] = "data"
+                self.empty_containers.discard(vname)
+            else:
+                self.taint[vname] = "none"
+                self.empty_containers.discard(vname)
+
+    def eval_expr(self, node: ast.AST) -> _Taint:
+        if self.rejected:
+            return "none"
+        if isinstance(node, ast.Constant):
+            return "none"
+        if isinstance(node, ast.Name):
+            if node.id in self.assigned:
+                return self.taint.get(node.id, "none")
+            if node.id in self.imported or node.id in _PY_BUILTINS or node.id in self.helper_fns:
+                return "none"
+            # Free session variable loaded in an earlier notebook cell (is_primary already requires s.inputs).
+            return "data"
+        if isinstance(node, ast.UnaryOp):
+            if isinstance(node.op, (ast.UAdd, ast.USub)):
+                t = self.eval_expr(node.operand)
+                return t if t in _USABLE_TAINT else "none"
+            return "none"
+        if isinstance(node, ast.Attribute):
+            return "data" if self.eval_expr(node.value) in _USABLE_TAINT else "none"
+        if isinstance(node, ast.Subscript):
+            # Taint flows ONLY from the indexed collection, never from the index/slice ([999][len(df) % 1]).
+            return "data" if self.eval_expr(node.value) in _USABLE_TAINT else "none"
+        if isinstance(node, ast.IfExp):
+            # Both branches must be tainted (closes 999 if len(df) else 0).
+            bt, ot = self.eval_expr(node.body), self.eval_expr(node.orelse)
+            return "data" if (bt in _USABLE_TAINT and ot in _USABLE_TAINT) else "none"
+        if isinstance(node, ast.BoolOp):
+            # Every operand must be tainted (closes len(df) and 999).
+            vals = [self.eval_expr(v) for v in node.values]
+            return "data" if vals and all(v in _USABLE_TAINT for v in vals) else "none"
+        if isinstance(node, ast.Compare):
+            return "none"
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            if not node.elts:
+                return "none"
+            vals = [self.eval_expr(e) for e in node.elts]
+            return "data" if all(v in _USABLE_TAINT for v in vals) else "none"
+        if isinstance(node, ast.Dict):
+            if not node.values:
+                return "none"
+            vals = [self.eval_expr(v) for v in node.values]
+            return "data" if all(v in _USABLE_TAINT for v in vals) else "none"
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            return self._eval_comp(node.elt, node.generators)
+        if isinstance(node, ast.DictComp):
+            return self._eval_comp(node.value, node.generators)
+        if isinstance(node, ast.NamedExpr):
+            t = self.eval_expr(node.value)
+            self._set_var(node.target.id, t, node.value)
+            return t
+        if isinstance(node, ast.JoinedStr):
+            fvals = [v for v in node.values if isinstance(v, ast.FormattedValue)]
+            if not fvals:
+                return "none"
+            for fv in fvals:
+                if fv.format_spec and any(isinstance(x, ast.FormattedValue) for x in ast.walk(fv.format_spec)):
+                    return "none"
+                if self.eval_expr(fv.value) not in _USABLE_TAINT:
+                    return "none"
+            return "data"
+        if isinstance(node, ast.BinOp):
+            return self._eval_binop(node)
+        if isinstance(node, ast.Call):
+            return self._eval_call(node)
+        return "none"
+
+    def _eval_comp(self, elt: ast.AST, generators: list[ast.comprehension]) -> _Taint:
+        sub = self._clone()
+        any_iter_tainted = False
+        for gen in generators:
+            it = sub.eval_expr(gen.iter)
+            if it in _USABLE_TAINT:
+                any_iter_tainted = True
+            sub._assign_target(gen.target, "data" if it in _USABLE_TAINT else "none")
+        elt_t = sub.eval_expr(elt)
+        if elt_t in _USABLE_TAINT:
+            return "data"
+        # Allow row-counting generator expressions like sum(1 for r in rows if ...).
+        if any_iter_tainted and _num_literal(elt) == 1:
+            return "data"
+        return "none"
+
+    def _eval_binop(self, node: ast.BinOp) -> _Taint:
+        if isinstance(node.op, (ast.Sub, ast.Div, ast.FloorDiv)) and self._canon_key(node.left) == self._canon_key(node.right):
+            return "none"
+        lt, rt = self.eval_expr(node.left), self.eval_expr(node.right)
+        ln, rn = _num_literal(node.left), _num_literal(node.right)
+
+        # "%" string formatting: "Revenue is $%.1fM" % rev
+        if isinstance(node.op, ast.Mod) and isinstance(node.left, ast.Constant) and isinstance(node.left.value, str):
+            return "data" if rt in _USABLE_TAINT else "none"
+
+        if isinstance(node.op, (ast.Add, ast.Sub)):
+            if lt in _USABLE_TAINT and rt in _USABLE_TAINT:
+                return "data"
+            # String concatenation of plain label + tainted string.
+            if isinstance(node.op, ast.Add):
+                if _is_plain_str_decoration(node.left) and rt in _USABLE_TAINT:
+                    return "data"
+                if _is_plain_str_decoration(node.right) and lt in _USABLE_TAINT:
+                    return "data"
+            # Only literal 1 may be added/subtracted with a tainted value (a / b - 1, 1 - a / b, (1 + r) ** k - 1).
+            if isinstance(node.op, ast.Sub):
+                if lt in ("ratio", "factor_pow") and rn == 1:
+                    return "rate"
+                if ln == 1 and rt in ("ratio", "factor_pow"):
+                    return "rate"
+                if ln == 1 and rt in _USABLE_TAINT:
+                    return "factor"
+                return "none"
+            if (lt in _USABLE_TAINT and rn == 1) or (rt in _USABLE_TAINT and ln == 1):
+                return "factor"
+            return "none"
+
+        if isinstance(node.op, (ast.Mult, ast.Div, ast.FloorDiv, ast.Mod)):
+            if ln == 0 or rn == 0:
+                return "none"
+            if lt != "none" and rt != "none":
+                if isinstance(node.op, ast.Mult):
+                    return "data"
+                return "ratio" if (lt in _USABLE_TAINT and rt in _USABLE_TAINT) else "data"
+            tainted, num = (lt, rn) if lt != "none" else (rt, ln)
+            if tainted in ("none", "factor", "factor_pow") or num is None:
+                return "none"
+            if tainted == "rate":
+                return "rate" if abs(num) in _SANDBOX_RATE_SCALES else "none"
+            return "data" if abs(num) in _SANDBOX_SCALES else "none"
+
+        if isinstance(node.op, ast.Pow):
+            if lt == "none" or rn == 0:
+                return "none"
+            if lt == "factor":
+                return "factor_pow"
+            if lt == "ratio":
+                return "factor_pow"
+            return "data" if lt in _USABLE_TAINT else "none"
+
+        return "none"
+
+    def _eval_call(self, node: ast.Call) -> _Taint:
+        fn_name = (
+            node.func.id
+            if isinstance(node.func, ast.Name)
+            else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+        )
+        if fn_name in _SANDBOX_FORBIDDEN or _is_open_write(node):
+            self.rejected = True
+            return "none"
+
+        # File/table data loaders (unless reading an in-memory StringIO/BytesIO literal).
+        if fn_name in _SANDBOX_LOADERS:
+            if any(self._is_stringio_expr(a) for a in node.args):
+                return "none"
+            if isinstance(node.func, ast.Attribute) and self._is_stringio_expr(node.func.value):
+                return "none"
+            return "data"
+
+        # Method call on an object: obj.method(...)
+        if isinstance(node.func, ast.Attribute):
+            obj_t = self.eval_expr(node.func.value)
+            if fn_name == "format":
+                vals = [self.eval_expr(a) for a in node.args] + [self.eval_expr(kw.value) for kw in node.keywords]
+                return "data" if vals and all(v in _USABLE_TAINT for v in vals) else "none"
+            if obj_t in _USABLE_TAINT:
+                if fn_name in _SANDBOX_MUTATING_METHODS:
+                    all_args = [*node.args, *(kw.value for kw in node.keywords)]
+                    if fn_name == "fillna" and len(all_args) == 1 and _num_literal(all_args[0]) == 0:
+                        return "data"
+                    if fn_name in ("mul", "div", "truediv") and len(all_args) == 1:
+                        num = _num_literal(all_args[0])
+                        if num is not None and abs(num) in _SANDBOX_SCALES:
+                            return "data"
+                    if all_args and all(self.eval_expr(a) in _USABLE_TAINT for a in all_args):
+                        return "data"
+                    return "none"
+                return "data"
+            # Module function call (e.g. csv.DictReader(f), json.load(f), np.sum(arr), pd.to_numeric(s)).
+            return self._eval_func_args(fn_name, node)
+
+        # User-defined helper function in the same snippet.
+        if fn_name in self.helper_fns:
+            return self._eval_helper_call(self.helper_fns[fn_name], node)
+
+        return self._eval_func_args(fn_name, node)
+
+    def _eval_func_args(self, fn_name: str, node: ast.Call) -> _Taint:
+        if not node.args:
+            return "none"
+        arg_taints = [self.eval_expr(a) for a in node.args]
+        if fn_name == "round":
+            return arg_taints[0] if arg_taints[0] in _USABLE_TAINT else "none"
+        if fn_name == "sum":
+            if arg_taints[0] not in _USABLE_TAINT:
+                return "none"
+            if len(node.args) >= 2 and _num_literal(node.args[1]) != 0 and arg_taints[1] not in _USABLE_TAINT:
+                return "none"
+            return "data"
+        if fn_name in ("min", "max"):
+            return "data" if all(t in _USABLE_TAINT for t in arg_taints) else "none"
+        if fn_name in ("average", "weighted_average"):
+            kw_w = next((kw.value for kw in node.keywords if kw.arg == "weights"), None)
+            if arg_taints[0] not in _USABLE_TAINT:
+                return "none"
+            if kw_w is not None and self.eval_expr(kw_w) not in _USABLE_TAINT:
+                return "none"
+            return "data"
+        # General single/multi-input transform: first arg must be tainted, and no untainted arbitrary numeric args.
+        if arg_taints[0] not in _USABLE_TAINT:
+            return "none"
+        for a, t in zip(node.args[1:], arg_taints[1:], strict=True):
+            num = _num_literal(a)
+            if num is not None and t == "none" and abs(num) not in _SANDBOX_SCALES and num != 0:
+                return "none"
+        return "data"
+
+    def _eval_helper_call(self, fn_def: ast.FunctionDef, call: ast.Call) -> _Taint:
+        params = [a.arg for a in fn_def.args.args]
+        if not params or len(call.args) > len(params):
+            return "none"
+        sub = self._clone()
+        any_tainted = False
+        for pname, arg in zip(params, call.args, strict=False):
+            at = self.eval_expr(arg)
+            if at in _USABLE_TAINT:
+                any_tainted = True
+            sub._set_var(pname, at, arg)
+        for kw in call.keywords:
+            if kw.arg and kw.arg in params:
+                at = self.eval_expr(kw.value)
+                if at in _USABLE_TAINT:
+                    any_tainted = True
+                sub._set_var(kw.arg, at, kw.value)
+        if not any_tainted:
+            return "none"
+        ret_taints: list[_Taint] = []
+        for st in fn_def.body:
+            if isinstance(st, ast.Return) and st.value is not None:
+                ret_taints.append(sub.eval_expr(st.value))
+            else:
+                sub._exec_stmt(st, is_last=False)
+        if sub.rejected or not ret_taints:
+            return "none"
+        return ret_taints[0] if all(t in _USABLE_TAINT for t in ret_taints) else "none"
+
+    def _check_output_arg(self, node: ast.AST) -> bool:
+        """Validate one argument printed/written to output; sets ``has_tainted_output`` when tainted."""
+        if _is_plain_str_decoration(node):
+            return True
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return self._check_output_arg(node.left) and self._check_output_arg(node.right)
+        t = self.eval_expr(node)
+        if t in _USABLE_TAINT:
+            self.has_tainted_output = True
+            return True
+        return False
+
+    def _exec_stmt(self, stmt: ast.AST, *, is_last: bool) -> None:
+        if self.rejected:
+            return
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                self.imported.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(stmt, ast.ImportFrom):
+            for alias in stmt.names:
+                self.imported.add(alias.asname or alias.name)
+        elif isinstance(stmt, ast.FunctionDef):
+            self.helper_fns[stmt.name] = stmt
+        elif isinstance(stmt, ast.Assign):
+            t = self.eval_expr(stmt.value)
+            for target in stmt.targets:
+                self._assign_target(target, t, stmt.value)
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            t = self.eval_expr(stmt.value)
+            self._assign_target(stmt.target, t, stmt.value)
+        elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+            name = stmt.target.id
+            rt = self.eval_expr(stmt.value)
+            if isinstance(stmt.op, (ast.Add, ast.Sub)):
+                if rt in _USABLE_TAINT and (self.taint.get(name) in _USABLE_TAINT or name in self.zero_vars):
+                    self._set_var(name, "data")
+                else:
+                    self._set_var(name, "none")
+            elif isinstance(stmt.op, (ast.Mult, ast.Div)):
+                rn = _num_literal(stmt.value)
+                if (rt in _USABLE_TAINT and (self.taint.get(name) in _USABLE_TAINT or name in self.one_vars)) or (
+                    self.taint.get(name) in _USABLE_TAINT and rn is not None and abs(rn) in _SANDBOX_SCALES
+                ):
+                    self._set_var(name, "data")
+                else:
+                    self._set_var(name, "none")
+            else:
+                self._set_var(name, "none")
+        elif isinstance(stmt, ast.With):
+            for item in stmt.items:
+                ct = self.eval_expr(item.context_expr)
+                if item.optional_vars is not None:
+                    self._assign_target(item.optional_vars, ct)
+            for sub in stmt.body:
+                self._exec_stmt(sub, is_last=False)
+        elif isinstance(stmt, ast.For):
+            it = self.eval_expr(stmt.iter)
+            self._assign_target(stmt.target, "data" if it in _USABLE_TAINT else "none")
+            for sub in stmt.body:
+                self._exec_stmt(sub, is_last=False)
+        elif isinstance(stmt, ast.If):
+            for sub in stmt.body:
+                self._exec_stmt(sub, is_last=False)
+            for sub in stmt.orelse:
+                self._exec_stmt(sub, is_last=False)
+        elif isinstance(stmt, ast.Expr):
+            val = stmt.value
+            if isinstance(val, ast.Call):
+                fn = val.func.id if isinstance(val.func, ast.Name) else (val.func.attr if isinstance(val.func, ast.Attribute) else "")
+                if fn in _SANDBOX_FORBIDDEN or _is_open_write(val):
+                    self.rejected = True
+                    return
+                # List/set mutation: vals.append(x) / vals.extend(xs)
+                if isinstance(val.func, ast.Attribute) and fn in ("append", "extend") and isinstance(val.func.value, ast.Name) and val.args:
+                    vname = val.func.value.id
+                    at = self.eval_expr(val.args[0])
+                    if at in _USABLE_TAINT and (vname in self.empty_containers or self.taint.get(vname) in _USABLE_TAINT):
+                        self.taint[vname] = "data"
+                        self.empty_containers.discard(vname)
+                    else:
+                        self.taint[vname] = "none"
+                        self.empty_containers.discard(vname)
+                    return
+                is_print = isinstance(val.func, ast.Name) and val.func.id in ("print", "display")
+                is_write = isinstance(val.func, ast.Attribute) and val.func.attr in ("write", "display")
+                if is_print or is_write:
+                    for kw in val.keywords:
+                        if (
+                            kw.arg in ("sep", "end")
+                            and isinstance(kw.value, ast.Constant)
+                            and isinstance(kw.value.value, str)
+                            and re.search(r"\d", kw.value.value)
+                        ):
+                            self.rejected = True
+                            return
+                    for arg in val.args:
+                        if not self._check_output_arg(arg):
+                            self.rejected = True
+                            return
+                    return
+            t = self.eval_expr(val)
+            if is_last and t in _USABLE_TAINT:
+                self.has_tainted_output = True
 
 
 def _sandbox_code_provenance_ok(code: str, part: Figure | None) -> bool:
-    """True only when sandbox code uses non-constant data and does not hardcode or constant-fold ``part``."""
+    """True only when sandbox code shows a clean data-flow path from loaded data to every printed figure."""
     if not code or not code.strip():
         return False
     if part is not None and matching_figures(part, figures_in(code)):
@@ -511,58 +940,23 @@ def _sandbox_code_provenance_ok(code: str, part: Figure | None) -> bool:
         tree = ast.parse(code)
     except (SyntaxError, ValueError, RecursionError):
         return False
-    const_env: dict[str, Decimal | str] = {}
-    const_strings: list[str] = []
-    const_nums: list[Decimal] = []
-    has_dynamic_output = False
-    for stmt in tree.body:
-        if (
-            isinstance(stmt, ast.Assign)
-            and len(stmt.targets) == 1
-            and isinstance(stmt.targets[0], ast.Name)
-        ):
-            name = stmt.targets[0].id
-            ok, val = _const_eval(stmt.value, const_env)
-            if ok and val is not None:
-                const_env[name] = val
-            else:
-                const_env.pop(name, None)
-        else:
-            for target in ast.walk(stmt):
-                if isinstance(target, ast.Name) and isinstance(target.ctx, ast.Store):
-                    const_env.pop(target.id, None)
-        for node in ast.walk(stmt):
-            if isinstance(node, (ast.BinOp, ast.UnaryOp, ast.JoinedStr, ast.Call)):
-                ok, val = _const_eval(node, const_env)
-                if ok and val is not None:
-                    if isinstance(val, str):
-                        const_strings.append(val)
-                    else:
-                        const_nums.append(val)
-            if isinstance(node, ast.Call):
-                is_print = isinstance(node.func, ast.Name) and node.func.id == "print"
-                is_write = isinstance(node.func, ast.Attribute) and node.func.attr in ("write", "display")
-                if (is_print or is_write) and any(not _const_eval(arg, const_env)[0] for arg in node.args):
-                    has_dynamic_output = True
-        if isinstance(stmt, ast.Expr) and not isinstance(stmt.value, ast.Call) and not _const_eval(stmt.value, const_env)[0]:
-            has_dynamic_output = True
-    if not has_dynamic_output:
+    if not tree.body:
         return False
-    if part is not None:
-        for text in const_strings:
-            if matching_figures(part, figures_in(text)):
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+            )
+            if fn in _SANDBOX_FORBIDDEN or _is_open_write(node):
                 return False
-        for num in const_nums:
-            probe = Figure(num, Decimal(1), "amount", False, False, str(num))
-            if matching_figures(part, [probe]):
-                return False
-            if (
-                part.kind == "amount"
-                and part.has_unit
-                and any(abs(num.scaleb(n) - part.value) <= part.step / 2 for n in (3, 6, 9))
-            ):
-                return False
-    return True
+    flow = _SandboxFlow()
+    for idx, stmt in enumerate(tree.body):
+        flow._exec_stmt(stmt, is_last=(idx == len(tree.body) - 1))
+        if flow.rejected:
+            return False
+    return flow.has_tainted_output
 
 
 def _has_negation(text: str) -> bool:
