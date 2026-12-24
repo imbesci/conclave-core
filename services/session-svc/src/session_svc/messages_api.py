@@ -345,10 +345,21 @@ def build_messages_router(db: Database) -> APIRouter:
                 )
             room_scope(conn, body.target_space_id, body.shared_by)
             require_verified_message(conn, src, target_space_id=body.target_space_id)
+            from .send_gate import message_provenance_details
+
+            _eff_epoch, eff_labels, _rid = effective_thread_visibility(
+                conn,
+                src_space,
+                epoch=int(src["epoch"]),
+                label_ids=src["label_ids"] or [],
+                source_message=src,
+            )
+            needs_ver, _check_labels, inherited_labels = message_provenance_details(conn, src)
+            copy_labels = sorted(set(eff_labels) | inherited_labels)
             target = _space(conn, body.target_space_id, for_update=True)
             target_epoch = epoch_info(conn, target["space_id"], target["current_epoch"])
             permitted = set(target_epoch["permitted_label_ids"]) if target_epoch else set()
-            if not label_set_readable(src["label_ids"], permitted):
+            if not label_set_readable(copy_labels, permitted):
                 prompt = None
                 if src["task_id"]:
                     prow = conn.execute(
@@ -386,8 +397,11 @@ def build_messages_router(db: Database) -> APIRouter:
                 "shared_by": body.shared_by,
                 "shared_by_name": sharer,
                 "shared_from": origin,
+                "shared_from_space_id": src["space_id"],
                 "shared_from_message_id": message_id,
             }
+            if needs_ver:
+                new_body["verification_required"] = True
             new_msg_id = new_id("msg")
             conn.execute(
                 """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id)
@@ -399,7 +413,7 @@ def build_messages_router(db: Database) -> APIRouter:
                     src["author"],
                     src["kind"],
                     json.dumps(new_body),
-                    src["label_ids"],
+                    copy_labels,
                     src["task_id"],
                 ),
             )

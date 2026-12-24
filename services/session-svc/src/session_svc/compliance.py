@@ -431,13 +431,20 @@ def build_compliance_router(db: Database) -> APIRouter:
         if any source label references a non-declassifiable (allow_release=false) group.
         """
         with db.tx() as conn:
-            from .viewer_access import room_scope, visible_message
+            from .viewer_access import effective_thread_visibility, room_scope, visible_message
 
-            src, _src_space, _mine = visible_message(conn, body.source_message_id, body.requested_by)
+            src, src_space, _mine = visible_message(conn, body.source_message_id, body.requested_by)
             if src["kind"] != "agent" or src["body"].get("released"):
                 raise HTTPException(404, "unknown message")
             room_scope(conn, body.target_space_id, body.requested_by)
-            if _forbidden_release_groups(conn, src["label_ids"]):
+            _eff_epoch, src_labels, _rid = effective_thread_visibility(
+                conn,
+                src_space,
+                epoch=int(src["epoch"]),
+                label_ids=src["label_ids"] or [],
+                source_message=src,
+            )
+            if _forbidden_release_groups(conn, src_labels):
                 raise HTTPException(
                     403,
                     {
@@ -461,7 +468,7 @@ def build_compliance_router(db: Database) -> APIRouter:
                     src["space_id"],
                     body.target_space_id,
                     body.requested_by,
-                    src["label_ids"],
+                    src_labels,
                     body.redacted_text,
                     body.justification,
                 ),

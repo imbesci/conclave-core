@@ -318,12 +318,13 @@ class _Provenance:
     release_ids: list[str]
     needs_verification: bool
     check_labels: set[int]
+    inherited_labels: set[int]
     unbounded: bool
 
 
 def _message_provenance(conn, msg: dict) -> _Provenance:
     """Walk every kind of copy link (fork, share, release, personal-workspace redirect, and original task)
-    in any mix or depth, collecting the strictest verification rule and all check source labels along the way."""
+    in any mix or depth, collecting the strictest verification rule, check labels, and thread-root labels."""
     messages: list[dict] = []
     spaces: set[str] = set()
     release_ids: list[str] = []
@@ -331,6 +332,7 @@ def _message_provenance(conn, msg: dict) -> _Provenance:
     seen_releases: set[str] = set()
     needs = False
     check_labels: set[int] = set()
+    inherited_labels: set[int] = set()
     unbounded = False
 
     queue: deque[dict] = deque([msg])
@@ -361,6 +363,16 @@ def _message_provenance(conn, msg: dict) -> _Provenance:
         cur_space = cur.get("space_id")
         if isinstance(cur_space, str) and cur_space:
             spaces.add(cur_space)
+        inherited_labels.update(int(x) for x in (cur.get("label_ids") or []))
+        if cur.get("thread_root_id") and isinstance(cur_space, str) and cur_space:
+            troot = conn.execute(
+                "select label_ids, thread_root_id from message where message_id = %s and space_id = %s",
+                (cur["thread_root_id"], cur_space),
+            ).fetchone()
+            if troot and troot["thread_root_id"] is None:
+                inherited_labels.update(int(x) for x in (troot["label_ids"] or []))
+            else:
+                unbounded = True
         body = cur["body"] if isinstance(cur.get("body"), dict) else {}
 
         if body.get("verification_required") or (
@@ -424,15 +436,21 @@ def _message_provenance(conn, msg: dict) -> _Provenance:
         if room_modes(conn, sid)["effective"] == "required":
             needs = True
 
-    return _Provenance(messages, spaces, release_ids, needs, check_labels, unbounded)
+    return _Provenance(messages, spaces, release_ids, needs, check_labels, inherited_labels, unbounded)
+
+
+def message_provenance_details(conn, msg: dict) -> tuple[bool, set[int], set[int]]:
+    """Return ``(needs_verification, check_labels, inherited_labels)`` across ``msg``'s copy & thread lineage."""
+    if msg.get("kind") != "agent":
+        return False, set(), set()
+    prov = _message_provenance(conn, msg)
+    return prov.needs_verification or prov.unbounded, prov.check_labels, prov.inherited_labels
 
 
 def message_provenance_summary(conn, msg: dict) -> tuple[bool, set[int]]:
-    """Return ``(needs_verification, check_labels)`` across ``msg``'s entire copy provenance."""
-    if msg.get("kind") != "agent":
-        return False, set()
-    prov = _message_provenance(conn, msg)
-    return prov.needs_verification or prov.unbounded, prov.check_labels
+    """Return ``(needs_verification, all_provenance_labels)`` across ``msg``'s entire copy & thread lineage."""
+    needs, check_labels, inherited_labels = message_provenance_details(conn, msg)
+    return needs, check_labels | inherited_labels
 
 
 def message_requires_verification(conn, msg: dict) -> bool:
