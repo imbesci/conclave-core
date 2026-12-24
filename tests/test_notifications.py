@@ -811,3 +811,154 @@ def test_the_personal_stream_says_what_changed_and_never_what_it_says(w):
 
     got = asyncio.run(run())
     assert got[0]["what"] == ["all"] and "confidential" not in str(got) and w.room not in str(got)
+
+
+def test_notifications_always_enforce_labels_and_hide_revoked_approval_deciders(w):
+    """Access H8: labels are enforced regardless of safe_title, and approval.waiting is hidden & not sent once the person can no longer decide it."""
+    from session_svc import notify_delivery as nd
+    from session_svc import notify_events as ne
+    from session_svc.notify import notify
+
+    # 1) Revoked compliance_admin stops seeing, counting, and delivering pending approval.waiting notifications.
+    comp = f"comp_{w.tag}"
+    _ok(w.s.post("/v1/principals", json={"principal_id": comp, "display_name": "ExComp", "is_compliance": True, "groups": []}))
+    _ok(w.s.post("/v1/roles", json={"principal_id": comp, "role": "compliance_admin", "scope_id": "*"}))
+    ps_ada = _ok(w.s.post("/v1/spaces", json={"kind": "personal", "name": f"PS {w.tag}", "created_by": w.ada}))["space_id"]
+    tid = w.task(w.ada, ps_ada)
+    appr_id = f"apr_ex_{w.tag}"
+    with w.tx() as conn:
+        conn.execute(
+            """insert into approval (approval_id, task_id, approver, tool, args_digest, summary, status, stages, current_stage)
+               values (%s, %s, %s, 'actions.email_send', %s, '{}', 'pending', %s, 0)""",
+            (appr_id, tid, w.ada, f"dig_ex_{w.tag}", json.dumps([{"stage": 1, "role": "compliance", "status": "pending"}])),
+        )
+        ne._on_approval(conn, {"kind": "approval.requested", "ref_id": appr_id})
+        row_before = conn.execute(
+            "select * from notification where principal_id = %s and source->>'approval_id' = %s",
+            (comp, appr_id),
+        ).fetchone()
+        assert row_before is not None and nd.visible(conn, row_before)
+        conn.execute("delete from principal_role where principal_id = %s and role = 'compliance_admin'", (comp,))
+        conn.execute("update principal set is_compliance = false where principal_id = %s", (comp,))
+        assert not nd.visible(conn, row_before)
+    assert not any(appr_id in (n.get("link") or "") for n in w.news(comp))
+    assert _ok(w.s.get("/v1/unread", params={"principal_id": comp}))["notifications"] == 0
+
+    # 2) Notification with safe_title='' and restricted label_ids is hidden at creation, listing, counting, and delivery (including after losing a label).
+    with w.tx() as conn:
+        notify(
+            conn, [w.ben], kind="approval.waiting", severity="action",
+            title=f"Approve action on SECRET_DEAL_{w.tag}", safe_title="",
+            space_id=w.room, epoch=1, label_ids=[w.deal], dedupe_key=f"st_bob_{w.tag}",
+        )
+        row_ben = conn.execute(
+            "select * from notification where principal_id = %s and dedupe_key = %s", (w.ben, f"st_bob_{w.tag}")
+        ).fetchone()
+        assert not (row_ben and nd.visible(conn, row_ben))
+        # Even if a row already existed (Ada had the label when created) and the label is later removed:
+        notify(
+            conn, [w.ada], kind="monitor.alert", severity="alert",
+            title=f"Alert SECRET_DEAL_{w.tag}", safe_title="",
+            space_id=w.room, epoch=1, label_ids=[w.deal], dedupe_key=f"st_ada_{w.tag}",
+        )
+    assert any(f"SECRET_DEAL_{w.tag}" in n["title"] for n in w.news(w.ada))
+    _ok(w.s.post("/v1/entitlements/events", json={"principal_id": w.ada, "group_id": f"deal_{w.tag}", "op": "remove"}))
+    with w.tx() as conn:
+        row_ada = conn.execute(
+            "select * from notification where principal_id = %s and dedupe_key = %s", (w.ada, f"st_ada_{w.tag}")
+        ).fetchone()
+        assert row_ada is not None and not nd.visible(conn, row_ada)
+    assert not any(f"SECRET_DEAL_{w.tag}" in n["title"] for n in w.news(w.ada))
+    assert not any(f"SECRET_DEAL_{w.tag}" in n["title"] for n in w.news(w.ben))
+
+
+def test_brief_hides_restricted_grid_columns_personal_titles_and_inactive_users(w):
+    """Access H5.4, M2, L2: brief._grids enforces grid_column & artifact labels, personal workspace auto-titles never leave the app, and send_briefs skips inactive users."""
+    from session_svc.brief import build_brief, outside_brief
+    from session_svc.notify import notify
+    from session_svc.notify_delivery import outside_message
+
+    # 1) H5.4: brief._grids must not count answered/flagged cells in columns or artifacts the viewer cannot read.
+    art_pub = _ok(
+        w.s.post(
+            f"/v1/spaces/{w.room}/uploads",
+            json={
+                "uploaded_by": w.ada, "uri": f"file:///tmp/gp_{w.tag}.txt", "name": f"gp_{w.tag}.txt", "kind": "text",
+                "size_bytes": 10, "chunks": [{"ord": 0, "page": 1, "text": "Public"}],
+            },
+        )
+    )["artifact_id"]
+    grid_id = _ok(
+        w.s.post(
+            f"/v1/spaces/{w.room}/grids",
+            json={
+                "created_by": w.ada,
+                "title": f"Mixed Grid {w.tag}",
+                "questions": [
+                    {"title": "PublicQ", "question": "Public?", "answer_type": "text"},
+                    {"title": "SecretQ", "question": "Secret?", "answer_type": "text"},
+                ],
+                "artifact_ids": [art_pub],
+            },
+        )
+    )["grid_id"]
+    g_ada = _ok(w.s.get(f"/v1/grids/{grid_id}", params={"viewer": w.ada}))
+    col_sec = g_ada["columns"][1]["column_id"]
+    row_pub = _ok(w.s.get(f"/v1/grids/{grid_id}/rows", params={"viewer": w.ada}))["rows"][0]["row_id"]
+    with w.tx() as conn:
+        conn.execute("update grid_column set label_ids = %s where column_id = %s", ([w.deal], col_sec))
+        conn.execute(
+            "update grid_cell set state = 'answered', flag = 'agent', flag_reason = 'secret' where row_id = %s and column_id = %s",
+            (row_pub, col_sec),
+        )
+        conn.execute("update grid set updated_at = now() where grid_id = %s", (grid_id,))
+        br_ben = build_brief(conn, w.ben)
+    grid_sec = next((sec for sec in br_ben["sections"] if sec["id"] == "grids"), None)
+    assert not [ln for ln in (grid_sec["lines"] if grid_sec else []) if grid_id in (ln.get("link") or "")]
+
+    # 2) M2: Personal session auto-titled from first prompt never leaks into outside_brief or allow_body=False notifications.
+    secret_prompt = f"Acquisition bid for Project Zeus {w.tag}"
+    ps_titled = _ok(w.s.post("/v1/spaces", json={"kind": "personal", "name": "New chat", "created_by": w.ada}))["space_id"]
+    with w.tx() as conn:
+        conn.execute("update space set title_customized = false where space_id = %s", (ps_titled,))
+    _ok(w.s.post(f"/v1/spaces/{ps_titled}/messages", json={"author": w.ada, "kind": "chat", "body": {"text": secret_prompt}}))
+    art_p = _ok(
+        w.s.post(
+            f"/v1/spaces/{ps_titled}/uploads",
+            json={"uploaded_by": w.ada, "uri": f"file:///tmp/pt_{w.tag}.txt", "name": "p.txt", "kind": "text", "size_bytes": 10, "chunks": [{"ord": 0, "text": "x"}]},
+        )
+    )["artifact_id"]
+    g_p = _ok(
+        w.s.post(
+            f"/v1/spaces/{ps_titled}/grids",
+            json={"created_by": w.ada, "title": "SecretGridTitle", "questions": [{"title": "Q", "question": "Q?", "answer_type": "text"}], "artifact_ids": [art_p]},
+        )
+    )["grid_id"]
+    with w.tx() as conn:
+        conn.execute("update grid_cell set state = 'answered' where grid_id = %s", (g_p,))
+        conn.execute("update grid set updated_at = now() where grid_id = %s", (g_p,))
+        notify(
+            conn, [w.ada], kind="monitor.alert", severity="alert",
+            title=f"Monitor alert in {secret_prompt}", safe_title=f"Monitor alert in {secret_prompt}",
+            space_id=ps_titled, epoch=1, dedupe_key=f"m2_{w.tag}",
+        )
+        n_row = conn.execute("select * from notification where principal_id = %s and dedupe_key = %s", (w.ada, f"m2_{w.tag}")).fetchone()
+        out_msg = outside_message(conn, n_row, allow_body=False)
+        br_ada = build_brief(conn, w.ada)
+        ob_ada = outside_brief(conn, br_ada, allow_body=False)
+    assert "Project Zeus" not in json.dumps(ob_ada)
+    assert "SecretGridTitle" not in json.dumps(ob_ada)
+    assert "Project Zeus" not in out_msg["title"]
+
+    # 3) L2: Deactivated users do not get morning briefs generated by send_briefs.
+    w.prefs(w.cy, brief_enabled=True, brief_days=[1, 2, 3, 4, 5, 6, 7], time_zone="UTC", brief_channels=["email"], brief_when_empty="short")
+    _brief_due(w, w.cy)
+    with w.tx() as conn:
+        conn.execute("update principal set active = false where principal_id = %s", (w.cy,))
+    try:
+        w.job("morning-brief")
+        with w.tx() as conn:
+            assert conn.execute("select 1 from morning_brief where principal_id = %s", (w.cy,)).fetchone() is None
+    finally:
+        with w.tx() as conn:
+            conn.execute("update principal set active = true where principal_id = %s", (w.cy,))

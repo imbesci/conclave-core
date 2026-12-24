@@ -138,7 +138,7 @@ def _on_message(conn, e: dict) -> None:
 
 def _on_comment(conn, e: dict) -> None:
     c = conn.execute(
-        """select c.*, s.name as space_name, a.name as file_name, a.uploaded_by, a.task_id,
+        """select c.*, s.name as space_name, s.kind as space_kind, a.name as file_name, a.uploaded_by, a.task_id,
                   a.epoch as file_epoch, a.label_ids as file_labels,
                   root.epoch as root_epoch, root.label_ids as root_labels
            from artifact_comment c join space s on s.space_id = c.space_id join artifact a on a.artifact_id = c.artifact_id
@@ -172,10 +172,11 @@ def _on_comment(conn, e: dict) -> None:
     eff_epoch = min(int(c["epoch"]), int(c["file_epoch"]), int(c["root_epoch"]) if c["root_epoch"] is not None else int(c["epoch"]))
     labels = sorted(set(c["label_ids"] or []) | set(c["file_labels"] or []) | set(c["root_labels"] or []))
     author = _name(conn, c["author"])
+    where = "" if c["space_kind"] == "personal" else f" in {c['space_name']}"
     to = [p for p in ([owner] if owner else []) + earlier if p != c["author"] and p not in told]
     notify(
         conn, _can_read(conn, to, labels), kind="comment", title=f"{author} commented on {c['file_name']}",
-        safe_title=f"{author} commented on a file in {c['space_name']}", body=c["body"][:400],
+        safe_title=f"{author} commented on a file{where}", body=c["body"][:400],
         link=f"/spaces/{c['space_id']}/artifacts/{c['artifact_id']}?comment={c['parent_comment_id'] or c['comment_id']}",
         space_id=c["space_id"], epoch=eff_epoch,
         label_ids=labels, dedupe_key=f"comment:{c['comment_id']}", group_key=f"comment:{c['series_id']}",

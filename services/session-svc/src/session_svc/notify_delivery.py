@@ -219,8 +219,38 @@ def _prepare(conn, r: dict, firm: dict, gathered: set[str]) -> tuple[dict | None
     return {**message, "id": n["notification_id"], "to": _address(conn, person, r)}, ""
 
 
+def approval_notification_visible(conn, n: dict, *, for_delivery: bool = False) -> bool:
+    """An ``approval.waiting`` notification is shown and sent only while the person can still decide it
+    (or, once settled in-app, only if they requested or decided a stage)."""
+    if n["kind"] != "approval.waiting":
+        return True
+    source = n.get("source") if isinstance(n.get("source"), dict) else {}
+    approval_id = str(source.get("approval_id") or "")
+    if not approval_id:
+        return True
+    from .approval_engine import can_decide_approval_stage
+    from .notify_events import load_approval
+
+    a = load_approval(conn, approval_id)
+    if not a:
+        return False
+    pid = n["principal_id"]
+    settled = bool(n.get("settled"))
+    if for_delivery or not settled:
+        return (
+            not settled
+            and a["status"] == "pending"
+            and a["task_status"] == "running"
+            and can_decide_approval_stage(conn, a, pid)[0]
+        )
+    stages = a.get("stages") or []
+    if any(isinstance(s, dict) and s.get("decided_by") == pid for s in stages):
+        return True
+    return a["approver"] == pid
+
+
 def visible(conn, n: dict) -> bool:
-    """The same rule as ``read_state.VISIBLE_SQL``, for one row."""
+    """The same rule as ``read_state.VISIBLE_SQL``, for one row right before external delivery."""
     if n["space_id"]:
         m = conn.execute(
             """select m.joined_epoch, s.kind from space_member m join space s using (space_id)
@@ -229,7 +259,25 @@ def visible(conn, n: dict) -> bool:
         ).fetchone()
         if not m or (m["kind"] == "private" and n["epoch"] is not None and n["epoch"] < m["joined_epoch"]):
             return False
-    return not n["safe_title"] or label_set_readable(n["label_ids"], viewer_permitted(conn, n["principal_id"]))
+    if not label_set_readable(n["label_ids"], viewer_permitted(conn, n["principal_id"])):
+        return False
+    return approval_notification_visible(conn, n, for_delivery=True)
+
+
+def safe_outside_title(conn, n: dict) -> str:
+    """Title allowed to leave the app when message bodies are off: never exposes a personal workspace's auto-title."""
+    raw = str(n.get("safe_title") or n.get("title") or "")
+    space_id = n.get("space_id")
+    if space_id and raw:
+        s = conn.execute("select kind, name from space where space_id = %s", (space_id,)).fetchone()
+        if s and s["kind"] == "personal" and s["name"] and s["name"] in raw:
+            name = s["name"]
+            for needle in (f" in {name}", f" ({name})", f": {name}"):
+                if needle in raw:
+                    raw = raw.replace(needle, "")
+            if name in raw:
+                raw = raw.replace(name, "your workspace")
+    return raw.strip() or "New Conclave notification"
 
 
 def _restricted(conn, label_ids: list[int]) -> bool:
@@ -258,7 +306,7 @@ def outside_message(conn, n: dict, allow_body: bool) -> dict[str, Any]:
         if msg and message_egress_block(conn, msg):
             full = False
     return {
-        "title": n["title"] if full else (n["safe_title"] or n["title"]),
+        "title": n["title"] if full else safe_outside_title(conn, n),
         "body": n["body"][:600] if full else "",
         "label": _NAMES[category_of(n["kind"], n["severity"])],
         "path": n["link"] or "/notifications",
@@ -295,7 +343,7 @@ def _gather(conn, r: dict, gathered: set[str]) -> dict | None:
         "title": f"{len(shown)} new notifications", "body": "", "label": "", "path": "/notifications",
         "link": public_url("/notifications"), "urgent": False, "kind": "summary", "source": {},
         "items": [
-            {"title": n["safe_title"] or n["title"], "link": public_url(n["link"] or "/notifications")} for n in shown[:8]
+            {"title": safe_outside_title(conn, n), "link": public_url(n["link"] or "/notifications")} for n in shown[:8]
         ],
     }
 

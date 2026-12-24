@@ -70,7 +70,7 @@ def notify(
             if not member or (member["kind"] == "private" and epoch is not None and epoch < member["joined_epoch"]):
                 continue
         readable = not labels or set(labels) <= viewer_permitted(conn, pid)
-        if safe_title and not readable:
+        if not readable:
             continue
         kept_body = body[:2000] if readable else ""
         if group_key and _add_to_group(

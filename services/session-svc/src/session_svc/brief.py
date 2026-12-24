@@ -98,6 +98,8 @@ def _waiting(conn, r: Reader) -> list[Line]:
 
 @brief_section("alerts", "Alerts", order=20)
 def _alerts(conn, r: Reader) -> list[Line]:
+    from .notify_delivery import safe_outside_title
+
     rows = conn.execute(
         """select x.* from notification x left join space s using (space_id)
            left join space_member sm on sm.space_id = x.space_id and sm.principal_id = x.principal_id
@@ -108,36 +110,52 @@ def _alerts(conn, r: Reader) -> list[Line]:
         (r.principal_id, r.since),
     ).fetchall()
     out = [
-        Line(n["title"], n["link"] or "/notifications", safe=n["safe_title"], at=n["created_at"])
-        for n in rows if not n["safe_title"] or r.can_read(n["label_ids"])
+        Line(n["title"], n["link"] or "/notifications", safe=safe_outside_title(conn, n), at=n["created_at"])
+        for n in rows if r.can_read(n["label_ids"])
     ]
     runs = conn.execute(
-        f"""select p.name, x.label_ids, x.space_id, x.message_id, s.name as space_name, pr.completed_at
+        f"""select p.name, x.label_ids, x.space_id, x.message_id, s.name as space_name, s.kind as space_kind, pr.completed_at
             from playbook_run pr join playbook p using (playbook_id) join message x on x.message_id = pr.delivered_message_id
             {_MEMBER} where pr.status = 'done' and pr.material_change and pr.completed_at > %(since)s
             order by pr.completed_at desc limit 50""",
         {"pid": r.principal_id, "since": r.since},
     ).fetchall()
-    out += [
-        Line(f"“{x['name']}” found a notable change in {x['space_name']}", f"/spaces/{x['space_id']}/messages/{x['message_id']}", at=x["completed_at"])
-        for x in runs if r.can_read(x["label_ids"])
-    ]
+    for x in runs:
+        if not r.can_read(x["label_ids"]):
+            continue
+        where = "" if x["space_kind"] == "personal" else f" in {x['space_name']}"
+        out.append(
+            Line(
+                f"“{x['name']}” found a notable change{where}",
+                f"/spaces/{x['space_id']}/messages/{x['message_id']}",
+                safe=f"A scheduled playbook found a notable change{where}",
+                at=x["completed_at"],
+            )
+        )
     return out
 
 
 @brief_section("mentions", "Mentions you haven’t read", order=30)
 def _mentions(conn, r: Reader) -> list[Line]:
     rows = conn.execute(
-        f"""select x.label_ids, x.space_id, x.message_id, x.created_at, s.name as space_name, p.display_name
+        f"""select x.label_ids, x.space_id, x.message_id, x.created_at, s.name as space_name, s.kind as space_kind, p.display_name
             from message_mention x join message m using (message_id) left join principal p on p.principal_id = m.author
             {_MEMBER} where x.principal_id = %(pid)s and x.read_at is null order by x.created_at desc limit 50""",
         {"pid": r.principal_id},
     ).fetchall()
-    return [
-        Line(f"{x['display_name'] or 'Someone'} mentioned you in {x['space_name']}",
-             f"/spaces/{x['space_id']}/messages/{x['message_id']}", at=x["created_at"])
-        for x in rows if r.can_read(x["label_ids"])
-    ]
+    out: list[Line] = []
+    for x in rows:
+        if not r.can_read(x["label_ids"]):
+            continue
+        where = "" if x["space_kind"] == "personal" else f" in {x['space_name']}"
+        out.append(
+            Line(
+                f"{x['display_name'] or 'Someone'} mentioned you{where}",
+                f"/spaces/{x['space_id']}/messages/{x['message_id']}",
+                at=x["created_at"],
+            )
+        )
+    return out
 
 
 @brief_section("finished", "Finished work", order=40)
@@ -168,10 +186,11 @@ def _finished(conn, r: Reader) -> list[Line]:
            order by created_at desc limit 20""",
         (r.principal_id, r.since),
     ).fetchall()
-    from .notify_delivery import visible
+    from .notify_delivery import safe_outside_title, visible
 
     return out + [
-        Line(n["title"], n["link"] or "/notifications", safe=n["safe_title"], at=n["created_at"]) for n in more if visible(conn, n)
+        Line(n["title"], n["link"] or "/notifications", safe=safe_outside_title(conn, n), at=n["created_at"])
+        for n in more if visible(conn, n)
     ]
 
 
@@ -218,22 +237,29 @@ def _grids(conn, r: Reader) -> list[Line]:
                       count(*) filter (where c.flag <> '')::int as flagged
                from grid_cell c
                join grid_row gr on gr.row_id = c.row_id
+               join grid_column gc on gc.column_id = c.column_id
+               join artifact a on a.artifact_id = gr.artifact_id
                left join grid_answer ans on ans.answer_id = coalesce(c.correction_id, c.answer_id)
-               where c.grid_id = %s and gr.epoch >= %s and gr.label_ids <@ %s::int[]
+               where c.grid_id = %s
+                 and gr.epoch >= %s and gr.label_ids <@ %s::int[]
+                 and gc.epoch >= %s and gc.label_ids <@ %s::int[]
+                 and a.epoch >= %s and a.label_ids <@ %s::int[]
                  and c.label_ids <@ %s::int[]
                  and (ans.answer_id is null or (ans.epoch >= %s and ans.label_ids <@ %s::int[]))""",
-            (g["grid_id"], floor, permitted, permitted, floor, permitted),
+            (g["grid_id"], floor, permitted, floor, permitted, floor, permitted, permitted, floor, permitted),
         ).fetchone()
         answered, flagged = int(counts["answered"] or 0), int(counts["flagged"] or 0)
         if not answered and not flagged:
             continue
         bits = [f"{answered} answered" if answered else "", f"{flagged} flagged" if flagged else ""]
         detail = ", ".join(b for b in bits if b)
+        where = "" if g["space_kind"] == "personal" else f" in {g['space_name']}"
+        text_where = "" if g["space_kind"] == "personal" else f" ({g['space_name']})"
         out.append(
             Line(
-                f"{g['title']} ({g['space_name']}): {detail}",
+                f"{g['title']}{text_where}: {detail}",
                 f"/grids/{g['grid_id']}",
-                safe=f"Review grid updated in {g['space_name']}",
+                safe=f"Review grid updated{where}",
                 at=g["updated_at"],
             )
         )
@@ -280,7 +306,7 @@ def _today(conn, r: Reader) -> list[Line]:
     midnight = datetime.combine(r.now.astimezone(r.tz).date() + timedelta(days=1), time(0), tzinfo=r.tz)
     out: list[Line] = []
     rows = conn.execute(
-        """select distinct on (coalesce(p.division_id, ''), p.slug) p.*, s.name as space_name
+        """select distinct on (coalesce(p.division_id, ''), p.slug) p.*, s.name as space_name, s.kind as space_kind
            from playbook p join space s using (space_id) join space_member sm using (space_id)
            where sm.principal_id = %s order by coalesce(p.division_id, ''), p.slug, p.version desc limit 200""",
         (r.principal_id,),
@@ -288,8 +314,16 @@ def _today(conn, r: Reader) -> list[Line]:
     for p in rows:
         if not p["schedule_enabled"] or not (p["schedule_cron"] or "").strip() or not can_view_playbook(conn, p, r.principal_id):
             continue
+        where = "" if p["space_kind"] == "personal" else f" in {p['space_name']}"
         for at in cron_times(p["schedule_cron"], ZoneInfo(p["schedule_timezone"] or "America/New_York"), r.now, midnight, 1):
-            out.append(Line(f"{at.astimezone(r.tz):%H:%M} {p['name']} in {p['space_name']}", f"/spaces/{p['space_id']}", at=at))
+            out.append(
+                Line(
+                    f"{at.astimezone(r.tz):%H:%M} {p['name']}{where}",
+                    f"/spaces/{p['space_id']}",
+                    safe=f"{at.astimezone(r.tz):%H:%M} Scheduled playbook{where}",
+                    at=at,
+                )
+            )
     for x in _monitors(conn, r, "x.state = 'watching' and x.next_check_at >= %(now)s and x.next_check_at < %(end)s", {"now": r.now, "end": midnight}):
         out.append(Line(f"{x['next_check_at'].astimezone(r.tz):%H:%M} Monitor: {x['name']}", f"/monitors/{x['monitor_id']}",
                         safe=f"{x['next_check_at'].astimezone(r.tz):%H:%M} A monitor checks", at=x["next_check_at"]))
@@ -364,7 +398,8 @@ def send_briefs(conn) -> int:
     now = datetime.now(UTC)
     due = conn.execute(
         """select np.* from notification_preference np join principal p using (principal_id)
-           where np.brief_enabled and np.next_brief_at <= now() order by np.next_brief_at limit 100 for update of np skip locked"""
+           where np.brief_enabled and np.next_brief_at <= now() and p.active and not p.is_service
+           order by np.next_brief_at limit 100 for update of np skip locked"""
     ).fetchall()
     sent = 0
     for pref in due:
