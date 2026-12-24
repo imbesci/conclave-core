@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from .bridge import dispatch_pending_bridge_deliveries, publish_space_answer_to_bridges
 from .citations_api import _task_sources
 from .compliance import expire_wall_crossings
-from .config_api import can_decide_approval_stage, latest_platform_config
+from .config_api import latest_platform_config
 from .epochs import epoch_info, members
 from .helpers import (
     _context_label_set,
@@ -347,27 +347,20 @@ def build_tasks_router(db: Database) -> APIRouter:
             ]
             label_ids = _context_label_set(conn, task)
             can_read_context = label_set_readable(label_ids, mine)
-            viewer_row = conn.execute(
-                "select is_compliance, active from principal where principal_id = %s", (viewer,)
-            ).fetchone()
-            viewer_is_comp = bool(
-                viewer_row and viewer_row.get("is_compliance") and viewer_row.get("active", True)
-            )
-            raw_approvals = (
-                conn.execute(
-                    "select approval_id, task_id, approver, tool, summary, status, policy_id, stages, current_stage, expires_at, decision_reason, created_at, decided_at from approval where task_id = any(%s) order by created_at",
-                    ([c["task_id"] for c in children],),
-                ).fetchall()
-                if (can_read_context or viewer_is_comp)
-                else []
-            )
-            # C1: strip full draft `body` from task-details approvals unless viewer is the approver,
-            # an eligible current-stage approver, or active Compliance.
+            from .viewer_access import compliance_may_see_space_item, viewer_may_read_approval
+
+            all_task_approvals = conn.execute(
+                "select approval_id, task_id, approver, tool, summary, status, policy_id, stages, current_stage, expires_at, decision_reason, created_at, decided_at from approval where task_id = any(%s) order by created_at",
+                ([c["task_id"] for c in children],),
+            ).fetchall()
+            # C1 + single Compliance rule: strip full draft `body` unless viewer is authorized via
+            # viewer_may_read_approval; only show context-restricted approvals when Compliance oversight applies.
             approvals = []
-            for ap in raw_approvals:
+            for ap in all_task_approvals:
+                if not can_read_context and not compliance_may_see_space_item(conn, space, viewer, approval=ap):
+                    continue
                 summary = dict(ap["summary"]) if isinstance(ap["summary"], dict) else {}
-                ok_stage, _ = can_decide_approval_stage(conn, ap, viewer)
-                if ap["approver"] != viewer and not ok_stage and not viewer_is_comp:
+                if not viewer_may_read_approval(conn, ap, viewer):
                     summary.pop("body", None)
                 approvals.append({**ap, "summary": summary})
             prompt_msg = conn.execute(

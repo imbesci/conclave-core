@@ -615,15 +615,19 @@ def build_compliance_router(db: Database) -> APIRouter:
           `viewer_permitted`); cross-space source task trees, approvals, and release justifications are never leaked.
         """
         with db.tx() as conn:
-            from .viewer_access import require_active_principal
+            from .viewer_access import (
+                compliance_may_see_space_item,
+                require_active_principal,
+                thread_root_visible,
+            )
 
             person = require_active_principal(conn, viewer)
             expire_wall_crossings(conn, principal_id=viewer)
-            is_comp = bool(person["is_compliance"])
             mine = set(viewer_permitted(conn, viewer))
 
             msg = None
             art = None
+            apr = None
             root_task_id = None
             space_id = None
             target_epoch = None
@@ -640,24 +644,10 @@ def build_compliance_router(db: Database) -> APIRouter:
                     t = conn.execute(
                         "select root_task_id, space_id, thread_root_id from task where task_id = %s", (msg["task_id"],)
                     ).fetchone()
-                    if t and (is_comp or t["space_id"] == space_id):
+                    if t and t["space_id"] == space_id:
                         root_task_id = t["root_task_id"]
-                        if not target_thread_root_id and t["space_id"] == space_id:
+                        if not target_thread_root_id:
                             target_thread_root_id = t.get("thread_root_id")
-                # Only Compliance may traverse cross-space source_message_id / shared_from_message_id back to another space.
-                if is_comp and not root_task_id:
-                    orig_id = msg["body"].get("source_message_id") or msg["body"].get(
-                        "shared_from_message_id"
-                    )
-                    if orig_id:
-                        orig = conn.execute(
-                            "select task_id from message where message_id = %s", (orig_id,)
-                        ).fetchone()
-                        if orig and orig["task_id"]:
-                            t = conn.execute(
-                                "select root_task_id from task where task_id = %s", (orig["task_id"],)
-                            ).fetchone()
-                            root_task_id = t["root_task_id"] if t else None
             elif artifact_id:
                 art = conn.execute("select * from artifact where artifact_id = %s", (artifact_id,)).fetchone()
                 if not art:
@@ -667,7 +657,7 @@ def build_compliance_router(db: Database) -> APIRouter:
                     t = conn.execute(
                         "select root_task_id, space_id from task where task_id = %s", (art["task_id"],)
                     ).fetchone()
-                    if t and (is_comp or t["space_id"] == space_id):
+                    if t and t["space_id"] == space_id:
                         root_task_id = t["root_task_id"]
             elif approval_id:
                 apr = conn.execute("select * from approval where approval_id = %s", (approval_id,)).fetchone()
@@ -702,22 +692,16 @@ def build_compliance_router(db: Database) -> APIRouter:
                 "select joined_epoch from space_member where space_id = %s and principal_id = %s",
                 (space_id, viewer),
             ).fetchone()
-            allow_comp_lineage = is_comp
-            if is_comp and space["kind"] == "personal" and not mem:
-                # Zero personal-workspace god-mode: Compliance may inspect lineage on a personal session
-                # ONLY when that item is part of a submitted Controlled Release request.
-                has_release = False
-                if message_id:
-                    has_release = bool(
-                        conn.execute(
-                            "select 1 from release_request where source_message_id = %s or released_message_id = %s limit 1",
-                            (message_id, message_id),
-                        ).fetchone()
-                    )
-                allow_comp_lineage = has_release
+            allow_comp_lineage = compliance_may_see_space_item(
+                conn,
+                space,
+                viewer,
+                person=person,
+                message_id=message_id,
+                approval=apr,
+                task_id=root_task_id if (task_id or approval_id) else None,
+            )
             if not allow_comp_lineage:
-                from .viewer_access import thread_root_visible
-
                 min_ep = int(mem["joined_epoch"]) if (mem and space["kind"] == "private") else 0
                 if not mem or target_epoch < min_ep:
                     raise HTTPException(404, "not found")
@@ -726,6 +710,29 @@ def build_compliance_router(db: Database) -> APIRouter:
                 if not thread_root_visible(conn, space, min_ep, mine, target_thread_root_id):
                     raise HTTPException(404, "not found")
             else:
+                # Only authorized Compliance oversight may traverse cross-space task/release provenance.
+                if msg and not root_task_id:
+                    if msg["task_id"]:
+                        t = conn.execute(
+                            "select root_task_id from task where task_id = %s", (msg["task_id"],)
+                        ).fetchone()
+                        root_task_id = t["root_task_id"] if t else None
+                    if not root_task_id:
+                        orig_id = msg["body"].get("source_message_id") or msg["body"].get("shared_from_message_id")
+                        if orig_id:
+                            orig = conn.execute(
+                                "select task_id from message where message_id = %s", (orig_id,)
+                            ).fetchone()
+                            if orig and orig["task_id"]:
+                                t = conn.execute(
+                                    "select root_task_id from task where task_id = %s", (orig["task_id"],)
+                                ).fetchone()
+                                root_task_id = t["root_task_id"] if t else None
+                elif art and not root_task_id and art["task_id"]:
+                    t = conn.execute(
+                        "select root_task_id from task where task_id = %s", (art["task_id"],)
+                    ).fetchone()
+                    root_task_id = t["root_task_id"] if t else None
                 # Audit every Compliance lineage inspection in the WORM audit_event stream.
                 conn.execute(
                     "insert into audit_event (stream, record_id, op, record) values ('lineage_access', %s, 'read', %s)",
@@ -742,6 +749,8 @@ def build_compliance_router(db: Database) -> APIRouter:
                         ),
                     ),
                 )
+
+            comp_view = allow_comp_lineage
 
             nodes: list[dict[str, Any]] = []
             edges: list[dict[str, str]] = []
@@ -765,7 +774,7 @@ def build_compliance_router(db: Database) -> APIRouter:
             )
 
             label_map: dict[int, dict] = {}
-            if is_comp and target_labels:
+            if comp_view and target_labels:
                 for lr in conn.execute(
                     "select label_id, all_of, any_of from label where label_id = any(%s)", (target_labels,)
                 ).fetchall():
@@ -803,7 +812,7 @@ def build_compliance_router(db: Database) -> APIRouter:
                     """,
                     (root_task_id,),
                 ).fetchall()
-                if is_comp:
+                if comp_view:
                     all_lids = sorted({r["label_id"] for r in reads})
                     if all_lids:
                         for lr in conn.execute(
@@ -811,12 +820,12 @@ def build_compliance_router(db: Database) -> APIRouter:
                         ).fetchall():
                             label_map[lr["label_id"]] = {"all_of": lr["all_of"], "any_of": lr["any_of"]}
                 for r in reads:
-                    if not is_comp and r["label_id"] not in mine:
+                    if not comp_view and r["label_id"] not in mine:
                         continue
                     ref = r["object_ref"] or "derived"
                     sid = f"source:{r['server']}:{ref}"
                     meta: dict[str, Any] = {"server": r["server"], "object_ref": ref}
-                    if is_comp:
+                    if comp_view:
                         meta["label_id"] = r["label_id"]
                         meta["label"] = label_map.get(r["label_id"])
                     add_node(sid, "source", f"{ref} ({r['server']})", **meta)
@@ -827,7 +836,7 @@ def build_compliance_router(db: Database) -> APIRouter:
                     "select * from artifact where task_id = any(%s) order by created_at", (tids,)
                 ).fetchall()
                 for a in arts:
-                    if not is_comp and (
+                    if not comp_view and (
                         a["space_id"] != space_id or not label_set_readable(a["label_ids"], mine)
                     ):
                         continue
@@ -846,7 +855,7 @@ def build_compliance_router(db: Database) -> APIRouter:
                     "select * from approval where task_id = any(%s) order by created_at", (tids,)
                 ).fetchall()
                 for ap in aprs:
-                    if not is_comp and ap["approver"] != viewer:
+                    if not comp_view and ap["approver"] != viewer:
                         continue
                     apid = f"approval:{ap['approval_id']}"
                     add_node(
@@ -868,7 +877,7 @@ def build_compliance_router(db: Database) -> APIRouter:
                     (tids,),
                 ).fetchall()
                 for dm in msgs:
-                    if not is_comp and (
+                    if not comp_view and (
                         dm["space_id"] != space_id or not label_set_readable(dm["label_ids"], mine)
                     ):
                         continue
@@ -905,7 +914,7 @@ def build_compliance_router(db: Database) -> APIRouter:
                             "approver": rr["approver"],
                             "decided_at": rr["decided_at"],
                         }
-                        if is_comp:
+                        if comp_view:
                             rel_meta["justification"] = rr["justification"]
                             edges.append(
                                 {
@@ -916,7 +925,7 @@ def build_compliance_router(db: Database) -> APIRouter:
                             )
                         add_node(rnid, "release", f"Compliance release by {rr['approver']}", **rel_meta)
                         edges.append({"from": rnid, "to": mid, "relation": "released_as"})
-                elif is_comp and msg["body"].get("shared_from_message_id"):
+                elif comp_view and msg["body"].get("shared_from_message_id"):
                     edges.append(
                         {
                             "from": f"message:{msg['body']['shared_from_message_id']}",
@@ -933,12 +942,12 @@ def build_compliance_router(db: Database) -> APIRouter:
                 edges.append({"from": space_node, "to": aid, "relation": "belongs_to"})
 
         return {
-            "compliance_view": is_comp,
+            "compliance_view": comp_view,
             "space_id": space_id,
             "epoch": target_epoch,
             "nodes": nodes,
             "edges": edges,
-            "labels": list(label_map.values()) if is_comp else None,
+            "labels": list(label_map.values()) if comp_view else None,
         }
 
     # ------------------------------------------------- multi-compartment ethical walls

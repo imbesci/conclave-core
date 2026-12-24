@@ -248,18 +248,11 @@ def build_approvals_router(db: Database) -> APIRouter:
             if not row:
                 raise HTTPException(404, "unknown approval")
             if viewer:
-                from .viewer_access import require_active_principal
+                from .viewer_access import require_active_principal, viewer_may_read_approval
 
                 p = require_active_principal(conn, viewer)
-                expire_wall_crossings(conn, principal_id=viewer)
-                if row["approver"] != viewer:
-                    ok_stage, _ = can_decide_approval_stage(conn, row, viewer)
-                    decided_stage = any(
-                        isinstance(st, dict) and st.get("decided_by") == viewer for st in (row.get("stages") or [])
-                    )
-                    is_comp = bool(p.get("is_compliance"))
-                    if not ok_stage and not decided_stage and not is_comp:
-                        raise HTTPException(403, "only an authorized approver may inspect this approval draft")
+                if not viewer_may_read_approval(conn, row, viewer, person=p):
+                    raise HTTPException(403, "only an authorized approver may inspect this approval draft")
             return row
 
 
@@ -290,19 +283,26 @@ def build_approvals_router(db: Database) -> APIRouter:
                 (status, status),
             ).fetchall()
             if status != "pending":
+                from .viewer_access import viewer_may_read_approval
+
                 return [
                     r
                     for r in rows
-                    if r["approver"] == principal_id
-                    or any(
-                        isinstance(st, dict) and st.get("decided_by") == principal_id
-                        for st in (r.get("stages") or [])
+                    if (
+                        r["approver"] == principal_id
+                        or any(
+                            isinstance(st, dict) and st.get("decided_by") == principal_id
+                            for st in (r.get("stages") or [])
+                        )
                     )
+                    and viewer_may_read_approval(conn, r, principal_id)
                 ]
+            from .viewer_access import viewer_may_read_approval
+
             eligible: list[dict] = []
             for r in rows:
                 ok, _ = can_decide_approval_stage(conn, r, principal_id)
-                if ok:
+                if ok and viewer_may_read_approval(conn, r, principal_id):
                     eligible.append(r)
             return eligible
 
