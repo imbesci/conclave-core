@@ -29,11 +29,10 @@ from . import scenario_xlsx as xlsx
 from .artifacts_api import _scan_inline_dlp, _task_taint_labels
 from .compliance import expire_wall_crossings
 from .config_api import check_tool_policy_allowed
-from .epochs import epoch_info
 from .evidence import check_evidence, source_text
-from .helpers import _principal, _space
+from .helpers import _principal
 from .live import hub
-from .room_files import log_reads
+from .room_files import active_task, log_reads
 from .stored_files import (
     MAX_CHUNK_CHARS,
     StoredFile,
@@ -500,23 +499,12 @@ def _check_and_enrich_agent_sources(
     return extra_labels, problems, warnings
 
 
-def _require_active_task(conn, task_id: str, tool: str) -> tuple[dict, dict, dict, set[int]]:
-    task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
-    if not task:
-        raise HTTPException(404, "unknown task")
-    space = _space(conn, task["space_id"], for_update=False)
-    ep = epoch_info(conn, space["space_id"], task["epoch"])
-    if (
-        task["status"] != "running"
-        or task["epoch"] != space["current_epoch"]
-        or not ep
-        or ep["end_reason"] == "revocation"
-    ):
-        raise HTTPException(409, "task is no longer active in the current epoch")
+def _require_active_task(conn, task_id: str, tool: str) -> tuple[dict, dict, int, set[int]]:
+    task, space, min_ep, permitted = active_task(conn, task_id)
     blocked = check_tool_policy_allowed(conn, task, space, tool)
     if blocked:
         raise HTTPException(403, blocked)
-    return dict(task), dict(space), dict(ep), set(ep["permitted_label_ids"])
+    return dict(task), dict(space), min_ep, permitted
 
 
 def _merge_human_changes(parent_doc: dict[str, Any], body: HumanScenarioVersionIn, actor: dict[str, Any]) -> dict[str, Any]:
@@ -929,7 +917,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
         """Agent tool `scenarios.read`: read a visible calculator in the task's room and record taint."""
         _reject_nul(task_id, scenario_id)
         with db.tx() as conn:
-            task, space, _ep, permitted = _require_active_task(conn, task_id, "scenarios.read")
+            task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.read")
             art = conn.execute(
                 "select * from artifact where artifact_id = %s and space_id = %s and kind = %s",
                 (scenario_id, space["space_id"], SCENARIO_KIND),
@@ -947,7 +935,6 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 ).fetchone()
             if not art:
                 raise HTTPException(404, "calculator not found")
-            min_ep = _room_file_min_epoch(conn, space)
             if space["kind"] == "private" and (art["epoch"] < min_ep or art["epoch"] > task["epoch"]):
                 raise HTTPException(404, "calculator not found")
             if not label_set_readable(art["label_ids"], permitted):
@@ -989,7 +976,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
         _reject_nul(task_id, scenario_id, body.model_dump())
         # Phase 1: check visibility and commit parent taint before validating edits (so failed probes cannot read without taint).
         with db.tx() as conn:
-            task, space, _ep, permitted = _require_active_task(conn, task_id, "scenarios.update")
+            task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.update")
             parent = conn.execute(
                 "select * from artifact where artifact_id = %s and space_id = %s and kind = %s",
                 (scenario_id, space["space_id"], SCENARIO_KIND),
@@ -1006,7 +993,6 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 ).fetchone()
             if not parent:
                 raise HTTPException(404, "calculator not found")
-            min_ep = _room_file_min_epoch(conn, space)
             if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > task["epoch"]):
                 raise HTTPException(404, "calculator not found")
             if not label_set_readable(parent["label_ids"], permitted):
@@ -1028,14 +1014,13 @@ def build_scenarios_router(db: Database) -> APIRouter:
 
         # Phase 2: re-check task/epoch atomically, validate, check sources/DLP, lock series, and insert v(N+1).
         with db.tx() as conn:
-            task, space, _ep, permitted = _require_active_task(conn, task_id, "scenarios.update")
+            task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.update")
             parent = conn.execute(
                 "select * from artifact where artifact_id = %s and space_id = %s and kind = %s",
                 (parent_art_id, space["space_id"], SCENARIO_KIND),
             ).fetchone()
             if not parent:
                 raise HTTPException(404, "calculator not found")
-            min_ep = _room_file_min_epoch(conn, space)
             if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > task["epoch"]):
                 raise HTTPException(404, "calculator not found")
             if not label_set_readable(parent["label_ids"], permitted):

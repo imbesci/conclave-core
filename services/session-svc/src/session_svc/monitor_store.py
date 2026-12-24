@@ -25,10 +25,13 @@ class Viewer:
     principal_id: str
     min_epoch: int
     permitted: frozenset[int]
+    max_epoch: int = 2**31 - 1
 
     def may_read(self, row: dict) -> bool:
-        return row["epoch"] is not None and row["epoch"] >= self.min_epoch and label_set_readable(
-            row["label_ids"], self.permitted
+        return (
+            row["epoch"] is not None
+            and self.min_epoch <= row["epoch"] <= self.max_epoch
+            and label_set_readable(row["label_ids"], self.permitted)
         )
 
 
@@ -97,24 +100,38 @@ def reading_floor(conn, m: dict, kind: str) -> int:
     return int(row["e"])
 
 
-def last_values(conn, monitor_id: str, floor: int, permitted: frozenset[int] | set[int] | list[int]) -> dict:
+def last_values(
+    conn,
+    monitor_id: str,
+    floor: int,
+    permitted: frozenset[int] | set[int] | list[int],
+    *,
+    ceiling: int = 2**31 - 1,
+) -> dict:
     """The newest confirmed reading of each subject and figure, by ``(subject_id, figure_id)``."""
     rows = conn.execute(
         """select distinct on (subject_id, figure_id) * from monitor_reading
-           where monitor_id = %s and status = 'value' and epoch >= %s and label_ids <@ %s::int[]
+           where monitor_id = %s and status = 'value' and epoch between %s and %s and label_ids <@ %s::int[]
            order by subject_id, figure_id, created_at desc""",
-        (monitor_id, floor, sorted(permitted)),
+        (monitor_id, floor, ceiling, sorted(permitted)),
     ).fetchall()
     return {(r["subject_id"], r["figure_id"]): r for r in rows}
 
 
-def first_values(conn, m: dict, floor: int, permitted: frozenset[int] | set[int] | list[int]) -> dict:
+def first_values(
+    conn,
+    m: dict,
+    floor: int,
+    permitted: frozenset[int] | set[int] | list[int],
+    *,
+    ceiling: int = 2**31 - 1,
+) -> dict:
     """The starting value of each subject and figure, which "since the start" compares with."""
     rows = conn.execute(
         """select distinct on (subject_id, figure_id) * from monitor_reading
-           where monitor_id = %s and status = 'value' and epoch >= %s and label_ids <@ %s::int[] and created_at >= %s
+           where monitor_id = %s and status = 'value' and epoch between %s and %s and label_ids <@ %s::int[] and created_at >= %s
            order by subject_id, figure_id, created_at""",
-        (m["monitor_id"], floor, sorted(permitted), m["baseline_at"]),
+        (m["monitor_id"], floor, ceiling, sorted(permitted), m["baseline_at"]),
     ).fetchall()
     return {(r["subject_id"], r["figure_id"]): r for r in rows}
 
@@ -208,19 +225,19 @@ def summaries(conn, monitors: list[dict], scopes: dict[str, Viewer]) -> list[dic
     out = []
     for m in monitors:
         scope, space = scopes[m["space_id"]], spaces[m["space_id"]]
-        args = (m["monitor_id"], scope.min_epoch, sorted(scope.permitted))
+        args = (m["monitor_id"], scope.min_epoch, scope.max_epoch, sorted(scope.permitted))
         latest = {
             (r["subject_id"], r["figure_id"]): r
             for r in conn.execute(
                 """select distinct on (subject_id, figure_id) * from monitor_reading
-                   where monitor_id = %s and epoch >= %s and label_ids <@ %s::int[]
+                   where monitor_id = %s and epoch between %s and %s and label_ids <@ %s::int[]
                    order by subject_id, figure_id, created_at desc""",
                 args,
             ).fetchall()
         }
-        values = last_values(conn, *args)
+        values = last_values(conn, m["monitor_id"], scope.min_epoch, scope.permitted, ceiling=scope.max_epoch)
         needs_start = any(c.get("since") == "baseline" for c in m["conditions"])
-        starts = first_values(conn, m, scope.min_epoch, scope.permitted) if needs_start else {}
+        starts = first_values(conn, m, scope.min_epoch, scope.permitted, ceiling=scope.max_epoch) if needs_start else {}
         cells = []
         for s in m["subjects"]:
             for f in m["figures"]:
@@ -245,7 +262,7 @@ def summaries(conn, monitors: list[dict], scopes: dict[str, Viewer]) -> list[dic
         ]
         last_alert = conn.execute(
             """select summary, created_at from monitor_alert
-               where monitor_id = %s and epoch >= %s and label_ids <@ %s::int[] order by created_at desc limit 1""",
+               where monitor_id = %s and epoch between %s and %s and label_ids <@ %s::int[] order by created_at desc limit 1""",
             args,
         ).fetchone()
         figure_names = {f["id"]: f["name"] for f in m["figures"]}
@@ -294,13 +311,13 @@ def _next(m: dict) -> datetime | None:
 def detail(conn, m: dict, scope: Viewer) -> dict[str, Any]:
     """One monitor's page: its summary, the history of each figure, past alerts, and recent checks."""
     (out,) = summaries(conn, [m], {m["space_id"]: scope})
-    args = (m["monitor_id"], scope.min_epoch, sorted(scope.permitted))
+    args = (m["monitor_id"], scope.min_epoch, scope.max_epoch, sorted(scope.permitted))
     history: dict[tuple[str, str], list[dict]] = {}
     for r in conn.execute(
         """select * from (
              select *, row_number() over (partition by subject_id, figure_id order by created_at desc) as n
              from monitor_reading
-             where monitor_id = %s and epoch >= %s and label_ids <@ %s::int[] and status = 'value') x
+             where monitor_id = %s and epoch between %s and %s and label_ids <@ %s::int[] and status = 'value') x
            where n <= %s order by created_at""",
         (*args, CHART_POINTS),
     ).fetchall():
@@ -324,7 +341,7 @@ def detail(conn, m: dict, scope: Viewer) -> dict[str, Any]:
     out["alerts"] = conn.execute(
         """select alert_id, subject_id as subject, figure_id as figure, condition_id as condition, summary, evidence,
                   created_at
-           from monitor_alert where monitor_id = %s and epoch >= %s and label_ids <@ %s::int[]
+           from monitor_alert where monitor_id = %s and epoch between %s and %s and label_ids <@ %s::int[]
            order by created_at desc limit 50""",
         args,
     ).fetchall()

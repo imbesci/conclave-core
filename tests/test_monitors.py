@@ -1458,3 +1458,44 @@ def test_monitor_agent_tools_log_reads_even_with_empty_labels(w, tx):
     with tx() as conn:
         n_pause = conn.execute("select count(*)::int as n from read_log where root_task_id = %s and server = 'monitors'", (t_pause,)).fetchone()["n"]
     assert n_pause >= 1
+
+
+def test_stale_or_revoked_agent_task_rejected_on_monitor_endpoints_and_future_epoch_bounded(w, tx):
+    from session_svc.monitor_store import Viewer, detail
+
+    room = _room(w)
+    m_e1 = _create(w, room)
+    tid = _lead(w, room)
+
+    # Member joins -> epoch advances to 2 while tid remains at epoch 1
+    w["s"].post(f"/v1/spaces/{room}/members", json={"principal_id": w["dee"], "added_by": w["ada"]}).raise_for_status()
+    m_e2 = _create(w, room, name="Epoch 2 Watch")
+
+    # All monitor agent endpoints reject stale epoch-1 task with 409
+    assert w["s"].get(f"/v1/tasks/{tid}/monitors").status_code == 409
+    assert w["s"].post(f"/v1/tasks/{tid}/monitors", json=HEADROOM).status_code == 409
+    assert w["s"].post(f"/v1/tasks/{tid}/monitors/{m_e1['monitor_id']}/pause").status_code == 409
+
+    # Even directly through monitor_store, Viewer(max_epoch=1) cannot read epoch-2 monitor or epoch-2 readings/alerts
+    with tx() as conn:
+        mon2 = conn.execute("select * from monitor where monitor_id = %s", (m_e2["monitor_id"],)).fetchone()
+        scope1 = Viewer(w["ada"], 1, frozenset([w["label"]]), max_epoch=1)
+        assert scope1.may_read(mon2) is False
+        mon1 = conn.execute("select * from monitor where monitor_id = %s", (m_e1["monitor_id"],)).fetchone()
+        conn.execute(
+            "insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, trigger, status) values ('mck_fut', %s, %s, 2, '{}', 'manual', 'ok')",
+            (mon1["monitor_id"], room),
+        )
+        conn.execute(
+            "insert into monitor_alert (alert_id, monitor_id, check_id, space_id, epoch, label_ids, subject_id, figure_id, condition_id, summary, dedupe_key) "
+            "values ('mal_fut', %s, 'mck_fut', %s, 2, '{}', %s, %s, %s, 'Future alert', 'fut_k')",
+            (mon1["monitor_id"], room, mon1["subjects"][0]["id"], mon1["figures"][0]["id"], mon1["conditions"][0]["id"]),
+        )
+        det1 = detail(conn, mon1, scope1)
+        assert det1["alerts"] == [] and det1["last_alert"] is None
+
+    # Revocation of current epoch also rejects an active task with 409
+    tid2 = _lead(w, room)
+    with tx() as conn:
+        conn.execute("update epoch set end_reason = 'revocation' where space_id = %s and epoch = 2", (room,))
+    assert w["s"].get(f"/v1/tasks/{tid2}/monitors").status_code == 409
