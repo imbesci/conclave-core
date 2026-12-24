@@ -12,7 +12,7 @@ from typing import Any
 
 from conclave_contracts import server_of_tool
 from conclave_labels import label_set_readable
-from conclave_policy import viewer_permitted
+from conclave_policy import flow_allowed, viewer_permitted
 from conclave_service import new_id
 from fastapi import HTTPException
 
@@ -23,6 +23,7 @@ from .jobs import periodic
 from .verification import (
     _CONTENT,
     PASSING,
+    approval_recipients,
     check_message,
     check_summary,
     claims_of,
@@ -111,10 +112,14 @@ def check_approval(conn, approval: dict, task: dict, *, again: bool = False) -> 
 
 def check_release(conn, release: dict, *, again: bool = False) -> dict:
     src = conn.execute("select * from message where message_id = %s", (release["source_message_id"],)).fetchone()
+    origin = _message_provenance(conn, src)[1] if src else None
+    source_msg = origin if (origin and origin.get("task_id")) else src
     run = (
-        conn.execute("select * from task where task_id = %s", (src["task_id"],)).fetchone() if src and src["task_id"] else None
+        conn.execute("select * from task where task_id = %s", (source_msg["task_id"],)).fetchone()
+        if source_msg and source_msg.get("task_id")
+        else None
     )
-    ours = run and run["space_id"] == src["space_id"]
+    ours = run and source_msg and run["space_id"] == source_msg["space_id"]
     return start_check(
         conn, kind="release", subject_id=release["release_id"], space_id=release["source_space_id"], epoch=src["epoch"],
         label_ids=release["original_label_ids"], sha=text_digest(release["redacted_text"]),
@@ -122,8 +127,16 @@ def check_release(conn, release: dict, *, again: bool = False) -> dict:
     )  # fmt: skip
 
 
+def _release_required(conn, release: dict) -> bool:
+    """True when the release's space OR its forked source message's origin room requires verification."""
+    if _required(conn, "release", release["release_id"], release["source_space_id"]):
+        return True
+    src = conn.execute("select * from message where message_id = %s", (release["source_message_id"],)).fetchone()
+    return bool(src and _message_provenance(conn, src)[0])
+
+
 def release_requested(conn, release: dict) -> None:
-    if room_modes(conn, release["source_space_id"])["effective"] == "required":
+    if _release_required(conn, release):
         check_release(conn, release)
 
 
@@ -158,6 +171,46 @@ def _check_pending_sends(conn) -> int:
 # ---------------------------------------------------------------- the gate
 
 
+def _claims_rest_on_unreadable_sources(conn, check: dict, recipients: list[str]) -> bool:
+    """True if any passing claim in ``check`` cites a source whose read_log label is unreadable by ``recipients``."""
+    rows = conn.execute(
+        """select evidence, calculations from content_claim
+           where check_id = %s and verdict = any(%s)""",
+        (check["check_id"], list(PASSING)),
+    ).fetchall()
+    refs: list[dict] = []
+    for r in rows:
+        for ev in r["evidence"] or []:
+            if isinstance(ev, dict):
+                refs.append(ev)
+        for calc in r["calculations"] or []:
+            if isinstance(calc, dict):
+                for inp in calc.get("inputs") or []:
+                    if isinstance(inp, dict) and isinstance(inp.get("evidence"), dict):
+                        refs.append(inp["evidence"])
+    if not refs:
+        return False
+    task_ids = [t for t in (check.get("root_task_id"), check.get("agent_task_id")) if t]
+    for ev in refs:
+        if ev.get("task_id") and ev["task_id"] not in task_ids:
+            task_ids.append(ev["task_id"])
+    if not task_ids:
+        return False
+    cited_labels: set[int] = set()
+    for ev in refs:
+        srv, obj, art = str(ev.get("server") or ""), str(ev.get("object_ref") or ""), ev.get("artifact_id")
+        if not srv or not (obj or art):
+            continue
+        found = conn.execute(
+            """select distinct label_id from read_log
+               where (root_task_id = any(%s) or task_id = any(%s)) and server = %s
+                 and (object_ref = %s or (%s::text is not null and evidence->>'artifact_id' = %s))""",
+            (task_ids, task_ids, srv, obj, art, art),
+        ).fetchall()
+        cited_labels.update(int(x["label_id"]) for x in found)
+    return bool(cited_labels) and not flow_allowed(conn, cited_labels, recipients)
+
+
 def _problem(conn, kind: str, subject_id: str, sha: str) -> tuple[str, str] | None:
     """Why this content may not go out yet, as a state and a sentence for the approver, or ``None`` if it passed."""
     check = current_check(conn, kind, subject_id)
@@ -181,6 +234,10 @@ def _problem(conn, kind: str, subject_id: str, sha: str) -> tuple[str, str] | No
         content = _CONTENT[kind](conn, subject_id)
         if content and split_claims(content[0], include_fenced=True):
             return "waiting", "The checking rules changed since this was checked. Check it again before approving."
+    if kind == "approval":
+        recipients = approval_recipients(conn, subject_id)
+        if recipients and _claims_rest_on_unreadable_sources(conn, check, recipients):
+            return "needs_look", "This relies on sources that not all recipients are allowed to read."
     return None
 
 
@@ -201,7 +258,7 @@ def require_passed_approval(conn, approval: dict, task: dict) -> None:
 
 
 def require_passed_release(conn, release: dict) -> None:
-    if not _required(conn, "release", release["release_id"], release["source_space_id"]):
+    if not _release_required(conn, release):
         return
     problem = _problem(conn, "release", release["release_id"], text_digest(release["redacted_text"]))
     if problem:
@@ -217,13 +274,53 @@ def approval_requires_in_app_check(conn, approval: dict, space_id: str) -> bool:
     return _problem(conn, "approval", approval["approval_id"], approval["args_digest"]) is not None
 
 
+def _message_provenance(conn, msg: dict) -> tuple[bool, dict | None]:
+    """Trace a message (and any fork chain) to see whether verification is required and find its original message."""
+    needs = False
+    cur: dict | None = msg
+    origin: dict | None = msg
+    seen: set[str] = set()
+    for _ in range(20):
+        if not cur or cur["message_id"] in seen:
+            break
+        seen.add(cur["message_id"])
+        origin = cur
+        body = cur["body"] if isinstance(cur.get("body"), dict) else {}
+        if _required(conn, "message", cur["message_id"], cur["space_id"]) or body.get("verification_required"):
+            needs = True
+        src_space = body.get("forked_from_space_id")
+        if isinstance(src_space, str) and src_space and room_modes(conn, src_space)["effective"] == "required":
+            needs = True
+        src_mid = body.get("forked_from_message_id")
+        if not isinstance(src_mid, str) or not src_mid:
+            break
+        cur = conn.execute("select * from message where message_id = %s", (src_mid,)).fetchone()
+    return needs, origin
+
+
 def message_egress_block(conn, msg: dict, *, start_if_missing: bool = False) -> tuple[str, str] | None:
-    """Why an agent answer may not leave its room (sharing or Teams/Slack bridge), or ``None`` if allowed."""
+    """Why an agent answer may not leave its room (sharing, notifications or Teams/Slack bridge), or ``None`` if allowed."""
     if msg.get("kind") != "agent":
         return None
-    if not _required(conn, "message", msg["message_id"], msg["space_id"]):
+    needs, origin = _message_provenance(conn, msg)
+    if not needs:
         return None
     sha = text_digest(message_text(msg))
+    # First check whether this message itself has a passing check.
+    own = _problem(conn, "message", msg["message_id"], sha)
+    if own is None:
+        return None
+    # If this is a forked copy, check the origin message's check when the text is unchanged.
+    if origin is not None and origin["message_id"] != msg["message_id"]:
+        if text_digest(message_text(origin)) != sha:
+            return "waiting", "This copied answer hasn't been checked against its sources."
+        if start_if_missing:
+            cur = current_check(conn, "message", origin["message_id"])
+            if not cur or cur["content_sha256"] != sha:
+                task = message_run(conn, origin)
+                if task:
+                    check_message(conn, origin, task, requested_by=task["requested_by"])
+        return _problem(conn, "message", origin["message_id"], sha)
     if start_if_missing:
         cur = current_check(conn, "message", msg["message_id"])
         if not cur or cur["content_sha256"] != sha:
@@ -250,9 +347,14 @@ def may_send(conn, approval_id: str, args_digest: str) -> tuple[bool, str]:
         return False, "blocked: this was not approved"
     if row["args_digest"] != args_digest:
         return False, "blocked: the content is not what was approved"
-    check = current_check(conn, "approval", approval_id)
-    if check and check["required"] and _problem(conn, "approval", approval_id, args_digest):
-        return False, "blocked: the content has not passed its check"
+    if leaves_firm(row["tool"]):
+        task = conn.execute("select * from task where task_id = %s", (row["task_id"],)).fetchone()
+        if not task:
+            return False, "blocked: this was not approved"
+        if _required(conn, "approval", approval_id, task["space_id"]) and (
+            _outgoing(row) is None or _problem(conn, "approval", approval_id, args_digest)
+        ):
+            return False, "blocked: the content has not passed its check"
     return True, ""
 
 
@@ -286,7 +388,8 @@ def gate_view(conn, kind: str, subject_id: str, viewer: str) -> dict:
     row, _, sha, space_id, decides = _load(conn, kind, subject_id, viewer, lock=False)
     if kind == "approval" and not leaves_firm(row["tool"]):
         return {"required": False, "state": "not_required", "can_decide": decides, "claims": []}
-    if not _required(conn, kind, subject_id, space_id):
+    is_req = _required(conn, kind, subject_id, space_id) if kind == "approval" else _release_required(conn, row)
+    if not is_req:
         return {"required": False, "state": "not_required", "can_decide": decides, "claims": []}
     if kind == "approval" and _outgoing(row) is None:
         problem = ("failed", "What would be sent isn't recorded with this request, so it can't be checked. Send it back.")
@@ -334,7 +437,8 @@ def check_again(conn, kind: str, subject_id: str, viewer: str) -> dict:
     row, task, _, space_id, _ = _load(conn, kind, subject_id, viewer)
     if row["status"] != "pending" or (kind == "approval" and not leaves_firm(row["tool"])):
         raise HTTPException(409, "this has already been decided")
-    if _required(conn, kind, subject_id, space_id):
+    is_req = _required(conn, kind, subject_id, space_id) if kind == "approval" else _release_required(conn, row)
+    if is_req:
         if kind == "approval":
             check_approval(conn, row, task, again=True)
         else:

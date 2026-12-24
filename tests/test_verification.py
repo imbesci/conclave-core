@@ -361,6 +361,153 @@ def test_the_rule_covers_what_was_already_waiting_or_approved_and_turning_it_off
         v.s.post(f"/v1/tasks/{c['task_id']}/result", json={"error": "stop"})
 
 
+def test_send_check_blocks_when_verification_becomes_required_after_approval(v, world):
+    room = v.room(world["ada"], world["bo"])
+    _, apr = v.email(room, world["ada"], "Northwind leverage is 9.9x.")
+    assert v.decide(apr, world["ada"]).json()["status"] == "approved"
+    # Before flip, relay send-check permits it.
+    ok_before = v.s.get(
+        f"/v1/approvals/{apr['approval_id']}/send-check", params={"args_digest": apr["args_digest"]}
+    ).json()
+    assert ok_before["allowed"] is True
+    # Room turns verification to required before relay drains outbox -> send-check must block.
+    v.s.put(f"/v1/spaces/{room}/verification-setting", json={"principal_id": world["ada"], "mode": "required"}).raise_for_status()
+    blocked = v.s.get(
+        f"/v1/approvals/{apr['approval_id']}/send-check", params={"args_digest": apr["args_digest"]}
+    ).json()
+    assert blocked["allowed"] is False
+
+
+def test_fork_space_cannot_bypass_required_verification_for_sharing_or_release(v, world):
+    room_a = v.room(world["ada"], mode="required")
+    room_b = v.room(world["ada"], world["bo"])
+    msg_a = v.answer(room_a, world["ada"], "Northwind leverage is 9.9x.")
+
+    # Direct share blocked.
+    assert v.s.post(f"/v1/messages/{msg_a}/share", json={"shared_by": world["ada"], "target_space_id": room_b}).status_code == 409
+
+    # Fork Room A into a personal space: verification mode is inherited AND forked answer cannot be shared.
+    fork1 = v.s.post(
+        f"/v1/spaces/{room_a}/fork", json={"actor": world["ada"], "up_to_message_id": msg_a, "name": "Fork 1"}
+    ).json()["space_id"]
+    assert v.s.get(f"/v1/spaces/{fork1}/verification-setting", params={"viewer": world["ada"]}).json()["mode"] == "required"
+    fork1_msg = next(
+        m for m in v.s.get(f"/v1/spaces/{fork1}/messages", params={"viewer": world["ada"]}).json() if m["kind"] == "agent"
+    )
+    assert (
+        v.s.post(f"/v1/messages/{fork1_msg['message_id']}/share", json={"shared_by": world["ada"], "target_space_id": room_b}).status_code
+        == 409
+    )
+
+    # Even if the owner lowers their personal fork back to 'off' (or forks a second time), sharing and release stay gated.
+    v.s.put(f"/v1/spaces/{fork1}/verification-setting", json={"principal_id": world["ada"], "mode": "off"}).raise_for_status()
+    assert (
+        v.s.post(f"/v1/messages/{fork1_msg['message_id']}/share", json={"shared_by": world["ada"], "target_space_id": room_b}).status_code
+        == 409
+    )
+    fork2 = v.s.post(
+        f"/v1/spaces/{fork1}/fork", json={"actor": world["ada"], "up_to_message_id": fork1_msg["message_id"], "name": "Fork 2"}
+    ).json()["space_id"]
+    fork2_msg = next(
+        m for m in v.s.get(f"/v1/spaces/{fork2}/messages", params={"viewer": world["ada"]}).json() if m["kind"] == "agent"
+    )
+    assert (
+        v.s.post(f"/v1/messages/{fork2_msg['message_id']}/share", json={"shared_by": world["ada"], "target_space_id": room_b}).status_code
+        == 409
+    )
+    rel = v.s.post(
+        "/v1/releases",
+        json={
+            "source_message_id": fork1_msg["message_id"], "target_space_id": room_b, "requested_by": world["ada"],
+            "redacted_text": "Northwind leverage is 9.9x.", "justification": "Try release from fork",
+        },
+    ).json()
+    assert v.s.post(f"/v1/releases/{rel['release_id']}/decide", json={"approver": world["lex"], "allow": True}).status_code == 409
+
+    # A verified answer from Room A that is then forked CAN still be shared.
+    good_a = v.answer(room_a, world["ada"], GOOD)
+    v.run("verify-new-answers", "verify-run")
+    assert v.state(good_a, world["ada"]).json()["passed"] == 2
+    fork_ok = v.s.post(
+        f"/v1/spaces/{room_a}/fork", json={"actor": world["ada"], "up_to_message_id": good_a, "name": "Verified Fork"}
+    ).json()["space_id"]
+    fork_ok_msg = next(
+        m for m in v.s.get(f"/v1/spaces/{fork_ok}/messages", params={"viewer": world["ada"]}).json()
+        if m["kind"] == "agent" and m["body"].get("text") == GOOD
+    )
+    assert (
+        v.s.post(f"/v1/messages/{fork_ok_msg['message_id']}/share", json={"shared_by": world["ada"], "target_space_id": room_b}).status_code
+        == 200
+    )
+    for c in v.s.post("/v1/launches/claim", json={"limit": 20}).json():
+        v.s.post(f"/v1/tasks/{c['task_id']}/result", json={"error": "stop"})
+
+
+def test_email_checker_cannot_confirm_claims_using_sources_unreadable_by_recipients(v, world):
+    from session_svc.approval_engine import _args_digest
+
+    # Ada has g_{tag} (world["label"]); Bo does not.
+    room = v.room(world["ada"], mode="required")
+    t = v.task(room, world["ada"])
+    args = {"to": [world["bo"]], "subject": "Update", "body": "Project Falcon EBITDA is $344M."}
+    apr = v.s.post(
+        "/v1/approvals",
+        json={
+            "task_id": t, "tool": "actions.email_send", "args_digest": _args_digest(args),
+            "summary": {"action": "Send email", **args},
+        },
+    ).json()
+    v.run("verify-run")
+    launched = v.s.post("/v1/launches/claim", json={"limit": 20}).json()
+    with v.db.tx() as conn:
+        chk_id = conn.execute(
+            "select check_id from content_check where subject_kind = 'approval' and subject_id = %s and current",
+            (apr["approval_id"],),
+        ).fetchone()["check_id"]
+    checker = next(c for c in launched if v.s.get(f"/v1/tasks/{c['task_id']}").json()["purpose_ref"] == chk_id)
+    v.read(checker["task_id"], text="Project Falcon EBITDA is $344M.", ref="deal-falcon#0", label=world["label"])
+    v.s.post(
+        f"/v1/tasks/{checker['task_id']}/result",
+        json={
+            "result": {
+                "claims": [{
+                    "n": 1, "verdict": "supported", "reason": "Found in deal doc.",
+                    "sources": [{"server": "docs", "object_ref": "deal-falcon#0", "quote": "Project Falcon EBITDA is $344M."}],
+                }]
+            }
+        },
+    ).raise_for_status()
+    v.run("launch-outcomes")
+    gate = v.gate(apr, world["ada"]).json()
+    assert gate["state"] != "passed" and gate["claims"][0]["verdict"] == "unsupported"
+    assert v.decide(apr, world["ada"]).status_code == 409
+
+    # Also test post-check revocation: Cy can read world["label"] at check time, then loses the group before send-check.
+    t2 = v.task(room, world["ada"])
+    v.read(t2, text="Project Falcon EBITDA is $344M.", ref="deal-falcon#1", label=world["label"])
+    args2 = {"to": [world["cy"]], "subject": "Update", "body": "Project Falcon EBITDA is $344M."}
+    apr2 = v.s.post(
+        "/v1/approvals",
+        json={
+            "task_id": t2, "tool": "actions.email_send", "args_digest": _args_digest(args2),
+            "summary": {"action": "Send email", **args2},
+        },
+    ).json()
+    v.run("verify-run")
+    assert v.gate(apr2, world["ada"]).json()["state"] == "passed"
+    with v.db.tx() as conn:
+        conn.execute("delete from principal_group where principal_id = %s", (world["cy"],))
+    try:
+        assert v.gate(apr2, world["ada"]).json()["state"] != "passed"
+        assert v.decide(apr2, world["ada"]).status_code == 409
+    finally:
+        with v.db.tx() as conn:
+            conn.execute(
+                "insert into principal_group (principal_id, group_id) values (%s, %s) on conflict do nothing",
+                (world["cy"], f"g_{world['tag']}"),
+            )
+
+
 def test_when_checking_cannot_run_the_email_stays_blocked_and_says_why(v, world):
     room = v.room(world["ada"], mode="required")
     _, apr = v.email(room, world["ada"], MIXED)
