@@ -8,15 +8,24 @@ edge, which has the bytes.
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any
 
 _QUOTES = {"'": "['\u2018\u2019]", '"': '["\u201c\u201d]', "-": "[-\u2010\u2011\u2013]"}
 _FENCE_RE = re.compile(r"^\s*(```|~~~)")
+_VALID_ACTIONS = frozenset({"replace", "insert_after"})
 
 GONE = "The text to change is no longer there."
 AMBIGUOUS = "The text to change appears more than once, so it isn't clear which one was meant."
 OVERLAP = "This overlaps with another change to the same text."
+BAD_ACTION = "This kind of edit isn't supported."
+BAD_EDIT = "This edit couldn't be read."
+
+
+def _edit_str(edit: dict[str, Any], key: str) -> str:
+    value = edit.get(key)
+    return "" if value is None else str(value)
 
 
 def find_spans(haystack: str, needle: str, start: int = 0, end: int | None = None) -> list[tuple[int, int]]:
@@ -70,10 +79,17 @@ def apply_text_edits(content: str, edits: list[dict[str, Any]], *, paragraphs: b
     taken: list[tuple[int, int, str]] = []
     outcomes: list[dict[str, Any]] = []
     for e in edits:
-        old, new, insert = str(e.get("old") or ""), str(e.get("new") or ""), e.get("action") == "insert_after"
-        block = by_ref.get(str(e.get("ref") or ""))
+        if not isinstance(e, dict):
+            outcomes.append({"status": "refused", "reason": BAD_EDIT, "place": "", "before": "", "after": ""})
+            continue
+        old, new, action = _edit_str(e, "old"), _edit_str(e, "new"), e.get("action")
+        block = by_ref.get(_edit_str(e, "ref"))
         out = {"status": "refused", "reason": GONE, "place": f"Line {block['ref'][1:]}" if block else "", "before": old, "after": new}
         outcomes.append(out)
+        if action is not None and action not in _VALID_ACTIONS:
+            out["reason"] = BAD_ACTION
+            continue
+        insert = action == "insert_after"
         spans = find_spans(content, old, block["start"], block["end"]) if block else []
         spans = spans or find_spans(content, old)
         if len(spans) != 1:
@@ -106,7 +122,7 @@ _CHART_FIELDS = {
 
 
 def _shown(value: Any) -> str:
-    if isinstance(value, float) and value.is_integer():
+    if isinstance(value, float) and math.isfinite(value) and abs(value) < 1e15 and value.is_integer():
         return str(int(value))
     return "" if value is None else str(value)
 
@@ -134,9 +150,20 @@ def _number(text: str) -> float | None:
     if plain.startswith("(") and plain.endswith(")"):
         plain = "-" + plain[1:-1]
     try:
-        return float(plain)
+        value = float(plain)
     except ValueError:
         return None
+    return value if math.isfinite(value) else None
+
+
+def _has_non_finite(value: Any) -> bool:
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, dict):
+        return any(_has_non_finite(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_has_non_finite(v) for v in value)
+    return False
 
 
 def apply_chart_edits(content: str, edits: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
@@ -146,10 +173,17 @@ def apply_chart_edits(content: str, edits: list[dict[str, Any]]) -> tuple[str, l
     outcomes: list[dict[str, Any]] = []
     inserts: list[tuple[int, dict]] = []
     for e in edits:
-        ref, old, new = str(e.get("ref") or ""), str(e.get("old") or ""), str(e.get("new") or "").strip()
+        if not isinstance(e, dict):
+            outcomes.append({"status": "refused", "reason": BAD_EDIT, "place": "", "before": "", "after": ""})
+            continue
+        ref, old, new = _edit_str(e, "ref"), _edit_str(e, "old"), _edit_str(e, "new").strip()
         at = current.get(ref)
         out = {"status": "refused", "reason": GONE, "place": at["place"] if at else "", "before": old, "after": new}
         outcomes.append(out)
+        action = e.get("action")
+        if action is not None and action not in _VALID_ACTIONS:
+            out["reason"] = BAD_ACTION
+            continue
         if at is None:
             continue
         same = at["text"].strip() == old.strip() or (
@@ -158,12 +192,12 @@ def apply_chart_edits(content: str, edits: list[dict[str, Any]]) -> tuple[str, l
         if not same:
             continue
         parts = ref.split(":", 2)
-        if e.get("action") == "insert_after":
+        if action == "insert_after":
             try:
                 row = json.loads(new)
             except ValueError:
                 row = None
-            if parts[0] != "data" or not isinstance(row, dict):
+            if parts[0] != "data" or not isinstance(row, dict) or _has_non_finite(row):
                 out["reason"] = "A new point needs a label and its values."
                 continue
             inserts.append((int(parts[1]), row))
@@ -181,11 +215,14 @@ def apply_chart_edits(content: str, edits: list[dict[str, Any]]) -> tuple[str, l
                     continue
             spec["data"][int(parts[1])][parts[2]] = value
         elif parts[0] == "series":
-            next(s for s in spec["series"] if s["key"] == parts[1])[parts[2]] = new
+            target = next((s for s in spec["series"] if s["key"] == parts[1]), None)
+            if target is None:
+                continue
+            target[parts[2]] = new
         else:
             spec[ref] = new
         done.add(ref)
         out.update(status="applied", reason="")
     for index, row in sorted(inserts, key=lambda p: p[0], reverse=True):
         spec["data"].insert(index + 1, row)
-    return json.dumps(spec, ensure_ascii=False), outcomes
+    return json.dumps(spec, ensure_ascii=False, allow_nan=False), outcomes

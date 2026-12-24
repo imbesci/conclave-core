@@ -368,6 +368,39 @@ def test_chart_edits_go_through_the_chart_checks(apps, world):
     assert [(r["year"], r["lev"]) for r in spec["data"]] == [("FY24", 4.2), ("FY25", 4.1), ("FY26", 3.5)]
 
 
+def test_chart_and_text_edits_refuse_non_finite_numbers_and_bad_edits():
+    from session_svc.text_edits import apply_chart_edits, apply_text_edits
+
+    updated, outcomes = apply_chart_edits(
+        json.dumps(CHART),
+        [
+            {"ref": "data:0:lev", "old": "4.2", "new": "1e500"},
+            {"ref": "data:0:lev", "old": "4.2", "new": "NaN"},
+            {"ref": "data:0:lev", "old": "4.2", "new": "Infinity"},
+            {"ref": "data:1:lev", "old": "3.9", "action": "insert_after", "new": '{"year": "FY26", "lev": Infinity}'},
+            {"ref": "data:1:lev", "old": "3.9", "action": "bogus", "new": "4.0"},
+            "not-a-dict",  # type: ignore[list-item]
+            {"ref": "data:1:lev", "old": "3.9", "new": "4.5"},
+        ],
+    )
+    assert [o["status"] for o in outcomes] == ["refused"] * 6 + ["applied"], outcomes
+    assert all(o["reason"] for o in outcomes[:6])
+    spec = json.loads(updated)
+    assert [(r["year"], r["lev"]) for r in spec["data"]] == [("FY24", 4.2), ("FY25", 4.5)]
+
+    new_text, text_outcomes = apply_text_edits(
+        NOTE,
+        [
+            "not-a-dict",  # type: ignore[list-item]
+            {"ref": "L3", "old": "4.2x", "new": "4.9x", "action": "bogus"},
+            {"ref": "L3", "old": "4.2x", "new": "4.8x"},
+        ],
+        paragraphs=True,
+    )
+    assert [o["status"] for o in text_outcomes] == ["refused", "refused", "applied"]
+    assert "4.8x at close." in new_text
+
+
 def test_pdf_comments_go_to_the_document_it_was_made_from(apps, world):
     s = apps["session"]
     room = _room(s, world, "ada", "bo")
