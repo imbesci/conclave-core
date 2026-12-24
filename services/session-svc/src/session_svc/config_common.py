@@ -293,6 +293,8 @@ def canonical_tool_args(tool: str, args: dict[str, Any]) -> dict[str, Any]:
             "to": to,
             "subject": str(args.get("subject", "")),
             "body": str(args.get("body", "")),
+            # Part of what is approved and checked, so never drop them from the digest.
+            **({"attachments": args["attachments"]} if args.get("attachments") else {}),
         }
     return dict(args)
 
@@ -370,5 +372,6 @@ def latest_platform_config(conn) -> dict:
             "disabled_servers": [],
             "disabled_tools": [],
             "export_deny_regex": "",
+            "verification_floor": "off",
         }
     return row

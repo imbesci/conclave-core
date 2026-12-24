@@ -24,6 +24,7 @@ from .config_api import (
     has_role,
 )
 from .helpers import _context_label_set, _principal, _space, _task
+from .send_gate import approval_requested, may_send, require_passed_approval
 
 
 class ApprovalIn(BaseModel):
@@ -78,6 +79,8 @@ def _decide_approval_in_tx(
     ok, deny_reason = can_decide_approval_stage(conn, row, principal_id)
     if not ok:
         raise HTTPException(403, deny_reason or "not authorized to decide this approval stage")
+    if allow:
+        require_passed_approval(conn, row, task)
     clean_reason = reason.strip()[:1000] if isinstance(reason, str) and reason.strip() else None
     stages = list(row.get("stages") or [])
     idx = int(row.get("current_stage") or 0)
@@ -194,6 +197,7 @@ def build_approvals_router(db: Database) -> APIRouter:
                 policy_id=policy_id,
                 summary_doc=summary_doc,
             )
+            row = approval_requested(conn, row, task)
             if row["status"] == "pending":
                 existing_msg = conn.execute(
                     "select message_id from message where task_id = %s and kind = 'approval' and body->>'approval_id' = %s",
@@ -256,6 +260,13 @@ def build_approvals_router(db: Database) -> APIRouter:
                     raise HTTPException(403, "only an authorized approver may inspect this approval draft")
             return row
 
+
+    @router.get("/v1/approvals/{approval_id}/send-check")
+    def send_check(approval_id: str, args_digest: str, _=ServiceCaller) -> dict:
+        """The outbound relay asks this right before it sends."""
+        with db.tx() as conn:
+            allowed, reason = may_send(conn, approval_id, args_digest)
+        return {"allowed": allowed, "reason": reason}
 
     @router.get("/v1/approvals")
     def list_approvals(principal_id: str, status: str = "pending", _=ServiceCaller) -> list[dict]:

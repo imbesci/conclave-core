@@ -40,6 +40,7 @@ class TaskIn(BaseModel):
     thread_root_id: str | None = None
     allowed_tools: list[str] | None = None
     source_artifact_ids: list[str] = Field(default_factory=list, max_length=10)
+    check_answer: bool = Field(default=False, description="Check the answer's figures against its sources when it lands")
 
 
 def _create_task_in_tx(
@@ -56,6 +57,7 @@ def _create_task_in_tx(
     purpose: str = "chat",
     purpose_ref: str | None = None,
     result_schema: dict[str, Any] | None = None,
+    check_answer: bool = False,
 ) -> dict:
     definition = conn.execute(
         "select * from agent_definition where role = %s order by version desc limit 1", (agent_role,)
@@ -128,8 +130,8 @@ def _create_task_in_tx(
     conn.execute(
         """
         insert into task (task_id, space_id, epoch, requested_by, agent_role, agent_version, parent_task_id, root_task_id,
-                          scope, thread_root_id, purpose, purpose_ref, result_schema)
-        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                          scope, thread_root_id, purpose, purpose_ref, result_schema, check_answer)
+        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
         (
             task_id,
@@ -145,6 +147,7 @@ def _create_task_in_tx(
             parent["purpose"] if parent_task_id else purpose,
             parent["purpose_ref"] if parent_task_id else purpose_ref,
             json.dumps(result_schema) if result_schema else None,
+            check_answer and not parent_task_id,
         ),
     )
     # C1 & C2: Atomically validate and record read_log taint for any attached/referenced source artifacts
@@ -296,6 +299,7 @@ def build_tasks_router(db: Database) -> APIRouter:
                 thread_root_id=body.thread_root_id,
                 allowed_tools=body.allowed_tools,
                 source_artifact_ids=body.source_artifact_ids,
+                check_answer=body.check_answer,
             )
 
 

@@ -437,6 +437,9 @@ def build_compliance_router(db: Database) -> APIRouter:
                     body.justification,
                 ),
             ).fetchone()
+            from .send_gate import release_requested
+
+            release_requested(conn, row)
         return row
 
     @router.get("/v1/releases")
@@ -523,6 +526,9 @@ def build_compliance_router(db: Database) -> APIRouter:
                 raise HTTPException(409, "requester is no longer a member of the target space")
             if not label_set_readable(rr["original_label_ids"], viewer_permitted(conn, rr["requested_by"])):
                 raise HTTPException(409, "requester can no longer read the original source content")
+            from .send_gate import require_passed_release
+
+            require_passed_release(conn, rr)
             target = conn.execute(
                 "select * from space where space_id = %s for update", (rr["target_space_id"],)
             ).fetchone()
