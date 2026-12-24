@@ -521,3 +521,42 @@ def test_outside_decisions_fail_closed_without_opted_in_policy_and_on_legacy_bri
         with c.tx() as conn:
             conn.execute("update notification_channel set enabled = true, allow_decisions = false where channel = 'slack'")
             conn.execute("delete from approval_policy where policy_id = %s", (pol["policy_id"],))
+
+
+def test_chat_events_reject_foreign_workspace_before_recording_anything(c):
+    """Events from a workspace/tenant other than the connected one are rejected before chat_event_seen or chat_conversation is touched."""
+    ev_id = f"foreign-{c.tag}"
+    conv_id = f"C_FOREIGN_{c.tag}"
+    r = c.post(
+        "/v1/chat/slack/events",
+        {
+            "event_id": ev_id,
+            "type": "message",
+            "workspace_id": "W_FOREIGN",
+            "user_id": "U_OUTSIDER",
+            "scope": "channel",
+            "conversation_id": conv_id,
+            "text": "hello",
+        },
+    )
+    assert r.status_code == 403
+    with c.tx() as conn:
+        assert conn.execute("select 1 from chat_event_seen where event_id = %s", (ev_id,)).fetchone() is None
+        assert conn.execute("select 1 from chat_conversation where conversation_id = %s", (conv_id,)).fetchone() is None
+
+
+def test_chat_decide_hides_approval_status_and_existence_from_unauthorized_users(c):
+    """An unauthorized linked user gets the exact same reply for pending, approved, and nonexistent approvals."""
+    secret_room = c.make_room(f"SecretRoom {c.tag}", [c.ada])
+    apr_done = _approval(c, c.task(c.ada, secret_room), key=f"done-{c.tag}")
+    _ok(c.s.post(f"/v1/approvals/{apr_done}/decide", json={"principal_id": c.ada, "allow": True}))
+    apr_pending = _approval(c, c.task(c.ada, secret_room), key=f"pend-{c.tag}")
+
+    cy_u = c.link(c.cy)
+    r_missing = c.event(cy_u, type="decide", approval_id="apr_does_not_exist", allow=True)
+    r_done = c.event(cy_u, type="decide", approval_id=apr_done, allow=True)
+    r_pending = c.event(cy_u, type="decide", approval_id=apr_pending, allow=True)
+
+    assert r_done == r_missing, f"Leaked decided approval to unauthorized user: {r_done!r} != {r_missing!r}"
+    assert r_pending == r_missing, f"Leaked pending approval existence to unauthorized user: {r_pending!r} != {r_missing!r}"
+    assert "Approved by" not in r_done[0]["text"] and c.tag not in r_done[0]["text"]

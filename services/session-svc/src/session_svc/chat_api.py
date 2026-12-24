@@ -370,12 +370,49 @@ def outside_block(conn, provider: str, a: dict, *, in_channel: bool, firm: dict 
     return outside_block_reason(conn, provider, a, in_channel=in_channel, firm=firm) is not None
 
 
+def _can_view_approval(conn, a: dict, pid: str) -> bool:
+    """True only when ``pid`` is a party to ``a`` (requester, past/current/future stage participant)."""
+    from .approval_engine import can_decide_approval_stage
+    from .compliance import expire_wall_crossings
+    from .config_common import has_role
+
+    expire_wall_crossings(conn, space_id=a["space_id"], principal_id=pid)
+    is_member = bool(
+        conn.execute(
+            "select 1 from space_member where space_id = %s and principal_id = %s",
+            (a["space_id"], pid),
+        ).fetchone()
+    )
+    if a["approver"] == pid and is_member:
+        return True
+    stages = a.get("stages") or []
+    if any(isinstance(st, dict) and st.get("decided_by") == pid for st in stages):
+        return True
+    if a["status"] == "pending" and can_decide_approval_stage(conn, a, pid)[0]:
+        return True
+    p_row = conn.execute("select is_compliance from principal where principal_id = %s", (pid,)).fetchone()
+    is_comp = bool(p_row and p_row["is_compliance"]) or has_role(conn, pid, "compliance_admin")
+    for st in stages:
+        if not isinstance(st, dict):
+            continue
+        role = st.get("role", "requester")
+        if role == "peer" and is_member:
+            return True
+        if role == "compliance" and is_comp:
+            return True
+        if role == "division_admin" and has_role(conn, pid, "division_admin", str(st.get("division_id") or "*")):
+            return True
+    return False
+
+
 def _decide(conn, db: Database, provider: str, e: ChatEventIn, pid: str, outbox: list) -> list[dict]:
     a = load_approval(conn, e.approval_id) if e.approval_id and e.allow is not None else None
     gone = [_reply("This approval isn’t available to you.", private=True)]
     if not a:
         return gone
     if e.scope == "channel" and not reply_binding(conn, provider, e.conversation_id, a["space_id"]):
+        return gone
+    if not _can_view_approval(conn, a, pid):
         return gone
     if a["status"] != "pending":
         return [_reply(approval_outcome(conn, a), replace=True, links=_open(f"/inbox/{a['approval_id']}"))]
@@ -525,6 +562,11 @@ def build_chat_router(db: Database) -> APIRouter:
         """One message or button press, already proven to come from the provider. Repeats do nothing."""
         outbox: list = []
         with db.tx() as conn:
+            conn_row = conn.execute(
+                "select workspace_id from chat_connection where provider = %s", (provider,)
+            ).fetchone()
+            if conn_row and conn_row["workspace_id"] and e.workspace_id != conn_row["workspace_id"]:
+                raise HTTPException(403, "event workspace does not match connected workspace")
             if not conn.execute(
                 "insert into chat_event_seen (provider, event_id) values (%s, %s) on conflict do nothing returning 1",
                 (provider, e.event_id),
