@@ -2938,9 +2938,16 @@ def read_task_memory(task_id: str, memory_id: str, _=_AgentsOrCoreCaller) -> dic
         }
 
 
-def _record_history_taint(conn, task: dict, msg_row: dict, *, untrusted: bool) -> None:
+def _record_history_taint(
+    conn,
+    task: dict,
+    msg_row: dict,
+    *,
+    untrusted: bool,
+    extra_label_ids: list[int] | None = None,
+) -> None:
     """Stamp every label (and untrusted integrity flag) from a prior chat turn into read_log for IFC soundness."""
-    lids = sorted({int(x) for x in (msg_row.get("label_ids") or [])})
+    lids = sorted({int(x) for x in (msg_row.get("label_ids") or [])} | {int(x) for x in (extra_label_ids or [])})
     if not lids and not untrusted:
         return
     if not lids:
@@ -2993,15 +3000,31 @@ def list_task_history(task_id: str, limit: int = 16, _=_AgentsOrCoreCaller) -> d
             or (info and info["end_reason"] == "revocation")
         ):
             raise HTTPException(409, "task is no longer active in the current epoch")
+        # MEDIUM-2: Scheduled briefs & playbook runs must NEVER ingest arbitrary room chat history.
+        if str(task.get("requested_by") or "").startswith("svc:"):
+            return {"turns": [], "truncated": False}
+        if conn.execute(
+            "select 1 from playbook_run where task_id in (%s, %s) limit 1",
+            (task["task_id"], task["root_task_id"]),
+        ).fetchone():
+            return {"turns": [], "truncated": False}
+        # LOW: Respect platform/division kill-switches on history reads (`history.read` / `history.*`).
+        if check_tool_policy_allowed(conn, task, space, "history.read", check_scope=False) is not None:
+            return {"turns": [], "truncated": False}
+
         permitted = set(info["permitted_label_ids"]) if info else set()
+        # HIGH-2: Division room chat carries the division admission label (matching pin/upload semantics).
+        div_labels = _division_upload_labels(conn, space) if space["kind"] == "division" else []
         thread_root = task.get("thread_root_id")
         if thread_root:
             rows = conn.execute(
                 """
                 select m.message_id, m.kind, m.author, m.body, m.label_ids, m.task_id, m.created_at,
-                       coalesce(p.display_name, m.author) as author_name
+                       coalesce(p.display_name, m.author) as author_name,
+                       ht.status as msg_task_status
                 from message m
                 left join principal p on p.principal_id = m.author
+                left join task ht on ht.task_id = m.task_id
                 where m.space_id = %s
                   and m.epoch = %s
                   and m.kind in ('chat', 'task', 'agent')
@@ -3025,9 +3048,11 @@ def list_task_history(task_id: str, limit: int = 16, _=_AgentsOrCoreCaller) -> d
             rows = conn.execute(
                 """
                 select m.message_id, m.kind, m.author, m.body, m.label_ids, m.task_id, m.created_at,
-                       coalesce(p.display_name, m.author) as author_name
+                       coalesce(p.display_name, m.author) as author_name,
+                       ht.status as msg_task_status
                 from message m
                 left join principal p on p.principal_id = m.author
+                left join task ht on ht.task_id = m.task_id
                 where m.space_id = %s
                   and m.epoch = %s
                   and m.kind in ('chat', 'task', 'agent')
@@ -3046,18 +3071,28 @@ def list_task_history(task_id: str, limit: int = 16, _=_AgentsOrCoreCaller) -> d
                 ),
             ).fetchall()
 
+        def _extract_turn(r: dict) -> str | None:
+            if not label_set_readable(r["label_ids"], permitted):
+                return None
+            body = r["body"] if isinstance(r["body"], dict) else {}
+            # HIGH-1: Never pull compliance-released or no_reshare messages into history (prevents re-share/pin laundering).
+            if body.get("released") or body.get("no_reshare"):
+                return None
+            # LOW: Skip failed assistant fallback notices so error boilerplate isn't replayed as chat history.
+            if r["kind"] == "agent" and r.get("msg_task_status") == "failed":
+                return None
+            if r["kind"] == "task":
+                raw_text = str(body.get("prompt") or "").strip()
+            else:
+                raw_text = str(body.get("text") or "").strip()
+            return raw_text or None
+
         # Select the most recent permitted turns within the turn and character budget (newest first, then reverse).
         chosen: list[tuple[dict, str]] = []
         total_chars = 0
         truncated = False
         for r in rows:
-            if not label_set_readable(r["label_ids"], permitted):
-                continue
-            body = r["body"] if isinstance(r["body"], dict) else {}
-            if r["kind"] == "task":
-                raw_text = str(body.get("prompt") or "").strip()
-            else:
-                raw_text = str(body.get("text") or "").strip()
+            raw_text = _extract_turn(r)
             if not raw_text:
                 continue
             if len(chosen) >= cap:
@@ -3070,15 +3105,46 @@ def list_task_history(task_id: str, limit: int = 16, _=_AgentsOrCoreCaller) -> d
             chosen.append((r, clipped))
             total_chars += len(clipped)
 
+        # LOW: Preserve the thread root topic on long threads (> cap replies) so context isn't lost.
+        if thread_root and not any(r["message_id"] == thread_root for r, _ in chosen):
+            root_row = conn.execute(
+                """
+                select m.message_id, m.kind, m.author, m.body, m.label_ids, m.task_id, m.created_at,
+                       coalesce(p.display_name, m.author) as author_name,
+                       ht.status as msg_task_status
+                from message m
+                left join principal p on p.principal_id = m.author
+                left join task ht on ht.task_id = m.task_id
+                where m.message_id = %s
+                  and m.space_id = %s
+                  and m.epoch = %s
+                  and m.kind in ('chat', 'task', 'agent')
+                  and m.created_at <= %s
+                """,
+                (thread_root, space["space_id"], task["epoch"], task["created_at"]),
+            ).fetchone()
+            if root_row:
+                root_text = _extract_turn(root_row)
+                if root_text:
+                    root_clipped = root_text[:1200] + ("…" if len(root_text) > 1200 else "")
+                    chosen.append((root_row, root_clipped))
+
         chosen.reverse()
         turns: list[dict[str, Any]] = []
         for r, clipped in chosen:
             body = r["body"] if isinstance(r["body"], dict) else {}
             is_untrusted = False
-            if r["kind"] == "agent":
-                if body.get("untrusted") or body.get("shared_from"):
+            # MEDIUM-1: Bridged messages, messages written by other room members, and taskless/shared agent messages
+            # are treated as untrusted for FIDES approval-gate enforcement.
+            if body.get("via_bridge"):
+                is_untrusted = True
+            elif r["kind"] != "agent":
+                if r["author"] != task["requested_by"]:
                     is_untrusted = True
-                elif r.get("task_id"):
+            else:
+                if body.get("untrusted") or body.get("shared_from") or not r.get("task_id"):
+                    is_untrusted = True
+                else:
                     ut = conn.execute(
                         """
                         select exists (
@@ -3092,7 +3158,7 @@ def list_task_history(task_id: str, limit: int = 16, _=_AgentsOrCoreCaller) -> d
                         (r["task_id"],),
                     ).fetchone()
                     is_untrusted = bool(ut and ut["u"])
-            _record_history_taint(conn, task, r, untrusted=is_untrusted)
+            _record_history_taint(conn, task, r, untrusted=is_untrusted, extra_label_ids=div_labels)
             turns.append(
                 {
                     "message_id": r["message_id"],

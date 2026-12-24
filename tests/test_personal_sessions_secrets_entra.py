@@ -913,3 +913,199 @@ def test_task_conversation_history_taint_and_epoch_isolation(ext_world):
     h_ep2 = s.get(f"/v1/tasks/{t_ep2['task_id']}/history", headers=agents_hdrs)
     assert h_ep2.status_code == 200
     assert [t["text"] for t in h_ep2.json()["turns"]] == ["Post-join team note"]
+
+
+def test_task_history_security_remediations(ext_world):
+    """Pass 1 Opus 5.6 audit regressions:
+    - HIGH-1: Compliance-released / no_reshare messages are excluded from task history.
+    - HIGH-2: Division room chat inherits the division admission label through history (blocks outsider sharing).
+    - MEDIUM-1: Bridged, other-person, and taskless-agent messages taint history with untrusted_data_read=True.
+    - MEDIUM-2: Scheduled (`svc:`) and playbook_run tasks receive empty history (never ingest room chat).
+    - LOWs: `history.read` kill-switch, failed assistant exclusion, and thread-root preservation on long threads."""
+    s, _p = ext_world
+    agents_hdrs = {**dict(s.headers), "x-conclave-service": "agents"}
+
+    # Dedicated isolated principals, group, and lead agent definition for history tests.
+    s.post("/v1/groups", json={"group_id": "acg-hist-credit", "display_name": "Hist Credit"}).raise_for_status()
+    for pid, name, gs in [
+        ("hist_ana", "Hist Ana", ["acg-hist-credit"]),
+        ("hist_ben", "Hist Ben", ["acg-hist-credit"]),
+        ("hist_out", "Hist Outsider", ["acg-equities"]),
+    ]:
+        s.post(
+            "/v1/principals",
+            json={"principal_id": pid, "display_name": name, "barrier": "public", "groups": gs},
+        ).raise_for_status()
+    s.post(
+        "/v1/agent-definitions",
+        json={"role": "lead", "version": 6, "tools": ["store1.*", "actions.*"]},
+    ).raise_for_status()
+    out_room = s.post(
+        "/v1/spaces",
+        json={"kind": "private", "name": "Outsider Room", "created_by": "hist_ana", "members": ["hist_ana", "hist_out"]},
+    ).json()["space_id"]
+
+    # --- HIGH-1: Compliance-released & no_reshare messages excluded from history ---
+    rel_rm = s.post(
+        "/v1/spaces",
+        json={"kind": "private", "name": "Release Hist Room", "created_by": "hist_ana", "members": ["hist_ana"]},
+    ).json()["space_id"]
+    s.post(
+        f"/v1/spaces/{rel_rm}/messages",
+        json={"author": "hist_ana", "kind": "chat", "body": {"text": "Normal room note"}},
+    ).raise_for_status()
+    s.post(
+        f"/v1/spaces/{rel_rm}/messages",
+        json={
+            "author": "agent:lead",
+            "kind": "agent",
+            "body": {"text": "RELEASED-DO-NOT-RESHARE", "released": True, "no_reshare": True},
+        },
+    ).raise_for_status()
+    t_rel = s.post("/v1/tasks", json={"space_id": rel_rm, "requested_by": "hist_ana", "agent_role": "lead"}).json()
+    h_rel = s.get(f"/v1/tasks/{t_rel['task_id']}/history", headers=agents_hdrs).json()["turns"]
+    assert [x["text"] for x in h_rel] == ["Normal room note"]
+
+    # --- HIGH-2: Division chat inherits division admission label through history ---
+    div_sp = s.post(
+        "/v1/spaces",
+        json={
+            "kind": "division",
+            "name": "Credit Hist Div",
+            "created_by": "hist_ana",
+            "admission": [["acg-hist-credit"]],
+        },
+    ).json()["space_id"]
+    s.post(
+        f"/v1/spaces/{div_sp}/messages",
+        json={"author": "hist_ana", "kind": "chat", "body": {"text": "Credit desk confidential commentary"}},
+    ).raise_for_status()
+    t_div = s.post("/v1/tasks", json={"space_id": div_sp, "requested_by": "hist_ana", "agent_role": "lead"}).json()
+    h_div = s.get(f"/v1/tasks/{t_div['task_id']}/history", headers=agents_hdrs)
+    assert h_div.status_code == 200 and len(h_div.json()["turns"]) == 1
+    ls_div = s.get(f"/v1/tasks/{t_div['task_id']}/label-set").json()
+    assert ls_div["label_ids"], "HIGH-2: Division chat history MUST carry division admission label!"
+    d_div = s.post(
+        f"/v1/tasks/{t_div['task_id']}/deliver",
+        json={"body": {"text": "Derived from credit desk commentary."}},
+    ).json()
+    assert d_div["label_ids"] == ls_div["label_ids"]
+    # Sharing the derived answer to a room with outsider hist_out (lacks acg-hist-credit) MUST return 403!
+    share_res = s.post(
+        f"/v1/messages/{d_div['message_id']}/share",
+        json={"target_space_id": out_room, "shared_by": "hist_ana"},
+    )
+    assert share_res.status_code == 403
+
+    # --- MEDIUM-1: Bridged, other-person, and taskless-agent messages set untrusted_data_read=True ---
+    for case_name, msg_payload in [
+        (
+            "bridged",
+            {"author": "hist_ana", "kind": "chat", "body": {"text": "From Teams", "via_bridge": True}},
+        ),
+        (
+            "other_person",
+            {"author": "hist_ben", "kind": "chat", "body": {"text": "Ben says hi"}},
+        ),
+        (
+            "taskless_agent",
+            {"author": "agent:lead", "kind": "agent", "body": {"text": "Legacy agent message"}},
+        ),
+    ]:
+        m_rm = s.post(
+            "/v1/spaces",
+            json={
+                "kind": "private",
+                "name": f"Untrusted {case_name}",
+                "created_by": "hist_ana",
+                "members": ["hist_ana", "hist_ben"],
+            },
+        ).json()["space_id"]
+        s.post(f"/v1/spaces/{m_rm}/messages", json=msg_payload).raise_for_status()
+        t_ut = s.post("/v1/tasks", json={"space_id": m_rm, "requested_by": "hist_ana", "agent_role": "lead"}).json()
+        h_ut = s.get(f"/v1/tasks/{t_ut['task_id']}/history", headers=agents_hdrs)
+        assert h_ut.status_code == 200 and len(h_ut.json()["turns"]) == 1
+        ls_ut = s.get(f"/v1/tasks/{t_ut['task_id']}/label-set").json()
+        assert ls_ut["untrusted_data_read"] is True, f"MEDIUM-1 failed for case {case_name}"
+
+    # --- MEDIUM-2: Scheduled (`svc:`) & manual playbook runs receive empty history ---
+    pb = s.post(
+        "/v1/playbooks",
+        json={
+            "actor": "ps_admin",
+            "space_id": div_sp,
+            "slug": "hist-guard-brief",
+            "name": "History Guard Brief",
+            "prompt_template": "Summarize {input}",
+            "role": "lead",
+            "schedule_cron": "0 7 * * 1-5",
+            "schedule_enabled": True,
+        },
+    )
+    assert pb.status_code == 200, pb.text
+    pb_id = pb.json()["playbook_id"]
+    for trig_kind, trig_by in [("scheduled", None), ("manual", "hist_ana")]:
+        tr = s.post(
+            f"/v1/playbooks/{pb_id}/trigger",
+            headers=agents_hdrs,
+            json={"trigger_kind": trig_kind, "triggered_by": trig_by, "space_id": div_sp, "input": "risk"},
+        )
+        assert tr.status_code == 200, tr.text
+        h_pb = s.get(f"/v1/tasks/{tr.json()['task_id']}/history", headers=agents_hdrs).json()
+        assert h_pb["turns"] == [], f"MEDIUM-2: {trig_kind} playbook task must not ingest room chat history"
+
+    # --- LOWs: kill-switch (`history.read`), failed assistant exclusion, thread-root preservation ---
+    # 1. Failed assistant turn is excluded from history
+    fail_rm = s.post(
+        "/v1/spaces",
+        json={"kind": "private", "name": "Failed Hist Room", "created_by": "hist_ana", "members": ["hist_ana"]},
+    ).json()["space_id"]
+    t_fail = s.post("/v1/tasks", json={"space_id": fail_rm, "requested_by": "hist_ana", "agent_role": "lead"}).json()
+    s.post(
+        f"/v1/tasks/{t_fail['task_id']}/deliver",
+        json={"body": {"text": "I couldn't finish this run."}, "failed": True},
+    ).raise_for_status()
+    t_after_fail = s.post("/v1/tasks", json={"space_id": fail_rm, "requested_by": "hist_ana", "agent_role": "lead"}).json()
+    h_after_fail = s.get(f"/v1/tasks/{t_after_fail['task_id']}/history", headers=agents_hdrs).json()["turns"]
+    assert all("couldn't finish" not in x["text"] for x in h_after_fail)
+
+    # 2. Long thread (> 16 replies) preserves thread root topic as turns[0]
+    root_msg = s.post(
+        f"/v1/spaces/{div_sp}/messages",
+        json={"author": "hist_ana", "kind": "chat", "body": {"text": "THREAD-ROOT-TOPIC"}},
+    ).json()["message_id"]
+    for i in range(18):
+        s.post(
+            f"/v1/spaces/{div_sp}/messages",
+            json={"author": "hist_ana", "kind": "chat", "body": {"text": f"reply-{i}"}, "thread_root_id": root_msg},
+        ).raise_for_status()
+    t_thr = s.post(
+        "/v1/tasks",
+        json={"space_id": div_sp, "requested_by": "hist_ana", "agent_role": "lead", "thread_root_id": root_msg},
+    ).json()
+    h_thr = s.get(f"/v1/tasks/{t_thr['task_id']}/history?limit=6", headers=agents_hdrs).json()["turns"]
+    assert h_thr[0]["text"] == "THREAD-ROOT-TOPIC"
+    assert h_thr[-1]["text"] == "reply-17"
+
+    # 3. Platform kill-switch on `history.read` suppresses history immediately
+    prev_cfg = s.get("/v1/config/platform", params={"actor": "ps_admin"}).json()
+    try:
+        s.post(
+            "/v1/config/platform",
+            json={
+                "actor": "ps_admin",
+                "disabled_tools": ["history.read"],
+                "reason": "Test history.read kill-switch",
+            },
+        ).raise_for_status()
+        h_killed = s.get(f"/v1/tasks/{t_thr['task_id']}/history?limit=6", headers=agents_hdrs).json()
+        assert h_killed["turns"] == []
+    finally:
+        s.post(
+            "/v1/config/platform",
+            json={
+                "actor": "ps_admin",
+                "disabled_tools": prev_cfg.get("disabled_tools") or [],
+                "reason": "Restore platform config after history kill-switch test",
+            },
+        ).raise_for_status()
