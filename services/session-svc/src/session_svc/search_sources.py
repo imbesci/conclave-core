@@ -701,7 +701,12 @@ def _find_scenarios(conn, ask: Ask) -> Found:
     for a in readable:
         title = a["title"] or a["name"]
         meta = a.get("meta") if isinstance(a.get("meta"), dict) else {}
-        parts = [str(meta.get("description") or ""), str(meta.get("headline") or ""), *chunks_by_art.get(a["artifact_id"], [])]
+        headline_bits = [
+            f"{h.get('label')}: {h.get('text')}" if h.get("label") and h.get("text") else str(h.get("label") or h.get("text") or "")
+            for h in (meta.get("headline") or [])
+            if isinstance(h, dict) and (h.get("label") or h.get("text"))
+        ]
+        parts = [str(meta.get("description") or ""), " · ".join(headline_bits), *chunks_by_art.get(a["artifact_id"], [])]
         text = plain_text("\n".join(x for x in parts if x))
         haystack = f"{title} {a['name']} {text}"
         if ask.query and not ask.query.in_name(haystack):
