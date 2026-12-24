@@ -47,3 +47,19 @@ spec:
           },
         ]
       ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+{{- with .Values.notifications.email }}
+{{- if and .from .smtp.host (not .ses) }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: core-allow-mail
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: conclave-session }
+  policyTypes: [Egress]
+  egress:
+    - to: [{ ipBlock: { cidr: {{ required "notifications.email.smtp.cidr is needed with smtp.host" .smtp.cidr | quote }} } }]
+      ports: [{ port: {{ .smtp.port }} }]
+{{- end }}
+{{- end }}

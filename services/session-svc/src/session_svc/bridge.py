@@ -15,6 +15,7 @@ Security invariants:
 - Inbound webhooks verify UTF-8 HMAC-SHA256 over `raw_body`, enforce a 5-minute window + `bridge_nonce` replay
   cache (M2), return uniform 401 on invalid/unknown bindings (L2), and re-parse fields strictly from signed
   `raw_body` (L3).
+- A channel without a webhook is served by the chat adapter: ``chat_api`` repeats these checks right before it sends.
 - Outbound HTTP webhook delivery resolves & pins public IPs, disables redirects, uses 5s timeout, and updates
   `channel_delivery.status` (`delivered` / `failed`) while keeping payload rows WORM-immutable (H8, M6, M13).
 """
@@ -44,6 +45,8 @@ from pydantic import BaseModel, Field
 
 from .compliance import expire_wall_crossings
 from .config_api import _require_active, has_role, latest_platform_config
+from .live import hub
+from .notify_prefs import firm_channels, public_url
 
 log = logging.getLogger("conclave.bridge")
 
@@ -162,17 +165,68 @@ def dispatch_pending_bridge_deliveries(db: Database, queued: list[tuple[str, str
         ).start()
 
 
-def _stage_summary_lines(approval: dict) -> list[str]:
-    stages = approval.get("stages") or []
-    if not stages:
-        return [f"Stage 1 (requester): {approval.get('status', 'pending')}"]
+_STEP_BY = {
+    "requester": "the person who asked", "peer": "another member of the room", "compliance": "Compliance",
+    "division_admin": "a division administrator",
+}
+
+
+def _step_lines(approval: dict, names: dict[str, str]) -> list[str]:
+    """Each approval step in plain words: who it needs, or who decided it."""
+    stages = approval.get("stages") or [{"role": "requester", "status": approval.get("status", "pending")}]
     out: list[str] = []
-    for idx, st in enumerate(stages):
-        role = st.get("role", "requester")
-        status = st.get("status", "pending")
-        by = f" by {st['decided_by']}" if st.get("decided_by") else ""
-        out.append(f"Stage {idx + 1} ({role}): {status}{by}")
+    for i, st in enumerate(stages):
+        who, status = _STEP_BY.get(st.get("role", "requester"), "an approver"), st.get("status", "pending")
+        if status == "pending":
+            text = f"needs {who}" if approval.get("status") == "pending" else "not needed"
+        else:
+            by = st.get("decided_by")
+            text = f"{status} by {names.get(by, by)}" if by else status
+        out.append(f"{i + 1}. {text}" if len(stages) > 1 else text[:1].upper() + text[1:])
     return out
+
+
+def approval_outcome(conn, approval: dict) -> str:
+    """One line on where an approval stands, for a chat reply."""
+    stages, status = approval.get("stages") or [], approval.get("status")
+    last = next((s["decided_by"] for s in reversed(stages) if s.get("decided_by")), None)
+    if not stages and status in ("approved", "declined"):
+        last = approval.get("approver")
+    row = conn.execute("select display_name from principal where principal_id = %s", (last,)).fetchone() if last else None
+    by = f" by {row['display_name']}" if row else ""
+    if status == "pending":
+        i = int(approval.get("current_stage") or 0)
+        nxt = _STEP_BY.get(stages[i].get("role", "requester"), "an approver") if i < len(stages) else "an approver"
+        return (f"Step {i} approved{by}. " if i else "") + f"Waiting for {nxt}."
+    return {
+        "approved": f"Approved{by}.", "declined": f"Declined{by}.", "expired": "This request ran out of time.",
+    }.get(str(status), "This request is no longer needed.")
+
+
+def approval_names(conn, approval: dict) -> dict[str, str]:
+    ids = [approval["approver"], *[s["decided_by"] for s in approval.get("stages") or [] if s.get("decided_by")]]
+    rows = conn.execute(
+        "select principal_id, display_name from principal where principal_id = any(%s)", (ids,)
+    ).fetchall()
+    return {r["principal_id"]: r["display_name"] for r in rows}
+
+
+def reply_binding(conn, provider: str, external_channel_id: str, space_id: str) -> bool:
+    """Whether this chat channel is connected to that room right now."""
+    return bool(
+        conn.execute(
+            """select 1 from channel_binding where provider = %s and external_channel_id = %s and space_id = %s
+                 and enabled and deleted_at is null""",
+            (provider, external_channel_id, space_id),
+        ).fetchone()
+    )
+
+
+def _slack_text(text: str) -> str:
+    """Escape what Slack would act on (mentions, links), then turn common Markdown into Slack's own."""
+    safe = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    safe = re.sub(r"\*\*(.+?)\*\*", r"*\1*", safe)
+    return re.sub(r"(?m)^#{1,6}\s+(.+)$", r"*\1*", safe)
 
 
 def _sanitize_approval_for_bridge(approval: dict) -> dict[str, Any]:
@@ -185,140 +239,90 @@ def _sanitize_approval_for_bridge(approval: dict) -> dict[str, Any]:
     }
 
 
+def _teams_card(body: list[dict[str, Any]], actions: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "type": "AdaptiveCard",
+        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+        "version": "1.5",
+        "body": body,
+        **({"actions": actions} if actions else {}),
+    }
+
+
 def build_approval_card(
     provider: str,
     binding: dict,
     space: dict,
     approval: dict,
+    *,
+    names: dict[str, str] | None = None,
+    link: str = "",
+    buttons: bool = True,
 ) -> dict[str, Any]:
-    """Build a Teams Adaptive Card v1.5 or Slack Block Kit payload for a multi-stage approval (never leaks full draft body)."""
+    """A Teams Adaptive Card or Slack Block Kit message for an approval. It never carries the draft itself."""
+    names = names or {}
     summary = approval.get("summary") if isinstance(approval.get("summary"), dict) else {}
-    tool = approval.get("tool", "action")
-    action_title = str(summary.get("action") or f"Approval required: {tool}")
+    title = str(summary.get("action") or "Approval needed")
     status = approval.get("status", "pending")
-    stages_lines = _stage_summary_lines(approval)
+    asker = str(approval.get("approver") or "")
     facts: list[tuple[str, str]] = [
-        ("Space", f"{space['name']} (epoch {space['current_epoch']})"),
-        ("Tool", tool),
-        ("Status", status),
-        ("Requester", str(approval.get("approver", ""))),
+        ("Room", str(space["name"])),
+        ("Asked by", names.get(asker, asker)),
+        ("Status", {"pending": "Waiting", "cancelled": "No longer needed"}.get(status, str(status).capitalize())),
     ]
     if isinstance(summary.get("to"), list) and summary["to"]:
-        facts.append(("Recipients", ", ".join(str(x) for x in summary["to"])))
+        facts.append(("To", ", ".join(str(x) for x in summary["to"])[:300]))
     if summary.get("subject"):
         facts.append(("Subject", str(summary["subject"])[:140]))
     if summary.get("path") or summary.get("name"):
         facts.append(("File", str(summary.get("path") or summary.get("name"))[:140]))
     if summary.get("integrity") == "untrusted_data_read":
-        facts.append(("Integrity", "Untrusted data read — inspect carefully"))
-    facts.append(("Approval chain", " · ".join(stages_lines)))
+        facts.append(("Check", "Based on outside content. Read it carefully."))
+    facts.append(("Steps" if len(approval.get("stages") or []) > 1 else "Decision", "\n".join(_step_lines(approval, names))))
+    note = "The full draft stays in Conclave. Read it there before you approve."
 
-    if provider == "teams":
-        card: dict[str, Any] = {
-            "type": "AdaptiveCard",
-            "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
-            "version": "1.5",
-            "body": [
-                {
-                    "type": "TextBlock",
-                    "text": f"Conclave Approval · {action_title}",
-                    "weight": "Bolder",
-                    "size": "Medium",
-                    "wrap": True,
-                },
-                {
-                    "type": "FactSet",
-                    "facts": [{"title": k, "value": v} for k, v in facts],
-                },
-                {
-                    "type": "TextBlock",
-                    "text": "Full email drafts stay inside Conclave — inspect before signing off. Every click enforces Conclave epoch, barrier, and separation-of-duties rules.",
-                    "isSubtle": True,
-                    "size": "Small",
-                    "wrap": True,
-                },
-            ],
+    def press(allow: bool) -> dict[str, Any]:
+        return {
+            "binding_id": binding["binding_id"], "action": "approval_decide", "approval_id": approval["approval_id"],
+            "allow": allow,
         }
-        if status == "pending":
-            card["actions"] = [
-                {
-                    "type": "Action.Submit",
-                    "title": "Approve stage",
-                    "style": "positive",
-                    "data": {
-                        "binding_id": binding["binding_id"],
-                        "action": "approval_decide",
-                        "approval_id": approval["approval_id"],
-                        "allow": True,
-                    },
-                },
-                {
-                    "type": "Action.Submit",
-                    "title": "Decline",
-                    "style": "destructive",
-                    "data": {
-                        "binding_id": binding["binding_id"],
-                        "action": "approval_decide",
-                        "approval_id": approval["approval_id"],
-                        "allow": False,
-                    },
-                },
-            ]
-        return card
 
-    # Slack Block Kit
-    blocks: list[dict[str, Any]] = [
-        {"type": "header", "text": {"type": "plain_text", "text": f"Conclave Approval: {action_title}"[:150]}},
-        {
-            "type": "section",
-            "fields": [{"type": "mrkdwn", "text": f"*{k}:*\n{v}"} for k, v in facts[:8]],
-        },
-        {
-            "type": "context",
-            "elements": [
-                {
-                    "type": "mrkdwn",
-                    "text": "Full drafts remain inside Conclave · routed through `conclave-core` epoch, barrier & SoD checks.",
-                }
+    decidable = status == "pending" and buttons
+    if provider == "teams":
+        actions: list[dict[str, Any]] = []
+        if decidable:
+            actions += [
+                {"type": "Action.Submit", "title": "Approve", "style": "positive", "data": press(True)},
+                {"type": "Action.Submit", "title": "Decline", "style": "destructive", "data": press(False)},
+            ]
+        if link:
+            actions.append({"type": "Action.OpenUrl", "title": "Open in Conclave", "url": link})
+        return _teams_card(
+            [
+                {"type": "TextBlock", "text": title, "weight": "Bolder", "size": "Medium", "wrap": True},
+                {"type": "FactSet", "facts": [{"title": k, "value": v} for k, v in facts]},
+                *([{"type": "TextBlock", "text": note, "isSubtle": True, "size": "Small", "wrap": True}] if status == "pending" else []),
             ],
-        },
+            actions,
+        )
+    blocks: list[dict[str, Any]] = [
+        {"type": "header", "text": {"type": "plain_text", "text": title[:150]}},
+        {"type": "section", "fields": [{"type": "mrkdwn", "text": f"*{k}*\n{_slack_text(v)}"} for k, v in facts[:10]]},
     ]
     if status == "pending":
-        blocks.append(
-            {
-                "type": "actions",
-                "elements": [
-                    {
-                        "type": "button",
-                        "text": {"type": "plain_text", "text": "Approve stage"},
-                        "style": "primary",
-                        "action_id": "conclave_approve",
-                        "value": json.dumps(
-                            {
-                                "binding_id": binding["binding_id"],
-                                "action": "approval_decide",
-                                "approval_id": approval["approval_id"],
-                                "allow": True,
-                            }
-                        ),
-                    },
-                    {
-                        "type": "button",
-                        "text": {"type": "plain_text", "text": "Decline"},
-                        "style": "danger",
-                        "action_id": "conclave_decline",
-                        "value": json.dumps(
-                            {
-                                "binding_id": binding["binding_id"],
-                                "action": "approval_decide",
-                                "approval_id": approval["approval_id"],
-                                "allow": False,
-                            }
-                        ),
-                    },
-                ],
-            }
-        )
+        blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": note}]})
+    elements: list[dict[str, Any]] = []
+    if decidable:
+        elements += [
+            {"type": "button", "text": {"type": "plain_text", "text": "Approve"}, "style": "primary",
+             "action_id": "conclave_approve", "value": json.dumps(press(True))},
+            {"type": "button", "text": {"type": "plain_text", "text": "Decline"}, "style": "danger",
+             "action_id": "conclave_decline", "value": json.dumps(press(False))},
+        ]
+    if link:
+        elements.append({"type": "button", "text": {"type": "plain_text", "text": "Open in Conclave"}, "action_id": "conclave_open", "url": link})
+    if elements:
+        blocks.append({"type": "actions", "elements": elements})
     return {"blocks": blocks}
 
 
@@ -327,59 +331,36 @@ def build_agent_answer_card(
     space: dict,
     *,
     message_id: str,
-    epoch: int,
     text: str,
     sources: list[dict],
     diff: dict | None = None,
 ) -> dict[str, Any]:
-    """Build a Teams Adaptive Card v1.5 or Slack Block Kit message for a verified Conclave answer."""
-    preview = (text or "").strip()[:1200]
-    src_labels = [f"{s.get('server')}:{s.get('object_ref')}" for s in sources[:8]]
-    src_line = ", ".join(src_labels) if src_labels else "No external sources"
-    diff_reasons = ", ".join((diff or {}).get("reasons") or [])
-    header = f"Conclave · {space['name']} (epoch {epoch})"
-    if diff_reasons:
-        header = f"Conclave Material Change · {space['name']}"
-
+    """A Teams Adaptive Card or Slack Block Kit message for an answer that passed the flow check."""
+    full = (text or "").strip()
+    preview = full[:1200] + ("…" if len(full) > 1200 else "")
+    changes = ", ".join((diff or {}).get("reasons") or [])
+    header = f"{space['name']}: something changed" if changes else f"New answer in {space['name']}"
+    n = len({(s.get("server"), s.get("object_ref")) for s in sources})
+    footer = f"Based on {n} source{'' if n == 1 else 's'}. Open it in Conclave to check them." if n else "No sources were used."
+    link = public_url(f"/spaces/{space['space_id']}/messages/{message_id}")
     if provider == "teams":
-        body: list[dict[str, Any]] = [
-            {"type": "TextBlock", "text": header, "weight": "Bolder", "size": "Medium", "wrap": True},
+        body: list[dict[str, Any]] = [{"type": "TextBlock", "text": header, "weight": "Bolder", "size": "Medium", "wrap": True}]
+        if changes:
+            body.append({"type": "TextBlock", "text": f"Changes: {changes}", "color": "Attention", "wrap": True})
+        body += [
+            {"type": "TextBlock", "text": preview, "wrap": True},
+            {"type": "TextBlock", "text": footer, "isSubtle": True, "size": "Small", "wrap": True},
         ]
-        if diff_reasons:
-            body.append(
-                {"type": "TextBlock", "text": f"Changes: {diff_reasons}", "color": "Attention", "wrap": True}
-            )
-        body.extend(
-            [
-                {"type": "TextBlock", "text": preview, "wrap": True},
-                {
-                    "type": "TextBlock",
-                    "text": f"Verified sources: {src_line} · message {message_id}",
-                    "isSubtle": True,
-                    "size": "Small",
-                    "wrap": True,
-                },
-            ]
-        )
-        return {
-            "type": "AdaptiveCard",
-            "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
-            "version": "1.5",
-            "body": body,
-        }
-
-    blocks: list[dict[str, Any]] = [
-        {"type": "header", "text": {"type": "plain_text", "text": header[:150]}},
-    ]
-    if diff_reasons:
-        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": f"*Changes:* {diff_reasons}"}})
-    blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": preview}})
-    blocks.append(
-        {
-            "type": "context",
-            "elements": [{"type": "mrkdwn", "text": f"Verified sources: `{src_line}` · `{message_id}`"}],
-        }
-    )
+        return _teams_card(body, [{"type": "Action.OpenUrl", "title": "Open in Conclave", "url": link}] if link else [])
+    blocks: list[dict[str, Any]] = [{"type": "header", "text": {"type": "plain_text", "text": header[:150]}}]
+    if changes:
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": f"*Changes:* {_slack_text(changes)[:2900]}"}})
+    blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": _slack_text(preview)[:3000] or "(no text)"}})
+    blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": footer}]})
+    if link:
+        blocks.append({"type": "actions", "elements": [
+            {"type": "button", "text": {"type": "plain_text", "text": "Open in Conclave"}, "action_id": "conclave_open", "url": link}
+        ]})
     return {"blocks": blocks}
 
 
@@ -396,7 +377,7 @@ def _record_delivery(
     error: str | None = None,
 ) -> dict:
     did = new_id("cbd")
-    return conn.execute(
+    row = conn.execute(
         """
         insert into channel_delivery (delivery_id, binding_id, space_id, epoch, provider, kind, reference_id, card_payload, status, error)
         values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
@@ -415,6 +396,14 @@ def _record_delivery(
             error,
         ),
     ).fetchone()
+    # A channel without a webhook is served by the chat adapter, if this installation runs one.
+    if status == "recorded" and not binding.get("webhook_url") and firm_channels(conn)[binding["provider"]]["usable"]:
+        conn.execute(
+            """insert into notification_delivery (delivery_id, kind, channel, room_delivery_id)
+               values (%s, 'room', %s, %s)""",
+            (new_id("ndl"), binding["provider"], did),
+        )
+    return row
 
 
 def _mapped_principals_for_binding(conn, binding: dict) -> list[str]:
@@ -577,7 +566,7 @@ def publish_space_answer_to_bridges(
             )
             continue
         card = build_agent_answer_card(
-            b["provider"], space, message_id=message_id, epoch=epoch, text=text, sources=sources, diff=diff
+            b["provider"], space, message_id=message_id, text=text, sources=sources, diff=diff
         )
         kind: Literal["agent_answer", "playbook_alert"] = (
             "playbook_alert" if (diff and diff.get("material")) else "agent_answer"
@@ -652,7 +641,10 @@ def publish_approval_to_bridges(
                 )
             )
             continue
-        card = build_approval_card(b["provider"], b, space, approval)
+        card = build_approval_card(
+            b["provider"], b, space, approval, names=approval_names(conn, approval),
+            link=public_url(f"/inbox/{approval['approval_id']}"),
+        )
         rec = _record_delivery(
             conn,
             binding=b,
@@ -1257,7 +1249,10 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                         is_update=True,
                         outbox=outbox,
                     )
-                updated_card = build_approval_card(provider, binding, space, decided)
+                updated_card = build_approval_card(
+                    provider, binding, space, decided, names=approval_names(conn, decided),
+                    link=public_url(f"/inbox/{approval_id}"),
+                )
                 res = {
                     "ok": True,
                     "action": "approval_decide",
@@ -1294,6 +1289,7 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                             ),
                         ),
                     )
+                    hub.publish_space_event(space_id, "message", epoch=int(space["current_epoch"]), conn=conn)
                     res = {
                         "ok": True,
                         "action": "message",

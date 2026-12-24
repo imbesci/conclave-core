@@ -1,0 +1,351 @@
+"""The morning brief: what is waiting, what happened and what is coming, for one person, as things stand right now.
+
+Built by rule each time it is read or sent, so it only ever shows what the person can open at that moment; nothing of it
+is stored. A feature can add its own section with ``@brief_section``.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, time, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from conclave_labels import label_set_readable
+from conclave_policy import viewer_permitted
+from conclave_service import new_id
+
+from .approval_engine import can_decide_approval_stage, expire_pending_approvals
+from .compliance import expire_wall_crossings
+from .config_common import can_view_playbook, has_role
+from .jobs import periodic
+from .notify import notify
+from .notify_events import action_words
+from .notify_prefs import next_brief, preferences, public_url, zone
+
+log = logging.getLogger("conclave.brief")
+
+MAX_LINES = 8
+LATE_HOURS = 4  # after an outage, a brief this late is skipped rather than sent in the afternoon
+
+
+@dataclass(frozen=True)
+class Line:
+    """One linked line. ``safe`` is what may leave the app; leave it empty when ``text`` itself is safe."""
+
+    text: str
+    link: str
+    safe: str = ""
+    at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class Reader:
+    principal_id: str
+    permitted: frozenset[int]
+    now: datetime
+    since: datetime
+    tz: ZoneInfo
+
+    def can_read(self, label_ids) -> bool:
+        return label_set_readable(label_ids or [], self.permitted)
+
+
+Section = Callable[[Any, Reader], list[Line]]
+_SECTIONS: dict[str, tuple[int, str, Section]] = {}
+
+
+def brief_section(name: str, title: str, *, order: int) -> Callable[[Section], Section]:
+    """Add ``fn(conn, reader) -> list[Line]`` to the brief. Return only what ``reader`` may see now."""
+
+    def register(fn: Section) -> Section:
+        _SECTIONS[name] = (order, title, fn)
+        return fn
+
+    return register
+
+
+_MEMBER = """join space s on s.space_id = x.space_id
+             join space_member sm on sm.space_id = x.space_id and sm.principal_id = %(pid)s
+             and (s.kind <> 'private' or x.epoch >= sm.joined_epoch)"""
+
+
+@brief_section("waiting", "Waiting for you", order=10)
+def _waiting(conn, r: Reader) -> list[Line]:
+    wide = has_role(conn, r.principal_id, "compliance_admin") or bool(
+        conn.execute(
+            "select 1 from principal_role where principal_id = %s and role = 'division_admin'", (r.principal_id,)
+        ).fetchone()
+    )
+    rows = conn.execute(
+        """select a.*, t.space_id, t.epoch, s.name as space_name, s.kind as space_kind, sm.principal_id is not null as inside
+           from approval a join task t using (task_id) join space s using (space_id)
+           left join space_member sm on sm.space_id = t.space_id and sm.principal_id = %s
+           where a.status = 'pending' and t.status = 'running' and (a.approver = %s or sm.principal_id is not null or %s)
+           order by a.created_at limit 300""",
+        (r.principal_id, r.principal_id, wide),
+    ).fetchall()
+    out = []
+    for a in rows:
+        if not can_decide_approval_stage(conn, a, r.principal_id)[0]:
+            continue
+        where = f" in {a['space_name']}" if a["inside"] and a["space_kind"] != "personal" else ""
+        out.append(Line(f"Approve or decline: {action_words(a['tool'])}{where}", f"/inbox/{a['approval_id']}", at=a["created_at"]))
+    return out
+
+
+@brief_section("alerts", "Alerts", order=20)
+def _alerts(conn, r: Reader) -> list[Line]:
+    rows = conn.execute(
+        """select x.* from notification x left join space s using (space_id)
+           left join space_member sm on sm.space_id = x.space_id and sm.principal_id = x.principal_id
+           where x.principal_id = %s and x.severity = 'alert' and x.created_at > %s and x.cleared_at is null
+             and (x.space_id is null or (sm.principal_id is not null
+                  and (s.kind <> 'private' or x.epoch is null or x.epoch >= sm.joined_epoch)))
+           order by x.created_at desc limit 50""",
+        (r.principal_id, r.since),
+    ).fetchall()
+    out = [
+        Line(n["title"], n["link"] or "/notifications", safe=n["safe_title"], at=n["created_at"])
+        for n in rows if not n["safe_title"] or r.can_read(n["label_ids"])
+    ]
+    runs = conn.execute(
+        f"""select p.name, x.label_ids, x.space_id, x.message_id, s.name as space_name, pr.completed_at
+            from playbook_run pr join playbook p using (playbook_id) join message x on x.message_id = pr.delivered_message_id
+            {_MEMBER} where pr.status = 'done' and pr.material_change and pr.completed_at > %(since)s
+            order by pr.completed_at desc limit 50""",
+        {"pid": r.principal_id, "since": r.since},
+    ).fetchall()
+    out += [
+        Line(f"“{x['name']}” found a notable change in {x['space_name']}", f"/spaces/{x['space_id']}/messages/{x['message_id']}", at=x["completed_at"])
+        for x in runs if r.can_read(x["label_ids"])
+    ]
+    return out
+
+
+@brief_section("mentions", "Mentions you haven’t read", order=30)
+def _mentions(conn, r: Reader) -> list[Line]:
+    rows = conn.execute(
+        f"""select x.label_ids, x.space_id, x.message_id, x.created_at, s.name as space_name, p.display_name
+            from message_mention x join message m using (message_id) left join principal p on p.principal_id = m.author
+            {_MEMBER} where x.principal_id = %(pid)s and x.read_at is null order by x.created_at desc limit 50""",
+        {"pid": r.principal_id},
+    ).fetchall()
+    return [
+        Line(f"{x['display_name'] or 'Someone'} mentioned you in {x['space_name']}",
+             f"/spaces/{x['space_id']}/messages/{x['message_id']}", at=x["created_at"])
+        for x in rows if r.can_read(x["label_ids"])
+    ]
+
+
+@brief_section("finished", "Finished work", order=40)
+def _finished(conn, r: Reader) -> list[Line]:
+    rows = conn.execute(
+        f"""select x.label_ids, x.space_id, x.message_id, x.created_at, s.name as space_name, s.kind as space_kind, t.status,
+                   (select q.body ->> 'prompt' from message q where q.task_id = t.task_id and q.kind = 'task'
+                    order by q.created_at limit 1) as prompt
+            from task t join message x on x.task_id = t.task_id and x.kind = 'agent'
+            {_MEMBER} where t.requested_by = %(pid)s and t.parent_task_id is null and t.purpose = 'chat'
+              and t.status in ('done', 'failed') and t.ended_at > %(since)s
+            order by t.ended_at desc limit 50""",
+        {"pid": r.principal_id, "since": r.since},
+    ).fetchall()
+    out = []
+    for x in rows:
+        if not r.can_read(x["label_ids"]):
+            continue
+        where = "" if x["space_kind"] == "personal" else f" in {x['space_name']}"
+        state = "An answer is ready" if x["status"] == "done" else "Work didn’t finish"
+        asked = " ".join((x["prompt"] or "").split())
+        text = f"{state}{where}: “{asked[:90]}{'…' if len(asked) > 90 else ''}”" if asked else f"{state}{where}"
+        out.append(Line(text, f"/spaces/{x['space_id']}/messages/{x['message_id']}", safe=f"{state}{where}", at=x["created_at"]))
+    # Finished work of other features (a review grid, a check) arrives as notifications.
+    more = conn.execute(
+        """select * from notification where principal_id = %s and kind not like 'task.%%' and severity = 'info'
+             and kind ~ '\\.(finished|failed|done|ready)$' and created_at > %s and cleared_at is null
+           order by created_at desc limit 20""",
+        (r.principal_id, r.since),
+    ).fetchall()
+    from .notify_delivery import visible
+
+    return out + [
+        Line(n["title"], n["link"] or "/notifications", safe=n["safe_title"], at=n["created_at"]) for n in more if visible(conn, n)
+    ]
+
+
+def _monitors(conn, r: Reader, where: str, params: dict[str, Any]) -> list[dict]:
+    """Monitors live in their own feature; without its table there is nothing to say."""
+    if not conn.execute("select to_regclass('monitor') as t").fetchone()["t"]:
+        return []
+    rows = conn.execute(
+        f"select x.monitor_id, x.name, x.state, x.label_ids, x.next_check_at from monitor x {_MEMBER} where {where} limit 50",
+        {"pid": r.principal_id, **params},
+    ).fetchall()
+    return [x for x in rows if r.can_read(x["label_ids"])]
+
+
+@brief_section("monitors", "Monitors that need attention", order=50)
+def _monitor_attention(conn, r: Reader) -> list[Line]:
+    return [
+        Line(f"{x['name']}: {'waiting for you to confirm it' if x['state'] == 'confirm' else 'couldn’t check'}",
+             f"/monitors/{x['monitor_id']}", safe="A monitor needs attention")
+        for x in _monitors(conn, r, "x.state in ('attention', 'confirm')", {})
+    ]
+
+
+def _cron_field(field: str, lo: int, hi: int) -> set[int]:
+    out: set[int] = set()
+    for part in field.split(","):
+        base, _, step = part.partition("/")
+        if base == "*":
+            a, b = lo, hi
+        elif "-" in base:
+            a, b = (int(v) for v in base.split("-"))
+        else:
+            a = int(base)
+            b = hi if step else a
+        out.update(range(a, b + 1, int(step or 1)))
+    return out
+
+
+def cron_times(expr: str, tz: ZoneInfo, start: datetime, end: datetime, limit: int = 24) -> list[datetime]:
+    """When a five-field cron expression fires between two instants (at most two days apart)."""
+    minute, hour, dom, month, dow = expr.split()
+    minutes, hours, months = _cron_field(minute, 0, 59), _cron_field(hour, 0, 23), _cron_field(month, 1, 12)
+    days, weekdays = _cron_field(dom, 1, 31), {d % 7 for d in _cron_field(dow, 0, 7)}
+    out: list[datetime] = []
+    day = start.astimezone(tz).date()
+    while day <= end.astimezone(tz).date() and len(out) < limit:
+        in_dom, in_dow = day.day in days, day.isoweekday() % 7 in weekdays
+        fits = (in_dom or in_dow) if dom != "*" and dow != "*" else (in_dom and in_dow)
+        if fits and day.month in months:
+            for h in sorted(hours):
+                for m in sorted(minutes):
+                    at = datetime.combine(day, time(h, m), tzinfo=tz)
+                    if start <= at < end:
+                        out.append(at)
+        day += timedelta(days=1)
+    return out[:limit]
+
+
+@brief_section("today", "Scheduled today", order=60)
+def _today(conn, r: Reader) -> list[Line]:
+    midnight = datetime.combine(r.now.astimezone(r.tz).date() + timedelta(days=1), time(0), tzinfo=r.tz)
+    out: list[Line] = []
+    rows = conn.execute(
+        """select distinct on (coalesce(p.division_id, ''), p.slug) p.*, s.name as space_name
+           from playbook p join space s using (space_id) join space_member sm using (space_id)
+           where sm.principal_id = %s order by coalesce(p.division_id, ''), p.slug, p.version desc limit 200""",
+        (r.principal_id,),
+    ).fetchall()
+    for p in rows:
+        if not p["schedule_enabled"] or not (p["schedule_cron"] or "").strip() or not can_view_playbook(conn, p, r.principal_id):
+            continue
+        for at in cron_times(p["schedule_cron"], ZoneInfo(p["schedule_timezone"] or "America/New_York"), r.now, midnight, 1):
+            out.append(Line(f"{at.astimezone(r.tz):%H:%M} {p['name']} in {p['space_name']}", f"/spaces/{p['space_id']}", at=at))
+    for x in _monitors(conn, r, "x.state = 'watching' and x.next_check_at >= %(now)s and x.next_check_at < %(end)s", {"now": r.now, "end": midnight}):
+        out.append(Line(f"{x['next_check_at'].astimezone(r.tz):%H:%M} Monitor: {x['name']}", f"/monitors/{x['monitor_id']}",
+                        safe=f"{x['next_check_at'].astimezone(r.tz):%H:%M} A monitor checks", at=x["next_check_at"]))
+    return sorted(out, key=lambda x: x.at or r.now)
+
+
+def build_brief(conn, principal_id: str, *, now: datetime | None = None) -> dict[str, Any]:
+    now = now or datetime.now(UTC)
+    expire_wall_crossings(conn, principal_id=principal_id)
+    expire_pending_approvals(conn)
+    pref = preferences(conn, principal_id)
+    last = conn.execute(
+        "select max(created_at) as at from morning_brief where principal_id = %s and created_at < %s",
+        (principal_id, now - timedelta(hours=12)),
+    ).fetchone()["at"]
+    # Since the last brief, so Monday's covers the weekend; a day when there was none lately.
+    since = last if last and last > now - timedelta(days=4) else now - timedelta(days=1)
+    reader = Reader(principal_id, viewer_permitted(conn, principal_id), now, since, zone(pref))
+    sections = []
+    for name, (_, title, fn) in sorted(_SECTIONS.items(), key=lambda kv: kv[1][0]):
+        try:
+            with conn.transaction():
+                lines = fn(conn, reader)
+        except Exception:
+            log.exception("brief section %s failed", name)
+            continue
+        if lines:
+            sections.append({
+                "id": name, "title": title, "total": len(lines),
+                "lines": [{"text": x.text, "safe": x.safe or x.text, "link": x.link, "at": x.at} for x in lines[:MAX_LINES]],
+            })
+    local = now.astimezone(reader.tz)
+    return {"date": local.date().isoformat(), "since": since, "sections": sections, "headline": _headline(sections)}
+
+
+def _headline(sections: list[dict]) -> str:
+    if not sections:
+        return "Nothing needs you this morning."
+    words = {
+        "waiting": ("approval waiting", "approvals waiting"), "alerts": ("alert", "alerts"),
+        "mentions": ("unread mention", "unread mentions"), "finished": ("piece of finished work", "pieces of finished work"),
+        "monitors": ("monitor that needs attention", "monitors that need attention"), "today": ("thing scheduled today", "things scheduled today"),
+    }
+    parts = []
+    for s in sections:
+        one, many = words.get(s["id"], (s["title"].lower(), s["title"].lower()))
+        parts.append(f"{s['total']} {one if s['total'] == 1 else many}")
+    return (", ".join(parts[:-1]) + " and " + parts[-1] if len(parts) > 1 else parts[0]) + "."
+
+
+def outside_brief(conn, brief: dict, allow_body: bool) -> dict[str, Any]:
+    """The brief as another app may show it: counts, and each line in its safe wording. ``allow_body`` changes nothing
+    here, because a brief gathers from private rooms too."""
+    return {
+        "title": f"Your morning brief: {brief['headline']}", "body": "", "label": "Morning brief", "path": "/notifications/brief",
+        "link": public_url("/notifications/brief"), "urgent": False, "kind": "brief", "source": {},
+        "items": [{"title": x["safe"], "link": public_url(x["link"])} for s in brief["sections"] for x in s["lines"]][:10],
+        "sections": [
+            {"title": s["title"], "items": [{"title": x["safe"], "link": public_url(x["link"])} for x in s["lines"]]}
+            for s in brief["sections"]
+        ],
+    }
+
+
+@periodic("morning-brief", seconds=20)
+def send_briefs(conn) -> int:
+    """Start the briefs that are due. The unique (person, local date) row is what makes each one happen once."""
+    from .notify_delivery import queue_brief
+
+    now = datetime.now(UTC)
+    due = conn.execute(
+        """select np.* from notification_preference np join principal p using (principal_id)
+           where np.brief_enabled and np.next_brief_at <= now() order by np.next_brief_at limit 100 for update of np skip locked"""
+    ).fetchall()
+    sent = 0
+    for pref in due:
+        pid = pref["principal_id"]
+        for_date = pref["next_brief_at"].astimezone(zone(pref)).date()
+        conn.execute(
+            "update notification_preference set next_brief_at = %s where principal_id = %s", (next_brief(pref, now), pid)
+        )
+        if pref["next_brief_at"] < now - timedelta(hours=LATE_HOURS):
+            continue
+        row = conn.execute(
+            """insert into morning_brief (brief_id, principal_id, for_date) values (%s, %s, %s)
+               on conflict (principal_id, for_date) do nothing returning brief_id""",
+            (new_id("brf"), pid, for_date),
+        ).fetchone()
+        if not row:
+            continue
+        try:
+            with conn.transaction():
+                brief = build_brief(conn, pid, now=now)
+                if not brief["sections"] and pref["brief_when_empty"] == "none":
+                    continue
+                notify(
+                    conn, [pid], kind="brief", title=f"Your morning brief: {brief['headline']}", link="/notifications/brief",
+                    dedupe_key=f"brief:{for_date}", source={"brief_id": row["brief_id"]},
+                )
+                queue_brief(conn, row["brief_id"], pid, pref["brief_channels"])
+                sent += 1
+        except Exception:
+            log.exception("could not prepare brief %s", row["brief_id"])
+    return sent

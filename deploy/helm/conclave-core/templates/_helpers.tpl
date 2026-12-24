@@ -46,3 +46,40 @@
 - name: OTEL_EXPORTER_OTLP_ENDPOINT
   value: {{ .Values.otel.endpoint | quote }}
 {{- end -}}
+
+{{/* Only the session service sends anything to people. */}}
+{{- define "conclave-core.notifyEnv" -}}
+{{- with .Values.notifications }}
+{{- if .publicUrl }}
+- name: CONCLAVE_PUBLIC_URL
+  value: {{ .publicUrl | quote }}
+{{- end }}
+{{- if .push.vapidSecret }}
+- name: CONCLAVE_VAPID_PRIVATE_KEY
+  valueFrom: { secretKeyRef: { name: {{ .push.vapidSecret }}, key: key } }
+- name: CONCLAVE_VAPID_SUBJECT
+  value: {{ required "notifications.push.subject is needed with vapidSecret" .push.subject | quote }}
+{{- end }}
+{{- if .email.from }}
+- name: CONCLAVE_EMAIL_FROM
+  value: {{ .email.from | quote }}
+{{- if .email.ses }}
+- name: CONCLAVE_NOTIFY_EMAIL
+  value: ses
+{{- else if .email.smtp.host }}
+- name: CONCLAVE_SMTP_HOST
+  value: {{ .email.smtp.host | quote }}
+- name: CONCLAVE_SMTP_PORT
+  value: {{ .email.smtp.port | quote }}
+- name: CONCLAVE_SMTP_TLS
+  value: {{ .email.smtp.tls | quote }}
+{{- if .email.smtp.credentialsSecret }}
+- name: CONCLAVE_SMTP_USER
+  valueFrom: { secretKeyRef: { name: {{ .email.smtp.credentialsSecret }}, key: username } }
+- name: CONCLAVE_SMTP_PASSWORD
+  valueFrom: { secretKeyRef: { name: {{ .email.smtp.credentialsSecret }}, key: password } }
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end -}}

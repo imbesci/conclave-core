@@ -1754,6 +1754,7 @@ dependencies = [
     { name = "conclave-contracts" },
     { name = "conclave-policy" },
     { name = "conclave-service" },
+    { name = "cryptography" },
     { name = "httpx" },
     { name = "jsonschema" },
 ]
@@ -1763,6 +1764,7 @@ requires-dist = [
     { name = "conclave-contracts", editable = "packages/conclave-contracts" },
     { name = "conclave-policy", editable = "packages/conclave-policy" },
     { name = "conclave-service", editable = "packages/conclave-service" },
+    { name = "cryptography", specifier = ">=43" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "jsonschema", specifier = ">=4.25" },
 ]

@@ -15,7 +15,7 @@ from typing import Any
 from urllib.parse import unquote
 
 from conclave_db.service_auth import ServiceAuth, ServiceAuthError, ServiceIdentity
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -34,7 +34,20 @@ def require_service(
         raise HTTPException(status_code=401, detail=str(exc)) from exc
 
 
-ServiceCaller = Depends(require_service)
+# Callers that face the internet get one corner of the internal APIs, whatever a route itself allows. Everything else
+# trusts its caller to name the person acting, which is far more than a chat adapter needs.
+_CONFINED = {"conclave-chat-adapter": "/v1/chat/"}
+_Verified = Depends(require_service)
+
+
+def _confined(request: Request, identity: ServiceIdentity = _Verified) -> ServiceIdentity:
+    corner = _CONFINED.get(identity.name)
+    if corner and not request.url.path.startswith(corner):
+        raise HTTPException(status_code=403, detail=f"service {identity.name} is not authorized for this route")
+    return identity
+
+
+ServiceCaller = Depends(_confined)
 
 
 def require_caller_roles(*allowed_k8s_accounts: str):
