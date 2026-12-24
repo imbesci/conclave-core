@@ -326,8 +326,8 @@ def _finish(conn, review: dict, changes: list[dict], *, file: StoredFile | None 
         joined = "\n".join(doc_texts)
         afters = [str(c.get("after") or "") for c in applied if c.get("after")]
         _reject_nul(joined, file.name, art.get("title") or "", *headings, *afters)
-        if mode == "chart" and joined:
-            _sanitize_content(conn, mode, joined, art.get("title") or "")
+        if mode == "chart" and doc_texts:
+            _sanitize_content(conn, mode, "".join(doc_texts), art.get("title") or "")
         blocked = _scan_inline_dlp(conn, joined, file.name, art.get("title") or "", *headings, *afters)
         if blocked:
             raise HTTPException(403, blocked)
@@ -404,6 +404,8 @@ def _go(conn, review: dict) -> dict:
             return _finish(conn, review, changes, content=content)
     except HTTPException as exc:
         return _fail(conn, review, str(exc.detail))
+    except ValueError as exc:
+        return _fail(conn, review, str(exc))
 
 
 @on_result(PURPOSE)
@@ -579,7 +581,18 @@ def build_reviews_router(db: Database) -> APIRouter:
 
             if art["inline_content"] is not None or body.content is not None:
                 text = art["inline_content"] if art["inline_content"] is not None else body.content
-                blocks = chart_blocks(text) if mode == "chart" else text_blocks(text, paragraphs=mode in ("markdown", "text"))
+                if mode == "chart":
+                    try:
+                        blocks = chart_blocks(text)
+                    except ValueError as exc:
+                        raise HTTPException(400, str(exc)) from exc
+                else:
+                    if mode == "json":
+                        try:
+                            json.loads(text)
+                        except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+                            raise HTTPException(400, "This JSON file is damaged and can't be edited here.") from exc
+                    blocks = text_blocks(text, paragraphs=mode in ("markdown", "text"))
             else:
                 blocks = [b.model_dump() for b in body.blocks or []]
             if not blocks:
@@ -650,13 +663,41 @@ def build_reviews_router(db: Database) -> APIRouter:
     def cancel_review(space_id: str, review_id: str, body: ActorIn, _=EdgeOrCoreCaller) -> dict:
         _reject_nul(space_id, review_id, body.actor)
         with db.tx() as conn:
-            r, *_rest = _visible(conn, space_id, review_id, body.actor, lock=True)
-            if r["requested_by"] != body.actor:
+            preview, *_ = _visible(conn, space_id, review_id, body.actor, lock=False)
+            if preview["requested_by"] != body.actor:
                 raise HTTPException(403, "only the person who asked can stop this")
-            if r["status"] == "running":
-                cancel_runs(conn, purpose_ref=review_id)
+            # Lock agent_launch -> task before artifact_review (matching launches.py) so Stop racing submit_result never deadlocks.
+            if preview["status"] == "running":
+                launches = conn.execute(
+                    "select launch_id, task_id from agent_launch where purpose_ref = %s order by launch_id for update",
+                    (review_id,),
+                ).fetchall()
+                task_ids = [row["task_id"] for row in launches if row["task_id"]]
+                if task_ids:
+                    conn.execute(
+                        "select task_id from task where root_task_id = any(%s) order by task_id for update",
+                        (task_ids,),
+                    )
+            r, *_rest = _visible(conn, space_id, review_id, body.actor, lock=True)
+            was = r["status"]
+            if was in ACTIVE:
+                if was == "running":
+                    cancel_runs(conn, purpose_ref=review_id)
                 r = _fail(conn, r, "Stopped before it finished.", "cancelled")
-            return _shown(conn, r)
+                return {**_shown(conn, r), "cancelled": True, "outcome": "Stopped before a new version was saved."}
+            shown = _shown(conn, r)
+            if was == "done":
+                ver = f" (version {shown['new_version']})" if shown.get("new_version") else ""
+                outcome = f"The new version{ver} had already been saved."
+            elif was == "cancelled":
+                outcome = "Already stopped."
+            elif was == "unchanged":
+                outcome = "Already finished — no changes were saved."
+            elif was == "stale":
+                outcome = "Already finished — a newer version had been saved first."
+            else:
+                outcome = "Already finished without saving changes."
+            return {**shown, "cancelled": was == "cancelled", "outcome": outcome}
 
     @router.post("/v1/spaces/{space_id}/reviews/{review_id}/reapply")
     def reapply(space_id: str, review_id: str, body: ActorIn, _=EdgeOrCoreCaller) -> dict:
@@ -807,9 +848,12 @@ def build_reviews_router(db: Database) -> APIRouter:
             r = _claimed(conn, review_id, body.attempt)
             art = conn.execute("select * from artifact where artifact_id = %s", (r["artifact_id"],)).fetchone()
             mode = _mode(art)
-            if mode not in TEXT_MODES - {"chart"}:
+            if mode not in TEXT_MODES:
                 raise HTTPException(400, "this document isn't text")
-            content, changes = _apply_text(conn, r, mode, body.content)
+            try:
+                content, changes = _apply_text(conn, r, mode, body.content)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
             if any(c["status"] == "applied" for c in changes):
                 try:
                     if len(content.encode("utf-8")) <= MAX_INLINE_ARTIFACT_BYTES:

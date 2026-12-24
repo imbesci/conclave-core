@@ -127,20 +127,63 @@ def _shown(value: Any) -> str:
     return "" if value is None else str(value)
 
 
+class InvalidChartError(ValueError):
+    """Raised when a chart artifact's JSON is damaged or missing required structure."""
+
+
+def _parse_chart(content: str) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], str]:
+    """Parse and validate a chart spec JSON string. Raises InvalidChartError (a ValueError) if damaged."""
+    try:
+        spec = json.loads(content)
+    except (json.JSONDecodeError, ValueError, RecursionError, OverflowError) as exc:
+        raise InvalidChartError("This chart file isn't valid JSON.") from exc
+    if not isinstance(spec, dict):
+        raise InvalidChartError("This chart file must be a JSON object.")
+    if _has_non_finite(spec):
+        raise InvalidChartError("This chart contains an invalid number (NaN or Infinity).")
+    series = spec.get("series")
+    if not isinstance(series, list) or not series:
+        raise InvalidChartError("This chart is missing its 'series' list.")
+    series_keys: set[str] = set()
+    for s in series:
+        if not isinstance(s, dict) or not isinstance(s.get("key"), str) or not s["key"].strip():
+            raise InvalidChartError("Each series in this chart needs a non-empty 'key'.")
+        series_keys.add(s["key"])
+    data = spec.get("data")
+    if not isinstance(data, list) or not data:
+        raise InvalidChartError("This chart is missing its 'data' rows.")
+    for row in data:
+        if not isinstance(row, dict):
+            raise InvalidChartError("Each data row in this chart must be an object.")
+    raw_x = spec.get("xKey") or spec.get("x_key")
+    if isinstance(raw_x, str) and raw_x.strip():
+        x_key = raw_x.strip()
+    else:
+        inferred = next(
+            (str(k) for k in data[0] if isinstance(k, str) and k not in series_keys and k not in ("isTotal", "is_total", "note")),
+            None,
+        )
+        if not inferred:
+            raise InvalidChartError("This chart is missing its category key ('xKey').")
+        x_key = inferred
+    return spec, series, data, x_key
+
+
 def chart_blocks(content: str) -> list[dict[str, Any]]:
     """Every value in a chart that can be changed, one per entry."""
-    spec = json.loads(content)
+    spec, series, data, x = _parse_chart(content)
     out = [{"ref": k, "place": name, "text": _shown(spec.get(k))} for k, name in _CHART_FIELDS.items()]
-    for s in spec["series"]:
-        out.append({"ref": f"series:{s['key']}:label", "place": f"Name of {s['label']}", "text": s["label"]})
-        out.append({"ref": f"series:{s['key']}:color", "place": f"Colour of {s['label']}", "text": s.get("color", "")})
-    x = spec["xKey"]
-    for i, row in enumerate(spec["data"]):
+    for s in series:
+        label = str(s.get("label") or s["key"])
+        out.append({"ref": f"series:{s['key']}:label", "place": f"Name of {label}", "text": label})
+        out.append({"ref": f"series:{s['key']}:color", "place": f"Colour of {label}", "text": str(s.get("color") or "")})
+    for i, row in enumerate(data):
         out.append({"ref": f"data:{i}:{x}", "place": f"Point {i + 1}", "text": _shown(row.get(x))})
-        for s in spec["series"]:
+        for s in series:
             if s["key"] != x:
+                label = str(s.get("label") or s["key"])
                 out.append(
-                    {"ref": f"data:{i}:{s['key']}", "place": f"{s['label']}, {_shown(row.get(x))}", "text": _shown(row.get(s["key"]))}
+                    {"ref": f"data:{i}:{s['key']}", "place": f"{label}, {_shown(row.get(x))}", "text": _shown(row.get(s["key"]))}
                 )
     return out
 
@@ -167,7 +210,7 @@ def _has_non_finite(value: Any) -> bool:
 
 
 def apply_chart_edits(content: str, edits: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
-    spec = json.loads(content)
+    spec, series, data, x_key = _parse_chart(content)
     current = {b["ref"]: b for b in chart_blocks(content)}
     done: set[str] = set()
     outcomes: list[dict[str, Any]] = []
@@ -208,14 +251,14 @@ def apply_chart_edits(content: str, edits: list[dict[str, Any]]) -> tuple[str, l
             continue
         if parts[0] == "data":
             value: Any = new
-            if parts[2] != spec["xKey"] or isinstance(spec["data"][int(parts[1])].get(parts[2]), (int, float)):
+            if parts[2] != x_key or isinstance(data[int(parts[1])].get(parts[2]), (int, float)):
                 value = _number(new)
                 if value is None:
                     out["reason"] = "The new value isn't a number."
                     continue
-            spec["data"][int(parts[1])][parts[2]] = value
+            data[int(parts[1])][parts[2]] = value
         elif parts[0] == "series":
-            target = next((s for s in spec["series"] if s["key"] == parts[1]), None)
+            target = next((s for s in series if s["key"] == parts[1]), None)
             if target is None:
                 continue
             target[parts[2]] = new
@@ -224,5 +267,5 @@ def apply_chart_edits(content: str, edits: list[dict[str, Any]]) -> tuple[str, l
         done.add(ref)
         out.update(status="applied", reason="")
     for index, row in sorted(inserts, key=lambda p: p[0], reverse=True):
-        spec["data"].insert(index + 1, row)
+        data.insert(index + 1, row)
     return json.dumps(spec, ensure_ascii=False, allow_nan=False), outcomes

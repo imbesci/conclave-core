@@ -479,13 +479,153 @@ def test_failed_cancelled_and_forbidden_edits_end_clearly(apps, world):
     rid = _apply(s, room, art, world["ada"], [c1]).json()["review_id"]
     run = _claim(s, rid)
     assert s.post(f"/v1/spaces/{room}/reviews/{rid}/cancel", json={"actor": world["bo"]}).status_code == 403
-    assert s.post(f"/v1/spaces/{room}/reviews/{rid}/cancel", json={"actor": world["ada"]}).json()["status"] == "cancelled"
+    stopped = s.post(f"/v1/spaces/{room}/reviews/{rid}/cancel", json={"actor": world["ada"]}).json()
+    assert stopped["status"] == "cancelled" and stopped["cancelled"] is True and "Stopped" in stopped["outcome"]
     assert s.post(f"/v1/tasks/{run['task_id']}/result", json={"result": {"comments": []}}).json()["ok"] is False
 
     rid = _apply(s, room, art, world["ada"], [c1]).json()["review_id"]
     _answer(s, rid, [{"comment": 1, "edits": [{"ref": "L3", "old": "4.2x", "new": "AKIAABCDEFGHIJKLMNOP"}]}])
     end = _review(s, room, rid, world["ada"])
     assert end["status"] == "unchanged" and end["changes"][0]["status"] == "refused"
+
+
+def test_cancel_stops_review_in_ready_applying_and_reports_outcome_when_already_saved(apps, world):
+    """Stop cancels reviews in ready and applying states, rejects late worker callbacks, and reports clearly when a save raced ahead."""
+    s = apps["session"]
+    room = _room(s, world, "ada", "bo")
+    art = _stored(s, room, world["ada"], "memo.docx", "docx")["artifact_id"]
+    c1 = _comment(s, room, art, world["bo"], "Update 4.2x to 4.8x", {"kind": "paragraph", "ref": "p1", "quote": "4.2x"}).json()["comment_id"]
+    blocks = [{"ref": "p1", "text": "Leverage was 4.2x"}]
+    change = {"comment_id": c1, "status": "applied", "place": "Paragraph 1", "before": "4.2x", "after": "4.8x"}
+    file_v2 = {"uri": "file:///nowhere/cancel_v2.docx", "name": "memo.docx", "kind": "docx", "size_bytes": 12}
+
+    # 0. Cancel in 'running' state and pressing Stop twice: idempotent, late agent answer ignored, comment stays open.
+    rid_run = _apply(s, room, art, world["ada"], [c1], blocks=blocks).json()["review_id"]
+    assert _review(s, room, rid_run, world["ada"])["status"] == "running"
+    res_run = s.post(f"/v1/spaces/{room}/reviews/{rid_run}/cancel", json={"actor": world["ada"]}).json()
+    assert res_run["status"] == "cancelled" and res_run["cancelled"] is True and "Stopped" in res_run["outcome"]
+    res_run_again = s.post(f"/v1/spaces/{room}/reviews/{rid_run}/cancel", json={"actor": world["ada"]}).json()
+    assert res_run_again["status"] == "cancelled" and res_run_again["cancelled"] is True
+    assert res_run_again["outcome"] == "Already stopped."
+    assert _comments(s, room, art, world["ada"])[0]["status"] == "open"
+
+    # 1. Cancel in 'ready' state (and twice): worker never claims it, no new version, comment stays open.
+    rid_ready = _apply(s, room, art, world["ada"], [c1], blocks=blocks).json()["review_id"]
+    _answer(s, rid_ready, [{"comment": 1, "edits": [{"ref": "p1", "old": "4.2x", "new": "4.8x"}]}])
+    assert _review(s, room, rid_ready, world["ada"])["status"] == "ready"
+    res_ready = s.post(f"/v1/spaces/{room}/reviews/{rid_ready}/cancel", json={"actor": world["ada"]}).json()
+    assert res_ready["status"] == "cancelled" and res_ready["cancelled"] is True and "Stopped" in res_ready["outcome"]
+    res_ready_again = s.post(f"/v1/spaces/{room}/reviews/{rid_ready}/cancel", json={"actor": world["ada"]}).json()
+    assert res_ready_again["status"] == "cancelled" and res_ready_again["cancelled"] is True
+    assert res_ready_again["outcome"] == "Already stopped."
+    assert all(j["review_id"] != rid_ready for j in s.post("/v1/reviews/claim", json={"limit": 10}).json())
+    assert _comments(s, room, art, world["ada"])[0]["status"] == "open"
+
+    # 2. Cancel in 'applying' state (and twice): in-flight worker /apply-text and /applied both get 409, no new version, comment stays open.
+    rid_apply = _apply(s, room, art, world["ada"], [c1], blocks=blocks).json()["review_id"]
+    _answer(s, rid_apply, [{"comment": 1, "edits": [{"ref": "p1", "old": "4.2x", "new": "4.8x"}]}])
+    (job,) = [j for j in s.post("/v1/reviews/claim", json={"limit": 10}).json() if j["review_id"] == rid_apply]
+    assert _review(s, room, rid_apply, world["ada"])["status"] == "applying"
+    res_apply = s.post(f"/v1/spaces/{room}/reviews/{rid_apply}/cancel", json={"actor": world["ada"]}).json()
+    assert res_apply["status"] == "cancelled" and res_apply["cancelled"] is True
+    res_apply_again = s.post(f"/v1/spaces/{room}/reviews/{rid_apply}/cancel", json={"actor": world["ada"]}).json()
+    assert res_apply_again["status"] == "cancelled" and res_apply_again["outcome"] == "Already stopped."
+    assert s.post(f"/v1/reviews/{rid_apply}/apply-text", json={"attempt": job["attempt"], "content": "x"}).status_code == 409
+    assert s.post(f"/v1/reviews/{rid_apply}/applied", json={"attempt": job["attempt"], "changes": [change], "file": file_v2}).status_code == 409
+    detail = s.get(f"/v1/spaces/{room}/artifacts/{art}/detail", params={"viewer": world["ada"]}).json()
+    assert len(detail["versions"]) == 1
+    assert detail["comments"][0]["status"] == "open" and detail["comments"][0]["settled_by_artifact_id"] is None
+
+    # 3. Cancel vs /applied race: whichever wins, state is completely consistent (never half-done) and outcome says which happened.
+    rid_race = _apply(s, room, art, world["ada"], [c1], blocks=blocks).json()["review_id"]
+    _answer(s, rid_race, [{"comment": 1, "edits": [{"ref": "p1", "old": "4.2x", "new": "4.8x"}]}])
+    (race_job,) = [j for j in s.post("/v1/reviews/claim", json={"limit": 10}).json() if j["review_id"] == rid_race]
+
+    barrier = threading.Barrier(2)
+    results: dict[str, tuple[int, dict]] = {}
+
+    def _do_cancel() -> None:
+        barrier.wait()
+        r = s.post(f"/v1/spaces/{room}/reviews/{rid_race}/cancel", json={"actor": world["ada"]})
+        results["cancel"] = (r.status_code, r.json())
+
+    def _do_applied() -> None:
+        barrier.wait()
+        r = s.post(f"/v1/reviews/{rid_race}/applied", json={"attempt": race_job["attempt"], "changes": [change], "file": file_v2})
+        results["applied"] = (r.status_code, r.json())
+
+    t1 = threading.Thread(target=_do_cancel)
+    t2 = threading.Thread(target=_do_applied)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    cancel_code, cancel_body = results["cancel"]
+    applied_code, applied_body = results["applied"]
+    assert cancel_code == 200
+    after = s.get(f"/v1/spaces/{room}/artifacts/{art}/detail", params={"viewer": world["ada"]}).json()
+    if cancel_body["cancelled"]:
+        assert cancel_body["status"] == "cancelled" and applied_code == 409
+        assert len(after["versions"]) == 1
+        assert after["comments"][0]["status"] == "open" and after["comments"][0]["settled_by_artifact_id"] is None
+    else:
+        assert cancel_body["status"] == "done" and "already been saved" in cancel_body["outcome"]
+        assert applied_code == 200 and applied_body["artifact_id"] == cancel_body["new_artifact_id"]
+        assert len(after["versions"]) == 2
+        assert after["comments"][0]["status"] == "resolved" and after["comments"][0]["settled_by_artifact_id"] == cancel_body["new_artifact_id"]
+
+    # 4. Calling cancel (even twice) on an already-saved review explicitly reports that the new version was already saved.
+    if cancel_body["cancelled"]:
+        rid_done = _apply(s, room, art, world["ada"], [c1], blocks=blocks).json()["review_id"]
+        _answer(s, rid_done, [{"comment": 1, "edits": [{"ref": "p1", "old": "4.2x", "new": "4.8x"}]}])
+        (done_job,) = [j for j in s.post("/v1/reviews/claim", json={"limit": 10}).json() if j["review_id"] == rid_done]
+        s.post(f"/v1/reviews/{rid_done}/applied", json={"attempt": done_job["attempt"], "changes": [change], "file": file_v2}).raise_for_status()
+        for _ in range(2):
+            late = s.post(f"/v1/spaces/{room}/reviews/{rid_done}/cancel", json={"actor": world["ada"]}).json()
+            assert late["status"] == "done" and late["cancelled"] is False and "already been saved" in late["outcome"] and late["new_version"] == 2
+
+    # 5. Inline artifact cancel vs _run_finished save race: exactly one outcome, told honestly, never half-done.
+    md_art = _make(s, room, world["ada"], NOTE, "markdown", "race.md")["artifact_id"]
+    mc = _comment(s, room, md_art, world["bo"], "Change 4.2x to 4.9x").json()["comment_id"]
+    mrid = _apply(s, room, md_art, world["ada"], [mc]).json()["review_id"]
+    claimed_launch = _claim(s, mrid)
+    inline_barrier = threading.Barrier(2)
+    inline_cancel: list[dict] = []
+    inline_result_codes: list[int] = []
+
+    def _cancel_inline() -> None:
+        inline_barrier.wait()
+        r = s.post(f"/v1/spaces/{room}/reviews/{mrid}/cancel", json={"actor": world["ada"]})
+        assert r.status_code == 200
+        inline_cancel.append(r.json())
+
+    def _finish_inline() -> None:
+        inline_barrier.wait()
+        r = s.post(
+            f"/v1/tasks/{claimed_launch['task_id']}/result",
+            json={"result": {"comments": [{"comment": 1, "edits": [{"ref": "L3", "old": "4.2x", "new": "4.9x"}]}]}},
+        )
+        inline_result_codes.append(r.status_code)
+
+    it1 = threading.Thread(target=_cancel_inline)
+    it2 = threading.Thread(target=_finish_inline)
+    it1.start()
+    it2.start()
+    it1.join()
+    it2.join()
+
+    assert inline_result_codes[0] in (200, 409)
+    ic = inline_cancel[0]
+    md_after = s.get(f"/v1/spaces/{room}/artifacts/{md_art}/detail", params={"viewer": world["ada"]}).json()
+    if ic["cancelled"]:
+        assert ic["status"] == "cancelled" and "Stopped" in ic["outcome"]
+        assert len(md_after["versions"]) == 1
+        assert md_after["comments"][0]["status"] == "open" and md_after["comments"][0]["settled_by_artifact_id"] is None
+    else:
+        assert ic["status"] == "done" and "already been saved" in ic["outcome"] and ic["new_version"] == 2
+        assert len(md_after["versions"]) == 2
+        assert md_after["comments"][0]["status"] == "resolved" and md_after["comments"][0]["settled_by_artifact_id"] == ic["new_artifact_id"]
 
 
 def test_office_files_are_claimed_once_and_settled_by_the_edge(apps, world):
@@ -568,6 +708,101 @@ def test_chart_and_text_edits_refuse_non_finite_numbers_and_bad_edits():
     )
     assert [o["status"] for o in text_outcomes] == ["refused", "refused", "applied"]
     assert "4.8x at close." in new_text
+
+
+def test_apply_comments_succeeds_for_all_inline_text_and_chart_modes_and_stored_chart(apps, world):
+    """Every inline text/chart mode and stored .chart.json completes all the way to v2, while damaged charts/JSON fail with 400."""
+    s = apps["session"]
+    room = _room(s, world, "ada", "bo")
+
+    # 1. Every inline text/chart mode reaches status='done' and produces v2 with the applied edit.
+    inline_cases = [
+        ("markdown", "memo.md", "# Memo\n\nLeverage is 4.2x.\n", "L3", "4.2x", "4.8x", "4.8x"),
+        ("text", "notes.txt", "Line one\nLeverage is 4.2x.\n", "L2", "4.2x", "4.8x", "4.8x"),
+        ("html", "page.html", "<div><h1>Memo</h1><p>Leverage is 4.2x.</p></div>", "L1", "4.2x", "4.8x", "4.8x"),
+        ("svg", "chart.svg", '<svg xmlns="http://www.w3.org/2000/svg"><text>4.2x</text></svg>', "L1", "4.2x", "4.8x", "4.8x"),
+        ("mermaid", "flow.mmd", "flowchart LR\n  A[4.2x] --> B[Done]\n", "L2", "4.2x", "4.8x", "4.8x"),
+        ("csv", "data.csv", "metric,value\nleverage,4.2\n", "L2", "4.2", "4.8", "4.8"),
+        ("json", "config.json", '{\n  "leverage": 4.2\n}\n', "L2", "4.2", "4.8", "4.8"),
+        ("chart", "lev.chart.json", json.dumps(CHART), "data:1:lev", "3.9", "4.4", "4.4"),
+    ]
+    for mode, fname, content, ref, old, new, expected in inline_cases:
+        art = _make(s, room, world["ada"], content, mode, fname)["artifact_id"]
+        cid = _comment(s, room, art, world["bo"], f"Update {mode}").json()["comment_id"]
+        rv = _apply(s, room, art, world["ada"], [cid])
+        assert rv.status_code == 201, (mode, rv.status_code, rv.text)
+        rid = rv.json()["review_id"]
+        _answer(s, rid, [{"comment": 1, "edits": [{"ref": ref, "old": old, "new": new}]}])
+        done = _review(s, room, rid, world["ada"])
+        assert done["status"] == "done" and done["new_version"] == 2, (mode, done)
+        detail = s.get(f"/v1/spaces/{room}/artifacts/{done['new_artifact_id']}/detail", params={"viewer": world["ada"]}).json()
+        assert expected in detail["artifact"]["inline_content"], (mode, detail["artifact"]["inline_content"])
+        assert detail["artifact"]["render_mode"] == mode
+
+    # 2. Stored .chart.json succeeds through /apply-text AND /applied (including >2,000-char multi-chunk chart JSON).
+    big_chart = {
+        "type": "bar",
+        "title": "Revenue by Period",
+        "xKey": "q",
+        "series": [{"key": "y", "label": "Revenue ($M)"}],
+        "data": [{"q": f"Q{i:02d} 2026 Segment Performance", "y": 10 + i} for i in range(60)],
+    }
+    chart_raw = json.dumps(big_chart)
+    stored_art = _stored(s, room, world["ada"], "rev.chart.json", "chart")["artifact_id"]
+    scid = _comment(s, room, stored_art, world["ada"], "Change Q00 to 99").json()["comment_id"]
+    srid = _apply(s, room, stored_art, world["ada"], [scid], content=chart_raw).json()["review_id"]
+    _answer(s, srid, [{"comment": 1, "edits": [{"ref": "data:0:y", "old": "10", "new": "99"}]}])
+    (job,) = [j for j in s.post("/v1/reviews/claim", json={"limit": 10}).json() if j["review_id"] == srid]
+    at_resp = s.post(f"/v1/reviews/{srid}/apply-text", json={"attempt": job["attempt"], "content": chart_raw})
+    assert at_resp.status_code == 200, at_resp.text
+    updated_chart = at_resp.json()["content"]
+    assert json.loads(updated_chart)["data"][0]["y"] == 99
+    # Simulate multi-chunk split at 2,000 chars (as uploads._pack_chunks does) and save via /applied.
+    pretty = json.dumps(json.loads(updated_chart), indent=2)
+    chunks = [{"page": 1, "heading": "JSON", "text": pretty[i : i + 2000]} for i in range(0, len(pretty), 2000)]
+    assert len(chunks) >= 2
+    fin = s.post(
+        f"/v1/reviews/{srid}/applied",
+        json={
+            "attempt": job["attempt"],
+            "changes": at_resp.json()["changes"],
+            "file": {"uri": "file:///nowhere/rev_v2.chart.json", "name": "rev.chart.json", "kind": "chart", "size_bytes": len(updated_chart), "chunks": chunks},
+        },
+    )
+    assert fin.status_code == 200 and fin.json()["status"] == "done", fin.text
+    v2_id = fin.json()["artifact_id"]
+    v2_detail = s.get(f"/v1/spaces/{room}/artifacts/{v2_id}/detail", params={"viewer": world["ada"]}).json()
+    assert v2_detail["artifact"]["render_mode"] == "chart" and v2_detail["artifact"]["version"] == 2
+
+    # 3. Damaged charts and invalid JSON fail cleanly with HTTP 400 (never 500 KeyError/JSONDecodeError).
+    damaged_charts = [
+        "{not json",
+        "[1, 2, 3]",
+        json.dumps({"type": "bar", "title": "No series", "xKey": "q", "data": [{"q": "Q1", "y": 10}]}),
+        json.dumps({"type": "bar", "xKey": "q", "series": [{"label": "Missing key"}], "data": [{"q": "Q1", "y": 10}]}),
+        json.dumps({"type": "bar", "xKey": "q", "series": [{"key": "y", "label": "Y"}], "data": []}),
+        json.dumps({"type": "bar", "xKey": "q", "series": [{"key": "y", "label": "Y"}], "data": ["not-a-dict"]}),
+        json.dumps({"type": "bar", "series": [{"key": "y", "label": "Y"}], "data": [{"y": 10}]}),
+        '{"type": "bar", "xKey": "q", "series": [{"key": "y", "label": "Y"}], "data": [{"q": "Q1", "y": NaN}]}',
+    ]
+    open_cid = _comment(s, room, v2_id, world["ada"], "Check damaged").json()["comment_id"]
+    for bad in damaged_charts:
+        resp = _apply(s, room, v2_id, world["ada"], [open_cid], content=bad)
+        assert resp.status_code == 400, (bad, resp.status_code, resp.text)
+        assert resp.json().get("detail"), bad
+
+    # Damaged plain JSON fails cleanly with HTTP 400 too.
+    bad_json_art = _stored(s, room, world["ada"], "broken.json", "json")["artifact_id"]
+    jcid = _comment(s, room, bad_json_art, world["ada"], "Fix it").json()["comment_id"]
+    jresp = _apply(s, room, bad_json_art, world["ada"], [jcid], content="{broken json")
+    assert jresp.status_code == 400 and "JSON" in jresp.json()["detail"]
+
+    # Damaged chart bytes arriving at /apply-text return 400 (never 500).
+    srid2 = _apply(s, room, v2_id, world["ada"], [open_cid], content=json.dumps(CHART)).json()["review_id"]
+    _answer(s, srid2, [{"comment": 1, "edits": [{"ref": "data:0:lev", "old": "4.2", "new": "4.9"}]}])
+    (job2,) = [j for j in s.post("/v1/reviews/claim", json={"limit": 10}).json() if j["review_id"] == srid2]
+    bad_at = s.post(f"/v1/reviews/{srid2}/apply-text", json={"attempt": job2["attempt"], "content": '{"type":"bar","data":[]}'})
+    assert bad_at.status_code == 400 and bad_at.json().get("detail")
 
 
 def test_pdf_comments_go_to_the_document_it_was_made_from(apps, world):

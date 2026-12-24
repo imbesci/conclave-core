@@ -75,6 +75,8 @@ def infer_render_mode(kind: str, name: str) -> str:
     k = (kind or "").strip().lower()
     if k in VALID_INTERACTIVE_MODES:
         return k
+    if (name or "").strip().lower().endswith(".chart.json"):
+        return "chart"
     if k in ("docx", "xlsx", "pptx", "pdf", "image", "csv", "json", "text"):
         return k
     ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in (name or "") else ""
