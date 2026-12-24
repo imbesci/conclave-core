@@ -176,7 +176,9 @@ def _parse_number(text: str, unit: str, *, first: bool = False) -> float:
     if f.has_currency and kind != "amount" and unit:
         raise ValueError(f"write the number in {unit}")
     if not f.has_unit:
-        value = f.value
+        # The full amount typed into a column of millions: "$250,000,000" in $m is 250.
+        full = kind == "amount" and scale >= 1_000_000 and abs(f.value) >= 1_000_000
+        value = f.value / scale if full else f.value
     elif f.kind != kind:
         if f.kind != "amount" and unit:
             raise ValueError(f"write the number in {unit}")
@@ -255,11 +257,10 @@ def parse_answer(
     if answer_type == "date":
         return _parse_date(text)
     if answer_type == "yes_no":
-        first = re.sub(r"\W.*", "", text.casefold())
-        if first in ("yes", "y", "true"):
-            return True
-        if first in ("no", "n", "false"):
-            return False
+        # "N/A" is neither: only the word itself counts, not the letters before a slash.
+        first = re.match(r"(yes|y|true|no|n|false)(?![\w/]|\s*/)", text.casefold())
+        if first:
+            return first[1] in ("yes", "y", "true")
         raise ValueError("answer yes or no")
     if answer_type == "choice":
         for option in options or []:

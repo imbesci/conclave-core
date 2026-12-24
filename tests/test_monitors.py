@@ -124,7 +124,7 @@ def test_a9_monitor_parses_covenant_ratios_and_qualified_figures():
         assert not differs(v, forms[-1])
     assert parse_value("4.5:1").value == Decimal("4.5") and parse_value("4.5:1").kind == "multiple"
     assert parse_value("5.25 : 1.0").value == Decimal("5.25") and parse_value("5.25 : 1.0").kind == "multiple"
-    assert parse_value("~10%").kind == "percent" and parse_value("~10%").value == Decimal("10")
+    assert parse_value("~10%").kind == "percent" and parse_value("~10%").value == Decimal(10)
     assert parse_value(">=4.5x").kind == "multiple" and parse_value(">=4.5x").value == Decimal("4.5")
     assert parse_value("<= 6.50 to 1.00").kind == "multiple" and parse_value("<= 6.50 to 1.00").value == Decimal("6.50")
     assert parse_value("4.5x (pro forma)").kind == "multiple" and parse_value("4.5x (pro forma)").value == Decimal("4.5")

@@ -127,6 +127,18 @@ def _unit(unit: str) -> tuple[Kind | None, str | None, int]:
     return "amount", currency, _SCALE_WORDS.get(word, 0)
 
 
+# Words around a figure that don't change what it is: "~10%", ">=4.5x", "4.5x (pro forma)".
+_BEFORE_VALUE_RE = re.compile(
+    r"^(?:~|≈|≃|>=|<=|=<|=>|≥|≤|>|<|=|c\.\s?|ca\.?\s|circa\s|approx\.?\s|approximately\s|about\s|around\s|at (?:least|most)\s)\s*",
+    re.IGNORECASE,
+)
+_AFTER_VALUE_RE = re.compile(
+    r"\s*\((?:(?:as\s)?(?:pro[\s-]?forma|est\.?|estimated?|unaudited|audited|adjusted|reported|actual|preliminary|approx\.?"
+    r"|rounded|consolidated|forecast|budget(?:ed)?|guidance|annuali[sz]ed|ltm|ttm))\)$",
+    re.IGNORECASE,
+)
+
+
 def parse_value(text: Any, unit: str = "") -> Typed:
     """Read one value. Words that are neither a number, a rating nor a date stay text ("Stable", "In compliance")."""
     raw = re.sub(r"\s+", " ", str(text if text is not None else "").replace("−", "-")).strip()
@@ -138,7 +150,8 @@ def parse_value(text: Any, unit: str = "") -> Typed:
         return Typed("date", Decimal(d.toordinal()), Decimal(1), text=raw)
     unit_kind, unit_currency, power = _unit(unit)
     # Only a string that is a number and nothing else is one: "stable since 2024" is text.
-    core = re.sub(r"(\d)\s*(?:bp|basis point)$", r"\1 bps", raw, flags=re.IGNORECASE)
+    core = _AFTER_VALUE_RE.sub("", _BEFORE_VALUE_RE.sub("", raw))
+    core = re.sub(r"(\d)\s*(?:bp|basis point)$", r"\1 bps", core, flags=re.IGNORECASE)
     currency = None
     if m := re.match(rf"^(-?\(?)\s*({_DOLLAR_PREFIXES}|(?:{'|'.join(_CODES)})(?![A-Za-z]))\s*", core, re.IGNORECASE):
         currency = _CURRENCIES.get(m[2].upper(), m[2].upper())
@@ -196,6 +209,22 @@ def show(v: Typed) -> str:
                 if scaled == scaled.quantize(places) or v.kind == "amount":
                     return f"{sign}{symbol}{_plain(scaled.quantize(places), places)}{letter}"
     return f"{sign}{symbol}{_plain(n, step, group=True)}"
+
+
+def _exact(v: Typed) -> str:
+    """Every digit of an amount, for when two that differ would read the same rounded ("$1.23bn")."""
+    if v.kind not in ("amount", "number") or v.value is None:
+        return show(v)
+    symbol = _SYMBOL.get(v.currency or "", f"{v.currency} " if v.currency else "")
+    digits = f"{abs(v.value):,f}"
+    digits = digits.rstrip("0").rstrip(".") if "." in digits else digits
+    return f"{'-' if v.value < 0 else ''}{symbol}{digits}"
+
+
+def _apart(a: Typed, b: Typed) -> tuple[str, str]:
+    """Both as shown, in full when rounding would hide that they differ."""
+    first, second = show(a), show(b)
+    return (_exact(a), _exact(b)) if first == second else (first, second)
 
 
 def _plain(n: Decimal, step: Decimal, *, group: bool = False) -> str:
@@ -431,7 +460,8 @@ def headline(figure: str, cond: dict[str, Any], now: Typed, verdict: Verdict) ->
         elif now.kind == "date":
             verb = "moved"
         since = " since the start" if cond.get("since") == "baseline" else ""
-        return f"{figure} {verb} from {show(before)} to {show(now)}{since}{tail}"
+        was, is_now = _apart(before, now)
+        return f"{figure} {verb} from {was} to {is_now}{since}{tail}"
     if cond["type"] in ("below", "above") and limit is not None:
         return f"{figure} is {show(now)}, {cond['type']} the {_limit_text(cond, limit)} limit"
     return f"{figure} is now {show(now)}{tail}"

@@ -109,7 +109,8 @@ def apply_text_edits(content: str, edits: list[dict[str, Any]], *, paragraphs: b
             continue
         taken.append((start, end, new))
         out.update(status="applied", reason="", place=f"Line {content.count(chr(10), 0, start) + 1}")
-    for start, end, new in sorted(taken, key=lambda t: (t[0], t[1]), reverse=True):
+    # From the end backwards, so places stay right; of several added at one place, the last goes in first and ends up last.
+    for _, (start, end, new) in sorted(enumerate(taken), key=lambda t: (t[1][0], t[1][1], t[0]), reverse=True):
         content = content[:start] + new + content[end:]
     return content, outcomes
 
@@ -209,6 +210,34 @@ def _has_non_finite(value: Any) -> bool:
     return False
 
 
+def _new_point(row: Any, x_key: str, keys: list[str]) -> dict[str, Any] | None:
+    """A row the chart can draw: its label, and a number (or a gap) for each series. ``None`` if that isn't what it is."""
+    if not isinstance(row, dict) or _has_non_finite(row):
+        return None
+    label = row.get(x_key)
+    if isinstance(label, bool) or not isinstance(label, (str, int, float)) or not str(label).strip():
+        return None
+    out: dict[str, Any] = {x_key: label}
+    for key in keys:
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            value = _number(value)
+            if value is None:
+                return None
+        if value == "":
+            value = None
+        if isinstance(value, bool) or not isinstance(value, (int, float, type(None))):
+            return None
+        if key in row:
+            out[key] = value
+    if all(out.get(k) is None for k in keys):
+        return None
+    for extra in ("isTotal", "is_total", "note"):
+        if isinstance(row.get(extra), (bool, str)):
+            out[extra] = row[extra]
+    return out
+
+
 def apply_chart_edits(content: str, edits: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
     spec, series, data, x_key = _parse_chart(content)
     current = {b["ref"]: b for b in chart_blocks(content)}
@@ -238,10 +267,11 @@ def apply_chart_edits(content: str, edits: list[dict[str, Any]]) -> tuple[str, l
         if action == "insert_after":
             try:
                 row = json.loads(new)
-            except ValueError:
+            except (ValueError, RecursionError):
                 row = None
-            if parts[0] != "data" or not isinstance(row, dict) or _has_non_finite(row):
-                out["reason"] = "A new point needs a label and its values."
+            row = _new_point(row, x_key, [s["key"] for s in series if s["key"] != x_key]) if parts[0] == "data" else None
+            if row is None:
+                out["reason"] = "A new point needs a label and a plain number for its values."
                 continue
             inserts.append((int(parts[1]), row))
             out.update(status="applied", reason="", before="", place=f"After {at['place']}")
@@ -266,6 +296,6 @@ def apply_chart_edits(content: str, edits: list[dict[str, Any]]) -> tuple[str, l
             spec[ref] = new
         done.add(ref)
         out.update(status="applied", reason="")
-    for index, row in sorted(inserts, key=lambda p: p[0], reverse=True):
+    for _, (index, row) in sorted(enumerate(inserts), key=lambda p: (p[1][0], p[0]), reverse=True):
         data.insert(index + 1, row)
     return json.dumps(spec, ensure_ascii=False, allow_nan=False), outcomes

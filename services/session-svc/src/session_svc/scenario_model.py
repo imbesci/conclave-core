@@ -249,7 +249,8 @@ def _number(raw: Any) -> float | int:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         hint = "; write 5 for 5%, 250 for 250 bps" if isinstance(raw, str) else ""
         raise ValueError(f"must be a number, not {str(raw)[:40]!r}{hint}")  # noqa: TRY004
-    if not math.isfinite(raw) or abs(raw) >= BIGGEST:
+    # Size first: isfinite() itself fails on a whole number with hundreds of digits.
+    if abs(raw) >= BIGGEST or not math.isfinite(raw):
         raise ValueError("is too large")
     return tidy(float(raw))
 
@@ -478,7 +479,11 @@ def _threshold(c: _Check, raw: Any, where: str, is_test: bool) -> dict[str, Any]
         c.no(where, 'must be a comparison like ">= 3", in the units the output is shown in')
         return None
     op = {"==": "=", "<>": "!=", "≥": ">=", "≤": "<="}.get(m[1], m[1])
-    return {"op": op, "value": tidy(float(m[2]))}
+    value = float(m[2])
+    if not abs(value) < BIGGEST:
+        c.no(where, "is too large")
+        return None
+    return {"op": op, "value": tidy(value)}
 
 
 # --------------------------------------------------------------------------------------------- running

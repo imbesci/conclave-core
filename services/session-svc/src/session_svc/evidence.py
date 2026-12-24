@@ -58,6 +58,14 @@ _NUMBER_RE = re.compile(
     """,
     re.IGNORECASE | re.VERBOSE,
 )
+# Covenant wording for a multiple: "6.50 to 1.00", "4.5:1". One side needs a decimal point, so "10 to 1", "1:1 meeting"
+# and clock times stay what they are, and nothing with a unit of its own after it ("4.5 to 1.0x" is a range).
+_RATIO_RE = re.compile(
+    rf"""(?<![\w.:$€£¥])(?P<num>\d{{1,3}}\.\d+|\d{{1,3}}(?=\s?(?:to|:)\s?1\.0))
+    \s?(?:to|:)\s?1(?:\.0{{1,3}})?(?![\w:]|\.\d|\s*(?:{_UNIT}|a\.?m\b|p\.?m\b))""",
+    re.IGNORECASE | re.VERBOSE,
+)
+_FROM_RE = re.compile(r"\b(?:from|between)\s*$", re.IGNORECASE)
 _RANGE_GAP_RE = re.compile(r"\s*(?:-|–|—|−|to|and)\s*", re.IGNORECASE)
 
 # Scale/currency/unit headers written in table titles, sheet tops, or column headers. Every scale token is bounded as
@@ -557,7 +565,15 @@ def figures_in(text: str, *, context: HeaderContext | None = None, tables: Table
     doc_hdr = header_context(text).merge(context)
     table_idx = tables if tables is not None else parse_tables(text)
 
+    ratios = {
+        r.start(): r.end()
+        for r in (_RATIO_RE.finditer(text) if "1" in text else ())
+        if not _FROM_RE.search(text[max(0, r.start() - 12) : r.start()])
+    }
+    ratio_end = -1
     for m in _NUMBER_RE.finditer(text):
+        if m.start("num") < ratio_end:
+            continue  # the "1.00" of "6.50 to 1.00"
         raw_num = m["num"]
         digits = raw_num.replace(",", "") if "," in raw_num else raw_num
         try:
@@ -571,7 +587,10 @@ def figures_in(text: str, *, context: HeaderContext | None = None, tables: Table
         else:
             frac = len(digits) - dot - 1
             step = _STEPS[frac] if frac < len(_STEPS) else Decimal(1).scaleb(-frac)
-        kind, value, step, has_unit = _with_unit(value, step, m["unit"] or (m["unit2"] if bracketed else None))
+        ratio_end = max(ratio_end, ratios.get(m.start("num"), -1))
+        is_ratio = m.start("num") in ratios
+        unit_text = "x" if is_ratio else m["unit"] or (m["unit2"] if bracketed else None)
+        kind, value, step, has_unit = _with_unit(value, step, unit_text)
         cur_code = _currency_code(m["cur"] or m["cur2"])
         has_cur = bool(cur_code)
         # A dash immediately following the previous figure ("14%–16%", "$340M–$350M") is a range separator, not a minus sign.
@@ -585,7 +604,9 @@ def figures_in(text: str, *, context: HeaderContext | None = None, tables: Table
         is_acct_neg = bracketed and _is_accounting_negative(text, m, kind, has_unit, has_cur)
         if negative or is_acct_neg:
             value = -value
-        if m["cur2"]:
+        if is_ratio:
+            end = ratio_end
+        elif m["cur2"]:
             end = m.end("cur2")
         elif bracketed:
             end = m.end("unit2") if m["unit2"] else m.end("close")
