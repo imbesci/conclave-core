@@ -151,13 +151,17 @@ def build_comments_router(db: Database) -> APIRouter:
         ).fetchone()
         seers = who_can_see(conn, space, told, epoch=where["since"], label_ids=where["labels"])
         if seers:
+            from .notify_delivery import safe_outside_title
+
             who = conn.execute("select display_name from principal where principal_id = %s", (row["author"],)).fetchone()
+            raw_safe = f"{who['display_name']} mentioned you in a comment in {space['name']}"
+            safe_title = safe_outside_title(conn, {"space_id": space["space_id"], "safe_title": raw_safe})
             notify(
                 conn,
                 seers,
                 kind="mention",
                 title=f"{who['display_name']} mentioned you in a comment on {art.get('title') or art['name']}",
-                safe_title=f"{who['display_name']} mentioned you in a comment in {space['name']}",
+                safe_title=safe_title,
                 body=f"{art.get('title') or art['name']}: {row['body']}",
                 link=f"/spaces/{space['space_id']}/artifacts/{art['artifact_id']}?comment={row['parent_comment_id'] or row['comment_id']}",
                 space_id=space["space_id"],
