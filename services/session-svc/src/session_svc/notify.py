@@ -42,13 +42,12 @@ def notify(
 ) -> list[str]:
     """Write one notification per person who may see it. Returns the people notified.
 
-    Inactive people and service accounts are skipped, and so is anyone outside the space or, in a private room, anyone
-    who joined after ``epoch``. ``title`` must be safe for any member of the space to read. ``body`` may quote content:
-    it is kept only for people who can read every label in ``label_ids``. Readers must be checked again on display.
+    Inactive people and service accounts are skipped, and so is anyone outside the space, anyone in a private room who
+    joined after ``epoch``, or anyone who cannot read every label in ``label_ids``. Readers are checked again on display
+    and right before external delivery.
 
-    To name something that not every member may see (a labelled file, say), put the name in ``title`` and give a
-    ``safe_title`` without it. Then only people who can read every label are told at all, now and on display, and
-    email, push, Slack and Teams get the safe one.
+    To name something that should not leave the app when message bodies are off (a labelled file or room item), put the
+    full text in ``title`` and give a ``safe_title`` without it so email, push, Slack and Teams get the safe one.
 
     To gather a burst into one line, give a ``group_key`` and a ``group_title`` with ``{n}``, e.g. "{n} new comments on
     Q4 memo". While the person hasn't read it, later ones add to the count instead of adding a row.
