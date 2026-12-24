@@ -100,6 +100,7 @@ def progress(conn, grid_id: str, reader: Reader) -> dict[str, int]:
                  count(*) filter (where e.flag <> '') as flagged
           from grid_cell e join grid_column q on q.column_id = e.column_id
           where e.row_id = v.row_id and q.epoch between %(floor)s and %(ceiling)s and q.label_ids <@ %(labels)s::int[]
+            and e.label_ids <@ %(labels)s::int[]
         ) c on true
         """,
         reader.args(grid_id),
@@ -124,15 +125,19 @@ def read_rows(
     """Rows with their cells, keeping each cell small: a page of 500 files by 30 questions is 15,000 of them."""
     rows = conn.execute(
         f"""
-        select v.*, coalesce(f.state, 'ready') as text_state, coalesce(f.error, '') as text_error,
+        select v.row_id, v.position, v.artifact_id, v.name, v.kind, v.page_count,
+               coalesce(f.state, 'ready') as text_state, coalesce(f.error, '') as text_error,
                coalesce(f.notice, '') as notice, coalesce(f.pages_read, 0) as pages_read
-        from (select r.row_id, r.position, r.artifact_id, r.changed_txid, a.name, a.kind, a.page_count, a.space_id {VISIBLE_ROWS}) v
+        from (select r.row_id, row_number() over (order by r.position, r.row_id)::int as position,
+                     r.position as raw_pos, r.artifact_id, r.changed_txid, a.name, a.kind, a.page_count, a.space_id {VISIBLE_ROWS}) v
         left join file_text f on f.artifact_id = v.artifact_id
         where (%(rows)s::text[] is null or v.row_id = any(%(rows)s))
           and (%(since)s::text is null or v.changed_txid >= %(since)s::text::xid8
                or f.state in ('waiting', 'reading') or f.finished_at > now() - make_interval(secs => %(recent)s)
-               or exists (select 1 from grid_cell e where e.row_id = v.row_id and e.changed_txid >= %(since)s::text::xid8))
-        order by v.position, v.row_id limit %(limit)s offset %(offset)s
+               or exists (select 1 from grid_cell e join grid_column q on q.column_id = e.column_id
+                          where e.row_id = v.row_id and e.changed_txid >= %(since)s::text::xid8
+                            and q.epoch between %(floor)s and %(ceiling)s and q.label_ids <@ %(labels)s::int[]))
+        order by v.raw_pos, v.row_id limit %(limit)s offset %(offset)s
         """,
         reader.args(
             grid_id, rows=row_ids, since=changed_since, recent=SECONDS_AFTER_READING, limit=limit, offset=offset
@@ -154,6 +159,7 @@ def read_rows(
                n.kind, n.evidence, q.answer_type
         from grid_cell e join grid_column q on q.column_id = e.column_id
         left join grid_answer n on n.answer_id = coalesce(e.correction_id, e.answer_id)
+          and n.epoch between %(floor)s and %(ceiling)s and n.label_ids <@ %(labels)s::int[]
         where e.row_id = any(%(rows)s) and q.epoch between %(floor)s and %(ceiling)s and q.label_ids <@ %(labels)s::int[]
         """,
         reader.args(grid_id, rows=list(out)),

@@ -264,12 +264,18 @@ def fail_cells(conn, row_id: str, columns: list[dict], error: str) -> None:
         )
 
 
-def _end_run(conn, run: dict, state: str, error: str = "") -> None:
-    conn.execute(
-        "update grid_run set state = %s, error = %s, finished_at = now() where run_id = %s", (state, error[:400], run["run_id"])
-    )
+def _end_run(
+    conn, run: dict, state: str, error: str = "", *, from_states: tuple[str, ...] = ("waiting", "started")
+) -> bool:
+    updated = conn.execute(
+        "update grid_run set state = %s, error = %s, finished_at = now() where run_id = %s and state = any(%s)",
+        (state, error[:400], run["run_id"], list(from_states)),
+    ).rowcount
+    if not updated:
+        return False
     if state == "failed":
         fail_cells(conn, run["row_id"], _open_columns(conn, run), error)
+    return True
 
 
 _HOPELESS = ("not in this space", "account is inactive", "archived")
@@ -430,6 +436,20 @@ def _tell_when_finished(conn, grid: dict, run: dict) -> None:
     ).fetchone()
     if left["open"] or left["n"] < NOTIFY_FROM:
         return
+    batch_labels = set(grid["label_ids"])
+    for r in conn.execute(
+        """select r.label_ids || a.label_ids as label_ids
+           from grid_run g join grid_row r using (row_id) join artifact a using (artifact_id)
+           where g.batch_id = %s""",
+        (run["batch_id"],),
+    ).fetchall():
+        batch_labels |= set(r["label_ids"])
+    for c in conn.execute(
+        """select q.label_ids from grid_column q
+           where q.column_id in (select unnest(column_ids) from grid_run where batch_id = %s)""",
+        (run["batch_id"],),
+    ).fetchall():
+        batch_labels |= set(c["label_ids"])
     done = f"Every file has been read: {left['files']} in all."
     if left["failed"]:
         done = f"{left['files'] - left['failed']} of {left['files']} files were read. The others say why they weren't."
@@ -437,25 +457,29 @@ def _tell_when_finished(conn, grid: dict, run: dict) -> None:
         conn, [run["requested_by"]], kind="grid.finished", title="Your review grid is ready",
         safe_title="Your review grid is ready",
         body=f"{grid['title']}. {done}", link=f"/grids/{grid['grid_id']}", space_id=grid["space_id"], epoch=grid["epoch"],
-        label_ids=grid["label_ids"], source={"grid_id": grid["grid_id"]}, dedupe_key=f"grid:{run['batch_id']}",
+        label_ids=sorted(batch_labels), source={"grid_id": grid["grid_id"]}, dedupe_key=f"grid:{run['batch_id']}",
         group_key=f"grid:{grid['grid_id']}", group_title="{n} updates on your review grid",
     )  # fmt: skip
 
 
 # ------------------------------------------------------------------ stopping, and picking up what stalled
-def stop(conn, db, grid: dict, row_ids: list[str] | None = None) -> int:
-    """Stop unfinished work, on some rows or all. Answers already given stay. The caller holds the grid's lock."""
+def stop(conn, db, grid: dict, row_ids: list[str] | None = None, column_ids: list[str] | None = None) -> int:
+    """Stop unfinished work, on some rows/columns or all. Answers already given stay. The caller holds the grid's lock."""
     runs = conn.execute(
         """update grid_run set state = 'cancelled', finished_at = now()
-           where grid_id = %(g)s and state in ('waiting', 'started') and (%(rows)s::text[] is null or row_id = any(%(rows)s))
+           where grid_id = %(g)s and state in ('waiting', 'started')
+             and (%(rows)s::text[] is null or row_id = any(%(rows)s))
+             and (%(cols)s::text[] is null or column_ids <@ %(cols)s::text[])
            returning run_id, launch_id""",
-        {"g": grid["grid_id"], "rows": row_ids},
+        {"g": grid["grid_id"], "rows": row_ids, "cols": column_ids},
     ).fetchall()
     n = conn.execute(
         """update grid_cell set replace_correction = false,
                   state = case when answer_id is null and correction_id is null then 'cancelled' else 'answered' end
-           where grid_id = %(g)s and state in ('queued', 'running') and (%(rows)s::text[] is null or row_id = any(%(rows)s))""",
-        {"g": grid["grid_id"], "rows": row_ids},
+           where grid_id = %(g)s and state in ('queued', 'running')
+             and (%(rows)s::text[] is null or row_id = any(%(rows)s))
+             and (%(cols)s::text[] is null or column_id = any(%(cols)s))""",
+        {"g": grid["grid_id"], "rows": row_ids, "cols": column_ids},
     ).rowcount
     cancel_after_commit(conn, db, [r["run_id"] for r in runs if r["launch_id"]])
     return n
@@ -489,8 +513,13 @@ def feed_waiting(conn) -> int:
         {"s": STUCK_SECONDS},
     ).fetchall()
     for run in stuck:
-        if lock_grid(conn, run["grid_id"]):
-            _end_run(conn, run, "failed", "The agent stopped before it finished this file.")
+        grid = lock_grid(conn, run["grid_id"])
+        if grid and _end_run(
+            conn, run, "failed", "The agent stopped before it finished this file.", from_states=("started",)
+        ):
+            feed(conn, grid["grid_id"])
+            _touch(conn, grid)
+            _tell_when_finished(conn, grid, run)
     ready = conn.execute(
         """select distinct g.grid_id from grid_run g join grid_row r using (row_id) left join file_text f using (artifact_id)
            where g.state = 'waiting' and coalesce(f.state, 'ready') in ('ready', 'no_text', 'failed')

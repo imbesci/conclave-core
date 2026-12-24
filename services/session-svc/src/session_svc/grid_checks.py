@@ -159,7 +159,7 @@ def _value_in(value: Any, column: dict, source: str) -> bool | None:
     kind = column["answer_type"]
     if kind == "number":
         text = spell_out(source)
-        return any(figure_supported(f, text) for f in number_claims(value, column.get("unit") or "", source))
+        return any(figure_supported(f, text) for f in number_claims(value, column.get("unit") or "", text))
     if kind == "date":
         written = dates_in(source)
         if str(value) in written or any(d.startswith(f"{value}-") for d in written):

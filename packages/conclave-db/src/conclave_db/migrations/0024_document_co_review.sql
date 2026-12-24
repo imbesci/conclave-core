@@ -46,5 +46,6 @@ create trigger trg_audit_artifact_review after insert or update on artifact_revi
 do $$ begin
   if exists (select 1 from pg_roles where rolname = 'conclave_core') then
     grant select, insert, update on artifact_review to conclave_core;
+    revoke delete, truncate on artifact_review from conclave_core;
   end if;
 end $$;

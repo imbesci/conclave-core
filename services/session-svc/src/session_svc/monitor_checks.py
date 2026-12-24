@@ -25,6 +25,7 @@ from .monitor_readings import READING_SCHEMA, Found, confirm, names_subject
 from .monitor_schedule import next_check
 from .monitor_store import applies, first_values, last_values, newest_member_epoch, owner_gone, reading_floor
 from .notify import notify
+from .stored_files import can_save_to_room
 
 BURST = timedelta(minutes=3)
 BACKOFF = (timedelta(minutes=15), timedelta(hours=1), timedelta(hours=4), timedelta(hours=24))
@@ -168,9 +169,9 @@ def start_check(conn, m: dict, trigger: str) -> str | None:
         group_key=f"monitors:{m['space_id']}", group_limit=2,
     )  # fmt: skip
     conn.execute(
-        """insert into monitor_check (check_id, monitor_id, space_id, label_ids, trigger, documents, launch_id)
-           values (%s, %s, %s, %s, %s, %s, %s)""",
-        (check_id, m["monitor_id"], m["space_id"], m["label_ids"], trigger, json.dumps(documents), launch_id),
+        """insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, trigger, documents, launch_id)
+           values (%s, %s, %s, %s, %s, %s, %s, %s)""",
+        (check_id, m["monitor_id"], m["space_id"], space["current_epoch"], m["label_ids"], trigger, json.dumps(documents), launch_id),
     )
     return check_id
 
@@ -189,9 +190,14 @@ def stop_check(conn, monitor_id: str) -> None:
 
 
 # ------------------------------------------------------------------ telling people
-def _title(m: dict, space_name: str, what: str) -> str:
+def _where(space: dict) -> str:
+    """How to refer to a space in text that may leave the app; personal sessions are auto-titled from prompts."""
+    return "your personal workspace" if space.get("kind") == "personal" else space["name"]
+
+
+def _title(m: dict, space: dict, what: str) -> str:
     """Titles travel to email and phones, so a name taken from restricted material stays out of them."""
-    return f"{what}: {m['name']}" if not m["label_ids"] else f"{what} in {space_name}"
+    return f"{what}: {m['name']}" if not m["label_ids"] else f"{what} in {_where(space)}"
 
 
 def link_to(monitor_id: str) -> str:
@@ -217,14 +223,15 @@ def pause(conn, m: dict, reason: str, *, tell: bool = True) -> None:
         (reason, m["monitor_id"]),
     )
     if tell:
-        space = conn.execute("select name from space where space_id = %s", (m["space_id"],)).fetchone()
+        space = conn.execute("select name, kind from space where space_id = %s", (m["space_id"],)).fetchone()
+        where = _where(space)
         notify(
             conn, _space_owner(conn, m) or [m["run_as"]], kind="monitor.attention", severity="action",
-            title=_title(m, space["name"], "Monitor paused"), safe_title=f"Monitor paused in {space['name']}",
+            title=_title(m, space, "Monitor paused"), safe_title=f"Monitor paused in {where}",
             body=f"{m['name']}: {reason}", link=link_to(m["monitor_id"]),
             space_id=m["space_id"], epoch=m["epoch"], label_ids=m["label_ids"],
             source={"monitor_id": m["monitor_id"]},
-            group_key=f"monitor:{m['monitor_id']}", group_title=f"{{n}} updates for a monitor in {space['name']}",
+            group_key=f"monitor:{m['monitor_id']}", group_title=f"{{n}} updates for a monitor in {where}",
         )  # fmt: skip
 
 
@@ -240,44 +247,47 @@ def raise_alerts(conn, m: dict, space: dict, alerts: list[dict], *, epoch: int, 
     """Record alerts and tell people once for all of them together. An alert already recorded isn't told again."""
     fresh = []
     for a in alerts:
+        alert_epoch = min(epoch, a.get("epoch", epoch))
         row = conn.execute(
             """insert into monitor_alert (alert_id, monitor_id, check_id, space_id, epoch, label_ids, subject_id, figure_id,
                                           condition_id, summary, before_shown, after_shown, evidence, dedupe_key)
                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                on conflict (monitor_id, dedupe_key) do nothing returning alert_id""",
             (
-                new_id("mal"), m["monitor_id"], a.get("check_id"), m["space_id"], epoch, a["label_ids"], a["subject"],
+                new_id("mal"), m["monitor_id"], a.get("check_id"), m["space_id"], alert_epoch, a["label_ids"], a["subject"],
                 a.get("figure", ""), a["condition"], a["summary"][:600], a.get("before", ""), a.get("after", ""),
                 json.dumps(a["evidence"]) if a.get("evidence") else None, a["key"],
             ),
         ).fetchone()  # fmt: skip
         if row:
-            fresh.append({**a, "alert_id": row["alert_id"]})
+            fresh.append({**a, "alert_id": row["alert_id"], "epoch": alert_epoch})
     if not fresh:
         return 0
     labels = sorted({lid for a in fresh for lid in a["label_ids"]} | set(m["label_ids"]))
+    alert_min_epoch = min(epoch, m["epoch"], *(a["epoch"] for a in fresh))
     lines = list(dict.fromkeys(a["summary"] for a in fresh))
     body = "\n".join(lines[:12]) + (f"\nand {len(lines) - 12} more" if len(lines) > 12 else "")
     first = fresh[0]["alert_id"]
+    where = _where(space)
     notify(
         conn, [p for p in _recipients(conn, m, labels) if p != skip], kind="monitor.alert", severity="alert",
-        title=_title(m, space["name"], "Monitor alert"), safe_title=f"Monitor alert in {space['name']}",
+        title=_title(m, space, "Monitor alert"), safe_title=f"Monitor alert in {where}",
         body=body, link=link_to(m["monitor_id"]),
-        space_id=m["space_id"], epoch=min(epoch, m["epoch"]), label_ids=labels,
+        space_id=m["space_id"], epoch=alert_min_epoch, label_ids=labels,
         source={"monitor_id": m["monitor_id"], "alert_id": first}, dedupe_key=f"monitor:{first}",
-        group_key=f"monitor-alert:{m['monitor_id']}", group_title=f"{{n}} alerts from a monitor in {space['name']}",
+        group_key=f"monitor-alert:{m['monitor_id']}", group_title=f"{{n}} alerts from a monitor in {where}",
     )  # fmt: skip
     if m["post_in_room"]:
-        _post_in_room(conn, m, space, body, labels, epoch)
+        _post_in_room(conn, m, space, body, labels, alert_min_epoch)
     return len(fresh)
 
 
 def _post_in_room(conn, m: dict, space: dict, body: str, labels: list[int], epoch: int) -> None:
     """A line in the conversation, only when everyone in the room now may see both the monitor and the figures."""
     current = epoch_info(conn, m["space_id"], space["current_epoch"])
-    if min(epoch, m["epoch"]) < newest_member_epoch(conn, m["space_id"], space["kind"]):
+    if not can_save_to_room(conn, space, epoch, int(m["epoch"])):
         return
-    if space.get("archived_at") is not None or not label_set_readable(labels, set(current["permitted_label_ids"])):
+    if not label_set_readable(labels, set(current["permitted_label_ids"])):
         return
     conn.execute(
         """insert into message (message_id, space_id, epoch, author, kind, body, label_ids)
@@ -310,12 +320,14 @@ def save_reading(
     return row
 
 
-def suspicious(found: Found, last: dict | None) -> str:
+def suspicious(found: Found, last: dict | None, *, show_prior: bool = True) -> str:
     """Why a confirmed figure still shouldn't be compared with the last one, or an empty string."""
     if not last or not found.typed:
         return ""
     if found.as_of and last["as_of"] and found.as_of < last["as_of"]:
-        return f"This check found an older figure than the last one ({found.as_of_text}, not {last['as_of_text']})."
+        if show_prior:
+            return f"This check found an older figure than the last one ({found.as_of_text}, not {last['as_of_text']})."
+        return f"This check found an older figure than the last one ({found.as_of_text})."
     before = rules.from_row(last)
     now = found.typed
     if before and before.value and now.value and now.kind in ("amount", "number"):
@@ -323,16 +335,28 @@ def suspicious(found: Found, last: dict | None) -> str:
         if any(abs(ratio / n - 1) < rules.Decimal("0.2") for n in (1000, 1_000_000, 1_000_000_000)) or any(
             abs(ratio * n - 1) < rules.Decimal("0.2") for n in (1000, 1_000_000, 1_000_000_000)
         ):
-            return f"{now.shown} is about a thousand times off the last value ({before.shown}), so the units may differ."
+            if show_prior:
+                return f"{now.shown} is about a thousand times off the last value ({before.shown}), so the units may differ."
+            return f"{now.shown} looks far off the last value, so the units may differ."
     return ""
 
 
 def take_readings(
-    conn, m: dict, found: dict[tuple[str, str], Found], *, check_id: str, epoch: int, labels: list[int], quiet: bool = False
+    conn,
+    m: dict,
+    found: dict[tuple[str, str], Found],
+    *,
+    check_id: str,
+    epoch: int,
+    labels: list[int],
+    quiet: bool = False,
+    prior_labels: dict[tuple[str, str], list[int]] | None = None,
 ) -> tuple[list[dict], list[str]]:
     """Store readings and compare them. Returns the alerts to raise and what went wrong, in words.
 
     ``quiet`` is for the values a monitor starts from: what already holds is remembered, not reported as news.
+    Anything computed from an earlier reading (unit, sanity check, comparison, problem text or alert) carries that
+    earlier reading's labels.
     """
     space = conn.execute("select * from space where space_id = %s", (m["space_id"],)).fetchone()
     permitted = epoch_info(conn, m["space_id"], epoch)["permitted_label_ids"]
@@ -343,44 +367,90 @@ def take_readings(
     tripped = dict(m["tripped"])
     alerts: list[dict] = []
     problems: list[str] = []
+    base_labels = set(labels)
+    check_labels = set(base_labels)
     for (sid, fid), f in found.items():
         before = last.get((sid, fid))
-        if f.status == "value" and (doubt := suspicious(f, before)):
+        used_prior = bool((prior_labels or {}).get((sid, fid)))
+        reading_labels = set(base_labels) | set((prior_labels or {}).get((sid, fid), ()))
+        reading_epoch = min(epoch, before["epoch"]) if used_prior and before is not None else epoch
+        check_labels |= reading_labels
+        can_name_before = before is not None and set(before["label_ids"]) <= base_labels
+        if f.status == "value" and (doubt := suspicious(f, before, show_prior=can_name_before)):
             f = Found("unverified", evidence=f.evidence, how=f.how, problem=doubt)
-        save_reading(conn, m, check_id, epoch, labels, sid, fid, f)
+            if before is not None:
+                reading_labels |= set(before["label_ids"])
+                reading_epoch = min(reading_epoch, before["epoch"])
+                check_labels |= set(before["label_ids"])
+        save_reading(conn, m, check_id, reading_epoch, sorted(reading_labels), sid, fid, f)
         what = f"{names[sid]}: {names[fid]}"
         if f.status != "value" or f.typed is None:
             problems.append(f"{what}. {f.problem}")
             continue
-        # A value only some recipients may read is left out of the comparison's wording, not the comparison.
-        same_readers = before is not None and set(before["label_ids"]) <= set(labels)
+        start = starts.get((sid, fid))
         for c in m["conditions"]:
             if not applies(c, sid, fid):
                 continue
             key = f"{sid}|{fid}|{c['id']}"
-            start = starts.get((sid, fid))
+            prev_state = tripped.get(key) or {}
+            state_labels = set(prev_state.get("labels") or ())
+            if c["type"] == "change":
+                ref = start if c.get("since") == "baseline" else before
+                dep_labels = set(ref["label_ids"]) if ref is not None else set()
+                if c.get("since") == "baseline":
+                    dep_labels |= state_labels
+            elif c["type"] == "any_change":
+                ref = before
+                dep_labels = set(before["label_ids"]) if before is not None else set()
+            elif c["type"] == "crosses":
+                ref = before
+                dep_labels = (set(before["label_ids"]) if before is not None else set()) | state_labels
+            else:
+                ref = before
+                dep_labels = set(state_labels) if prev_state.get("on") else set()
             try:
                 verdict = rules.evaluate(
                     c, f.typed, last=rules.from_row(before) if before else None,
-                    baseline=rules.from_row(start) if start else None, state=tripped.get(key),
+                    baseline=rules.from_row(start) if start else None, state=prev_state,
                 )  # fmt: skip
             except rules.ValueProblem as exc:
+                if c["type"] in ("change", "any_change") and ref is not None:
+                    check_labels |= set(ref["label_ids"])
+                    if not (set(ref["label_ids"]) <= base_labels):
+                        problems.append(f"{what}. It couldn't be compared with the earlier figure.")
+                        continue
                 problems.append(f"{what}. It couldn't be compared: {exc}.")
                 continue
-            tripped[key] = verdict.state
+            next_state = dict(verdict.state)
+            carried = sorted(reading_labels | dep_labels)
+            if carried and (next_state.get("on") or next_state.get("side")):
+                next_state["labels"] = carried
+            tripped[key] = next_state
             if quiet or not verdict.fire:
                 continue
-            if c.get("since") == "baseline":
-                same_readers = start is not None and set(start["label_ids"]) <= set(labels)
-            told = verdict if same_readers else rules.Verdict(True, True, {}, None, verdict.limit)
+            # Never quote an earlier value whose labels exceed this reading's own, and carry any comparison labels.
+            can_name_prior = ref is not None and set(ref["label_ids"]) <= base_labels
+            told = verdict if can_name_prior else rules.Verdict(True, verdict.holds, {}, None, verdict.limit)
+            alert_labels = sorted(reading_labels | set(m["label_ids"]) | dep_labels)
+            used_ref = ref is not None and (c["type"] in ("change", "any_change", "crosses") or told.before is not None)
+            alert_epoch = min(reading_epoch, ref["epoch"]) if used_ref else reading_epoch
             alerts.append(
                 {
-                    "check_id": check_id, "subject": sid, "figure": fid, "condition": c["id"], "label_ids": labels,
+                    "check_id": check_id, "subject": sid, "figure": fid, "condition": c["id"], "label_ids": alert_labels,
+                    "epoch": alert_epoch,
                     "summary": f"{names[sid]}: {rules.headline(names[fid], c, f.typed, told)}",
                     "before": told.before.shown if told.before else "", "after": f.typed.shown,
                     "evidence": f.evidence, "key": f"{check_id}:{key}",
                 }
             )  # fmt: skip
+    if check_labels - base_labels:
+        conn.execute(
+            """update monitor_check
+               set label_ids = (select coalesce(array_agg(distinct l order by l), '{}')
+                                from unnest(label_ids || %s::int[]) l)
+               where check_id = %s""",
+            (sorted(check_labels), check_id),
+        )
     sources = [
         {k: v for k, v in s.items() if v}
         for s in (
@@ -472,6 +542,7 @@ def _on_check(conn, o: Outcome) -> None:
     before = last_values(conn, m["monitor_id"], floor, epoch_info(conn, m["space_id"], o.epoch)["permitted_label_ids"])
     reported = {(r["subject"], r["figure"]): r for r in o.result.get("readings", [])}
     found: dict[tuple[str, str], Found] = {}
+    prior_labels: dict[tuple[str, str], list[int]] = {}
     for s in m["subjects"]:
         for f in m["figures"]:
             key = (s["id"], f["id"])
@@ -481,10 +552,14 @@ def _on_check(conn, o: Outcome) -> None:
                 continue
             how = (before[key]["how"] or {}) if key in before else {}
             if how.get("field") and how["field"] == entry.get("field") and how.get("server") == entry.get("server"):
-                entry = {**entry, "unit": how.get("unit", "")}  # the same column keeps its unit from check to check
+                inherited_unit = how.get("unit", "")
+                if inherited_unit != (entry.get("unit") or ""):
+                    entry = {**entry, "unit": inherited_unit}  # the same column keeps its unit from check to check
+                    if before[key]["label_ids"]:
+                        prior_labels[key] = list(before[key]["label_ids"])
             found[key] = confirm(conn, o.task_id, s["name"], entry)
     alerts, problems = take_readings(
-        conn, m, found, check_id=check["check_id"], epoch=o.epoch, labels=labels
+        conn, m, found, check_id=check["check_id"], epoch=o.epoch, labels=labels, prior_labels=prior_labels
     )
     doc_alerts, missed = _document_alerts(conn, m, check, o, labels)
     retry_docs = [{**d, "tries": d.get("tries", 0) + 1} for d in missed if d.get("tries", 0) < 2]
@@ -520,12 +595,15 @@ def _names(m: dict, keys: list[tuple[str, str]]) -> str:
 def _end_check(
     conn, check: dict, status: str, o: Outcome, *, problem: str = "", labels: list[int] | None = None
 ) -> None:
+    added = check["label_ids"] if labels is None else labels
     conn.execute(
         """update monitor_check set status = %s, problem = %s, epoch = coalesce(%s, epoch), task_id = %s, usage = %s,
-                  label_ids = %s, ended_at = now() where check_id = %s""",
+                  label_ids = (select coalesce(array_agg(distinct l order by l), '{}')
+                               from unnest(label_ids || %s::int[]) l),
+                  ended_at = now() where check_id = %s""",
         (
             status, problem, o.epoch, o.task_id, json.dumps(o.usage or {}, default=str),
-            check["label_ids"] if labels is None else labels, check["check_id"],
+            added, check["check_id"],
         ),
     )  # fmt: skip
 
@@ -583,15 +661,16 @@ def _count_failure(
         ),
     )  # fmt: skip
     if attention and not m["told_attention"]:
-        space = conn.execute("select name from space where space_id = %s", (m["space_id"],)).fetchone()
+        space = conn.execute("select name, kind from space where space_id = %s", (m["space_id"],)).fetchone()
+        where = _where(space)
         notify(
             conn, [m["run_as"]], kind="monitor.attention", severity="action",
-            title=_title(m, space["name"], "Monitor needs attention"),
-            safe_title=f"Monitor needs attention in {space['name']}",
+            title=_title(m, space, "Monitor needs attention"),
+            safe_title=f"Monitor needs attention in {where}",
             body=f"{m['name']}: {reason}",
             link=link_to(m["monitor_id"]), space_id=m["space_id"], epoch=m["epoch"], label_ids=m["label_ids"],
             source={"monitor_id": m["monitor_id"]},
-            group_key=f"monitor:{m['monitor_id']}", group_title=f"{{n}} updates for a monitor in {space['name']}",
+            group_key=f"monitor:{m['monitor_id']}", group_title=f"{{n}} updates for a monitor in {where}",
         )  # fmt: skip
 
 

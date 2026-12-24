@@ -29,11 +29,18 @@ from . import scenario_xlsx as xlsx
 from .artifacts_api import _scan_inline_dlp, _task_taint_labels
 from .compliance import expire_wall_crossings
 from .config_api import check_tool_policy_allowed
-from .epochs import epoch_info
 from .evidence import check_evidence, source_text
-from .helpers import _principal, _space
+from .helpers import _principal
 from .live import hub
-from .stored_files import MAX_CHUNK_CHARS, StoredFile, clean_name, save_artifact
+from .room_files import active_task, log_reads
+from .stored_files import (
+    MAX_CHUNK_CHARS,
+    StoredFile,
+    can_save_to_room,
+    clean_name,
+    require_room_save,
+    save_artifact,
+)
 from .uploads import _division_upload_labels, _room_file_min_epoch
 
 AgentsOrCoreCaller = require_caller_roles(
@@ -460,22 +467,13 @@ def _check_and_enrich_agent_sources(
                 ref = ref.model_copy(update={"artifact_id": art_id})
                 raw_src["artifact_id"] = art_id
                 extra_labels |= set(art["label_ids"] or [])
-                # Ensure read_log records taint for this cited room file.
-                for lid in art["label_ids"] or []:
-                    conn.execute(
-                        """
-                        insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
-                        values (%s, %s, %s, %s, %s, %s)
-                        """,
-                        (
-                            task["task_id"],
-                            root_id,
-                            int(lid),
-                            ref.server,
-                            ref.object_ref,
-                            json.dumps({"artifact_id": art_id}),
-                        ),
-                    )
+                # Always record a read_log row (even when label_ids is empty) so FIDES marks untrusted reads.
+                log_reads(
+                    conn,
+                    task,
+                    ref.server,
+                    [(ref.object_ref, list(art["label_ids"] or []), {"artifact_id": art_id})],
+                )
                 continue
 
             # Otherwise verify the run actually read this source in `read_log`.
@@ -501,23 +499,12 @@ def _check_and_enrich_agent_sources(
     return extra_labels, problems, warnings
 
 
-def _require_active_task(conn, task_id: str, tool: str) -> tuple[dict, dict, dict, set[int]]:
-    task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
-    if not task:
-        raise HTTPException(404, "unknown task")
-    space = _space(conn, task["space_id"], for_update=False)
-    ep = epoch_info(conn, space["space_id"], task["epoch"])
-    if (
-        task["status"] != "running"
-        or task["epoch"] != space["current_epoch"]
-        or not ep
-        or ep["end_reason"] == "revocation"
-    ):
-        raise HTTPException(409, "task is no longer active in the current epoch")
+def _require_active_task(conn, task_id: str, tool: str) -> tuple[dict, dict, int, set[int]]:
+    task, space, min_ep, permitted = active_task(conn, task_id)
     blocked = check_tool_policy_allowed(conn, task, space, tool)
     if blocked:
         raise HTTPException(403, blocked)
-    return dict(task), dict(space), dict(ep), set(ep["permitted_label_ids"])
+    return dict(task), dict(space), min_ep, permitted
 
 
 def _merge_human_changes(parent_doc: dict[str, Any], body: HumanScenarioVersionIn, actor: dict[str, Any]) -> dict[str, Any]:
@@ -776,8 +763,10 @@ def build_scenarios_router(db: Database) -> APIRouter:
         )
         with db.tx() as conn:
             space, mem, parent, mine = _require_viewer_scenario(conn, scenario_id, body.saved_by)
-            if space.get("archived_at") is not None:
-                raise HTTPException(409, "this session is archived")
+            require_room_save(
+                conn, space, int(parent["epoch"]),
+                detail="Someone joined this room after this calculator was created, so a new version can't be saved into it.",
+            )
             actor = _principal(conn, body.saved_by)
             parent_doc = json.loads(parent["inline_content"])
             merged = _merge_human_changes(parent_doc, body, actor)
@@ -830,6 +819,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 "scenario_id": art["artifact_id"],
                 "space_id": space["space_id"],
                 "epoch": int(space["current_epoch"]),
+                "can_save": can_save_to_room(conn, space, int(art["epoch"])),
                 "title": doc["title"],
                 "filename": _excel_filename(doc["title"]),
                 "plan": plan,
@@ -843,8 +833,10 @@ def build_scenarios_router(db: Database) -> APIRouter:
         _reject_nul(scenario_id, body.saved_by, body.note, body.file.model_dump())
         with db.tx() as conn:
             space, _mem, art, _mine = _require_viewer_scenario(conn, scenario_id, body.saved_by)
-            if space.get("archived_at") is not None:
-                raise HTTPException(409, "this session is archived")
+            require_room_save(
+                conn, space, int(art["epoch"]),
+                detail="Someone joined this room after this calculator was created, so the Excel export can't be saved into it.",
+            )
             title = f"{art['title'] or 'Calculator'} (Excel)"
             note = body.note.strip()
             msg = (
@@ -858,6 +850,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 space=space,
                 saved_by=body.saved_by,
                 label_ids=art["label_ids"] or [],
+                source_epoch=int(art["epoch"]),
                 title=title,
                 note=note,
                 source={"feature": "scenario", "ref": art["artifact_id"], "series_id": art["series_id"]},
@@ -924,7 +917,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
         """Agent tool `scenarios.read`: read a visible calculator in the task's room and record taint."""
         _reject_nul(task_id, scenario_id)
         with db.tx() as conn:
-            task, space, _ep, permitted = _require_active_task(conn, task_id, "scenarios.read")
+            task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.read")
             art = conn.execute(
                 "select * from artifact where artifact_id = %s and space_id = %s and kind = %s",
                 (scenario_id, space["space_id"], SCENARIO_KIND),
@@ -942,26 +935,23 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 ).fetchone()
             if not art:
                 raise HTTPException(404, "calculator not found")
-            min_ep = _room_file_min_epoch(conn, space)
             if space["kind"] == "private" and (art["epoch"] < min_ep or art["epoch"] > task["epoch"]):
                 raise HTTPException(404, "calculator not found")
             if not label_set_readable(art["label_ids"], permitted):
                 raise HTTPException(404, "calculator not found")
 
-            for lid in art["label_ids"] or []:
-                conn.execute(
-                    """
-                    insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
-                    values (%s, %s, %s, 'artifacts', %s, %s)
-                    """,
+            log_reads(
+                conn,
+                task,
+                "artifacts",
+                [
                     (
-                        task_id,
-                        task["root_task_id"],
-                        int(lid),
                         art["artifact_id"],
-                        json.dumps({"kind": "scenario", "artifact_id": art["artifact_id"], "title": art["title"]}),
-                    ),
-                )
+                        list(art["label_ids"] or []),
+                        {"kind": "scenario", "artifact_id": art["artifact_id"], "title": art["title"]},
+                    )
+                ],
+            )
 
             doc = json.loads(art["inline_content"])
             model = sm.load(doc)
@@ -986,7 +976,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
         _reject_nul(task_id, scenario_id, body.model_dump())
         # Phase 1: check visibility and commit parent taint before validating edits (so failed probes cannot read without taint).
         with db.tx() as conn:
-            task, space, _ep, permitted = _require_active_task(conn, task_id, "scenarios.update")
+            task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.update")
             parent = conn.execute(
                 "select * from artifact where artifact_id = %s and space_id = %s and kind = %s",
                 (scenario_id, space["space_id"], SCENARIO_KIND),
@@ -1003,38 +993,34 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 ).fetchone()
             if not parent:
                 raise HTTPException(404, "calculator not found")
-            min_ep = _room_file_min_epoch(conn, space)
             if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > task["epoch"]):
                 raise HTTPException(404, "calculator not found")
             if not label_set_readable(parent["label_ids"], permitted):
                 raise HTTPException(404, "calculator not found")
 
             parent_art_id = parent["artifact_id"]
-            for lid in parent["label_ids"] or []:
-                conn.execute(
-                    """
-                    insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
-                    values (%s, %s, %s, 'artifacts', %s, %s)
-                    """,
+            log_reads(
+                conn,
+                task,
+                "artifacts",
+                [
                     (
-                        task_id,
-                        task["root_task_id"],
-                        int(lid),
                         parent_art_id,
-                        json.dumps({"kind": "scenario", "artifact_id": parent_art_id, "title": parent["title"]}),
-                    ),
-                )
+                        list(parent["label_ids"] or []),
+                        {"kind": "scenario", "artifact_id": parent_art_id, "title": parent["title"]},
+                    )
+                ],
+            )
 
         # Phase 2: re-check task/epoch atomically, validate, check sources/DLP, lock series, and insert v(N+1).
         with db.tx() as conn:
-            task, space, _ep, permitted = _require_active_task(conn, task_id, "scenarios.update")
+            task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.update")
             parent = conn.execute(
                 "select * from artifact where artifact_id = %s and space_id = %s and kind = %s",
                 (parent_art_id, space["space_id"], SCENARIO_KIND),
             ).fetchone()
             if not parent:
                 raise HTTPException(404, "calculator not found")
-            min_ep = _room_file_min_epoch(conn, space)
             if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > task["epoch"]):
                 raise HTTPException(404, "calculator not found")
             if not label_set_readable(parent["label_ids"], permitted):

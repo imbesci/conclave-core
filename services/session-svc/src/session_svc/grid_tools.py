@@ -14,7 +14,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .config_api import check_tool_policy_allowed
-from .grid_read import MAX_COLUMNS, Reader, can_read, columns_of, progress, read_rows
+from .grid_read import MAX_COLUMNS, VISIBLE_ROWS, Reader, can_read, columns_of, progress, read_rows
 from .room_files import AgentsOrCoreCaller, active_task, log_reads
 
 ROWS_PER_READ = 40
@@ -69,7 +69,14 @@ def build_grid_tools_router(db: Database) -> APIRouter:
                         "flagged": done["flagged"],
                     }
                 )
-                labels = sorted({*g["label_ids"], *(lid for c in columns for lid in c["label_ids"])})
+                row_labels = {
+                    lid
+                    for r in conn.execute(
+                        f"select r.label_ids || a.label_ids as label_ids {VISIBLE_ROWS}", reader.args(g["grid_id"])
+                    ).fetchall()
+                    for lid in r["label_ids"]
+                }
+                labels = sorted({*g["label_ids"], *(lid for c in columns for lid in c["label_ids"]), *row_labels})
                 about = f"{g['title']}: {done['files']} files. Questions: " + "; ".join(c["question"] for c in columns)
                 reads.append((g["grid_id"], labels, {"kind": "passage", "title": g["title"], "text": about[:4000]}))
             log_reads(conn, task, "grids", reads)
@@ -84,7 +91,8 @@ def build_grid_tools_router(db: Database) -> APIRouter:
             ).fetchone()
             if not grid or not can_read(reader, grid):
                 raise HTTPException(404, "no such grid in this space")
-            columns = columns_of(conn, grid["grid_id"], reader)
+            all_columns = columns_of(conn, grid["grid_id"], reader)
+            columns = all_columns
             if body.questions:
                 asked = {q.casefold().strip() for q in body.questions}
                 columns = [c for c in columns if c["column_id"] in asked or c["title"].casefold() in asked]
@@ -116,11 +124,11 @@ def build_grid_tools_router(db: Database) -> APIRouter:
                 lines.append(line)
                 items.append({"file": r["name"], "artifact_id": r["artifact_id"], "answers": answers})
             text = "\n".join(lines) or "No matching answers."
-            labels = {*grid["label_ids"], *(lid for c in columns for lid in c["label_ids"])}
+            # Taint with every visible row and column that entered files_matching / still_running, not just the page.
+            labels = {*grid["label_ids"], *(lid for c in all_columns for lid in c["label_ids"])}
             for r in conn.execute(
-                """select r.label_ids || a.label_ids as label_ids from grid_row r join artifact a using (artifact_id)
-                   where r.grid_id = %s and r.artifact_id = any(%s)""",
-                (grid["grid_id"], [i["artifact_id"] for i in items]),
+                f"select r.label_ids || a.label_ids as label_ids {VISIBLE_ROWS}",
+                reader.args(grid["grid_id"]),
             ).fetchall():
                 labels |= set(r["label_ids"])
             # The reference names the exact answers read, so a grid read again after a correction is a new source.

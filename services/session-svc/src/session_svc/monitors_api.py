@@ -14,12 +14,11 @@ People use the first set of endpoints, agents the ones under ``/v1/tasks/{task_i
 
 from __future__ import annotations
 
-import json
 from typing import Any, Literal
 
 from conclave_db import Database
-from conclave_labels import Label, label_set_readable
-from conclave_policy import intern_label, viewer_permitted
+from conclave_labels import label_set_readable
+from conclave_policy import viewer_permitted
 from conclave_service import EdgeOrCoreCaller
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -28,7 +27,7 @@ from . import monitor_events  # noqa: F401  (registers its job)
 from .compliance import expire_wall_crossings
 from .config_common import check_tool_policy_allowed
 from .epochs import epoch_info
-from .helpers import _context_label_set, _principal, _space, _task
+from .helpers import _context_label_set, _principal
 from .launches import AgentsCaller
 from .monitor_checks import checking, checks_today, link_to, start_check, stop_check
 from .monitor_define import (
@@ -48,12 +47,12 @@ from .monitor_store import (
     Viewer,
     detail,
     may_edit,
-    newest_member_epoch,
     owner_gone,
     summaries,
     viewer_in,
     visible_monitor,
 )
+from .room_files import active_task, log_reads
 
 
 class CreateIn(MonitorIn):
@@ -333,17 +332,11 @@ def build_monitors_router(db: Database) -> APIRouter:
 
     # -------------------------------------------------------------- agents
     def _agent_task(conn, task_id: str, tool: str) -> tuple[dict, dict, Viewer]:
-        task = _task(conn, task_id)
-        space = _space(conn, task["space_id"])
-        if task["status"] != "running":
-            raise HTTPException(409, "task is not running")
+        task, space, floor, permitted = active_task(conn, task_id)
         denied = check_tool_policy_allowed(conn, task, space, tool)
         if denied:
             raise HTTPException(403, denied)
-        info = epoch_info(conn, task["space_id"], task["epoch"])
-        # An agent sees what everyone in the room may see.
-        floor = newest_member_epoch(conn, space["space_id"], space["kind"])
-        return task, space, Viewer(task["requested_by"], floor, frozenset(info["permitted_label_ids"]))
+        return task, space, Viewer(task["requested_by"], floor, frozenset(permitted), max_epoch=int(task["epoch"]))
 
     def _read_other_material(conn, task: dict, *, besides: tuple[str, ...] = ()) -> bool:
         """The same test approvals use: has anything in this run's context come from outside the conversation?"""
@@ -413,8 +406,8 @@ def build_monitors_router(db: Database) -> APIRouter:
             rows = [
                 m
                 for m in conn.execute(
-                    "select * from monitor where space_id = %s and epoch >= %s order by created_at desc limit 50",
-                    (space["space_id"], scope.min_epoch),
+                    "select * from monitor where space_id = %s and epoch between %s and %s order by created_at desc limit 50",
+                    (space["space_id"], scope.min_epoch, scope.max_epoch),
                 ).fetchall()
                 if scope.may_read(m)
             ]
@@ -435,23 +428,15 @@ def build_monitors_router(db: Database) -> APIRouter:
 
     def _reading_labels(conn, m: dict, scope: Viewer) -> set[int]:
         rows = conn.execute(
-            """select label_ids from monitor_reading where monitor_id = %s and epoch >= %s and label_ids <@ %s::int[]
-               union select label_ids from monitor_alert where monitor_id = %s and epoch >= %s and label_ids <@ %s::int[]""",
-            (m["monitor_id"], scope.min_epoch, sorted(scope.permitted)) * 2,
+            """select label_ids from monitor_reading where monitor_id = %s and epoch between %s and %s and label_ids <@ %s::int[]
+               union select label_ids from monitor_alert where monitor_id = %s and epoch between %s and %s and label_ids <@ %s::int[]""",
+            (m["monitor_id"], scope.min_epoch, scope.max_epoch, sorted(scope.permitted)) * 2,
         ).fetchall()
         return {lid for r in rows for lid in r["label_ids"]}
 
     def _log_read(conn, task: dict, m: dict, labels: list[int], values: list[str]) -> None:
         evidence = {"kind": "monitor", "title": m["name"], "text": "\n".join(values)[:4000], "untrusted": True}
-        for i, lid in enumerate(labels or [int(intern_label(conn, Label.of([], [])))]):
-            conn.execute(
-                """insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
-                   values (%s, %s, %s, 'monitors', %s, %s)""",
-                (
-                    task["task_id"], task["root_task_id"], lid, m["monitor_id"],
-                    json.dumps(evidence) if i == 0 else "{}",
-                ),
-            )  # fmt: skip
+        log_reads(conn, task, "monitors", [(m["monitor_id"], labels, evidence)])
 
     @router.post("/v1/tasks/{task_id}/monitors/{monitor_id}/pause")
     def agent_pause(task_id: str, monitor_id: str, _=AgentsCaller) -> dict:
@@ -477,6 +462,7 @@ def build_monitors_router(db: Database) -> APIRouter:
                               pending = '[]' where monitor_id = %s returning *""",
                     (monitor_id,),
                 ).fetchone()
+            _log_read(conn, task, m, list(m["label_ids"] or []), [])
             return _announce(m)
 
     return router

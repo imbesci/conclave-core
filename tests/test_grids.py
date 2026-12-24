@@ -621,3 +621,309 @@ def test_a_division_grid_carries_the_divisions_label(apps, world, tx):
         ).fetchone()["n"]
     assert all(labels) and set(labels[0]) <= set(labels[3]) and n == 1
     assert table(s, grid, world["dan"])["A.pdf"]["Law"]["text"] == "New York"
+
+
+def test_hidden_rows_and_columns_cannot_be_changed_counted_or_dropped_from_taint(apps, world, tx):
+    import uuid
+
+    s, p = apps["session"], apps["policy"]
+    t = uuid.uuid4().hex[:6]
+    g_sec = f"gsec_{t}"
+    s.post("/v1/groups", json={"group_id": g_sec, "display_name": g_sec, "allow_release": True}).raise_for_status()
+    lbl_sec = p.post("/v1/labels:intern", json={"all_of": [g_sec], "any_of": []}).json()["label_id"]
+
+    alice, bob = f"alice_{t}", f"bob_{t}"
+    s.post("/v1/principals", json={"principal_id": alice, "display_name": "Alice", "groups": [g_sec]}).raise_for_status()
+    s.post("/v1/principals", json={"principal_id": bob, "display_name": "Bob", "groups": []}).raise_for_status()
+
+    rm = new_room(s, alice, alice, bob)
+    art_pub1 = upload(s, rm, alice, "pub1.pdf")
+    art_sec = upload(s, rm, alice, "sec.pdf")
+    art_pub2 = upload(s, rm, alice, "pub2.pdf")
+    art_new = upload(s, rm, alice, "new.pdf")
+    grid = make(
+        s, rm, alice, [art_pub1, art_sec, art_pub2],
+        [
+            {"title": "PublicQ", "question": "Public?", "answer_type": "text"},
+            {"title": "SecretQ", "question": "Secret?", "answer_type": "text"},
+        ],
+    )
+    g_alice = s.get(f"/v1/grids/{grid}", params={"viewer": alice}).json()
+    _col_pub, col_sec = g_alice["columns"][0]["column_id"], g_alice["columns"][1]["column_id"]
+    rows_alice = rows(s, grid, alice)["rows"]
+    row_pub1 = next(r["row_id"] for r in rows_alice if r["artifact_id"] == art_pub1)
+    row_sec = next(r["row_id"] for r in rows_alice if r["artifact_id"] == art_sec)
+    row_pub2 = next(r["row_id"] for r in rows_alice if r["artifact_id"] == art_pub2)
+
+    with tx() as conn:
+        conn.execute("update grid_column set label_ids = %s where column_id = %s", ([lbl_sec], col_sec))
+        conn.execute("update artifact set label_ids = %s where artifact_id = %s", ([lbl_sec], art_sec))
+        conn.execute("update grid_row set label_ids = %s where row_id = %s", ([lbl_sec], row_sec))
+        conn.execute(
+            "update grid_cell set state = 'answered' where row_id = %s and column_id = %s",
+            (row_pub1, col_sec),
+        )
+        conn.execute(
+            "update grid_run set state = 'waiting' where grid_id = %s and row_id = %s",
+            (grid, row_sec),
+        )
+
+    # Dense visible positions: Bob must not see a position gap [1, 3] revealing hidden row 2
+    bob_rows = rows(s, grid, bob)["rows"]
+    assert [r["row_id"] for r in bob_rows] == [row_pub1, row_pub2]
+    assert [r["position"] for r in bob_rows] == [1, 2]
+
+    # (a) ask_again targeting hidden col_sec asks and counts 0
+    r_ask = s.post(f"/v1/grids/{grid}/ask-again", json={"actor": bob, "column_ids": [col_sec]})
+    assert r_ask.status_code == 200 and r_ask.json() == {"asked": 0, "corrected_kept": 0}
+
+    # (b) stop_work with row_ids=None does not cancel hidden row_sec runs or hidden col_sec cells
+    r_stop = s.post(f"/v1/grids/{grid}/stop", json={"actor": bob})
+    assert r_stop.status_code == 200
+    with tx() as conn:
+        sec_states = [
+            r["state"] for r in conn.execute("select state from grid_run where grid_id = %s and row_id = %s", (grid, row_sec)).fetchall()
+        ]
+        assert all(st != "cancelled" for st in sec_states)
+
+    # (c) add_questions only creates cells & runs on visible rows, never hidden row_sec
+    r_addq = s.post(
+        f"/v1/grids/{grid}/columns",
+        json={"actor": bob, "questions": [{"title": "NewQ", "question": "New?", "answer_type": "text"}]},
+    )
+    assert r_addq.status_code == 200
+    new_col_id = r_addq.json()["column_ids"][0]
+    with tx() as conn:
+        hidden_runs = conn.execute(
+            "select count(*)::int as n from grid_run where grid_id = %s and row_id = %s and %s = any(column_ids)",
+            (grid, row_sec, new_col_id),
+        ).fetchone()["n"]
+        assert hidden_runs == 0
+
+    # (d) add_files only queues runs for visible columns (not col_sec)
+    r_addf = s.post(f"/v1/grids/{grid}/rows", json={"actor": bob, "artifact_ids": [art_new]})
+    assert r_addf.status_code == 200 and r_addf.json()["added"] == 1
+    with tx() as conn:
+        new_row_id = conn.execute("select row_id from grid_row where grid_id = %s and artifact_id = %s", (grid, art_new)).fetchone()["row_id"]
+        sec_col_cells = conn.execute(
+            "select count(*)::int as n from grid_cell where row_id = %s and column_id = %s", (new_row_id, col_sec)
+        ).fetchone()["n"]
+        assert sec_col_cells == 0
+
+    # (e) grids.list and grids.read taint read_log with visible rows' restricted labels
+    rm2 = new_room(s, alice, alice)
+    art_r2_pub = upload(s, rm2, alice, "pub.pdf")
+    art_r2_sec = upload(s, rm2, alice, "sec.pdf")
+    g2 = make(s, rm2, alice, [art_r2_pub, art_r2_sec], [{"title": "Q", "question": "Q?", "answer_type": "text"}])
+    with tx() as conn:
+        conn.execute("update artifact set label_ids = %s where artifact_id = %s", ([lbl_sec], art_r2_sec))
+        conn.execute("update grid_row set label_ids = %s where grid_id = %s and artifact_id = %s", ([lbl_sec], g2, art_r2_sec))
+    tid_list = s.post("/v1/tasks", json={"space_id": rm2, "requested_by": alice, "agent_role": "gridder"}).json()["task_id"]
+    res_list = s.post(f"/v1/tasks/{tid_list}/grids/list", json={})
+    assert res_list.status_code == 200 and res_list.json()["items"][0]["files"] == 2
+    with tx() as conn:
+        logged_list = {r["label_id"] for r in conn.execute("select label_id from read_log where root_task_id = %s", (tid_list,)).fetchall()}
+    assert lbl_sec in logged_list
+
+    # Even when grids.read returns only pub.pdf, still_running / files_matching inspect the grid so lbl_sec is logged
+    tid_read = s.post("/v1/tasks", json={"space_id": rm2, "requested_by": alice, "agent_role": "gridder"}).json()["task_id"]
+    res_read = s.post(f"/v1/tasks/{tid_read}/grids/read", json={"grid_id": g2, "file": "pub.pdf"})
+    assert res_read.status_code == 200
+    with tx() as conn:
+        logged_read = {r["label_id"] for r in conn.execute("select label_id from read_log where root_task_id = %s", (tid_read,)).fetchall()}
+    assert lbl_sec in logged_read
+
+
+def test_hidden_column_edits_do_not_change_columns_key_or_since_poll_and_future_answers_are_bounded(apps, world, tx):
+    import uuid
+
+    from session_svc.grid_read import Reader, read_rows
+
+    s, p = apps["session"], apps["policy"]
+    t = uuid.uuid4().hex[:6]
+    g_sec = f"l1sec_{t}"
+    s.post("/v1/groups", json={"group_id": g_sec, "display_name": g_sec, "allow_release": True}).raise_for_status()
+    lbl_sec = p.post("/v1/labels:intern", json={"all_of": [g_sec], "any_of": []}).json()["label_id"]
+
+    alice, bob = f"alice_l1_{t}", f"bob_l1_{t}"
+    s.post("/v1/principals", json={"principal_id": alice, "display_name": "Alice", "groups": [g_sec]}).raise_for_status()
+    s.post("/v1/principals", json={"principal_id": bob, "display_name": "Bob", "groups": []}).raise_for_status()
+
+    rm = new_room(s, alice, alice, bob)
+    art = upload(s, rm, alice, "pub.pdf")
+    grid = make(
+        s, rm, alice, [art],
+        [
+            {"title": "PublicQ", "question": "Public?", "answer_type": "text"},
+            {"title": "SecretQ", "question": "Secret?", "answer_type": "text"},
+        ],
+    )
+    g = s.get(f"/v1/grids/{grid}", params={"viewer": alice}).json()
+    col_pub, col_sec = g["columns"][0]["column_id"], g["columns"][1]["column_id"]
+    with tx() as conn:
+        conn.execute("update grid_column set label_ids = %s where column_id = %s", ([lbl_sec], col_sec))
+        conn.execute("update file_text set finished_at = now() - interval '1 hour' where artifact_id = %s", (art,))
+
+    before_bob = rows(s, grid, bob)
+    before_alice = rows(s, grid, alice)
+    row_id = before_bob["rows"][0]["row_id"]
+
+    # Editing hidden col_sec and changing its cell must NOT change Bob's columns_key or trigger Bob's since poll
+    s.patch(
+        f"/v1/grids/{grid}/columns/{col_sec}",
+        json={"actor": alice, "question": {"title": "SecretQ Renamed", "question": "Secret?", "answer_type": "text"}},
+    ).raise_for_status()
+    with tx() as conn:
+        conn.execute("update grid_cell set flag = 'agent', flag_reason = 'secret' where row_id = %s and column_id = %s", (row_id, col_sec))
+
+    after_bob = rows(s, grid, bob, since=before_bob["cursor"])
+    after_alice = rows(s, grid, alice, since=before_alice["cursor"])
+    assert after_bob["columns_key"] == before_bob["columns_key"]
+    assert after_bob["rows"] == []
+    assert after_alice["columns_key"] != before_alice["columns_key"]
+    assert len(after_alice["rows"]) == 1
+
+    # A reader with ceiling=1 must not read an answer stamped at epoch 2
+    s.post(
+        f"/v1/grids/{grid}/cells/{row_id}/{col_pub}",
+        json={"actor": alice, "action": "correct", "stated": True, "value": "Epoch 2 answer"},
+    ).raise_for_status()
+    with tx() as conn:
+        conn.execute("update grid_answer set epoch = 2 where row_id = %s and column_id = %s", (row_id, col_pub))
+        bounded = read_rows(conn, grid, Reader(floor=0, labels=[], ceiling=1))
+        unbounded = read_rows(conn, grid, Reader(floor=0, labels=[], ceiling=2))
+    assert "text" not in bounded[0]["cells"][col_pub]
+    assert unbounded[0]["cells"][col_pub]["text"] == "Epoch 2 answer"
+
+
+def test_feed_waiting_does_not_overwrite_newly_completed_run_and_advances_truly_stuck_runs(apps, world, room, tx):
+    import os
+    import threading
+
+    import psycopg
+    from psycopg.rows import dict_row
+    from session_svc import grid_runs
+
+    s, ann = apps["session"], world["ann"]
+    grid = make(s, room, ann, [upload(s, room, ann, "Race.pdf")], [LAW])
+    with tx() as conn:
+        row_id = conn.execute("select row_id from grid_row where grid_id = %s", (grid,)).fetchone()["row_id"]
+        run_id = f"grn_{uuid.uuid4().hex[:8]}"
+        conn.execute(
+            """insert into grid_run (run_id, grid_id, batch_id, row_id, space_id, column_ids, requested_by, state, launch_id, attempts)
+               values (%s, %s, %s, %s, %s, '{}', %s, 'started', null, '{1}')""",
+            (run_id, grid, f"bat_{uuid.uuid4().hex[:8]}", row_id, room, ann),
+        )
+
+    url = os.environ["CONCLAVE_APP_DB_URL"]
+    selected = threading.Event()
+    proceed = threading.Event()
+    orig_lock = grid_runs.lock_grid
+
+    def _delayed_lock(conn, gid):
+        if gid == grid:
+            selected.set()
+            proceed.wait(timeout=5)
+        return orig_lock(conn, gid)
+
+    grid_runs.lock_grid = _delayed_lock
+    try:
+        def _run_feed():
+            with psycopg.connect(url, row_factory=dict_row) as c, c.transaction():
+                grid_runs.feed_waiting(c)
+
+        t = threading.Thread(target=_run_feed)
+        t.start()
+        assert selected.wait(timeout=5)
+        with tx() as conn:
+            conn.execute("update grid_run set state = 'done', finished_at = now() where run_id = %s", (run_id,))
+        proceed.set()
+        t.join(timeout=5)
+    finally:
+        grid_runs.lock_grid = orig_lock
+
+    with tx() as conn:
+        final_state = conn.execute("select state from grid_run where run_id = %s", (run_id,)).fetchone()["state"]
+    assert final_state == "done"
+
+    # A truly stuck run IS marked failed and triggers grid touch / feed progression
+    stuck_id = f"grn_{uuid.uuid4().hex[:8]}"
+    with tx() as conn:
+        col_id = conn.execute("select column_id from grid_column where grid_id = %s", (grid,)).fetchone()["column_id"]
+        conn.execute("update grid set updated_at = now() - interval '1 hour' where grid_id = %s", (grid,))
+        before_ts = conn.execute("select updated_at from grid where grid_id = %s", (grid,)).fetchone()["updated_at"]
+        conn.execute(
+            "update grid_cell set state = 'running', attempt = 9 where row_id = %s and column_id = %s",
+            (row_id, col_id),
+        )
+        conn.execute(
+            """insert into grid_run (run_id, grid_id, batch_id, row_id, space_id, column_ids, requested_by, state, launch_id, attempts)
+               values (%s, %s, %s, %s, %s, %s, %s, 'started', null, '{9}')""",
+            (stuck_id, grid, f"bat_{uuid.uuid4().hex[:8]}", row_id, room, [col_id], ann),
+        )
+        grid_runs.feed_waiting(conn)
+        st = conn.execute("select state from grid_run where run_id = %s", (stuck_id,)).fetchone()["state"]
+        after_ts = conn.execute("select updated_at from grid where grid_id = %s", (grid,)).fetchone()["updated_at"]
+    assert st == "failed" and after_ts > before_ts
+
+
+def test_questions_reject_excel_control_characters_while_legacy_stored_questions_load_and_export(apps, world, room, tx):
+    import json
+
+    s, ann = apps["session"], world["ann"]
+    # Saving a question with illegal Excel/XML control characters is refused across grid, column, and question-set endpoints.
+    for bad_q in (
+        {"title": "Margin", "question": "What is the margin?", "answer_type": "number", "unit": "$m\x07"},
+        {"title": "Margin", "question": "What is the margin?", "answer_type": "number", "unit": "\x0b$m"},
+        {"title": "Title\x01", "question": "What is the title?", "answer_type": "text"},
+        {"title": "Law", "question": "Which\x1f law?", "answer_type": "text"},
+        {"title": "Notes", "question": "Any notes?", "answer_type": "text", "guidance": "Look\x0c here"},
+    ):
+        r = s.post(f"/v1/spaces/{room}/grids", json={"created_by": ann, "title": "Bad Q", "questions": [bad_q]})
+        assert r.status_code == 422 and "control characters" in str(r.json()["detail"]).lower()
+        rs = s.post("/v1/question-sets", json={"actor": ann, "name": "Bad Set", "questions": [bad_q]})
+        assert rs.status_code == 422 and "control characters" in str(rs.json()["detail"]).lower()
+
+    # Legacy questions already stored in Postgres with control characters still load and export cleanly.
+    file_id = upload(s, room, ann, "Legacy.pdf")
+    grid = make(s, room, ann, [file_id], [{"title": "Size", "question": "Facility size?", "answer_type": "number", "unit": "$m"}])
+    col_id = s.get(f"/v1/grids/{grid}", params={"viewer": ann}).json()["columns"][0]["column_id"]
+    row_id = rows(s, grid, ann)["rows"][0]["row_id"]
+    s.post(
+        f"/v1/grids/{grid}/cells/{row_id}/{col_id}",
+        json={"actor": ann, "action": "correct", "stated": True, "value": "125"},
+    ).raise_for_status()
+    qset = s.post(
+        "/v1/question-sets",
+        json={"actor": ann, "name": "Legacy Set", "questions": [{"title": "Size", "question": "Size?", "answer_type": "number", "unit": "$m"}]},
+    ).json()["set_id"]
+
+    with tx() as conn:
+        conn.execute(
+            "update grid_column set title = %s, question = %s, unit = %s, guidance = %s where column_id = %s",
+            ("Size\x01", "Facility\x02 size?", "$m\x07", "Check\x0b table", col_id),
+        )
+        conn.execute(
+            "update question_set set questions = %s where set_id = %s",
+            (json.dumps([{"title": "Size\x01", "question": "Size\x1f?", "answer_type": "number", "unit": "$m\x0c", "options": [], "guidance": "", "flag_rule": None}]), qset),
+        )
+
+    loaded = s.get(f"/v1/grids/{grid}", params={"viewer": ann})
+    assert loaded.status_code == 200 and loaded.json()["columns"][0]["column_id"] == col_id
+    sets_loaded = s.get("/v1/question-sets", params={"viewer": ann})
+    assert sets_loaded.status_code == 200 and any(x["set_id"] == qset for x in sets_loaded.json())
+
+    # Export strips illegal control characters from stored columns so Excel workbook generation succeeds.
+    exported = s.post(f"/v1/grids/{grid}/export", json={"viewer": ann})
+    assert exported.status_code == 200
+    exp_col = exported.json()["columns"][0]
+    assert exp_col["title"] == "Size"
+    assert exp_col["question"] == "Facility size?"
+    assert exp_col["unit"] == "$m"
+    assert exp_col["guidance"] == "Check table"
+    # Editing that column with a new control char is still rejected.
+    bad_edit = s.patch(
+        f"/v1/grids/{grid}/columns/{col_id}",
+        json={"actor": ann, "question": {"title": "Size", "question": "Size?", "answer_type": "number", "unit": "$m\x07"}},
+    )
+    assert bad_edit.status_code == 422 and "control characters" in str(bad_edit.json()["detail"]).lower()

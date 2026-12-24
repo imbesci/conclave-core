@@ -13,7 +13,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
-from .evidence import Figure, figures_in
+from .evidence import Figure, figures_in, matching_figures
 
 AnswerType = Literal["text", "number", "date", "yes_no", "choice", "list"]
 Short = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
@@ -27,6 +27,24 @@ RULES_FOR: dict[str, set[str]] = {
 }
 MAX_LIST_ITEMS = 40
 MAX_TEXT = 2_000
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def strip_control_chars(text: str) -> str:
+    """Remove control characters that Excel/XML files cannot hold."""
+    return _CONTROL_CHARS.sub("", text)
+
+
+def _check_no_control_chars(value: Any) -> None:
+    if isinstance(value, str):
+        if _CONTROL_CHARS.search(value):
+            raise ValueError("text can't contain control characters")
+    elif isinstance(value, dict):
+        for v in value.values():
+            _check_no_control_chars(v)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            _check_no_control_chars(v)
 
 
 class FlagRule(BaseModel):
@@ -35,6 +53,12 @@ class FlagRule(BaseModel):
     when: Literal["above", "below", "before", "after", "is", "is_not", "contains", "not_stated"]
     value: str = Field(default="", max_length=80)
     note: str = Field(default="", max_length=200)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_control_chars(cls, data: Any) -> Any:
+        _check_no_control_chars(data)
+        return data
 
 
 class Question(BaseModel):
@@ -46,10 +70,16 @@ class Question(BaseModel):
     guidance: Annotated[str, StringConstraints(strip_whitespace=True, max_length=600)] = ""
     flag_rule: FlagRule | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _no_control_chars(cls, data: Any) -> Any:
+        # Check before StringConstraints(strip_whitespace=True) strips leading/trailing \x0b, \x0c, \x1c-\x1f.
+        _check_no_control_chars(data)
+        return data
+
     @model_validator(mode="after")
     def _fits_together(self) -> Question:
-        if "\x00" in self.model_dump_json() or "\\u0000" in self.model_dump_json():
-            raise ValueError("text can't contain NUL characters")
+        _check_no_control_chars(self.model_dump())
         self.options = list(dict.fromkeys(self.options)) if self.answer_type == "choice" else []
         if self.answer_type == "choice" and len(self.options) < 2:
             raise ValueError(f"“{self.title}” needs at least two choices")
@@ -96,6 +126,11 @@ _PERIODS = {"day": "day", "days": "day", "month": "month", "months": "month", "m
 def period_of(text: str) -> str | None:
     """``day``, ``month`` or ``year`` if ``text`` names one, so "2 years" isn't stored as 2 months."""
     return next((_PERIODS[w] for w in re.findall(r"[a-z]+", text.casefold()) if w in _PERIODS), None)
+
+
+def periods_in(text: str) -> set[str]:
+    """Every time unit named in ``text``."""
+    return {_PERIODS[w] for w in re.findall(r"[a-z]+", text.casefold()) if w in _PERIODS}
 
 
 def _parse_number(text: str, unit: str, *, first: bool = False) -> float:
@@ -296,13 +331,28 @@ def number_claims(value: float, unit: str, source: str = "") -> list[Figure]:
     kind, scale = unit_scale(unit)
     n = Decimal(str(value)).normalize()
     plain = f"{n:f}"
-    ours, theirs = period_of(unit), period_of(source)
-    if (ours, theirs) == ("month", "year") and n % 12 == 0:
-        return figures_in(plain) + figures_in(f"{n / 12:f}")
-    if (ours, theirs) == ("year", "month"):
-        return figures_in(plain) + figures_in(f"{n * 12:f}")
+    ours, theirs = period_of(unit), periods_in(source)
+    if ours == "month" and (not source or "year" in theirs) and n % 3 == 0:
+        years = (n / Decimal(12)).normalize()
+        # Converted years must match accurately (e.g. 24 months = 2.00 years must not match 1.5 years via integer rounding).
+        return figures_in(plain) + [Figure(years, Decimal("0.01"), "amount", False, False, f"{years:f}")]
+    if ours == "year" and (not source or "month" in theirs):
+        months = (n * Decimal(12)).normalize()
+        if months == months.to_integral_value() or (months * 2) == (months * 2).to_integral_value():
+            return figures_in(plain) + [Figure(months, Decimal("0.01"), "amount", False, False, f"{months:f}")]
     if kind == "percent":
-        return figures_in(f"{n * scale:f}%")
+        out = figures_in(f"{n * scale:f}%")
+        if scale == Decimal("0.01"):
+            # Tables headed "Margin (bps)" write bare "350" rather than "350 bps" or "3.5%".
+            # Marking kind="percent", has_unit=True matches bare "350" while rejecting "$350", "$350M", and "350x".
+            raw = figures_in(plain)
+            if raw:
+                bps_bare = Figure(raw[0].value, raw[0].step, "percent", True, False, plain)
+                if not source or matching_figures(
+                    bps_bare, [f for f in figures_in(source) if not f.has_unit and not f.has_currency]
+                ):
+                    out += [bps_bare]
+        return out
     if kind == "multiple":
         return figures_in(f"{plain}x") + figures_in(plain)
     if scale != 1:

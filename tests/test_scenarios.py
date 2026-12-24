@@ -268,15 +268,7 @@ def test_governance_membership_late_joiner_revoked_label_and_excel_export_labels
         assert s.get(f"/v1/spaces/{world['solo']}/scenarios", params={"viewer": outsider}).status_code == 404
         assert s.post(f"/v1/scenarios/{sc_id}/workbook-plan", json={"viewer": outsider}).status_code == 404
 
-    # Late joiner (`late`) joins private room at epoch 2 -> cannot see epoch 1 scenario!
-    s.post(
-        f"/v1/spaces/{world['solo']}/members",
-        json={"principal_id": world["late"], "added_by": world["ana"]},
-    ).raise_for_status()
-    assert s.get(f"/v1/scenarios/{sc_id}", params={"viewer": world["late"]}).status_code == 404
-    assert s.get(f"/v1/spaces/{world['solo']}/scenarios", params={"viewer": world["late"]}).json() == []
-
-    # Export to Excel via core endpoint inherits `lbl_secret` automatically!
+    # Export to Excel via core endpoint before anyone else joins inherits `lbl_secret` automatically!
     exp = s.post(
         f"/v1/scenarios/{sc_id}/export-excel",
         json={
@@ -295,6 +287,39 @@ def test_governance_membership_late_joiner_revoked_label_and_excel_export_labels
     assert exp.status_code == 201, exp.text
     exp_art = exp.json()
     assert world["lbl_secret"] in exp_art["label_ids"]
+
+    # Late joiner (`late`) joins private room at epoch 2 -> cannot see epoch 1 scenario,
+    # and saving an export or new version of the pre-join scenario into the room is refused (409)!
+    s.post(
+        f"/v1/spaces/{world['solo']}/members",
+        json={"principal_id": world["late"], "added_by": world["ana"]},
+    ).raise_for_status()
+    assert s.get(f"/v1/scenarios/{sc_id}", params={"viewer": world["late"]}).status_code == 404
+    assert s.get(f"/v1/spaces/{world['solo']}/scenarios", params={"viewer": world["late"]}).json() == []
+    assert (
+        s.post(
+            f"/v1/scenarios/{sc_id}/export-excel",
+            json={
+                "saved_by": world["ana"],
+                "file": {
+                    "uri": "file:///tmp/secret-model-2.xlsx",
+                    "name": "Secret Deal Model.xlsx",
+                    "kind": "xlsx",
+                    "size_bytes": 123,
+                    "chunks": [{"text": "Interest cover 3.56x"}],
+                },
+                "post_message": True,
+            },
+        ).status_code
+        == 409
+    )
+    assert (
+        s.post(
+            f"/v1/scenarios/{sc_id}/versions",
+            json={"saved_by": world["ana"], "defaults": {"ebitda": 150}, "note": "Updated after late join"},
+        ).status_code
+        == 409
+    )
 
     # Create a credit-only scenario in `room` (where both ana and ben are members), then revoke ben's `g_credit`!
     t2 = s.post(
@@ -377,3 +402,47 @@ def test_agent_prejoin_isolation_and_failed_update_commits_taint(apps, world):
     assert bad_upd.status_code == 422
     assert world["lbl_credit"] in s.get(f"/v1/tasks/{t3}/label-set").json()["label_ids"]
     assert t_epoch2  # keep fixture usage clear
+
+
+def test_unlabeled_scenario_reads_and_sources_record_read_log_for_untrusted_taint(apps, world):
+    from session_svc.app import db
+
+    s = apps["session"]
+    # Create an unlabeled scenario in private `room` (label_ids == [])
+    sc = s.post(
+        f"/v1/spaces/{world['room']}/scenarios",
+        json={"created_by": world["ben"], "template_id": "rate-shock", "title": "Untrusted Calculator"},
+    )
+    sc.raise_for_status()
+    sc_id = sc.json()["scenario_id"]
+
+    # 1. scenarios.read logs a read_log row even when label_ids == []
+    t_read = s.post("/v1/tasks", json={"space_id": world["room"], "requested_by": world["ana"], "agent_role": "lead"}).json()["task_id"]
+    s.get(f"/v1/tasks/{t_read}/scenarios/{sc_id}").raise_for_status()
+    with db.tx() as conn:
+        n_read = conn.execute("select count(*)::int as n from read_log where root_task_id = %s", (t_read,)).fetchone()["n"]
+    assert n_read >= 1
+
+    # 2. scenarios.update logs a read_log row even when parent label_ids == [] (even if update fails validation)
+    t_upd = s.post("/v1/tasks", json={"space_id": world["room"], "requested_by": world["ana"], "agent_role": "lead"}).json()["task_id"]
+    bad = s.post(f"/v1/tasks/{t_upd}/scenarios/{sc_id}/update", json={"formulas": [{"name": "x", "formula": "no_such + 1"}]})
+    assert bad.status_code == 422
+    with db.tx() as conn:
+        n_upd = conn.execute("select count(*)::int as n from read_log where root_task_id = %s", (t_upd,)).fetchone()["n"]
+    assert n_upd >= 1
+
+    # 3. scenarios.create citing an unlabeled room file logs a read_log row too
+    art = s.post(
+        f"/v1/spaces/{world['room']}/uploads",
+        json={
+            "uploaded_by": world["ben"], "uri": "file:///tmp/unlabeled.txt", "name": "unlabeled.txt",
+            "kind": "text", "size_bytes": 10, "chunks": [{"ord": 0, "text": "EBITDA is 120"}],
+        },
+    ).json()["artifact_id"]
+    t_create = s.post("/v1/tasks", json={"space_id": world["room"], "requested_by": world["ana"], "agent_role": "lead"}).json()["task_id"]
+    doc = _simple_doc("Sourced Unlabeled")
+    doc["inputs"][0]["source"] = {"server": "room_files", "object_ref": f"{art}#0", "artifact_id": art, "quote": "EBITDA is 120"}
+    s.post(f"/v1/tasks/{t_create}/scenarios", json={"document": doc}).raise_for_status()
+    with db.tx() as conn:
+        n_src = conn.execute("select count(*)::int as n from read_log where root_task_id = %s", (t_create,)).fetchone()["n"]
+    assert n_src >= 1

@@ -25,7 +25,8 @@ from .monitor_define import clean_definition, parse_definition
 from .monitor_readings import READING_SCHEMA, Found, confirm
 from .monitor_rules import Typed
 from .monitor_schedule import ScheduleIn, clean_schedule
-from .monitor_store import Viewer, newest_member_epoch
+from .monitor_store import Viewer
+from .stored_files import can_save_to_room
 
 MAX_WORKING = 5
 MAX_SOURCE_CHARS = 12_000
@@ -131,7 +132,7 @@ def start_draft(conn, *, space: dict, scope: Viewer, request: str, message_id: s
         msg = source_message(conn, space, scope, message_id)
         info = epoch_info(conn, space["space_id"], space["current_epoch"])
         # The run reads for everyone here now, so it can't be shown what some of them can't see.
-        if msg["epoch"] < newest_member_epoch(conn, space["space_id"], space["kind"]) or not label_set_readable(
+        if not can_save_to_room(conn, space, int(msg["epoch"])) or not label_set_readable(
             msg["label_ids"], set(info["permitted_label_ids"])
         ):
             raise HTTPException(409, "Suggestions aren't available for this answer. You can fill in the form yourself.")

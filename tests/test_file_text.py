@@ -206,3 +206,38 @@ def test_a_diverged_session_keeps_the_text(apps, world):
     assert len(files) == 1 and files[0]["artifact_id"] != aid and files[0]["notice"] == "One page was cut."
     text = s.get(f"/v1/spaces/{copy}/uploads/{files[0]['artifact_id']}/text", params={"viewer": ann}).json()
     assert text["chunks"][0]["text"] == "Pledged collateral"
+
+
+def test_stale_timeout_clears_partial_chunks_and_notifies_live_hub(apps, world, monkeypatch):
+    from session_svc import file_text as ft
+    from session_svc.app import db
+
+    s, room, ann = apps["session"], world["room"], world["ann"]
+    aid = upload(s, room, ann, name="Broken.pdf", text_pending=True)["artifact_id"]
+    first = claim(s, aid)
+    s.post(
+        f"/v1/file-text/{aid}/sections",
+        json={"claim": first["claim"], "from_ord": 0, "pages_read": 3, "sections": [{"page": 1, "text": "HALF_PARSED_GARBAGE"}]},
+    ).raise_for_status()
+    with db.tx() as conn:
+        conn.execute(
+            "update file_text set attempts = %s, claimed_at = now() - make_interval(secs => %s) where artifact_id = %s",
+            (ft.MAX_ATTEMPTS, ft.STALE_SECONDS + 60, aid),
+        )
+
+    published: list[tuple[str, str]] = []
+    orig_pub = ft.hub.publish_space_event
+
+    def _spy(space_id, event_type, **kw):
+        published.append((space_id, event_type))
+        return orig_pub(space_id, event_type, **kw)
+
+    monkeypatch.setattr(ft.hub, "publish_space_event", _spy)
+    s.post("/v1/file-text/claim", json={}).raise_for_status()
+
+    with db.tx() as conn:
+        row = conn.execute("select state, sections, pages_read from file_text where artifact_id = %s", (aid,)).fetchone()
+        chunks = conn.execute("select count(*)::int as n from space_file_chunk where artifact_id = %s", (aid,)).fetchone()["n"]
+    assert row == {"state": "failed", "sections": 0, "pages_read": 0}
+    assert chunks == 0
+    assert (room, "file_text") in published

@@ -927,3 +927,610 @@ def test_confirm_rejects_currency_mismatch_and_opposite_accounting_sign(w, tx):
     assert res_cur.status != "value"
     assert res_sign.status != "value"
     assert res_ok_loss.status == "value" and res_ok_jpy.status == "value"
+
+
+def test_restricted_prior_reading_never_leaks_into_suspicious_problems_alerts_or_brief(apps, tx):
+    import json
+
+    from session_svc import monitor_checks as mc
+    from session_svc.brief import build_brief
+
+    s, p = apps["session"], apps["policy"]
+    t = uuid.uuid4().hex[:6]
+    g_sec = f"sec_{t}"
+    s.post("/v1/groups", json={"group_id": g_sec, "display_name": g_sec, "allow_release": True}).raise_for_status()
+    lbl_sec = p.post("/v1/labels:intern", json={"all_of": [g_sec], "any_of": []}).json()["label_id"]
+
+    alice, bob = f"alice_{t}", f"bob_{t}"
+    s.post("/v1/principals", json={"principal_id": alice, "display_name": "Alice", "groups": [g_sec]}).raise_for_status()
+    s.post("/v1/principals", json={"principal_id": bob, "display_name": "Bob", "groups": []}).raise_for_status()
+
+    room = s.post(
+        "/v1/spaces",
+        json={"kind": "private", "name": f"MonRoom {t}", "created_by": alice, "members": [alice, bob]},
+    ).json()["space_id"]
+
+    mon_data = s.post(
+        f"/v1/spaces/{room}/monitors",
+        json={
+            "created_by": alice,
+            "name": f"Watch {t}",
+            "subjects": ["Acme"],
+            "figures": [{"name": "Exposure"}],
+            "conditions": [
+                {"type": "change", "since": "baseline", "by": "10%", "relative": True},
+                {"type": "change", "since": "last", "by": "10%", "relative": True},
+            ],
+            "schedule": {"every": "weekday", "time": "08:00"},
+            "tell": "everyone",
+            "post_in_room": False,
+        },
+    ).json()
+    mon_id = mon_data["monitor_id"]
+    sid = mon_data["subjects"][0]["id"]
+    fid = mon_data["figures"][0]["id"]
+
+    with tx() as conn:
+        conn.execute("update monitor set baseline_at = now() - interval '4 hours' where monitor_id = %s", (mon_id,))
+        conn.execute(
+            "update monitor_check set status = 'ok', ended_at = now() - interval '4 hours' where monitor_id = %s and status = 'running'",
+            (mon_id,),
+        )
+        m = conn.execute("select * from monitor where monitor_id = %s", (mon_id,)).fetchone()
+        c0 = f"mck0_{t}"
+        conn.execute(
+            "insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, status, trigger, created_at, ended_at) "
+            "values (%s, %s, %s, 1, '{}', 'ok', 'manual', now() - interval '3 hours', now() - interval '3 hours')",
+            (c0, mon_id, room),
+        )
+        r0 = mc.save_reading(conn, m, c0, 1, [], sid, fid, mc.Found("value", typed=parse_value("$10M")))
+        conn.execute("update monitor_reading set created_at = now() - interval '3 hours' where reading_id = %s", (r0["reading_id"],))
+
+        c1 = f"mck1_{t}"
+        conn.execute(
+            "insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, status, trigger, created_at, ended_at) "
+            "values (%s, %s, %s, 1, %s, 'ok', 'manual', now() - interval '2 hours', now() - interval '2 hours')",
+            (c1, mon_id, room, [lbl_sec]),
+        )
+        r1 = mc.save_reading(
+            conn, m, c1, 1, [lbl_sec], sid, fid,
+            mc.Found(
+                "value", typed=parse_value("$12M"),
+                as_of=datetime(2026, 2, 1, tzinfo=UTC).date(), as_of_text="2026-02-01",
+            ),
+        )
+        conn.execute("update monitor_reading set created_at = now() - interval '2 hours' where reading_id = %s", (r1["reading_id"],))
+        conn.execute(
+            "update epoch set permitted_label_ids = array_append(permitted_label_ids, %s) where space_id = %s and epoch = 1",
+            (lbl_sec, room),
+        )
+
+        # (a) 1000x suspicious check & older as_of check must neither quote restricted prior nor stay public-labeled
+        c2 = f"mck2_{t}"
+        conn.execute(
+            "insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, status, trigger, created_at, ended_at) "
+            "values (%s, %s, %s, 1, '{}', 'attention', 'manual', now() - interval '1 hour', now() - interval '1 hour')",
+            (c2, mon_id, room),
+        )
+        _alerts_a, probs_a = mc.take_readings(
+            conn, m, {(sid, fid): mc.Found("value", typed=parse_value("$12B"))}, check_id=c2, epoch=1, labels=[],
+        )
+        conn.execute("update monitor_check set problem = %s where check_id = %s", ("; ".join(probs_a), c2))
+        conn.execute("update monitor_reading set created_at = now() - interval '1 hour' where check_id = %s", (c2,))
+
+        c2b = f"mck2b_{t}"
+        conn.execute(
+            "insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, status, trigger, created_at, ended_at) "
+            "values (%s, %s, %s, 1, '{}', 'attention', 'manual', now() - interval '50 minutes', now() - interval '50 minutes')",
+            (c2b, mon_id, room),
+        )
+        _alerts_d, probs_d = mc.take_readings(
+            conn, m,
+            {(sid, fid): mc.Found("value", typed=parse_value("$15M"), as_of=datetime(2026, 1, 1, tzinfo=UTC).date(), as_of_text="2026-01-01")},
+            check_id=c2b, epoch=1, labels=[],
+        )
+        conn.execute("update monitor_check set problem = %s where check_id = %s", ("; ".join(probs_d), c2b))
+        conn.execute("update monitor_reading set created_at = now() - interval '50 minutes' where check_id = %s", (c2b,))
+
+        # (b) ValueProblem (currency mismatch against restricted prior) must neither quote "$12m" nor stay unlabeled
+        c2c = f"mck2c_{t}"
+        conn.execute(
+            "insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, status, trigger, created_at, ended_at) "
+            "values (%s, %s, %s, 1, '{}', 'attention', 'manual', now() - interval '40 minutes', now() - interval '40 minutes')",
+            (c2c, mon_id, room),
+        )
+        _alerts_c, probs_c = mc.take_readings(
+            conn, m, {(sid, fid): mc.Found("value", typed=parse_value("€15M"))}, check_id=c2c, epoch=1, labels=[],
+        )
+        conn.execute("update monitor_check set problem = %s where check_id = %s", ("; ".join(probs_c), c2c))
+        conn.execute("update monitor_reading set created_at = now() - interval '40 minutes' where check_id = %s", (c2c,))
+        # Keep r1 as the newest confirmed reading for check 3 (remove c2c's reading or make it older than r1)
+        conn.execute("update monitor_reading set created_at = now() - interval '3 hours 30 minutes' where check_id = %s", (c2c,))
+
+        # (c) Check 3 reads public $25M: c1 compares against public baseline, c2 compares against restricted $12m
+        c3 = f"mck3_{t}"
+        conn.execute(
+            "insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, status, trigger, created_at, ended_at) "
+            "values (%s, %s, %s, 1, '{}', 'ok', 'manual', now(), now())",
+            (c3, mon_id, room),
+        )
+        alerts_b, _ = mc.take_readings(
+            conn, m, {(sid, fid): mc.Found("value", typed=parse_value("$25M"))}, check_id=c3, epoch=1, labels=[],
+        )
+        space_row = conn.execute("select * from space where space_id = %s", (room,)).fetchone()
+        mc.raise_alerts(conn, m, space_row, alerts_b, epoch=1)
+
+        c2_labels = conn.execute("select label_ids from monitor_check where check_id = %s", (c2,)).fetchone()["label_ids"]
+        c2c_labels = conn.execute("select label_ids from monitor_check where check_id = %s", (c2c,)).fetchone()["label_ids"]
+        r2_labels = conn.execute("select label_ids from monitor_reading where check_id = %s", (c2,)).fetchone()["label_ids"]
+
+    assert "$12m" not in " ".join(probs_a).lower()
+    assert "2026-02-01" not in " ".join(probs_d)
+    assert "$12m" not in " ".join(probs_c).lower()
+    assert lbl_sec in c2_labels and lbl_sec in c2c_labels and lbl_sec in r2_labels
+
+    # Alert for c2 (since=last) must carry lbl_sec and must not quote $12m
+    last_cond = mon_data["conditions"][1]["id"]
+    a_last = next(a for a in alerts_b if a["condition"] == last_cond)
+    assert lbl_sec in a_last["label_ids"]
+    assert all("$12m" not in str(a.get("before", "")).lower() and "$12m" not in str(a.get("summary", "")).lower() for a in alerts_b)
+
+    # Bob (lacking lbl_sec) sees no $12m anywhere in monitor detail, notifications, or morning brief
+    detail = s.get(f"/v1/monitors/{mon_id}", params={"viewer": bob}).json()
+    assert "$12m" not in json.dumps(detail).lower()
+    assert all(a["condition"] != last_cond for a in detail["alerts"])
+    bob_notifs = s.get("/v1/notifications", params={"principal_id": bob}).json()["items"]
+    assert not any(mon_id in (n.get("link") or "") for n in bob_notifs)
+    alice_notifs = s.get("/v1/notifications", params={"principal_id": alice}).json()["items"]
+    assert any(mon_id in (n.get("link") or "") for n in alice_notifs)
+    with tx() as conn:
+        bob_brief = build_brief(conn, bob)
+        bob_alerts = next((sec for sec in bob_brief["sections"] if sec["id"] == "alerts"), None)
+        assert not any(mon_id in (ln.get("link") or "") for ln in (bob_alerts["lines"] if bob_alerts else []))
+        alice_brief_before = build_brief(conn, alice)
+        alice_alerts_before = next((sec for sec in alice_brief_before["sections"] if sec["id"] == "alerts"), None)
+        assert any(mon_id in (ln.get("link") or "") for ln in (alice_alerts_before["lines"] if alice_alerts_before else []))
+    # If Alice later loses lbl_sec, her morning brief must also stop showing the restricted alert
+    s.post("/v1/entitlements/events", json={"principal_id": alice, "group_id": g_sec, "op": "remove"}).raise_for_status()
+    with tx() as conn:
+        alice_brief_after = build_brief(conn, alice)
+        alert_sec = next((sec for sec in alice_brief_after["sections"] if sec["id"] == "alerts"), None)
+        assert not any(mon_id in (ln.get("link") or "") for ln in (alert_sec["lines"] if alert_sec else []))
+
+
+def test_multi_condition_limit_alert_does_not_leak_restricted_prior_reading(apps, tx):
+    import json
+
+    from session_svc import monitor_checks as mc
+
+    s, p = apps["session"], apps["policy"]
+    tag = uuid.uuid4().hex[:6]
+    g_open, g_deal = f"open_{tag}", f"deal_{tag}"
+    for g in (g_open, g_deal):
+        s.post("/v1/groups", json={"group_id": g, "display_name": g, "allow_release": True}).raise_for_status()
+    ada, bo = f"ada_{tag}", f"bo_{tag}"
+    s.post("/v1/principals", json={"principal_id": ada, "display_name": "Ada", "groups": [g_open, g_deal]}).raise_for_status()
+    s.post("/v1/principals", json={"principal_id": bo, "display_name": "Bo", "groups": [g_open]}).raise_for_status()
+    pub_lid = p.post("/v1/labels:intern", json={"all_of": [g_open], "any_of": []}).json()["label_id"]
+    deal_lid = p.post("/v1/labels:intern", json={"all_of": [g_deal], "any_of": []}).json()["label_id"]
+    ada_room = s.post(
+        "/v1/spaces", json={"kind": "private", "name": f"MonRoom {tag}", "created_by": ada, "members": [ada]}
+    ).json()["space_id"]
+
+    mon_id = f"mon_{tag}"
+    now = datetime.now(UTC)
+    conditions = [
+        {"id": "c_base", "type": "change", "by": "1%", "since": "baseline", "direction": "down", "relative": False},
+        {"id": "c_lim", "type": "below", "limit": "10%"},
+    ]
+    with tx() as conn:
+        conn.execute(
+            """insert into monitor (monitor_id, space_id, epoch, label_ids, created_by, run_as, name, subjects, figures,
+                                    conditions, state, tell, tell_people, tripped, baseline_at)
+               values (%s, %s, 1, %s, %s, %s, 'Covenant watch', %s, %s, %s, 'watching', 'people', %s, '{}', %s)""",
+            (
+                mon_id, ada_room, [pub_lid], ada, ada,
+                json.dumps([{"id": "s1", "name": "Northwind"}]), json.dumps([{"id": "f1", "name": "Headroom"}]),
+                json.dumps(conditions), [ada, bo], now - timedelta(hours=3),
+            ),
+        )
+        chk1, chk2, chk3 = f"mch1_{tag}", f"mch2_{tag}", f"mch3_{tag}"
+        conn.execute(
+            "insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, trigger, status) values (%s,%s,%s,1,%s,'manual','ok')",
+            (chk1, mon_id, ada_room, [pub_lid]),
+        )
+        mc.save_reading(conn, {"monitor_id": mon_id, "space_id": ada_room}, chk1, 1, [pub_lid], "s1", "f1", mc.Found("value", typed=parse_value("15.0%")))
+        conn.execute(
+            "insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, trigger, status) values (%s,%s,%s,1,%s,'manual','ok')",
+            (chk2, mon_id, ada_room, [deal_lid]),
+        )
+        mc.save_reading(conn, {"monitor_id": mon_id, "space_id": ada_room}, chk2, 1, [deal_lid], "s1", "f1", mc.Found("value", typed=parse_value("12.4%")))
+        conn.execute("update monitor_reading set created_at = %s where check_id = %s", (now - timedelta(hours=2), chk1))
+        conn.execute("update monitor_reading set created_at = %s where check_id = %s", (now - timedelta(hours=1), chk2))
+        conn.execute(
+            "insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, trigger, status) values (%s,%s,%s,1,%s,'manual','running')",
+            (chk3, mon_id, ada_room, [pub_lid]),
+        )
+        mon = conn.execute("select * from monitor where monitor_id = %s", (mon_id,)).fetchone()
+        alerts, _ = mc.take_readings(
+            conn, mon, {("s1", "f1"): mc.Found("value", typed=parse_value("8.0%"))},
+            check_id=chk3, epoch=1, labels=[pub_lid],
+        )
+
+    lim_alert = next(a for a in alerts if a["condition"] == "c_lim")
+    assert "12.4%" not in lim_alert["summary"] and lim_alert["before"] == ""
+
+
+def test_inherited_unit_from_restricted_prior_reading_taints_new_reading(apps, w, tx):
+    room = _room(w)
+    m = _create(w, room, figures=[{"name": "Exposure"}], conditions=[{"type": "above", "limit": "$500m"}])
+    mid, sid, fid = m["monitor_id"], m["subjects"][0]["id"], m["figures"][0]["id"]
+    g_sec = f"unit_sec_{uuid.uuid4().hex[:6]}"
+    w["s"].post("/v1/groups", json={"group_id": g_sec, "display_name": g_sec, "allow_release": True}).raise_for_status()
+    w["s"].post("/v1/entitlements/events", json={"principal_id": w["ada"], "group_id": g_sec, "op": "add"}).raise_for_status()
+    lbl_sec = apps["policy"].post("/v1/labels:intern", json={"all_of": [g_sec], "any_of": []}).json()["label_id"]
+    with tx() as conn:
+        conn.execute(
+            "update epoch set permitted_label_ids = array_append(permitted_label_ids, %s) where space_id = %s and epoch = 1",
+            (lbl_sec, room),
+        )
+    (first_claim,) = _claim(w)
+    # First check stores a restricted reading with unit "$M" on field "exposure"
+    w["s"].post(
+        f"/v1/tasks/{first_claim['task_id']}/reads",
+        json={"server": "store1", "items": [{"label_id": lbl_sec, "object_ref": "exp-1", "evidence": {"kind": "sql_row", "title": "Northwind Logistics", "fields": {"exposure": 120}}}]},
+    ).raise_for_status()
+    _finish(w, first_claim["task_id"], [_reading(m, source_id="exp-1", field="exposure", value="120", unit="$M")])
+
+    # Second check reads a public source for the same field without specifying a unit; _on_check inherits "$M" from prior
+    _act(w, mid, "check")
+    (second_claim,) = _claim(w)
+    w["s"].post(
+        f"/v1/tasks/{second_claim['task_id']}/reads",
+        json={"server": "store1", "items": [{"label_id": w["label"], "object_ref": "exp-2", "evidence": {"kind": "sql_row", "title": "Northwind Logistics", "fields": {"exposure": 150}}}]},
+    ).raise_for_status()
+    _finish(w, second_claim["task_id"], [_reading(m, source_id="exp-2", field="exposure", value="150", unit="")])
+
+    with tx() as conn:
+        rows = conn.execute(
+            "select shown, label_ids from monitor_reading where monitor_id = %s and subject_id = %s and figure_id = %s order by created_at",
+            (mid, sid, fid),
+        ).fetchall()
+    assert len(rows) == 2
+    assert rows[-1]["shown"] == "$150m"
+    assert lbl_sec in rows[-1]["label_ids"]
+
+
+def test_personal_session_auto_title_stays_out_of_monitor_safe_titles(w, tx):
+    import json
+
+    from session_svc import monitor_checks as mc
+    from session_svc.brief import build_brief, outside_brief
+    from session_svc.notify_delivery import outside_message
+
+    secret_prompt = f"Acquisition bid for Project Zeus {uuid.uuid4().hex[:6]}"
+    ps = w["s"].post("/v1/spaces", json={"kind": "personal", "name": "New chat", "created_by": w["ada"]}).json()["space_id"]
+    with tx() as conn:
+        conn.execute("update space set title_customized = false where space_id = %s", (ps,))
+    w["s"].post(f"/v1/spaces/{ps}/messages", json={"author": w["ada"], "kind": "chat", "body": {"text": secret_prompt}}).raise_for_status()
+    m = _create(w, ps)
+    mid, sid, fid = m["monitor_id"], m["subjects"][0]["id"], m["figures"][0]["id"]
+    with tx() as conn:
+        mon = conn.execute("select * from monitor where monitor_id = %s", (mid,)).fetchone()
+        sp = conn.execute("select * from space where space_id = %s", (ps,)).fetchone()
+        assert "Project Zeus" in sp["name"]
+        mc.raise_alerts(
+            conn, mon, sp,
+            [{"subject": sid, "figure": fid, "condition": mon["conditions"][0]["id"], "label_ids": [], "summary": "Breach", "key": f"k_{mid}"}],
+            epoch=1,
+        )
+        mc.pause(conn, mon, "paused for test")
+        notifs = conn.execute(
+            "select * from notification where principal_id = %s and space_id = %s", (w["ada"], ps)
+        ).fetchall()
+        assert len(notifs) >= 2
+        for n in notifs:
+            assert "Project Zeus" not in n["safe_title"]
+            assert "Project Zeus" not in json.dumps(outside_message(conn, n, allow_body=False))
+        ob = outside_brief(conn, build_brief(conn, w["ada"]), allow_body=False)
+        assert "Project Zeus" not in json.dumps(ob)
+
+
+def test_prejoin_null_epoch_check_stays_hidden_after_share(w, tx):
+    import json
+
+    room = _room(w)
+    m = _create(w, room)
+    mid = m["monitor_id"]
+    secret_err = f"EPOCH1_SECRET_FAILURE_{uuid.uuid4().hex[:6]}"
+    with tx() as conn:
+        # Newly created checks must always have a non-null epoch stamped at start_check
+        started_ep = conn.execute("select epoch from monitor_check where monitor_id = %s", (mid,)).fetchone()["epoch"]
+        assert started_ep == 1
+        conn.execute(
+            "update monitor_check set status = 'ok', ended_at = now() - interval '2 hours' where monitor_id = %s and status = 'running'",
+            (mid,),
+        )
+        # Even a legacy NULL-epoch failed check must not inherit monitor.epoch after share()
+        conn.execute(
+            """insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, status, trigger, problem, created_at, ended_at)
+               values (%s, %s, %s, null, '{}', 'failed', 'manual', %s, now() - interval '1 hour', now() - interval '1 hour')""",
+            (f"mck_null_{uuid.uuid4().hex[:6]}", mid, room, secret_err),
+        )
+    w["s"].post(f"/v1/spaces/{room}/members", json={"principal_id": w["dee"], "added_by": w["ada"]}).raise_for_status()
+    _act(w, mid, "share").raise_for_status()
+    dee_mon = _get(w, mid, w["dee"])
+    assert secret_err not in json.dumps(dee_mon)
+    dee_list = w["s"].get("/v1/monitors", params={"viewer": w["dee"], "space_id": room}).json()["monitors"]
+    assert secret_err not in json.dumps(dee_list)
+
+
+def test_store1_query_totals_confirm_exact_names_and_reject_mismatches_or_ambiguity(w, tx):
+    import json
+
+    from session_svc import monitor_readings
+
+    room = _room(w)
+    task_id = _lead(w, room)
+
+    def _add_query(ref: str, columns: list[dict], rows: list[dict]):
+        with tx() as conn:
+            conn.execute(
+                """insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
+                   values (%s, %s, %s, 'store1', %s, %s)""",
+                (
+                    task_id, task_id, w["label"], ref,
+                    json.dumps({"kind": "sql_aggregate", "columns": columns, "rows": rows}),
+                ),
+            )
+
+    # 1. Exact store1.query match (with source_id and via _totals without source_id)
+    _add_query(
+        "query:exposure:exact1",
+        [{"key": "issuer", "label": "Issuer"}, {"key": "total_exposure", "label": "Total exposure"}, {"key": "row_count", "label": "Records"}],
+        [
+            {"issuer": "Northwind Logistics", "total_exposure": 182000000, "row_count": 3},
+            {"issuer": "Northwind Europe", "total_exposure": 50000000, "row_count": 1},
+            {"issuer": "Northwind Holdings", "total_exposure": 90000000, "row_count": 2},
+        ],
+    )
+    with tx() as conn:
+        ok = monitor_readings.confirm(
+            conn, task_id, "Northwind Logistics",
+            {"status": "found", "server": "store1", "source_id": "query:exposure:exact1", "group": "Northwind Logistics", "field": "total_exposure", "value": "182000000", "unit": "$"},
+        )
+        assert ok.status == "value" and ok.typed.shown == "$182m"
+
+        # Without source_id (_totals lookup)
+        ok_no_ref = monitor_readings.confirm(
+            conn, task_id, "Northwind Logistics",
+            {"status": "found", "server": "store1", "source_id": "", "group": "Northwind Logistics", "field": "total_exposure", "value": "182000000", "unit": "$"},
+        )
+        assert ok_no_ref.status == "value" and ok_no_ref.typed.shown == "$182m"
+
+        # Without field when only one non-row_count numeric measure exists
+        ok_single_measure = monitor_readings.confirm(
+            conn, task_id, "Northwind Logistics",
+            {"status": "found", "server": "store1", "source_id": "query:exposure:exact1", "group": "Northwind Logistics", "value": "182000000", "unit": "$"},
+        )
+        assert ok_single_measure.status == "value" and ok_single_measure.typed.shown == "$182m"
+
+        # 2. Must NOT take another company's total (even with shared first word or generic suffix)
+        for wrong_group in ("Northwind Europe", "Northwind Holdings"):
+            bad = monitor_readings.confirm(
+                conn, task_id, "Northwind Logistics",
+                {"status": "found", "server": "store1", "source_id": "query:exposure:exact1", "group": wrong_group, "field": "total_exposure", "value": "50000000", "unit": "$"},
+            )
+            assert bad.status == "unverified", f"{wrong_group} should not confirm for Northwind Logistics: {bad}"
+
+        bad_short = monitor_readings.confirm(
+            conn, task_id, "Northwind",
+            {"status": "found", "server": "store1", "source_id": "query:exposure:exact1", "group": "Northwind Europe", "field": "total_exposure", "value": "50000000", "unit": "$"},
+        )
+        assert bad_short.status == "unverified"
+
+    # 3. Single-row query for a different company must ALSO be rejected
+    _add_query(
+        "query:exposure:other1",
+        [{"key": "issuer", "label": "Issuer"}, {"key": "total_exposure", "label": "Total exposure"}],
+        [{"issuer": "Harbor Utilities", "total_exposure": 95000000}],
+    )
+    with tx() as conn:
+        bad_single = monitor_readings.confirm(
+            conn, task_id, "Northwind Logistics",
+            {"status": "found", "server": "store1", "source_id": "query:exposure:other1", "group": "Harbor Utilities", "field": "total_exposure", "value": "95000000", "unit": "$"},
+        )
+        assert bad_single.status == "unverified"
+
+    # 4. Ambiguous multi-row match (e.g. grouped by issuer + currency) must stay unconfirmed
+    _add_query(
+        "query:exposure:ambig_rows",
+        [{"key": "issuer", "label": "Issuer"}, {"key": "currency", "label": "Currency"}, {"key": "total_exposure", "label": "Total exposure"}],
+        [
+            {"issuer": "Northwind Logistics", "currency": "USD", "total_exposure": 120000000},
+            {"issuer": "Northwind Logistics", "currency": "EUR", "total_exposure": 62000000},
+        ],
+    )
+    with tx() as conn:
+        ambig_rows = monitor_readings.confirm(
+            conn, task_id, "Northwind Logistics",
+            {"status": "found", "server": "store1", "source_id": "query:exposure:ambig_rows", "group": "Northwind Logistics", "field": "total_exposure", "value": "120000000", "unit": "$"},
+        )
+        assert ambig_rows.status == "unverified"
+
+    # 5. Ambiguous multi-measure row without field name must stay unconfirmed; naming the field confirms it
+    _add_query(
+        "query:exposure:ambig_cols",
+        [{"key": "issuer", "label": "Issuer"}, {"key": "total_exposure", "label": "Total exposure"}, {"key": "avg_spread", "label": "Average spread"}],
+        [{"issuer": "Northwind Logistics", "total_exposure": 182000000, "avg_spread": 350}],
+    )
+    with tx() as conn:
+        ambig_cols = monitor_readings.confirm(
+            conn, task_id, "Northwind Logistics",
+            {"status": "found", "server": "store1", "source_id": "query:exposure:ambig_cols", "group": "Northwind Logistics", "value": "182000000", "unit": "$"},
+        )
+        assert ambig_cols.status == "unverified"
+        named_col = monitor_readings.confirm(
+            conn, task_id, "Northwind Logistics",
+            {"status": "found", "server": "store1", "source_id": "query:exposure:ambig_cols", "group": "Northwind Logistics", "field": "total_exposure", "value": "182000000", "unit": "$"},
+        )
+        assert named_col.status == "value" and named_col.typed.shown == "$182m"
+        # Unknown field name must stay unconfirmed
+        missing_col = monitor_readings.confirm(
+            conn, task_id, "Northwind Logistics",
+            {"status": "found", "server": "store1", "source_id": "query:exposure:ambig_cols", "group": "Northwind Logistics", "field": "not_there", "value": "182000000", "unit": "$"},
+        )
+        assert missing_col.status == "unverified"
+        # Ambiguous _totals across two matching queries (exact1 and ambig_cols both have Northwind Logistics + total_exposure)
+        ambig_totals = monitor_readings.confirm(
+            conn, task_id, "Northwind Logistics",
+            {"status": "found", "server": "store1", "source_id": "", "group": "Northwind Logistics", "field": "total_exposure", "value": "182000000", "unit": "$"},
+        )
+        assert ambig_totals.status == "unverified"
+
+
+def test_revised_files_and_inline_artifacts_reach_monitors_once(w, tx, monkeypatch):
+    from session_svc import monitor_events as me
+    from session_svc.stored_files import StoredFile, save_artifact
+
+    assert "artifact.revised" in me._MONITOR_EVENT_KINDS
+
+    room = _room(w)
+    m = _create(w, room)
+    _check(w, m, 12.4)
+    mid = m["monitor_id"]
+
+    handled: list[tuple[str, str]] = []
+    orig_file_event = me._file_event
+
+    def _spy(conn, e, noticed):
+        ok = orig_file_event(conn, e, noticed)
+        if ok:
+            handled.append((e["kind"], e["ref_id"]))
+        return ok
+
+    monkeypatch.setattr(me, "_file_event", _spy)
+
+    # 1. Agent-revised inline artifact (emits artifact.revised) reaches monitors once
+    task = _lead(w, room)
+    v1_inline = w["s"].post(
+        f"/v1/tasks/{task}/artifacts",
+        json={"render_mode": "markdown", "title": "Memo", "content": "General overview."},
+    ).json()["artifact_id"]
+    _job("monitor-events")
+    assert _due(tx, mid) is None
+    handled.clear()
+
+    v2_inline = w["s"].post(
+        f"/v1/tasks/{task}/artifacts/{v1_inline}/revise",
+        json={"content": "Northwind Logistics covenant headroom fell to 8.5%."},
+    ).json()["artifact_id"]
+    _job("monitor-events")
+    assert _due(tx, mid) is not None
+    assert handled == [("artifact.revised", v2_inline)]
+
+    # Reset event_due_at and verify stored file v2 (via save_artifact) reaches monitors once, not twice
+    with tx() as conn:
+        conn.execute("update monitor set event_due_at = null where monitor_id = %s", (mid,))
+    v1_file = _upload(w, room, "report.txt", "Initial report without subject.")
+    _job("monitor-events")
+    assert _due(tx, mid) is None
+    handled.clear()
+
+    with tx() as conn:
+        sp = conn.execute("select * from space where space_id = %s", (room,)).fetchone()
+        parent = conn.execute("select * from artifact where artifact_id = %s", (v1_file,)).fetchone()
+        v2_file = save_artifact(
+            conn,
+            StoredFile(
+                uri="file:///tmp/report_v2.txt", name="report.txt", kind="text", size_bytes=60,
+                chunks=[{"ord": 0, "page": 1, "text": "Northwind Logistics updated headroom: 8.2%"}],
+            ),
+            space=sp, saved_by=w["ada"], revises=parent,
+        )["artifact_id"]
+    # Drain events one at a time to verify file.uploaded + file.text_ready across separate batches still trigger once
+    from session_svc import events as ev_mod
+
+    orig_drain = ev_mod.drain
+    monkeypatch.setattr(ev_mod, "drain", lambda conn, consumer, kinds=None, limit=200: orig_drain(conn, consumer, kinds=kinds, limit=1))
+    for _ in range(4):
+        _job("monitor-events")
+    assert _due(tx, mid) is not None
+    assert handled == [("file.text_ready", v2_file)]
+
+    # 3. Inline document saved as v2 via save_artifact (inline_content set) also reaches monitors once, not twice
+    with tx() as conn:
+        conn.execute("update monitor set event_due_at = null where monitor_id = %s", (mid,))
+    handled.clear()
+    with tx() as conn:
+        sp = conn.execute("select * from space where space_id = %s", (room,)).fetchone()
+        parent_in = conn.execute("select * from artifact where artifact_id = %s", (v1_inline,)).fetchone()
+        v3_inline = save_artifact(
+            conn,
+            StoredFile(uri="inline://", name="memo.md", kind="markdown", size_bytes=50),
+            space=sp, saved_by=w["ada"], revises=parent_in,
+            inline_content="Northwind Logistics revised memo: 7.9%",
+        )["artifact_id"]
+    for _ in range(4):
+        _job("monitor-events")
+    assert _due(tx, mid) is not None
+    assert handled == [("file.text_ready", v3_inline)]
+
+
+def test_monitor_agent_tools_log_reads_even_with_empty_labels(w, tx):
+    room = _room(w)
+    m = _create(w, room)
+    mid = m["monitor_id"]
+
+    t_list = _lead(w, room)
+    w["s"].get(f"/v1/tasks/{t_list}/monitors").raise_for_status()
+    with tx() as conn:
+        n_list = conn.execute("select count(*)::int as n from read_log where root_task_id = %s and server = 'monitors'", (t_list,)).fetchone()["n"]
+    assert n_list >= 1
+
+    t_pause = _lead(w, room)
+    w["s"].post(f"/v1/tasks/{t_pause}/monitors/{mid}/pause").raise_for_status()
+    with tx() as conn:
+        n_pause = conn.execute("select count(*)::int as n from read_log where root_task_id = %s and server = 'monitors'", (t_pause,)).fetchone()["n"]
+    assert n_pause >= 1
+
+
+def test_stale_or_revoked_agent_task_rejected_on_monitor_endpoints_and_future_epoch_bounded(w, tx):
+    from session_svc.monitor_store import Viewer, detail
+
+    room = _room(w)
+    m_e1 = _create(w, room)
+    tid = _lead(w, room)
+
+    # Member joins -> epoch advances to 2 while tid remains at epoch 1
+    w["s"].post(f"/v1/spaces/{room}/members", json={"principal_id": w["dee"], "added_by": w["ada"]}).raise_for_status()
+    m_e2 = _create(w, room, name="Epoch 2 Watch")
+
+    # All monitor agent endpoints reject stale epoch-1 task with 409
+    assert w["s"].get(f"/v1/tasks/{tid}/monitors").status_code == 409
+    assert w["s"].post(f"/v1/tasks/{tid}/monitors", json=HEADROOM).status_code == 409
+    assert w["s"].post(f"/v1/tasks/{tid}/monitors/{m_e1['monitor_id']}/pause").status_code == 409
+
+    # Even directly through monitor_store, Viewer(max_epoch=1) cannot read epoch-2 monitor or epoch-2 readings/alerts
+    with tx() as conn:
+        mon2 = conn.execute("select * from monitor where monitor_id = %s", (m_e2["monitor_id"],)).fetchone()
+        scope1 = Viewer(w["ada"], 1, frozenset([w["label"]]), max_epoch=1)
+        assert scope1.may_read(mon2) is False
+        mon1 = conn.execute("select * from monitor where monitor_id = %s", (m_e1["monitor_id"],)).fetchone()
+        conn.execute(
+            "insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, trigger, status) values ('mck_fut', %s, %s, 2, '{}', 'manual', 'ok')",
+            (mon1["monitor_id"], room),
+        )
+        conn.execute(
+            "insert into monitor_alert (alert_id, monitor_id, check_id, space_id, epoch, label_ids, subject_id, figure_id, condition_id, summary, dedupe_key) "
+            "values ('mal_fut', %s, 'mck_fut', %s, 2, '{}', %s, %s, %s, 'Future alert', 'fut_k')",
+            (mon1["monitor_id"], room, mon1["subjects"][0]["id"], mon1["figures"][0]["id"], mon1["conditions"][0]["id"]),
+        )
+        det1 = detail(conn, mon1, scope1)
+        assert det1["alerts"] == [] and det1["last_alert"] is None
+
+    # Revocation of current epoch also rejects an active task with 409
+    tid2 = _lead(w, room)
+    with tx() as conn:
+        conn.execute("update epoch set end_reason = 'revocation' where space_id = %s and epoch = 2", (room,))
+    assert w["s"].get(f"/v1/tasks/{tid2}/monitors").status_code == 409
