@@ -19,6 +19,7 @@ from fastapi import HTTPException
 from .claims import split_claims
 from .compliance import expire_wall_crossings
 from .config_common import canonical_tool_args, has_role
+from .epochs import epoch_info
 from .helpers import _context_label_set, _task
 from .jobs import periodic
 from .verification import (
@@ -172,8 +173,8 @@ def _check_pending_sends(conn) -> int:
 # ---------------------------------------------------------------- the gate
 
 
-def _claims_rest_on_unreadable_sources(conn, check: dict, recipients: list[str]) -> bool:
-    """True if any passing claim in ``check`` cites a source whose read_log label is unreadable by ``recipients``."""
+def _cited_source_labels(conn, check: dict) -> set[int]:
+    """Return every read_log label_id cited by any passing claim in ``check``."""
     rows = conn.execute(
         """select evidence, calculations from content_claim
            where check_id = %s and verdict = any(%s)""",
@@ -190,13 +191,13 @@ def _claims_rest_on_unreadable_sources(conn, check: dict, recipients: list[str])
                     if isinstance(inp, dict) and isinstance(inp.get("evidence"), dict):
                         refs.append(inp["evidence"])
     if not refs:
-        return False
+        return set()
     task_ids = [t for t in (check.get("root_task_id"), check.get("agent_task_id")) if t]
     for ev in refs:
         if ev.get("task_id") and ev["task_id"] not in task_ids:
             task_ids.append(ev["task_id"])
     if not task_ids:
-        return False
+        return set()
     cited_labels: set[int] = set()
     for ev in refs:
         srv, obj, art = str(ev.get("server") or ""), str(ev.get("object_ref") or ""), ev.get("artifact_id")
@@ -209,7 +210,24 @@ def _claims_rest_on_unreadable_sources(conn, check: dict, recipients: list[str])
             (task_ids, task_ids, srv, obj, art, art),
         ).fetchall()
         cited_labels.update(int(x["label_id"]) for x in found)
+    return cited_labels
+
+
+def _claims_rest_on_unreadable_sources(conn, check: dict, recipients: list[str]) -> bool:
+    """True if any passing claim in ``check`` cites a source whose read_log label is unreadable by ``recipients``."""
+    cited_labels = _cited_source_labels(conn, check)
     return bool(cited_labels) and not flow_allowed(conn, cited_labels, recipients)
+
+
+def _claims_rest_on_unreadable_sources_for_space(conn, check: dict, target_space_id: str) -> bool:
+    """True if ``check`` (or its passing claims' sources) rests on labels unreadable by ``target_space_id``'s current epoch."""
+    target = conn.execute("select space_id, current_epoch from space where space_id = %s", (target_space_id,)).fetchone()
+    if not target:
+        return True
+    info = epoch_info(conn, target["space_id"], target["current_epoch"])
+    permitted = set(info["permitted_label_ids"]) if info else set()
+    used_labels = _cited_source_labels(conn, check) | set(check.get("label_ids") or ())
+    return bool(used_labels) and not label_set_readable(used_labels, permitted)
 
 
 def _problem(conn, kind: str, subject_id: str, sha: str) -> tuple[str, str] | None:
@@ -299,7 +317,9 @@ def _message_provenance(conn, msg: dict) -> tuple[bool, dict | None]:
     return needs, origin
 
 
-def message_egress_block(conn, msg: dict, *, start_if_missing: bool = False) -> tuple[str, str] | None:
+def message_egress_block(
+    conn, msg: dict, *, start_if_missing: bool = False, target_space_id: str | None = None
+) -> tuple[str, str] | None:
     """Why an agent answer may not leave its room (sharing, notifications or Teams/Slack bridge), or ``None`` if allowed."""
     if msg.get("kind") != "agent":
         return None
@@ -310,6 +330,10 @@ def message_egress_block(conn, msg: dict, *, start_if_missing: bool = False) -> 
     # First check whether this message itself has a passing check.
     own = _problem(conn, "message", msg["message_id"], sha)
     if own is None:
+        if target_space_id:
+            chk = current_check(conn, "message", msg["message_id"])
+            if chk and _claims_rest_on_unreadable_sources_for_space(conn, chk, target_space_id):
+                return "needs_look", "This relies on sources that not everyone in the target room is allowed to read."
         return None
     # If this is a forked copy, check the origin message's check when the text is unchanged.
     if origin is not None and origin["message_id"] != msg["message_id"]:
@@ -321,7 +345,14 @@ def message_egress_block(conn, msg: dict, *, start_if_missing: bool = False) -> 
                 task = message_run(conn, origin)
                 if task:
                     check_message(conn, origin, task, requested_by=task["requested_by"])
-        return _problem(conn, "message", origin["message_id"], sha)
+        orig_problem = _problem(conn, "message", origin["message_id"], sha)
+        if orig_problem is not None:
+            return orig_problem
+        if target_space_id:
+            orig_chk = current_check(conn, "message", origin["message_id"])
+            if orig_chk and _claims_rest_on_unreadable_sources_for_space(conn, orig_chk, target_space_id):
+                return "needs_look", "This relies on sources that not everyone in the target room is allowed to read."
+        return None
     if start_if_missing:
         cur = current_check(conn, "message", msg["message_id"])
         if not cur or cur["content_sha256"] != sha:
@@ -331,8 +362,8 @@ def message_egress_block(conn, msg: dict, *, start_if_missing: bool = False) -> 
     return _problem(conn, "message", msg["message_id"], sha)
 
 
-def require_verified_message(conn, msg: dict) -> None:
-    problem = message_egress_block(conn, msg, start_if_missing=True)
+def require_verified_message(conn, msg: dict, *, target_space_id: str | None = None) -> None:
+    problem = message_egress_block(conn, msg, start_if_missing=True, target_space_id=target_space_id)
     if problem:
         raise _blocked(*problem)
 

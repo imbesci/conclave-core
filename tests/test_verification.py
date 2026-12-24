@@ -770,3 +770,42 @@ def test_model_quality_shows_totals_for_groups_large_enough_only(v, world):
     assert (row["avg_tokens"], row["avg_ms"], row["small_sample"]) == (1000, 2000, True)
     assert get(world["ada"]).status_code == 403 and get(world["lex"]).status_code == 403
     assert get(world["pat"], 29).status_code == 400
+
+
+def test_share_blocks_verified_answer_whose_check_rests_on_sources_target_room_cannot_read(v, world):
+    """Leftover 1: In a required-check room, sharing an unlabelled answer whose passing check relies on
+    restricted sources unreadable by the target room must be blocked by send_gate.message_egress_block."""
+    src_room = v.room(world["ada"], mode="required")
+    # Target room includes Bo, who lacks world["label"]
+    target_room = v.room(world["ada"], world["bo"], mode="off")
+    # Peer room only has Ada (who HAS world["label"]) -> sharing allowed
+    peer_room = v.room(world["ada"], mode="off")
+
+    mid = v.answer(src_room, world["ada"], GOOD)
+    # Simulate an unlabelled message whose passing check relied on a restricted source (world["label"]).
+    v.run("verify-new-answers", "verify-run")
+    assert v.state(mid, world["ada"]).json()["status"] == "done"
+    with v.db.tx() as conn:
+        conn.execute("update message set label_ids = '{}' where message_id = %s", (mid,))
+        conn.execute(
+            "update read_log set label_id = %s where root_task_id = (select task_id from message where message_id = %s)",
+            (world["label"], mid),
+        )
+        conn.execute(
+            "update content_check set label_ids = %s where subject_kind = 'message' and subject_id = %s and current",
+            ([world["label"]], mid),
+        )
+
+    blocked = v.s.post(
+        f"/v1/messages/{mid}/share",
+        json={"target_space_id": target_room, "shared_by": world["ada"]},
+    )
+    assert blocked.status_code == 409, blocked.text
+    assert blocked.json()["detail"]["error"] == "check_required"
+    assert "target room" in blocked.json()["detail"]["reason"].lower()
+
+    allowed = v.s.post(
+        f"/v1/messages/{mid}/share",
+        json={"target_space_id": peer_room, "shared_by": world["ada"]},
+    )
+    assert allowed.status_code == 200, allowed.text

@@ -340,7 +340,6 @@ def build_messages_router(db: Database) -> APIRouter:
             src, src_space, _mine = visible_message(conn, message_id, body.shared_by)
             if src["kind"] != "agent":
                 raise HTTPException(404, "unknown message")
-            require_verified_message(conn, src)
             if src["body"].get("released") or src["body"].get("no_reshare"):
                 raise HTTPException(
                     403,
@@ -350,6 +349,7 @@ def build_messages_router(db: Database) -> APIRouter:
                     },
                 )
             room_scope(conn, body.target_space_id, body.shared_by)
+            require_verified_message(conn, src, target_space_id=body.target_space_id)
             target = _space(conn, body.target_space_id, for_update=True)
             target_epoch = epoch_info(conn, target["space_id"], target["current_epoch"])
             permitted = set(target_epoch["permitted_label_ids"]) if target_epoch else set()
