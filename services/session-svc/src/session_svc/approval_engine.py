@@ -645,8 +645,24 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 for i, st in enumerate(ev["stages"])
             ]
             # Compact card summary (never put full draft body on the room message — C1).
+            _tool_actions = {
+                "actions.email_send": "Send email",
+                "sandbox.export": "Export sandbox file",
+                "sandbox.snapshot": "Snapshot sandbox workspace",
+                "sandbox.office_create": "Create Office document",
+                "sandbox.office_mutate": "Edit Office document",
+                "sandbox.render_deliverable": "Generate Office deliverable",
+                "sandbox.exec": "Run sandbox command",
+                "sandbox.python": "Run Python analysis",
+                "artifacts.create": "Create artifact",
+                "artifacts.revise": "Revise artifact",
+            }
+            human_action = _tool_actions.get(body.tool)
+            if not human_action:
+                leaf = body.tool.split(".", 1)[-1].replace("_", " ").strip().title()
+                human_action = f'Run "{leaf}"' if leaf else f"Run {body.tool}"
             compact_summary: dict[str, Any] = {
-                "action": f"Run {body.tool}",
+                "action": human_action,
                 "tool": body.tool,
                 "matched_policies": [p["name"] for p in ev["matched_policies"]],
                 "stages": stages_init,

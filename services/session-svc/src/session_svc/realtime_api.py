@@ -29,7 +29,7 @@ class TypingIn(BaseModel):
 
 
 class StreamEventIn(BaseModel):
-    kind: Literal["token", "thinking", "activity", "clear"]
+    kind: Literal["token", "thinking", "activity", "steer", "clear"]
     seq: int = Field(default=0, ge=0)
     role: str = Field(default="lead", max_length=40)
     text: str | None = Field(default=None, max_length=131_072)
@@ -40,6 +40,12 @@ class StreamEventIn(BaseModel):
     tool: str | None = Field(default=None, max_length=120)
     label: str | None = Field(default=None, max_length=240)
     status: str | None = Field(default=None, max_length=32)
+    args_preview: str | None = Field(default=None, max_length=400)
+    detail: str | None = Field(default=None, max_length=1200)
+    error: str | None = Field(default=None, max_length=1200)
+    steer_id: str | None = Field(default=None, max_length=120)
+    author: str | None = Field(default=None, max_length=120)
+    applied: bool | None = None
 
 
 def build_realtime_router(db: Database) -> APIRouter:
@@ -125,6 +131,12 @@ def build_realtime_router(db: Database) -> APIRouter:
                 tool=body.tool,
                 label=body.label,
                 status=body.status,
+                args_preview=body.args_preview,
+                detail=body.detail,
+                error=body.error,
+                steer_id=body.steer_id,
+                author=body.author,
+                applied=body.applied,
                 conn=conn,
             )
         return {"ok": True}

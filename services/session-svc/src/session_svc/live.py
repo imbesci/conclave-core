@@ -43,6 +43,7 @@ class TaskStreamDraft:
     text: str = ""
     thinking: str = ""
     activities: list[dict[str, Any]] = field(default_factory=list)
+    steers: list[dict[str, Any]] = field(default_factory=list)
     seq: int = 0
     updated_at: float = field(default_factory=time.monotonic)
 
@@ -57,6 +58,7 @@ class TaskStreamDraft:
             "text": self.text,
             "thinking": self.thinking,
             "activities": list(self.activities),
+            "steers": list(self.steers),
             "seq": self.seq,
         }
 
@@ -479,16 +481,24 @@ class LiveHub:
                 draft.thinking = (event["delta"] if reset else draft.thinking + event["delta"])[:MAX_DRAFT_CHARS]
         elif kind == "activity":
             step_id = str(event.get("step_id") or event.get("tool") or len(draft.activities))
-            entry = {
+            entry: dict[str, Any] = {
                 "step_id": step_id,
                 "tool": str(event.get("tool") or ""),
                 "label": str(event.get("label") or ""),
                 "role": str(event.get("role") or draft.role),
                 "status": str(event.get("status") or "running"),
             }
+            if event.get("args_preview"):
+                entry["args_preview"] = str(event["args_preview"])[:400]
+            if event.get("detail"):
+                entry["detail"] = str(event["detail"])[:1200]
+            if event.get("error"):
+                entry["error"] = str(event["error"])[:1200]
             updated = False
             for idx, existing in enumerate(draft.activities):
                 if existing.get("step_id") == step_id:
+                    if not entry.get("args_preview") and existing.get("args_preview"):
+                        entry["args_preview"] = existing["args_preview"]
                     draft.activities[idx] = entry
                     updated = True
                     break
@@ -496,6 +506,32 @@ class LiveHub:
                 draft.activities.append(entry)
                 if len(draft.activities) > MAX_ACTIVITIES:
                     draft.activities = draft.activities[-MAX_ACTIVITIES:]
+        elif kind == "steer":
+            steer_id = str(event.get("steer_id") or "")
+            if steer_id:
+                applied = bool(event.get("applied"))
+                updated = False
+                for idx, existing in enumerate(draft.steers):
+                    if existing.get("steer_id") == steer_id:
+                        draft.steers[idx] = {
+                            "steer_id": steer_id,
+                            "author": str(event.get("author") or existing.get("author") or ""),
+                            "text": str(event.get("text") if event.get("text") is not None else existing.get("text") or "")[:2000],
+                            "applied": bool(existing.get("applied")) or applied,
+                        }
+                        updated = True
+                        break
+                if not updated:
+                    draft.steers.append(
+                        {
+                            "steer_id": steer_id,
+                            "author": str(event.get("author") or ""),
+                            "text": str(event.get("text") or "")[:2000],
+                            "applied": applied,
+                        }
+                    )
+                    if len(draft.steers) > 30:
+                        draft.steers = draft.steers[-30:]
         return True
 
     def _dispatch_local(self, space_id: str, event: dict[str, Any], *, from_pg: bool = False) -> None:
@@ -539,6 +575,12 @@ class LiveHub:
         tool: str | None = None,
         label: str | None = None,
         status: str | None = None,
+        args_preview: str | None = None,
+        detail: str | None = None,
+        error: str | None = None,
+        steer_id: str | None = None,
+        author: str | None = None,
+        applied: bool | None = None,
         conn=None,
     ) -> dict[str, Any]:
         event: dict[str, Any] = {
@@ -568,6 +610,18 @@ class LiveHub:
             event["label"] = label
         if status is not None:
             event["status"] = status
+        if args_preview is not None:
+            event["args_preview"] = args_preview[:400]
+        if detail is not None:
+            event["detail"] = detail[:1200]
+        if error is not None:
+            event["error"] = error[:1200]
+        if steer_id is not None:
+            event["steer_id"] = steer_id
+        if author is not None:
+            event["author"] = author[:120]
+        if applied is not None:
+            event["applied"] = bool(applied)
 
         pg_event = dict(event)
         if kind == "token" and "delta" in pg_event:
