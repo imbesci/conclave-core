@@ -1180,3 +1180,190 @@ def test_address_warns_sender_before_sending_message_with_prejoin_file_without_l
     assert any(m["message_id"] == mid for m in s.get(f"/v1/spaces/{room}/messages", params={"viewer": world["bo"]}).json())
     assert all(m["message_id"] != mid for m in s.get(f"/v1/spaces/{room}/messages", params={"viewer": world["cy"]}).json())
     assert all(m["message_id"] != mid for m in s.get(f"/v1/spaces/{room}/messages", params={"viewer": world["dee"]}).json())
+
+
+def test_address_warns_when_replying_in_pre_join_thread_in_private_room(apps):
+    """In a private room where a newcomer joined at epoch 2, replying in a thread rooted on an epoch-1 message
+    won't reach the newcomer (even if they are @mentioned), so POST /address returns hidden_from and a clear
+    notice for both people and agent modes, while keeping asking the agent possible."""
+    s = apps["session"]
+    for pid, name in [("rc_ana2", "Ana Reyes"), ("rc_ben2", "Ben Okafor"), ("rc_chloe2", "Chloe Park")]:
+        s.post(
+            "/v1/principals",
+            json={"principal_id": pid, "display_name": name, "barrier": "public", "groups": []},
+        ).raise_for_status()
+    sid = s.post(
+        "/v1/spaces",
+        json={"kind": "private", "name": "Pre-Join Thread Room", "created_by": "rc_ana2", "members": ["rc_ana2", "rc_ben2"]},
+    ).json()["space_id"]
+    m1 = s.post(
+        f"/v1/spaces/{sid}/messages",
+        json={"author": "rc_ana2", "kind": "chat", "body": {"text": "Epoch 1 discussion on 4.1x leverage"}},
+    ).json()
+    m1_id = m1["message_id"]
+
+    # Chloe joins -> epoch 2
+    s.post(f"/v1/spaces/{sid}/members", json={"principal_id": "rc_chloe2", "added_by": "rc_ana2"}).raise_for_status()
+
+    addr_people = s.post(
+        f"/v1/spaces/{sid}/address",
+        json={"author": "rc_ana2", "text": "Hey @rc_chloe2 can you review?", "to": "people", "thread_root_id": m1_id},
+    ).json()
+    hidden_ids = [p["principal_id"] for p in addr_people.get("hidden_from") or []]
+    assert "rc_chloe2" in hidden_ids, f"address did not warn that late joiner won't see pre-join thread reply: {addr_people}"
+    assert addr_people["mentions"] == ["rc_chloe2"]
+    assert addr_people["attachment_notice"] == (
+        "Chloe Park won't see this reply, because this thread started before they joined."
+    )
+
+    addr_agent = s.post(
+        f"/v1/spaces/{sid}/address",
+        json={"author": "rc_ana2", "text": "Summarize this thread", "to": "agent", "thread_root_id": m1_id},
+    ).json()
+    assert "rc_chloe2" in [p["principal_id"] for p in addr_agent.get("hidden_from") or []], (
+        f"address did not warn that agent at epoch 2 cannot read epoch-1 thread root: {addr_agent}"
+    )
+    assert addr_agent["attachment_notice"] == (
+        "The agent can't read the start of this thread, because it's from before Chloe Park joined. "
+        "Include what it needs in your question."
+    )
+
+
+def test_pre_join_thread_notices_formatting_leaving_and_agent_history(apps):
+    """Pre-join thread notices format multiple names naturally, update when members join or leave,
+    never leak to newcomers, and tell the agent (without names or topics) that earlier thread messages are hidden."""
+    s = apps["session"]
+    agents_hdrs = {**dict(s.headers), "x-conclave-service": "agents"}
+    s.post(
+        "/v1/agent-definitions",
+        json={"role": "lead", "version": 6, "tools": ["store1.*"]},
+    ).raise_for_status()
+
+    for pid, name in [
+        ("pj_ana", "Ana"),
+        ("pj_old", "Oscar"),
+        ("pj_ben", "Ben"),
+        ("pj_chloe", "Chloe"),
+        ("pj_dana", "Dana"),
+        ("pj_eli", "Eli"),
+    ]:
+        s.post(
+            "/v1/principals",
+            json={"principal_id": pid, "display_name": name, "barrier": "public", "groups": []},
+        ).raise_for_status()
+
+    sid = s.post(
+        "/v1/spaces",
+        json={"kind": "private", "name": "Pre-Join Multi Room", "created_by": "pj_ana", "members": ["pj_ana", "pj_old"]},
+    ).json()["space_id"]
+    root1 = s.post(
+        f"/v1/spaces/{sid}/messages",
+        json={"author": "pj_ana", "kind": "chat", "body": {"text": "Confidential Project Zephyr leverage is 4.1x."}},
+    ).json()["message_id"]
+
+    # Before anyone joins: no hidden members, no notice.
+    r0 = s.post(
+        f"/v1/spaces/{sid}/address",
+        json={"author": "pj_ana", "text": "Follow up", "to": "people", "thread_root_id": root1},
+    ).json()
+    assert r0["hidden_from"] == [] and r0["attachment_notice"] == ""
+
+    # 1 newcomer (Chloe): single name.
+    s.post(f"/v1/spaces/{sid}/members", json={"principal_id": "pj_chloe", "added_by": "pj_ana"}).raise_for_status()
+    r1_p = s.post(
+        f"/v1/spaces/{sid}/address",
+        json={"author": "pj_ana", "text": "Hi", "to": "people", "thread_root_id": root1},
+    ).json()
+    assert r1_p["attachment_notice"] == "Chloe won't see this reply, because this thread started before they joined."
+    # Typing @agent switches notice to agent wording even when to="people".
+    r1_a = s.post(
+        f"/v1/spaces/{sid}/address",
+        json={"author": "pj_ana", "text": "@agent help", "to": "people", "thread_root_id": root1},
+    ).json()
+    assert r1_a["to"] == "agent"
+    assert r1_a["attachment_notice"] == (
+        "The agent can't read the start of this thread, because it's from before Chloe joined. "
+        "Include what it needs in your question."
+    )
+
+    # Newcomer probing /address with pre-join thread gets 404 (learns nothing).
+    assert (
+        s.post(
+            f"/v1/spaces/{sid}/address",
+            json={"author": "pj_chloe", "text": "probe", "to": "people", "thread_root_id": root1},
+        ).status_code
+        == 404
+    )
+
+    # Asking the agent in the pre-join thread stays allowed; /history sets earlier_messages_hidden=True
+    # without leaking who joined or what the thread root is about.
+    t_pre = s.post(
+        "/v1/tasks",
+        json={"space_id": sid, "requested_by": "pj_ana", "agent_role": "lead", "thread_root_id": root1},
+    )
+    assert t_pre.status_code == 200
+    h_pre = s.get(f"/v1/tasks/{t_pre.json()['task_id']}/history", headers=agents_hdrs)
+    assert h_pre.status_code == 200
+    h_pre_body = h_pre.json()
+    assert h_pre_body["turns"] == []
+    assert h_pre_body.get("earlier_messages_hidden") is True
+    assert "Chloe" not in h_pre.text and "pj_chloe" not in h_pre.text and "Zephyr" not in h_pre.text
+
+    # Asking the agent in a current-epoch thread or top-level room does NOT set earlier_messages_hidden
+    # (so newcomer Chloe never learns pre-join messages exist).
+    root2 = s.post(
+        f"/v1/spaces/{sid}/messages",
+        json={"author": "pj_chloe", "kind": "chat", "body": {"text": "New epoch-2 topic"}},
+    ).json()["message_id"]
+    t_top = s.post("/v1/tasks", json={"space_id": sid, "requested_by": "pj_chloe", "agent_role": "lead"}).json()
+    h_top = s.get(f"/v1/tasks/{t_top['task_id']}/history", headers=agents_hdrs).json()
+    assert not h_top.get("earlier_messages_hidden")
+    t_cur = s.post(
+        "/v1/tasks",
+        json={"space_id": sid, "requested_by": "pj_chloe", "agent_role": "lead", "thread_root_id": root2},
+    ).json()
+    h_cur = s.get(f"/v1/tasks/{t_cur['task_id']}/history", headers=agents_hdrs).json()
+    assert not h_cur.get("earlier_messages_hidden")
+
+    # 2 newcomers (Ben, Chloe): "Ben and Chloe".
+    s.post(f"/v1/spaces/{sid}/members", json={"principal_id": "pj_ben", "added_by": "pj_ana"}).raise_for_status()
+    r2 = s.post(
+        f"/v1/spaces/{sid}/address",
+        json={"author": "pj_ana", "text": "Hi", "to": "people", "thread_root_id": root1},
+    ).json()
+    assert r2["attachment_notice"] == "Ben and Chloe won't see this reply, because this thread started before they joined."
+
+    # 4 newcomers (Ben, Chloe, Dana, Eli): "Ben, Chloe and 2 others".
+    s.post(f"/v1/spaces/{sid}/members", json={"principal_id": "pj_dana", "added_by": "pj_ana"}).raise_for_status()
+    s.post(f"/v1/spaces/{sid}/members", json={"principal_id": "pj_eli", "added_by": "pj_ana"}).raise_for_status()
+    r4_p = s.post(
+        f"/v1/spaces/{sid}/address",
+        json={"author": "pj_ana", "text": "Hi", "to": "people", "thread_root_id": root1},
+    ).json()
+    assert r4_p["attachment_notice"] == (
+        "Ben, Chloe and 2 others won't see this reply, because this thread started before they joined."
+    )
+    r4_a = s.post(
+        f"/v1/spaces/{sid}/address",
+        json={"author": "pj_ana", "text": "Hi", "to": "agent", "thread_root_id": root1},
+    ).json()
+    assert r4_a["attachment_notice"] == (
+        "The agent can't read the start of this thread, because it's from before Ben, Chloe and 2 others joined. "
+        "Include what it needs in your question."
+    )
+
+    # All 4 newcomers leave -> people notice disappears; agent notice stops naming anyone who left.
+    for pid in ("pj_ben", "pj_chloe", "pj_dana", "pj_eli"):
+        s.delete(f"/v1/spaces/{sid}/members/{pid}").raise_for_status()
+    r_left_p = s.post(
+        f"/v1/spaces/{sid}/address",
+        json={"author": "pj_ana", "text": "Hi", "to": "people", "thread_root_id": root1},
+    ).json()
+    assert r_left_p["hidden_from"] == [] and r_left_p["attachment_notice"] == ""
+    r_left_a = s.post(
+        f"/v1/spaces/{sid}/address",
+        json={"author": "pj_ana", "text": "Hi", "to": "agent", "thread_root_id": root1},
+    ).json()
+    assert r_left_a["hidden_from"] == []
+    assert "The agent can't read the start of this thread" in r_left_a["attachment_notice"]
+    assert all(name not in r_left_a["attachment_notice"] for name in ("Ben", "Chloe", "Dana", "Eli"))
