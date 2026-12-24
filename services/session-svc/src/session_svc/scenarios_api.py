@@ -1,11 +1,1142 @@
-"""Scenario models: calculators with adjustable inputs, saved runs and export to Excel."""
+"""Scenario models API: versioned calculators stored as artifacts, templates, agent tools, and Excel export plans.
+
+Each version is an `artifact` row (`kind = 'scenario'`, `render_mode = 'scenario'`) holding the normalised JSON
+document in `inline_content`, plain-word summary chunks in `space_file_chunk` (so search and version diffs work),
+and headline results in `meta`. All governance rules (space membership, private-room joined_epoch, live label checks,
+monotonic taint on revisions, DLP scanning, and WORM audit logging) apply on every read and write.
+"""
 
 from __future__ import annotations
 
+import hashlib
+import json
+from copy import deepcopy
+from typing import Any
+
+from conclave_contracts import EvidenceRef
 from conclave_db import Database
-from fastapi import APIRouter
+from conclave_labels import label_set_readable
+from conclave_policy import viewer_permitted
+from conclave_service import EdgeOrCoreCaller, new_id, require_caller_roles
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+
+from . import scenario_lang as lang
+from . import scenario_model as sm
+from . import scenario_templates as templates
+from . import scenario_words as words
+from . import scenario_xlsx as xlsx
+from .artifacts_api import _scan_inline_dlp, _task_taint_labels
+from .compliance import expire_wall_crossings
+from .config_api import check_tool_policy_allowed
+from .epochs import epoch_info
+from .evidence import check_evidence, source_text
+from .helpers import _principal, _space
+from .live import hub
+from .stored_files import MAX_CHUNK_CHARS, StoredFile, clean_name, save_artifact
+from .uploads import _division_upload_labels, _room_file_min_epoch
+
+AgentsOrCoreCaller = require_caller_roles(
+    "agents:conclave-agents-worker", "agents:conclave-agents-api", "core:conclave-core"
+)
+
+SCENARIO_KIND = "scenario"
+SCENARIO_MIME = "application/vnd.conclave.scenario+json"
+MAX_SCENARIO_BYTES = 200_000
+
+
+def _reject_nul(*values: Any, depth: int = 0) -> None:
+    if depth > 40:
+        raise HTTPException(400, "request is nested too deeply")
+    for value in values:
+        if isinstance(value, str):
+            if "\x00" in value:
+                raise HTTPException(400, "input contains disallowed NUL bytes")
+        elif isinstance(value, dict):
+            for k, v in value.items():
+                _reject_nul(k, v, depth=depth + 1)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                _reject_nul(item, depth=depth + 1)
+
+
+def _collect_strings(value: Any, out: list[str], *, depth: int = 0) -> None:
+    if depth > 32:
+        return
+    if isinstance(value, str):
+        if value:
+            out.append(value)
+    elif isinstance(value, dict):
+        for v in value.values():
+            _collect_strings(v, out, depth=depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            _collect_strings(item, out, depth=depth + 1)
+
+
+def _scan_doc_dlp(conn, doc: dict[str, Any], *extra: str) -> None:
+    texts: list[str] = [s for s in extra if s]
+    _collect_strings(doc, texts)
+    hit = _scan_inline_dlp(conn, *texts)
+    if hit:
+        raise HTTPException(400, f"calculator content blocked by data loss prevention policy ({hit})")
+
+
+def _filename(title: str) -> str:
+    stem = clean_name(title, "calculator")
+    if stem.lower().endswith(".scenario.json"):
+        return stem
+    return f"{stem[:150]}.scenario.json"
+
+
+def _excel_filename(title: str) -> str:
+    stem = clean_name(title, "calculator")
+    for suffix in (".scenario.json", ".xlsx", ".json"):
+        if stem.lower().endswith(suffix):
+            stem = stem[: -len(suffix)]
+    return f"{(stem or 'calculator')[:150]}.xlsx"
+
+
+def _chunks_from_description(text: str) -> list[tuple[str, str]]:
+    """Split the plain-word description into searchable sections for `space_file_chunk`."""
+    sections = [s.strip() for s in text.split("\n\n") if s.strip()]
+    out: list[tuple[str, str]] = []
+    for sec in sections:
+        lines = sec.splitlines()
+        heading = lines[0][:180] if len(lines) > 1 and not lines[0].startswith("- ") else ""
+        body = sec[:MAX_CHUNK_CHARS]
+        out.append((heading, body))
+    return out[:60]
+
+
+def _write_chunks(conn, artifact_id: str, space_id: str, epoch: int, model: sm.Model) -> None:
+    desc = words.describe(model)
+    for ord_, (heading, text) in enumerate(_chunks_from_description(desc)):
+        conn.execute(
+            """
+            insert into space_file_chunk (chunk_id, artifact_id, space_id, epoch, page, ord, heading, text)
+            values (%s, %s, %s, %s, null, %s, %s, %s)
+            """,
+            (f"{artifact_id}#{ord_}", artifact_id, space_id, epoch, ord_, heading, text),
+        )
+
+
+def _build_meta(
+    model: sm.Model,
+    *,
+    sha: str,
+    saved_by: str,
+    saved_by_name: str,
+    save_note: str = "",
+    author_role: str | None = None,
+    template_id: str | None = None,
+) -> dict[str, Any]:
+    doc = model.doc
+    meta: dict[str, Any] = {
+        "raw_sha256": sha,
+        "interactive": True,
+        "headline": words.headline(model),
+        "description": doc.get("description", ""),
+        "inputs_count": len(doc["inputs"]),
+        "outputs_count": len(doc["outputs"]),
+        "cases_count": len(doc.get("cases", [])),
+        "has_sensitivity": bool(doc.get("sensitivity")),
+        "has_periods": bool(doc.get("periods")),
+        "saved_by": saved_by,
+        "saved_by_name": saved_by_name,
+    }
+    if save_note.strip():
+        meta["save_note"] = save_note.strip()[:500]
+    if author_role:
+        meta["author_role"] = author_role
+    if template_id:
+        meta["template_id"] = template_id
+    return meta
+
+
+def _insert_scenario_version(
+    conn,
+    *,
+    space: dict[str, Any],
+    epoch: int,
+    doc: dict[str, Any],
+    model: sm.Model,
+    label_ids: list[int],
+    actor_id: str,
+    actor_name: str,
+    task_id: str | None = None,
+    uploaded_by: str | None = None,
+    author_role: str | None = None,
+    parent: dict[str, Any] | None = None,
+    save_note: str = "",
+    template_id: str | None = None,
+    post_message: bool = False,
+    message_text: str | None = None,
+) -> dict[str, Any]:
+    raw_json = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
+    raw_bytes = raw_json.encode("utf-8")
+    if len(raw_bytes) > MAX_SCENARIO_BYTES:
+        raise HTTPException(400, f"calculator exceeds {MAX_SCENARIO_BYTES // 1000} KB size limit")
+    sha = hashlib.sha256(raw_bytes).hexdigest()
+
+    artifact_id = new_id("art")
+    series_id = artifact_id
+    version = 1
+    parent_id = None
+    if parent is not None:
+        series_id = parent["series_id"]
+        conn.execute("select artifact_id from artifact where series_id = %s for update", (series_id,))
+        top = conn.execute("select max(version) as v from artifact where series_id = %s", (series_id,)).fetchone()
+        version = int(top["v"] or 1) + 1
+        parent_id = parent["artifact_id"]
+
+    title = doc["title"]
+    name = _filename(title)
+    uri = f"inline://{space['space_id']}/e{epoch}/{artifact_id}"
+    meta = _build_meta(
+        model,
+        sha=sha,
+        saved_by=actor_id,
+        saved_by_name=actor_name,
+        save_note=save_note,
+        author_role=author_role,
+        template_id=template_id,
+    )
+    conn.execute("select set_config('conclave.actor', %s, true)", (actor_id,))
+    row = conn.execute(
+        """
+        insert into artifact (
+            artifact_id, space_id, epoch, task_id, label_ids, uri, kind, name, size_bytes, uploaded_by,
+            series_id, version, parent_artifact_id, title, mime_type, content_sha256,
+            render_mode, inline_content, meta
+        )
+        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        returning *
+        """,
+        (
+            artifact_id,
+            space["space_id"],
+            epoch,
+            task_id,
+            label_ids,
+            uri,
+            SCENARIO_KIND,
+            name,
+            len(raw_bytes),
+            uploaded_by,
+            series_id,
+            version,
+            parent_id,
+            title,
+            SCENARIO_MIME,
+            sha,
+            SCENARIO_KIND,
+            raw_json,
+            json.dumps(meta),
+        ),
+    ).fetchone()
+    _write_chunks(conn, artifact_id, space["space_id"], epoch, model)
+
+    message_id: str | None = None
+    if post_message:
+        card_ref = {
+            "artifact_id": artifact_id,
+            "series_id": series_id,
+            "version": version,
+            "name": name,
+            "title": title,
+            "kind": SCENARIO_KIND,
+            "render_mode": SCENARIO_KIND,
+            "mime_type": SCENARIO_MIME,
+            "size_bytes": len(raw_bytes),
+            "meta": {"headline": meta["headline"], "description": meta["description"]},
+        }
+        msg_body = {
+            "text": message_text or (f"Created calculator: {title}" if version == 1 else f"Saved v{version} of {title}"),
+            "attachments": [card_ref],
+        }
+        message_id = new_id("msg")
+        conn.execute(
+            """
+            insert into message (message_id, space_id, epoch, author, kind, body, label_ids)
+            values (%s, %s, %s, %s, 'chat', %s, %s)
+            """,
+            (message_id, space["space_id"], epoch, actor_id, json.dumps(msg_body), label_ids),
+        )
+    hub.publish_space_event(space["space_id"], "artifact", epoch=epoch, conn=conn)
+    return {**dict(row), "_message_id": message_id}
+
+
+def _require_viewer_space(conn, space_id: str, viewer: str) -> tuple[dict, dict, set[int]]:
+    person = _principal(conn, viewer)
+    if not person.get("active", True):
+        raise HTTPException(403, "account is inactive")
+    expire_wall_crossings(conn, principal_id=viewer)
+    space = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
+    if not space:
+        raise HTTPException(404, "unknown space")
+    mem = conn.execute(
+        "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+        (space_id, viewer),
+    ).fetchone()
+    if not mem:
+        raise HTTPException(404, "unknown space")
+    return dict(space), dict(mem), viewer_permitted(conn, viewer)
+
+
+def _require_viewer_scenario(conn, scenario_id: str, viewer: str) -> tuple[dict, dict, dict, set[int]]:
+    person = _principal(conn, viewer)
+    if not person.get("active", True):
+        raise HTTPException(403, "account is inactive")
+    expire_wall_crossings(conn, principal_id=viewer)
+    art = conn.execute(
+        "select * from artifact where artifact_id = %s and kind = %s",
+        (scenario_id, SCENARIO_KIND),
+    ).fetchone()
+    if not art:
+        raise HTTPException(404, "calculator not found")
+    space = conn.execute("select * from space where space_id = %s", (art["space_id"],)).fetchone()
+    if not space:
+        raise HTTPException(404, "calculator not found")
+    mem = conn.execute(
+        "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+        (art["space_id"], viewer),
+    ).fetchone()
+    if not mem:
+        raise HTTPException(404, "calculator not found")
+    if space["kind"] == "private" and art["epoch"] < mem["joined_epoch"]:
+        raise HTTPException(404, "calculator not found")
+    mine = viewer_permitted(conn, viewer)
+    if not label_set_readable(art["label_ids"], mine):
+        raise HTTPException(404, "calculator not found")
+    return dict(space), dict(mem), dict(art), mine
+
+
+def _visible_versions(conn, space: dict, mem: dict, series_id: str, mine: set[int]) -> list[dict[str, Any]]:
+    min_ep = mem["joined_epoch"] if space["kind"] == "private" else 0
+    rows = conn.execute(
+        """
+        select artifact_id, series_id, version, parent_artifact_id, title, epoch, task_id, uploaded_by,
+               meta, label_ids, created_at
+        from artifact
+        where space_id = %s and series_id = %s and kind = %s and epoch >= %s
+        order by version desc, created_at desc
+        """,
+        (space["space_id"], series_id, SCENARIO_KIND, min_ep),
+    ).fetchall()
+    visible = [r for r in rows if label_set_readable(r["label_ids"], mine)]
+    visible_ids = {r["artifact_id"] for r in visible}
+    out: list[dict[str, Any]] = []
+    for r in visible:
+        meta = r["meta"] if isinstance(r["meta"], dict) else {}
+        out.append(
+            {
+                "scenario_id": r["artifact_id"],
+                "series_id": r["series_id"],
+                "version": int(r["version"]),
+                "parent_scenario_id": r["parent_artifact_id"] if r["parent_artifact_id"] in visible_ids else None,
+                "title": r["title"],
+                "saved_by": meta.get("saved_by") or r["uploaded_by"],
+                "saved_by_name": meta.get("saved_by_name") or meta.get("author_role") or "",
+                "save_note": meta.get("save_note") or "",
+                "author_role": meta.get("author_role"),
+                "headline": meta.get("headline") or [],
+                "created_at": r["created_at"],
+            }
+        )
+    return out
+
+
+def _serialize_results(model: sm.Model, run: lang.Run) -> list[dict[str, Any]]:
+    return [
+        {
+            "name": r.name,
+            "label": r.label,
+            "value": r.value,
+            "text": r.text,
+            "tone": r.tone,
+            **({"reason": r.reason} if r.reason else {}),
+        }
+        for r in model.results(run)
+    ]
+
+
+def _serialize_scenario(space: dict, art: dict, versions: list[dict[str, Any]]) -> dict[str, Any]:
+    doc = json.loads(art["inline_content"])
+    model = sm.load(doc)
+    run = model.run()
+    meta = art["meta"] if isinstance(art["meta"], dict) else {}
+    working = [
+        {
+            "name": f["name"],
+            "label": f["label"],
+            "per_period": bool(f.get("per_period")),
+            "parts": words.in_words(model.trees[f["name"]]),
+            "plain": words.plain(words.in_words(model.trees[f["name"]]), model),
+            "format": f["format"],
+            "unit": f.get("unit", ""),
+            "note": f.get("note", ""),
+        }
+        for f in doc["formulas"]
+    ]
+    visible_ids = {v["scenario_id"] for v in versions}
+    return {
+        "scenario_id": art["artifact_id"],
+        "artifact_id": art["artifact_id"],
+        "series_id": art["series_id"],
+        "version": int(art["version"]),
+        "parent_scenario_id": art["parent_artifact_id"] if art["parent_artifact_id"] in visible_ids else None,
+        "latest_scenario_id": versions[0]["scenario_id"] if versions else art["artifact_id"],
+        "space_id": space["space_id"],
+        "space_name": space["name"],
+        "title": doc["title"],
+        "description": doc.get("description", ""),
+        "document": doc,
+        "order": model.order,
+        "per_period": sorted(model.per_period),
+        "results": _serialize_results(model, run),
+        "headline": words.headline(model),
+        "working": working,
+        "period_rows": words.period_rows(model) if model.periods else [],
+        "versions": versions,
+        "saved_by": meta.get("saved_by") or art.get("uploaded_by"),
+        "saved_by_name": meta.get("saved_by_name") or "",
+        "save_note": meta.get("save_note") or "",
+        "template_id": meta.get("template_id"),
+        "author_role": meta.get("author_role"),
+        "task_id": art.get("task_id"),
+        "created_at": art["created_at"],
+    }
+
+
+def _check_and_enrich_agent_sources(
+    conn,
+    task: dict[str, Any],
+    space: dict[str, Any],
+    permitted: set[int],
+    doc: dict[str, Any],
+) -> tuple[set[int], list[str], list[str]]:
+    """Ensure every cited source in an agent-authored calculator was actually read in this run (or is a readable room file).
+
+    Returns ``(extra_label_ids, problems, warnings)``.
+    """
+    extra_labels: set[int] = set()
+    problems: list[str] = []
+    warnings: list[str] = []
+    min_ep = _room_file_min_epoch(conn, space)
+    root_id = task["root_task_id"]
+
+    for section_name, items in (("inputs", doc["inputs"]), ("tables", doc.get("tables", []))):
+        for item in items:
+            raw_src = item.get("source")
+            if not raw_src:
+                continue
+            where = f"{section_name}.{item['name']}.source"
+            if not raw_src.get("task_id"):
+                raw_src["task_id"] = root_id
+            ref = EvidenceRef.model_validate(raw_src)
+
+            # Check if the citation points to an artifact directly (room file / interactive artifact).
+            art_id = ref.artifact_id or (
+                ref.object_ref.split("#", 1)[0]
+                if ref.server in ("room_files", "artifacts") and ref.object_ref.startswith("art_")
+                else None
+            )
+            if art_id:
+                art = conn.execute(
+                    "select artifact_id, space_id, epoch, label_ids from artifact where artifact_id = %s",
+                    (art_id,),
+                ).fetchone()
+                if (
+                    not art
+                    or art["space_id"] != space["space_id"]
+                    or (space["kind"] == "private" and (art["epoch"] < min_ep or art["epoch"] > task["epoch"]))
+                    or not label_set_readable(art["label_ids"], permitted)
+                ):
+                    problems.append(
+                        f"{where}: `{art_id}` is not an accessible file in this room; omit `source` to mark it as an assumption"
+                    )
+                    continue
+                ref = ref.model_copy(update={"artifact_id": art_id})
+                raw_src["artifact_id"] = art_id
+                extra_labels |= set(art["label_ids"] or [])
+                # Ensure read_log records taint for this cited room file.
+                for lid in art["label_ids"] or []:
+                    conn.execute(
+                        """
+                        insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
+                        values (%s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            task["task_id"],
+                            root_id,
+                            int(lid),
+                            ref.server,
+                            ref.object_ref,
+                            json.dumps({"artifact_id": art_id}),
+                        ),
+                    )
+                continue
+
+            # Otherwise verify the run actually read this source in `read_log`.
+            src_txt = source_text(conn, root_id, ref)
+            if not src_txt:
+                # Also accept a read_log row with matching server + object_ref even if evidence JSON was empty.
+                exists = conn.execute(
+                    "select 1 from read_log where root_task_id = %s and server = %s and object_ref = %s limit 1",
+                    (root_id, ref.server, ref.object_ref),
+                ).fetchone()
+                if not exists:
+                    problems.append(
+                        f"{where}: this run did not read `{ref.server}:{ref.object_ref}`; "
+                        "read the source first or omit `source` to show it as an assumption"
+                    )
+                    continue
+            elif ref.quote:
+                match = check_evidence(conn, root_id, ref)
+                if match == "missing":
+                    warnings.append(
+                        f"{where}: the quote could not be confirmed verbatim in `{ref.server}:{ref.object_ref}`"
+                    )
+    return extra_labels, problems, warnings
+
+
+def _require_active_task(conn, task_id: str, tool: str) -> tuple[dict, dict, dict, set[int]]:
+    task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
+    if not task:
+        raise HTTPException(404, "unknown task")
+    space = _space(conn, task["space_id"], for_update=False)
+    ep = epoch_info(conn, space["space_id"], task["epoch"])
+    if (
+        task["status"] != "running"
+        or task["epoch"] != space["current_epoch"]
+        or not ep
+        or ep["end_reason"] == "revocation"
+    ):
+        raise HTTPException(409, "task is no longer active in the current epoch")
+    blocked = check_tool_policy_allowed(conn, task, space, tool)
+    if blocked:
+        raise HTTPException(403, blocked)
+    return dict(task), dict(space), dict(ep), set(ep["permitted_label_ids"])
+
+
+def _merge_human_changes(parent_doc: dict[str, Any], body: HumanScenarioVersionIn, actor: dict[str, Any]) -> dict[str, Any]:
+    """Merge a human save onto the parent document, stamping `set_by` on changed defaults and `by` on saved cases."""
+    stamp = {"id": actor["principal_id"], "name": actor.get("display_name") or actor["principal_id"]}
+    parent_inputs = {i["name"]: i for i in parent_doc["inputs"]}
+    parent_cases = {c["name"].casefold(): c for c in parent_doc.get("cases", [])}
+
+    if body.document is not None:
+        raw = deepcopy(body.document)
+    else:
+        raw = deepcopy(parent_doc)
+        if body.title is not None:
+            raw["title"] = body.title
+        if body.description is not None:
+            raw["description"] = body.description
+        if body.defaults is not None:
+            for inp in raw["inputs"]:
+                if inp["name"] in body.defaults:
+                    inp["default"] = body.defaults[inp["name"]]
+        if body.cases is not None:
+            raw["cases"] = deepcopy(body.cases)
+
+    # Track human overrides vs original sourced defaults.
+    for inp in raw.get("inputs") or []:
+        if not isinstance(inp, dict) or "name" not in inp:
+            continue
+        prev = parent_inputs.get(inp["name"])
+        if prev is None or inp.get("default") != prev.get("default"):
+            inp["set_by"] = stamp
+            # If a person overwrote a sourced default with a different number, don't misattribute the new number to the old source.
+            if prev is not None and inp.get("source") == prev.get("source"):
+                inp.pop("source", None)
+        elif prev is not None and "source" in prev and "source" not in inp:
+            inp["source"] = deepcopy(prev["source"])
+
+    for case in raw.get("cases") or []:
+        if not isinstance(case, dict) or not isinstance(case.get("name"), str):
+            continue
+        prev_c = parent_cases.get(case["name"].casefold())
+        if prev_c is None or case.get("values") != prev_c.get("values") or case.get("note") != prev_c.get("note"):
+            case["by"] = stamp
+        elif prev_c.get("by"):
+            case["by"] = prev_c["by"]
+    return raw
+
+
+# --------------------------------------------------------------------------------------------- request models
+
+
+class HumanScenarioCreateIn(BaseModel):
+    created_by: str = Field(min_length=1, max_length=120)
+    template_id: str | None = Field(default=None, max_length=64)
+    title: str | None = Field(default=None, max_length=160)
+    document: dict[str, Any] | None = None
+    post_message: bool = True
+
+
+class HumanScenarioVersionIn(BaseModel):
+    saved_by: str = Field(min_length=1, max_length=120)
+    document: dict[str, Any] | None = None
+    title: str | None = Field(default=None, max_length=160)
+    description: str | None = Field(default=None, max_length=1000)
+    defaults: dict[str, Any] | None = None
+    cases: list[dict[str, Any]] | None = None
+    note: str = Field(default="", max_length=500)
+    post_message: bool = False
+
+
+class WorkbookPlanIn(BaseModel):
+    viewer: str = Field(min_length=1, max_length=120)
+    values: dict[str, Any] = Field(default_factory=dict)
+
+
+class ExportExcelIn(BaseModel):
+    saved_by: str = Field(min_length=1, max_length=120)
+    file: StoredFile
+    note: str = Field(default="", max_length=500)
+    post_message: bool = True
+
+
+class AgentScenarioCreateIn(BaseModel):
+    document: dict[str, Any]
+    note: str = Field(default="", max_length=500)
+
+
+class AgentScenarioUpdateIn(BaseModel):
+    document: dict[str, Any] | None = None
+    title: str | None = Field(default=None, max_length=160)
+    description: str | None = Field(default=None, max_length=1000)
+    periods: Any = None
+    inputs: list[dict[str, Any]] | None = None
+    tables: list[dict[str, Any]] | None = None
+    formulas: list[dict[str, Any]] | None = None
+    outputs: list[Any] | None = None
+    sensitivity: dict[str, Any] | None = None
+    charts: list[dict[str, Any]] | None = None
+    cases: list[dict[str, Any]] | None = None
+    add_cases: list[dict[str, Any]] | None = None
+    note: str = Field(default="", max_length=500)
 
 
 def build_scenarios_router(db: Database) -> APIRouter:
     router = APIRouter()
+
+    # ------------------------------------------------------------------ templates
+
+    @router.get("/v1/scenarios/templates")
+    def get_templates(_=EdgeOrCoreCaller) -> list[dict[str, Any]]:
+        return templates.list_templates()
+
+    # ------------------------------------------------------------------ human routes
+
+    @router.get("/v1/spaces/{space_id}/scenarios")
+    def list_space_scenarios(
+        space_id: str,
+        viewer: str,
+        q: str | None = None,
+        limit: int = 50,
+        _=EdgeOrCoreCaller,
+    ) -> list[dict[str, Any]]:
+        """List the latest visible version of every calculator in ``space_id``."""
+        _reject_nul(viewer, q)
+        bounded_limit = max(1, min(limit, 100))
+        needle = (q or "").strip().casefold()
+        with db.tx() as conn:
+            space, mem, mine = _require_viewer_space(conn, space_id, viewer)
+            min_ep = mem["joined_epoch"] if space["kind"] == "private" else 0
+            rows = conn.execute(
+                """
+                select artifact_id, series_id, version, title, epoch, task_id, uploaded_by, meta, label_ids, created_at
+                from artifact
+                where space_id = %s and kind = %s and epoch >= %s
+                order by series_id, version desc, created_at desc
+                """,
+                (space_id, SCENARIO_KIND, min_ep),
+            ).fetchall()
+            latest_by_series: dict[str, dict[str, Any]] = {}
+            counts: dict[str, int] = {}
+            for r in rows:
+                if not label_set_readable(r["label_ids"], mine):
+                    continue
+                sid = r["series_id"]
+                counts[sid] = counts.get(sid, 0) + 1
+                if sid not in latest_by_series:
+                    latest_by_series[sid] = dict(r)
+
+            items: list[dict[str, Any]] = []
+            for sid, r in latest_by_series.items():
+                meta = r["meta"] if isinstance(r["meta"], dict) else {}
+                title = r["title"] or ""
+                desc = str(meta.get("description") or "")
+                if needle and needle not in title.casefold() and needle not in desc.casefold():
+                    continue
+                items.append(
+                    {
+                        "scenario_id": r["artifact_id"],
+                        "series_id": sid,
+                        "space_id": space_id,
+                        "space_name": space["name"],
+                        "version": int(r["version"]),
+                        "version_count": counts[sid],
+                        "title": title,
+                        "description": desc,
+                        "headline": meta.get("headline") or [],
+                        "inputs_count": int(meta.get("inputs_count") or 0),
+                        "outputs_count": int(meta.get("outputs_count") or 0),
+                        "cases_count": int(meta.get("cases_count") or 0),
+                        "has_sensitivity": bool(meta.get("has_sensitivity")),
+                        "has_periods": bool(meta.get("has_periods")),
+                        "saved_by": meta.get("saved_by") or r["uploaded_by"],
+                        "saved_by_name": meta.get("saved_by_name") or "",
+                        "author_role": meta.get("author_role"),
+                        "template_id": meta.get("template_id"),
+                        "created_at": r["created_at"],
+                    }
+                )
+            items.sort(key=lambda x: x["created_at"], reverse=True)
+            return items[:bounded_limit]
+
+    @router.post("/v1/spaces/{space_id}/scenarios", status_code=201)
+    def create_human_scenario(
+        space_id: str, body: HumanScenarioCreateIn, _=EdgeOrCoreCaller
+    ) -> dict[str, Any]:
+        """Start a calculator in a room from a built-in template or a provided document."""
+        _reject_nul(body.created_by, body.template_id, body.title, body.document)
+        if bool(body.template_id) == (body.document is not None):
+            raise HTTPException(400, "provide either template_id or document")
+
+        raw_doc: dict[str, Any]
+        if body.template_id:
+            tpl = templates.get_template(body.template_id)
+            if not tpl:
+                raise HTTPException(404, "unknown template")
+            raw_doc = deepcopy(tpl["document"])
+            if body.title and body.title.strip():
+                raw_doc["title"] = body.title.strip()
+        else:
+            raw_doc = deepcopy(body.document or {})
+            if body.title and body.title.strip():
+                raw_doc["title"] = body.title.strip()
+
+        try:
+            doc, warnings = sm.normalise(raw_doc)
+        except sm.ScenarioProblems as exc:
+            raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
+        model = sm.load(doc)
+
+        with db.tx() as conn:
+            space, mem, mine = _require_viewer_space(conn, space_id, body.created_by)
+            if space.get("archived_at") is not None:
+                raise HTTPException(409, "this session is archived")
+            actor = _principal(conn, body.created_by)
+            _scan_doc_dlp(conn, doc)
+            lids = _division_upload_labels(conn, space)
+            if not label_set_readable(lids, mine):
+                raise HTTPException(403, "you can't create a calculator in this space with your current access")
+            art = _insert_scenario_version(
+                conn,
+                space=space,
+                epoch=int(space["current_epoch"]),
+                doc=doc,
+                model=model,
+                label_ids=lids,
+                actor_id=body.created_by,
+                actor_name=actor.get("display_name") or body.created_by,
+                uploaded_by=body.created_by,
+                template_id=body.template_id,
+                post_message=body.post_message,
+            )
+            versions = _visible_versions(conn, space, mem, art["series_id"], mine)
+            return {**_serialize_scenario(space, art, versions), "warnings": warnings}
+
+    @router.get("/v1/scenarios/{scenario_id}")
+    def get_scenario(scenario_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict[str, Any]:
+        _reject_nul(scenario_id, viewer)
+        with db.tx() as conn:
+            space, mem, art, mine = _require_viewer_scenario(conn, scenario_id, viewer)
+            versions = _visible_versions(conn, space, mem, art["series_id"], mine)
+            return _serialize_scenario(space, art, versions)
+
+    @router.post("/v1/scenarios/{scenario_id}/versions", status_code=201)
+    def save_human_scenario_version(
+        scenario_id: str, body: HumanScenarioVersionIn, _=EdgeOrCoreCaller
+    ) -> dict[str, Any]:
+        """Save a person's edited assumptions or named cases as a new version, recording who saved it."""
+        _reject_nul(
+            scenario_id,
+            body.saved_by,
+            body.document,
+            body.title,
+            body.description,
+            body.defaults,
+            body.cases,
+            body.note,
+        )
+        with db.tx() as conn:
+            space, mem, parent, mine = _require_viewer_scenario(conn, scenario_id, body.saved_by)
+            if space.get("archived_at") is not None:
+                raise HTTPException(409, "this session is archived")
+            actor = _principal(conn, body.saved_by)
+            parent_doc = json.loads(parent["inline_content"])
+            merged = _merge_human_changes(parent_doc, body, actor)
+            try:
+                doc, warnings = sm.normalise(merged)
+            except sm.ScenarioProblems as exc:
+                raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
+            model = sm.load(doc)
+            _scan_doc_dlp(conn, doc, body.note)
+
+            lids = sorted({*(parent["label_ids"] or []), *_division_upload_labels(conn, space)})
+            if not label_set_readable(lids, mine):
+                raise HTTPException(403, "you can't save a version built from sources you can't read")
+
+            parent_meta = parent["meta"] if isinstance(parent["meta"], dict) else {}
+            art = _insert_scenario_version(
+                conn,
+                space=space,
+                epoch=int(space["current_epoch"]),
+                doc=doc,
+                model=model,
+                label_ids=lids,
+                actor_id=body.saved_by,
+                actor_name=actor.get("display_name") or body.saved_by,
+                uploaded_by=body.saved_by,
+                parent=parent,
+                save_note=body.note,
+                template_id=parent_meta.get("template_id"),
+                post_message=body.post_message,
+            )
+            versions = _visible_versions(conn, space, mem, art["series_id"], mine)
+            return {**_serialize_scenario(space, art, versions), "warnings": warnings}
+
+    @router.post("/v1/scenarios/{scenario_id}/workbook-plan")
+    def build_workbook_plan(
+        scenario_id: str, body: WorkbookPlanIn, _=EdgeOrCoreCaller
+    ) -> dict[str, Any]:
+        """Lay out the calculator as Excel cells with live formulas for Edge to render to .xlsx."""
+        _reject_nul(scenario_id, body.viewer, body.values)
+        with db.tx() as conn:
+            space, _mem, art, _mine = _require_viewer_scenario(conn, scenario_id, body.viewer)
+            doc = json.loads(art["inline_content"])
+            model = sm.load(doc)
+            try:
+                checked = model.read_values(body.values) if body.values else {}
+            except sm.ScenarioProblems as exc:
+                raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
+            plan = xlsx.workbook(model, checked)
+            return {
+                "scenario_id": art["artifact_id"],
+                "space_id": space["space_id"],
+                "epoch": int(space["current_epoch"]),
+                "title": doc["title"],
+                "filename": _excel_filename(doc["title"]),
+                "plan": plan,
+            }
+
+    @router.post("/v1/scenarios/{scenario_id}/export-excel", status_code=201)
+    def register_exported_excel(
+        scenario_id: str, body: ExportExcelIn, _=EdgeOrCoreCaller
+    ) -> dict[str, Any]:
+        """Register the Edge-generated .xlsx workbook as a room artifact inheriting the calculator's labels."""
+        _reject_nul(scenario_id, body.saved_by, body.note, body.file.model_dump())
+        with db.tx() as conn:
+            space, _mem, art, _mine = _require_viewer_scenario(conn, scenario_id, body.saved_by)
+            if space.get("archived_at") is not None:
+                raise HTTPException(409, "this session is archived")
+            title = f"{art['title'] or 'Calculator'} (Excel)"
+            note = body.note.strip()
+            msg = (
+                f"Exported calculator “{art['title']}” to Excel" + (f" ({note})" if note else "")
+                if body.post_message
+                else None
+            )
+            return save_artifact(
+                conn,
+                body.file,
+                space=space,
+                saved_by=body.saved_by,
+                label_ids=art["label_ids"] or [],
+                title=title,
+                note=note,
+                source={"feature": "scenario", "ref": art["artifact_id"], "series_id": art["series_id"]},
+                message=msg,
+            )
+
+    # ------------------------------------------------------------------ agent routes
+
+    @router.post("/v1/tasks/{task_id}/scenarios", status_code=201)
+    def agent_create_scenario(
+        task_id: str, body: AgentScenarioCreateIn, _=AgentsOrCoreCaller
+    ) -> dict[str, Any]:
+        """Agent tool `scenarios.create`: validate, verify cited sources, evaluate base case, and store v1."""
+        _reject_nul(task_id, body.document, body.note)
+        with db.tx() as conn:
+            task, space, _ep, permitted = _require_active_task(conn, task_id, "scenarios.create")
+            try:
+                doc, warnings = sm.normalise(body.document)
+            except sm.ScenarioProblems as exc:
+                raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
+            extra_labels, src_problems, src_warnings = _check_and_enrich_agent_sources(
+                conn, task, space, permitted, doc
+            )
+            if src_problems:
+                raise HTTPException(422, {"message": "; ".join(src_problems), "problems": src_problems})
+            warnings = [*warnings, *src_warnings]
+            _scan_doc_dlp(conn, doc, body.note)
+            model = sm.load(doc)
+            lids = sorted(set(_task_taint_labels(conn, task, space)) | extra_labels)
+            if not label_set_readable(lids, permitted):
+                raise HTTPException(403, "task labels exceed current room epoch")
+
+            art = _insert_scenario_version(
+                conn,
+                space=space,
+                epoch=int(task["epoch"]),
+                doc=doc,
+                model=model,
+                label_ids=lids,
+                actor_id=task["requested_by"],
+                actor_name=f"Agent ({task['agent_role']})",
+                task_id=task_id,
+                author_role=task["agent_role"],
+                save_note=body.note,
+            )
+            run = model.run()
+            return {
+                "scenario_id": art["artifact_id"],
+                "artifact_id": art["artifact_id"],
+                "series_id": art["series_id"],
+                "version": int(art["version"]),
+                "title": doc["title"],
+                "url": f"/scenarios/{art['artifact_id']}",
+                "results": _serialize_results(model, run),
+                "headline": words.headline(model),
+                "warnings": warnings,
+                "label_ids": lids,
+            }
+
+    @router.get("/v1/tasks/{task_id}/scenarios/{scenario_id}")
+    def agent_read_scenario(
+        task_id: str, scenario_id: str, _=AgentsOrCoreCaller
+    ) -> dict[str, Any]:
+        """Agent tool `scenarios.read`: read a visible calculator in the task's room and record taint."""
+        _reject_nul(task_id, scenario_id)
+        with db.tx() as conn:
+            task, space, _ep, permitted = _require_active_task(conn, task_id, "scenarios.read")
+            art = conn.execute(
+                "select * from artifact where artifact_id = %s and space_id = %s and kind = %s",
+                (scenario_id, space["space_id"], SCENARIO_KIND),
+            ).fetchone()
+            if not art:
+                # Allow resolving by series_id to latest version if caller passed series_id.
+                art = conn.execute(
+                    """
+                    select * from artifact
+                    where series_id = %s and space_id = %s and kind = %s
+                    order by version desc, created_at desc
+                    limit 1
+                    """,
+                    (scenario_id, space["space_id"], SCENARIO_KIND),
+                ).fetchone()
+            if not art:
+                raise HTTPException(404, "calculator not found")
+            min_ep = _room_file_min_epoch(conn, space)
+            if space["kind"] == "private" and (art["epoch"] < min_ep or art["epoch"] > task["epoch"]):
+                raise HTTPException(404, "calculator not found")
+            if not label_set_readable(art["label_ids"], permitted):
+                raise HTTPException(404, "calculator not found")
+
+            for lid in art["label_ids"] or []:
+                conn.execute(
+                    """
+                    insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
+                    values (%s, %s, %s, 'artifacts', %s, %s)
+                    """,
+                    (
+                        task_id,
+                        task["root_task_id"],
+                        int(lid),
+                        art["artifact_id"],
+                        json.dumps({"kind": "scenario", "artifact_id": art["artifact_id"], "title": art["title"]}),
+                    ),
+                )
+
+            doc = json.loads(art["inline_content"])
+            model = sm.load(doc)
+            run = model.run()
+            return {
+                "scenario_id": art["artifact_id"],
+                "artifact_id": art["artifact_id"],
+                "series_id": art["series_id"],
+                "version": int(art["version"]),
+                "title": doc["title"],
+                "url": f"/scenarios/{art['artifact_id']}",
+                "document": doc,
+                "results": _serialize_results(model, run),
+                "label_ids": list(art["label_ids"] or []),
+            }
+
+    @router.post("/v1/tasks/{task_id}/scenarios/{scenario_id}/update", status_code=201)
+    def agent_update_scenario(
+        task_id: str, scenario_id: str, body: AgentScenarioUpdateIn, _=AgentsOrCoreCaller
+    ) -> dict[str, Any]:
+        """Agent tool `scenarios.update`: save a new version of an existing calculator, inheriting parent labels."""
+        _reject_nul(task_id, scenario_id, body.model_dump())
+        # Phase 1: check visibility and commit parent taint before validating edits (so failed probes cannot read without taint).
+        with db.tx() as conn:
+            task, space, _ep, permitted = _require_active_task(conn, task_id, "scenarios.update")
+            parent = conn.execute(
+                "select * from artifact where artifact_id = %s and space_id = %s and kind = %s",
+                (scenario_id, space["space_id"], SCENARIO_KIND),
+            ).fetchone()
+            if not parent:
+                parent = conn.execute(
+                    """
+                    select * from artifact
+                    where series_id = %s and space_id = %s and kind = %s
+                    order by version desc, created_at desc
+                    limit 1
+                    """,
+                    (scenario_id, space["space_id"], SCENARIO_KIND),
+                ).fetchone()
+            if not parent:
+                raise HTTPException(404, "calculator not found")
+            min_ep = _room_file_min_epoch(conn, space)
+            if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > task["epoch"]):
+                raise HTTPException(404, "calculator not found")
+            if not label_set_readable(parent["label_ids"], permitted):
+                raise HTTPException(404, "calculator not found")
+
+            parent_art_id = parent["artifact_id"]
+            for lid in parent["label_ids"] or []:
+                conn.execute(
+                    """
+                    insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
+                    values (%s, %s, %s, 'artifacts', %s, %s)
+                    """,
+                    (
+                        task_id,
+                        task["root_task_id"],
+                        int(lid),
+                        parent_art_id,
+                        json.dumps({"kind": "scenario", "artifact_id": parent_art_id, "title": parent["title"]}),
+                    ),
+                )
+
+        # Phase 2: re-check task/epoch atomically, validate, check sources/DLP, lock series, and insert v(N+1).
+        with db.tx() as conn:
+            task, space, _ep, permitted = _require_active_task(conn, task_id, "scenarios.update")
+            parent = conn.execute(
+                "select * from artifact where artifact_id = %s and space_id = %s and kind = %s",
+                (parent_art_id, space["space_id"], SCENARIO_KIND),
+            ).fetchone()
+            if not parent:
+                raise HTTPException(404, "calculator not found")
+            min_ep = _room_file_min_epoch(conn, space)
+            if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > task["epoch"]):
+                raise HTTPException(404, "calculator not found")
+            if not label_set_readable(parent["label_ids"], permitted):
+                raise HTTPException(404, "calculator not found")
+
+            parent_doc = json.loads(parent["inline_content"])
+            if body.document is not None:
+                candidate = deepcopy(body.document)
+            else:
+                candidate = deepcopy(parent_doc)
+                for field_name in (
+                    "title",
+                    "description",
+                    "periods",
+                    "inputs",
+                    "tables",
+                    "formulas",
+                    "outputs",
+                    "sensitivity",
+                    "charts",
+                    "cases",
+                ):
+                    val = getattr(body, field_name)
+                    if val is not None:
+                        candidate[field_name] = deepcopy(val)
+                if body.add_cases:
+                    existing = list(candidate.get("cases") or [])
+                    by_name = {c["name"].casefold(): idx for idx, c in enumerate(existing) if isinstance(c, dict) and c.get("name")}
+                    for c in body.add_cases:
+                        if isinstance(c, dict) and isinstance(c.get("name"), str) and c["name"].casefold() in by_name:
+                            existing[by_name[c["name"].casefold()]] = deepcopy(c)
+                        else:
+                            existing.append(deepcopy(c))
+                    candidate["cases"] = existing
+
+            try:
+                doc, warnings = sm.normalise(candidate)
+            except sm.ScenarioProblems as exc:
+                raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
+
+            # Only re-check sources that are new or changed compared to parent (parent sources were verified earlier).
+            parent_sources = {
+                ("inputs", i["name"]): i.get("source") for i in parent_doc["inputs"] if i.get("source")
+            } | {
+                ("tables", t["name"]): t.get("source") for t in parent_doc.get("tables", []) if t.get("source")
+            }
+            doc_to_check = {
+                "inputs": [
+                    i if i.get("source") != parent_sources.get(("inputs", i["name"])) else {k: v for k, v in i.items() if k != "source"}
+                    for i in doc["inputs"]
+                ],
+                "tables": [
+                    t if t.get("source") != parent_sources.get(("tables", t["name"])) else {k: v for k, v in t.items() if k != "source"}
+                    for t in doc.get("tables", [])
+                ],
+            }
+            extra_labels, src_problems, src_warnings = _check_and_enrich_agent_sources(
+                conn, task, space, permitted, doc_to_check
+            )
+            if src_problems:
+                raise HTTPException(422, {"message": "; ".join(src_problems), "problems": src_problems})
+            # Copy enriched task_id/artifact_id back onto `doc`.
+            for sec in ("inputs", "tables"):
+                by_n = {x["name"]: x for x in doc_to_check[sec]}
+                for item in doc.get(sec, []):
+                    if item["name"] in by_n and "source" in by_n[item["name"]]:
+                        item["source"] = by_n[item["name"]]["source"]
+
+            warnings = [*warnings, *src_warnings]
+            _scan_doc_dlp(conn, doc, body.note)
+            model = sm.load(doc)
+            lids = sorted(set(_task_taint_labels(conn, task, space)) | set(parent["label_ids"] or []) | extra_labels)
+            if not label_set_readable(lids, permitted):
+                raise HTTPException(403, "task labels exceed current room epoch")
+
+            art = _insert_scenario_version(
+                conn,
+                space=space,
+                epoch=int(task["epoch"]),
+                doc=doc,
+                model=model,
+                label_ids=lids,
+                actor_id=task["requested_by"],
+                actor_name=f"Agent ({task['agent_role']})",
+                task_id=task_id,
+                author_role=task["agent_role"],
+                parent=parent,
+                save_note=body.note,
+            )
+            run = model.run()
+            return {
+                "scenario_id": art["artifact_id"],
+                "artifact_id": art["artifact_id"],
+                "series_id": art["series_id"],
+                "version": int(art["version"]),
+                "parent_scenario_id": parent["artifact_id"],
+                "title": doc["title"],
+                "url": f"/scenarios/{art['artifact_id']}",
+                "results": _serialize_results(model, run),
+                "headline": words.headline(model),
+                "warnings": warnings,
+                "label_ids": lids,
+            }
+
     return router

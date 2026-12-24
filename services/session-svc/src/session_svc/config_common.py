@@ -55,6 +55,8 @@ _NEVER_REPLAY_SAFE = {
     "sandbox.acquire",
     "artifacts.create",
     "artifacts.revise",
+    "scenarios.create",
+    "scenarios.update",
 }
 _OPENROUTER_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._:/+-]{1,180}$")
 

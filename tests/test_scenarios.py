@@ -1,0 +1,379 @@
+"""Core integration tests for scenario models: templates, agent CRUD, human versions, Excel plans, and governance."""
+
+from __future__ import annotations
+
+import uuid
+
+import pytest
+
+
+@pytest.fixture(scope="module")
+def world(apps):
+    s = apps["session"]
+    tag = uuid.uuid4().hex[:6]
+    g_credit = f"cred_{tag}"
+    g_secret = f"sec_{tag}"
+    for gid in (g_credit, g_secret):
+        s.post("/v1/groups", json={"group_id": gid, "display_name": gid}).raise_for_status()
+
+    people = {n: f"{n}_{tag}" for n in ("ana", "ben", "cy", "late", "admin")}
+    groups_by = {
+        "ana": [g_credit, g_secret],
+        "ben": [g_credit],
+        "cy": [g_credit, g_secret],
+        "late": [g_credit, g_secret],
+        "admin": [g_credit, g_secret],
+    }
+    for n, pid in people.items():
+        s.post(
+            "/v1/principals",
+            json={
+                "principal_id": pid,
+                "display_name": n.title(),
+                "groups": groups_by[n],
+                "is_compliance": n == "admin",
+            },
+        ).raise_for_status()
+    s.post(
+        "/v1/roles",
+        json={"principal_id": people["admin"], "role": "compliance_admin", "scope_id": "*"},
+    ).raise_for_status()
+    s.post(
+        "/v1/agent-definitions",
+        json={
+            "role": "lead",
+            "version": 10,
+            "tools": [
+                "store1.*",
+                "docs.*",
+                "room_files.*",
+                "artifacts.*",
+                "scenarios.create",
+                "scenarios.read",
+                "scenarios.update",
+            ],
+            "description": "lead with scenarios",
+        },
+    ).raise_for_status()
+
+    room = s.post(
+        "/v1/spaces",
+        json={
+            "kind": "private",
+            "name": "Credit Deal Room",
+            "created_by": people["ana"],
+            "members": [people["ana"], people["ben"]],
+        },
+    ).json()["space_id"]
+    solo = s.post(
+        "/v1/spaces",
+        json={"kind": "private", "name": "Ana Solo Deal", "created_by": people["ana"], "members": [people["ana"]]},
+    ).json()["space_id"]
+
+    lbl_credit = apps["policy"].post("/v1/labels:intern", json={"all_of": [g_credit], "any_of": []}).json()["label_id"]
+    lbl_secret = apps["policy"].post("/v1/labels:intern", json={"all_of": [g_secret], "any_of": []}).json()["label_id"]
+
+    return {
+        **people,
+        "room": room,
+        "solo": solo,
+        "g_credit": g_credit,
+        "g_secret": g_secret,
+        "lbl_credit": lbl_credit,
+        "lbl_secret": lbl_secret,
+    }
+
+
+def _simple_doc(title: str = "Northwind Rate Shock", source: dict | None = None) -> dict:
+    return {
+        "title": title,
+        "description": "Tests interest coverage under benchmark rate moves.",
+        "inputs": [
+            {
+                "name": "ebitda",
+                "label": "Annual EBITDA",
+                "type": "currency",
+                "unit": "$m",
+                "default": 80,
+                "min": 20,
+                "max": 200,
+                **({"source": source} if source else {}),
+            },
+            {"name": "debt", "label": "Floating debt", "type": "currency", "unit": "$m", "default": 300, "min": 50, "max": 600},
+            {"name": "rate", "label": "All-in rate", "type": "percent", "default": 7.5, "min": 2, "max": 15},
+            {"name": "shock", "label": "Rate shock", "type": "bps", "default": 0, "min": -200, "max": 400},
+        ],
+        "formulas": [
+            {"name": "interest", "label": "Annual interest", "formula": "debt * (rate + shock)", "format": "currency", "unit": "$m"},
+            {"name": "cover", "label": "Interest cover", "formula": "ebitda / interest", "format": "multiple", "decimals": 2},
+        ],
+        "outputs": [
+            {"name": "cover", "label": "Interest cover", "format": "multiple", "decimals": 2, "good": ">= 3", "bad": "< 2", "headline": True},
+            {"name": "interest", "label": "Annual interest", "format": "currency", "unit": "$m", "headline": True},
+        ],
+        "sensitivity": {
+            "output": "cover",
+            "rows": {"input": "shock", "values": [-100, 0, 100, 200]},
+            "columns": {"input": "ebitda", "values": [60, 80, 100]},
+        },
+        "cases": [{"name": "Downside", "values": {"shock": 200, "ebitda": 70}, "note": "+200 bps and lower EBITDA"}],
+    }
+
+
+def test_templates_are_valid_and_human_can_create_and_save_versions(apps, world):
+    s = apps["session"]
+    tpls = s.get("/v1/scenarios/templates").json()
+    ids = {t["template_id"] for t in tpls}
+    assert ids == {"rate-shock", "buyout-irr", "covenant-headroom", "bond-price-duration"}
+    for t in tpls:
+        assert t["headline"] and t["document"]["inputs"] and t["document"]["outputs"]
+
+    # Create from template in room
+    created = s.post(
+        f"/v1/spaces/{world['room']}/scenarios",
+        json={"created_by": world["ana"], "template_id": "rate-shock", "title": "Northwind Rate Shock"},
+    )
+    assert created.status_code == 201, created.text
+    v1 = created.json()
+    assert v1["version"] == 1
+    assert v1["title"] == "Northwind Rate Shock"
+    assert v1["working"] and all("parts" in w and "plain" in w for w in v1["working"])
+    assert len(v1["versions"]) == 1
+
+    # Room listing finds it and supports title search
+    listed = s.get(f"/v1/spaces/{world['room']}/scenarios", params={"viewer": world["ben"], "q": "northwind"}).json()
+    assert any(x["scenario_id"] == v1["scenario_id"] for x in listed)
+    assert s.get(f"/v1/spaces/{world['room']}/scenarios", params={"viewer": world["ben"], "q": "nonexistent"}).json() == []
+
+    # Ben saves a named case and tweaks an input default -> creates v2 recording who
+    saved = s.post(
+        f"/v1/scenarios/{v1['scenario_id']}/versions",
+        json={
+            "saved_by": world["ben"],
+            "defaults": {"rate_shock": 150},
+            "cases": [*v1["document"]["cases"], {"name": "Committee stress", "values": {"rate_shock": 250, "ebitda": 75}}],
+            "note": "Added committee stress case",
+        },
+    )
+    assert saved.status_code == 201, saved.text
+    v2 = saved.json()
+    assert v2["version"] == 2
+    assert v2["series_id"] == v1["series_id"]
+    assert v2["saved_by"] == world["ben"]
+    assert v2["save_note"] == "Added committee stress case"
+    assert len(v2["versions"]) == 2
+    shock_in = next(i for i in v2["document"]["inputs"] if i["name"] == "rate_shock")
+    assert shock_in["default"] == 150 and shock_in["set_by"]["id"] == world["ben"]
+    added_case = next(c for c in v2["document"]["cases"] if c["name"] == "Committee stress")
+    assert added_case["by"]["id"] == world["ben"]
+
+    # Workbook plan builds cleanly with slider overrides
+    plan = s.post(
+        f"/v1/scenarios/{v2['scenario_id']}/workbook-plan",
+        json={"viewer": world["ana"], "values": {"rate_shock": 200}},
+    )
+    assert plan.status_code == 200, plan.text
+    payload = plan.json()
+    assert payload["filename"].endswith(".xlsx")
+    assert [sh["name"] for sh in payload["plan"]["sheets"]][:3] == ["Summary", "Inputs", "Workings"]
+
+
+def test_agent_create_read_update_validates_formulas_and_verifies_sources(apps, world):
+    s = apps["session"]
+    task_id = s.post(
+        "/v1/tasks",
+        json={"space_id": world["room"], "requested_by": world["ana"], "agent_role": "lead"},
+    ).json()["task_id"]
+
+    # Record a warehouse read in read_log for this run
+    s.post(
+        f"/v1/tasks/{task_id}/reads",
+        json={
+            "server": "store1",
+            "items": [
+                {
+                    "label_id": world["lbl_credit"],
+                    "object_ref": "exp-northwind",
+                    "evidence": {"kind": "sql_row", "title": "Northwind", "fields": {"ebitda": "80m", "exposure": 182000000}},
+                }
+            ],
+        },
+    ).raise_for_status()
+
+    # 1. Typo in formula returns actionable 422 suggestion so the agent can self-correct
+    bad = _simple_doc("Typo Model")
+    bad["formulas"][1]["formula"] = "ebitdaa / interest"
+    r_bad = s.post(f"/v1/tasks/{task_id}/scenarios", json={"document": bad})
+    assert r_bad.status_code == 422
+    assert "did you mean `ebitda`" in str(r_bad.json())
+
+    # 2. Fabricated citation (not in read_log) is refused
+    fake_src = {"server": "store1", "object_ref": "exp-never-read", "quote": "EBITDA $80m"}
+    r_fake = s.post(f"/v1/tasks/{task_id}/scenarios", json={"document": _simple_doc("Fake Cite", source=fake_src)})
+    assert r_fake.status_code == 422
+    assert "did not read" in str(r_fake.json())
+
+    # 3. Real citation from read_log succeeds and inherits task's credit label
+    good_src = {"server": "store1", "object_ref": "exp-northwind", "quote": "80m"}
+    r_ok = s.post(f"/v1/tasks/{task_id}/scenarios", json={"document": _simple_doc("Northwind Stress", source=good_src)})
+    assert r_ok.status_code == 201, r_ok.text
+    created = r_ok.json()
+    assert created["version"] == 1
+    assert world["lbl_credit"] in created["label_ids"]
+    assert created["results"][0]["name"] == "cover"
+
+    # 4. Agent reads scenario back and updates it (partial update adding a case -> v2, monotonic labels)
+    read = s.get(f"/v1/tasks/{task_id}/scenarios/{created['scenario_id']}")
+    assert read.status_code == 200
+    assert read.json()["document"]["inputs"][0]["source"]["task_id"] == task_id
+
+    upd = s.post(
+        f"/v1/tasks/{task_id}/scenarios/{created['scenario_id']}/update",
+        json={"add_cases": [{"name": "Severe", "values": {"shock": 350}}], "note": "Add severe rate shock"},
+    )
+    assert upd.status_code == 201, upd.text
+    v2 = upd.json()
+    assert v2["version"] == 2
+    assert v2["series_id"] == created["series_id"]
+    assert world["lbl_credit"] in v2["label_ids"]
+
+
+def test_governance_membership_late_joiner_revoked_label_and_excel_export_labels(apps, world):
+    s = apps["session"]
+    # Create a scenario tainted with g_secret inside ana's solo room, then invite ben later and test boundaries.
+    task_id = s.post(
+        "/v1/tasks",
+        json={"space_id": world["solo"], "requested_by": world["ana"], "agent_role": "lead"},
+    ).json()["task_id"]
+    s.post(
+        f"/v1/tasks/{task_id}/reads",
+        json={
+            "server": "store1",
+            "items": [
+                {
+                    "label_id": world["lbl_secret"],
+                    "object_ref": "exp-secret",
+                    "evidence": {"kind": "sql_row", "title": "Secret", "fields": {"ebitda": 80}},
+                }
+            ],
+        },
+    ).raise_for_status()
+    sc = s.post(f"/v1/tasks/{task_id}/scenarios", json={"document": _simple_doc("Secret Deal Model")}).json()
+    sc_id = sc["scenario_id"]
+    assert world["lbl_secret"] in sc["label_ids"]
+
+    # Non-member (even holding g_secret and compliance_admin!) gets 404, never 403
+    for outsider in (world["cy"], world["admin"]):
+        assert s.get(f"/v1/scenarios/{sc_id}", params={"viewer": outsider}).status_code == 404
+        assert s.get(f"/v1/spaces/{world['solo']}/scenarios", params={"viewer": outsider}).status_code == 404
+        assert s.post(f"/v1/scenarios/{sc_id}/workbook-plan", json={"viewer": outsider}).status_code == 404
+
+    # Late joiner (`late`) joins private room at epoch 2 -> cannot see epoch 1 scenario!
+    s.post(
+        f"/v1/spaces/{world['solo']}/members",
+        json={"principal_id": world["late"], "added_by": world["ana"]},
+    ).raise_for_status()
+    assert s.get(f"/v1/scenarios/{sc_id}", params={"viewer": world["late"]}).status_code == 404
+    assert s.get(f"/v1/spaces/{world['solo']}/scenarios", params={"viewer": world["late"]}).json() == []
+
+    # Export to Excel via core endpoint inherits `lbl_secret` automatically!
+    exp = s.post(
+        f"/v1/scenarios/{sc_id}/export-excel",
+        json={
+            "saved_by": world["ana"],
+            "file": {
+                "uri": "file:///tmp/secret-model.xlsx",
+                "name": "Secret Deal Model.xlsx",
+                "kind": "xlsx",
+                "size_bytes": 123,
+                "meta": {"raw_sha256": "deadbeef"},
+                "chunks": [{"text": "Interest cover 3.56x", "page": 1, "heading": "Summary"}],
+            },
+            "post_message": True,
+        },
+    )
+    assert exp.status_code == 201, exp.text
+    exp_art = exp.json()
+    assert world["lbl_secret"] in exp_art["label_ids"]
+
+    # Create a credit-only scenario in `room` (where both ana and ben are members), then revoke ben's `g_credit`!
+    t2 = s.post(
+        "/v1/tasks",
+        json={"space_id": world["room"], "requested_by": world["ana"], "agent_role": "lead"},
+    ).json()["task_id"]
+    s.post(
+        f"/v1/tasks/{t2}/reads",
+        json={"server": "store1", "items": [{"label_id": world["lbl_credit"], "object_ref": "exp-c", "evidence": {}}]},
+    ).raise_for_status()
+    sc2 = s.post(f"/v1/tasks/{t2}/scenarios", json={"document": _simple_doc("Credit Model")}).json()
+    assert s.get(f"/v1/scenarios/{sc2['scenario_id']}", params={"viewer": world["ben"]}).status_code == 200
+
+    # Revoke ben's g_credit entitlement -> live read check immediately hides the scenario with 404!
+    s.post(
+        "/v1/entitlements/events",
+        json={"principal_id": world["ben"], "group_id": world["g_credit"], "op": "remove"},
+    ).raise_for_status()
+    try:
+        assert s.get(f"/v1/scenarios/{sc2['scenario_id']}", params={"viewer": world["ben"]}).status_code == 404
+        room_list = s.get(f"/v1/spaces/{world['room']}/scenarios", params={"viewer": world["ben"]}).json()
+        assert all(x["scenario_id"] != sc2["scenario_id"] for x in room_list)
+    finally:
+        s.post(
+            "/v1/entitlements/events",
+            json={"principal_id": world["ben"], "group_id": world["g_credit"], "op": "add"},
+        ).raise_for_status()
+
+
+def test_dlp_and_nul_bytes_blocked(apps, world):
+    s = apps["session"]
+    doc = _simple_doc("AWS Key Leak")
+    doc["description"] = "AKIAIOSFODNN7EXAMPLE"
+    r = s.post(f"/v1/spaces/{world['room']}/scenarios", json={"created_by": world["ana"], "document": doc})
+    assert r.status_code == 400 and "data loss prevention" in r.text.lower()
+
+    nul_doc = _simple_doc("Bad\x00Title")
+    r_nul = s.post(f"/v1/spaces/{world['room']}/scenarios", json={"created_by": world["ana"], "document": nul_doc})
+    assert r_nul.status_code == 400
+
+
+def test_agent_prejoin_isolation_and_failed_update_commits_taint(apps, world):
+    s = apps["session"]
+    # In `solo`, `late` joined at epoch 2. Create a scenario in `solo` at epoch 2, verify failed update commits taint.
+    t_epoch2 = s.post(
+        "/v1/tasks",
+        json={"space_id": world["solo"], "requested_by": world["ana"], "agent_role": "lead"},
+    ).json()["task_id"]
+    # Find the epoch 1 scenario in `solo` (created in previous test or create a fresh room for clean isolation)
+    room2 = s.post(
+        "/v1/spaces",
+        json={"kind": "private", "name": "Prejoin Check", "created_by": world["ana"], "members": [world["ana"]]},
+    ).json()["space_id"]
+    t1 = s.post("/v1/tasks", json={"space_id": room2, "requested_by": world["ana"], "agent_role": "lead"}).json()["task_id"]
+    s.post(
+        f"/v1/tasks/{t1}/reads",
+        json={"server": "store1", "items": [{"label_id": world["lbl_credit"], "object_ref": "r1", "evidence": {}}]},
+    ).raise_for_status()
+    ep1_sc = s.post(f"/v1/tasks/{t1}/scenarios", json={"document": _simple_doc("Epoch 1 Model")}).json()["scenario_id"]
+
+    # Invite `ben` -> room2 moves to epoch 2, min_epoch for agents becomes 2 -> agent cannot read or update epoch 1 scenario!
+    s.post(f"/v1/spaces/{room2}/members", json={"principal_id": world["ben"], "added_by": world["ana"]}).raise_for_status()
+    t2 = s.post("/v1/tasks", json={"space_id": room2, "requested_by": world["ana"], "agent_role": "lead"}).json()["task_id"]
+    assert s.get(f"/v1/tasks/{t2}/scenarios/{ep1_sc}").status_code == 404
+    assert s.post(f"/v1/tasks/{t2}/scenarios/{ep1_sc}/update", json={"title": "Hijack"}).status_code == 404
+
+    # Create an epoch 2 scenario tainted with lbl_credit, then in a fresh task attempt a broken update -> taint must still be recorded!
+    s.post(
+        f"/v1/tasks/{t2}/reads",
+        json={"server": "store1", "items": [{"label_id": world["lbl_credit"], "object_ref": "r2", "evidence": {}}]},
+    ).raise_for_status()
+    ep2_sc = s.post(f"/v1/tasks/{t2}/scenarios", json={"document": _simple_doc("Epoch 2 Model")}).json()["scenario_id"]
+
+    t3 = s.post("/v1/tasks", json={"space_id": room2, "requested_by": world["ben"], "agent_role": "lead"}).json()["task_id"]
+    assert s.get(f"/v1/tasks/{t3}/label-set").json()["label_ids"] == []
+    bad_upd = s.post(
+        f"/v1/tasks/{t3}/scenarios/{ep2_sc}/update",
+        json={"formulas": [{"name": "cover", "formula": "unknown_var + 1"}]},
+    )
+    assert bad_upd.status_code == 422
+    assert world["lbl_credit"] in s.get(f"/v1/tasks/{t3}/label-set").json()["label_ids"]
+    assert t_epoch2  # keep fixture usage clear
