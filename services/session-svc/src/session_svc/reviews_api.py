@@ -550,10 +550,19 @@ def build_reviews_router(db: Database) -> APIRouter:
             since = _room_file_min_epoch(conn, space)
             series = [art["series_id"]]
             other = ""
+            source_labels: list[int] = []
             if body.comments_on and body.comments_on != artifact_id:
                 _s, _m, source, _mine = viewer_artifact(conn, space_id, body.comments_on, body.actor)
+                if (space["kind"] == "private" and source["epoch"] < since) or not label_set_readable(
+                    source["label_ids"], permitted
+                ):
+                    raise HTTPException(
+                        403,
+                        "The agent can't open this document in this room, because not everyone here can see it.",
+                    )
                 series.append(source["series_id"])
                 other = source.get("title") or source["name"]
+                source_labels = list(source["label_ids"] or [])
             if (space["kind"] == "private" and art["epoch"] < since) or not label_set_readable(art["label_ids"], permitted):
                 raise HTTPException(403, "The agent can't open this document in this room, because not everyone here can see it.")
             found = {
@@ -582,7 +591,7 @@ def build_reviews_router(db: Database) -> APIRouter:
                     blocks, partial = blocks[:n], True
                     break
             review_id = new_id("rvw")
-            labels = sorted({*(art["label_ids"] or []), *comment_labels(comments)})
+            labels = sorted({*(art["label_ids"] or []), *source_labels, *comment_labels(comments)})
             conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))
             try:
                 with conn.transaction():
