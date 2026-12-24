@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Literal
+from datetime import datetime
+from typing import Annotated, Any, Literal
 
 from conclave_db import Database
 from conclave_labels import label_set_readable
 from conclave_policy import viewer_permitted
 from conclave_service import EdgeOrCoreCaller, ServiceCaller, new_id
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from .artifacts_api import effective_render_mode, infer_mime_type, infer_render_mode
@@ -68,6 +69,77 @@ def _viewer_message_scope(conn, space_id: str, viewer: str) -> tuple[int, set[in
         raise HTTPException(403, "not a member")
     min_epoch = member["joined_epoch"] if space["kind"] == "private" else 0
     return min_epoch, viewer_permitted(conn, viewer)
+
+
+Place = tuple[datetime, str]  # where a message stands in its feed; the id decides between equal times
+
+
+def _place(row: dict) -> str:
+    return f"{row['created_at'].isoformat()}|{row['message_id']}"
+
+
+def _read_place(cursor: str) -> Place:
+    at, _, message_id = cursor.partition("|")
+    try:
+        when = datetime.fromisoformat(at)
+    except ValueError as exc:
+        raise HTTPException(400, "that isn't a place in this conversation") from exc
+    if when.tzinfo is None or not message_id:
+        raise HTTPException(400, "that isn't a place in this conversation")
+    return when, message_id
+
+
+def _readable_message(conn, space_id: str, scope: tuple[int, set[int]], message_id: str) -> dict:
+    row = conn.execute(
+        """
+        select message_id, space_id, epoch, author, kind, body, label_ids, task_id, thread_root_id, created_at
+        from message
+        where space_id = %s and message_id = %s
+        """,
+        (space_id, message_id),
+    ).fetchone()
+    if not row or row["epoch"] < scope[0] or not label_set_readable(row["label_ids"], scope[1]):
+        raise HTTPException(404, "unknown message")
+    return row
+
+
+def _feed(
+    conn,
+    space_id: str,
+    scope: tuple[int, set[int]],
+    *,
+    limit: int,
+    root: str | None = None,
+    side: Literal["<", "<=", ">"] = "<",
+    place: Place | None = None,
+) -> list[dict]:
+    """Up to ``limit`` readable messages of a room (or of the thread under ``root``), oldest first: those nearest to
+    ``place`` on one ``side`` of it, or the newest. Hidden rows are left out by the query itself, so a page is never
+    short because of them, and only readable replies are counted."""
+    p: dict[str, Any] = {"space": space_id, "since": scope[0], "labels": sorted(scope[1]), "root": root, "limit": limit}
+    where = "m.thread_root_id = %(root)s" if root else "m.thread_root_id is null"
+    if place:
+        where += f" and (m.created_at, m.message_id) {side} (%(at)s, %(id)s)"
+        p |= {"at": place[0], "id": place[1]}
+    way = "asc" if side == ">" else "desc"
+    replies = (
+        "0"
+        if root
+        else """(select count(*)::int from message r where r.space_id = m.space_id and r.thread_root_id = m.message_id
+                 and r.epoch >= %(since)s and r.label_ids <@ %(labels)s::int[])"""
+    )
+    rows = conn.execute(
+        f"""
+        select m.message_id, m.epoch, m.author, m.kind, m.body, m.label_ids, m.task_id, m.thread_root_id, m.created_at,
+               {replies} as reply_count
+        from message m
+        where m.space_id = %(space)s and {where} and m.epoch >= %(since)s and m.label_ids <@ %(labels)s::int[]
+        order by m.created_at {way}, m.message_id {way} limit %(limit)s
+        """,
+        p,
+    ).fetchall()
+    rows = [r for r in rows if label_set_readable(r["label_ids"], scope[1])]
+    return rows if side == ">" else rows[::-1]
 
 
 def build_messages_router(db: Database) -> APIRouter:
@@ -136,50 +208,75 @@ def build_messages_router(db: Database) -> APIRouter:
     ) -> list[dict]:
         """Messages a viewer may see: from when they joined (private rooms), and only content they could read alone."""
         with db.tx() as conn:
-            min_epoch, mine = _viewer_message_scope(conn, space_id, viewer)
-            mine_arr = sorted(mine)
-            if thread_root_id:
-                rows = conn.execute(
-                    """
-                    select message_id, epoch, author, kind, body, label_ids, task_id, thread_root_id, created_at, 0 as reply_count
-                    from message
-                    where space_id = %s and thread_root_id = %s and epoch >= %s
-                    order by created_at desc limit %s
-                    """,
-                    (space_id, thread_root_id, min_epoch, limit),
-                ).fetchall()
+            scope = _viewer_message_scope(conn, space_id, viewer)
+            return _feed(conn, space_id, scope, limit=max(1, min(limit, 500)), root=thread_root_id)
+
+    @router.get("/v1/spaces/{space_id}/messages/page")
+    def page_messages(
+        space_id: str,
+        viewer: str,
+        before: Annotated[str | None, Query(max_length=200)] = None,
+        after: Annotated[str | None, Query(max_length=200)] = None,
+        around: Annotated[str | None, Query(max_length=120)] = None,
+        thread_root_id: Annotated[str | None, Query(max_length=120)] = None,
+        limit: Annotated[int, Query(ge=1, le=200)] = 60,
+        _=ServiceCaller,
+    ) -> dict:
+        """One page of a conversation, oldest first: the newest messages, those ``before`` or ``after`` a place, or the
+        ones ``around`` a message. ``older`` and ``newer`` continue from here; null means there is nothing further.
+        A reply is found through the message it answers, which ``thread_root_id`` names."""
+        if sum(x is not None for x in (before, after, around)) > 1:
+            raise HTTPException(400, "give one of before, after or around")
+        with db.tx() as conn:
+            if not conn.execute(
+                "select 1 from space_member where space_id = %s and principal_id = %s", (space_id, viewer)
+            ).fetchone():
+                raise HTTPException(404, "unknown space")
+            try:
+                scope = _viewer_message_scope(conn, space_id, viewer)
+            except HTTPException as exc:
+                # Membership can end inside this very call, when a wall-crossing has just run out.
+                raise HTTPException(404, "unknown space") if exc.detail == "not a member" else exc from exc
+            focus = root = None
+            if around:
+                focus = row = _readable_message(conn, space_id, scope, around)
+                if row["thread_root_id"] and not thread_root_id:
+                    root = row["thread_root_id"]
+                    row = _readable_message(conn, space_id, scope, root)
+                elif row["thread_root_id"] != thread_root_id:
+                    raise HTTPException(404, "unknown message")
+                place = (row["created_at"], row["message_id"])
+                # One extra on each side says whether there is more.
+                newer = _feed(conn, space_id, scope, limit=limit // 2 + 1, root=thread_root_id, side=">", place=place)
+                more_after = len(newer) > limit // 2
+                newer = newer[: limit // 2]
+                want = limit - len(newer)
+                older = _feed(conn, space_id, scope, limit=want + 1, root=thread_root_id, side="<=", place=place)
+                more_before = len(older) > want
+                rows = older[-want:] + newer
+            elif after:
+                place = _read_place(after)
+                rows = _feed(conn, space_id, scope, limit=limit + 1, root=thread_root_id, side=">", place=place)
+                more_before, more_after = True, len(rows) > limit
+                rows = rows[:limit]
             else:
-                # Count ONLY same-space replies whose label_ids are readable by viewer (N6 + no hidden-reply counts).
-                rows = conn.execute(
-                    """
-                    select m.message_id, m.epoch, m.author, m.kind, m.body, m.label_ids, m.task_id, m.thread_root_id, m.created_at,
-                           (select count(*)::int from message r
-                            where r.space_id = m.space_id and r.thread_root_id = m.message_id and r.epoch >= %s and r.label_ids <@ %s::int[]) as reply_count
-                    from message m
-                    where m.space_id = %s and m.thread_root_id is null and m.epoch >= %s
-                    order by m.created_at desc limit %s
-                    """,
-                    (min_epoch, mine_arr, space_id, min_epoch, limit),
-                ).fetchall()
-            viewable = [r for r in rows if label_set_readable(r["label_ids"], mine)]
-        return list(reversed(viewable))
+                place = _read_place(before) if before else None
+                rows = _feed(conn, space_id, scope, limit=limit + 1, root=thread_root_id, place=place)
+                more_before, more_after = len(rows) > limit, before is not None
+                rows = rows[-limit:]
+        return {
+            "messages": rows,
+            "older": _place(rows[0]) if rows and more_before else None,
+            "newer": _place(rows[-1]) if rows and more_after else None,
+            "focus_id": focus["message_id"] if focus else None,
+            "thread_root_id": root,
+        }
 
     @router.get("/v1/spaces/{space_id}/messages/{message_id}")
     def get_message(space_id: str, message_id: str, viewer: str, _=ServiceCaller) -> dict:
         """Read one message if the viewer is allowed to see it (same visibility rules as list_messages)."""
         with db.tx() as conn:
-            min_epoch, mine = _viewer_message_scope(conn, space_id, viewer)
-            row = conn.execute(
-                """
-                select message_id, space_id, epoch, author, kind, body, label_ids, task_id, thread_root_id, created_at
-                from message
-                where space_id = %s and message_id = %s
-                """,
-                (space_id, message_id),
-            ).fetchone()
-            if not row or row["epoch"] < min_epoch or not label_set_readable(row["label_ids"], mine):
-                raise HTTPException(404, "unknown message")
-            return row
+            return _readable_message(conn, space_id, _viewer_message_scope(conn, space_id, viewer), message_id)
 
     @router.post("/v1/messages/{message_id}/share")
     def share_message(message_id: str, body: ShareIn, _=EdgeOrCoreCaller) -> dict:

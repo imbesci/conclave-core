@@ -1,0 +1,679 @@
+"""The things search can find. Each source looks in its own tables and returns hits the viewer may open.
+
+Access is applied twice. ``search_entry`` rows are narrowed in SQL to the viewer's rooms, to what was said since they
+joined a private room, and to labels they hold. Then every candidate is read again from its source row, joined to the
+membership table, before it becomes a hit; the index alone never puts anything in front of anyone.
+
+To add a source, call ``register`` when your module loads. For rows that belong to a room it is a few lines::
+
+    register(room_records("grid", "Data rooms", "/grids/{id}", '''
+        select grid_id as id, space_id, epoch, label_ids, title, description as text, created_by as author, created_at
+        from grid'''))
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field, replace
+from datetime import datetime
+from typing import Any
+
+from conclave_labels import label_set_readable
+from conclave_policy import viewer_permitted
+from fastapi import HTTPException
+
+from .compliance import expire_wall_crossings
+from .search_query import Query, plain_text
+from .skills import _can_read_skill, _viewer_divisions
+
+AGENT = "agent"
+BATCH = 50  # messages, notes or files read from the index at a time
+MAX_BATCHES = 6  # and how often one search may go back for more
+SECTIONS = 8  # sections looked at in one file
+Key = tuple[datetime, str, str]  # when, the file (for its sections), the row: newest first
+OLDEST_CHECKED = 2000  # how many loose matches are checked for the exact phrase
+
+
+@dataclass(frozen=True)
+class Room:
+    space_id: str
+    name: str
+    kind: str
+    archived: bool
+    since: int  # the first epoch the viewer may see
+
+
+@dataclass(frozen=True)
+class Viewer:
+    """What one person may see, worked out once per search with the helpers the message list uses."""
+
+    principal_id: str
+    rooms: dict[str, Room]
+    labels: frozenset[int]
+
+    def can_read(self, space_id: str, epoch: int, label_ids: Iterable[int] | None) -> bool:
+        room = self.rooms.get(space_id)
+        return room is not None and epoch >= room.since and label_set_readable(label_ids or [], self.labels)
+
+
+def load_viewer(conn, principal_id: str) -> Viewer:
+    person = conn.execute("select active, is_service from principal where principal_id = %s", (principal_id,)).fetchone()
+    if not person:
+        raise HTTPException(404, "unknown principal")
+    if not person["active"] or person["is_service"]:
+        raise HTTPException(403, "account is inactive")
+    # An information-barrier exception that has run out ends here and now, as when opening a room.
+    expire_wall_crossings(conn, principal_id=principal_id)
+    rooms = conn.execute(
+        """select s.space_id, s.name, s.kind, s.archived_at is not null as archived, m.joined_epoch
+           from space_member m join space s using (space_id) where m.principal_id = %s""",
+        (principal_id,),
+    ).fetchall()
+    return Viewer(
+        principal_id,
+        {
+            r["space_id"]: Room(
+                r["space_id"], r["name"], r["kind"], r["archived"], r["joined_epoch"] if r["kind"] == "private" else 0
+            )
+            for r in rooms
+        },
+        viewer_permitted(conn, principal_id),
+    )
+
+
+@dataclass(frozen=True)
+class Ask:
+    """One search: the words, and the filters already resolved to rooms and people the viewer knows."""
+
+    viewer: Viewer
+    query: Query
+    room_ids: list[str]
+    authors: list[str] | None = None
+    after: datetime | None = None
+    before: datetime | None = None
+    room_filter: bool = False
+    newest: bool = False
+    limit: int = 6
+    offset: int = 0
+    key: Key | None = None
+
+    @property
+    def filtered(self) -> bool:
+        return bool(self.room_filter or self.authors is not None or self.after or self.before)
+
+    def params(self) -> dict[str, Any]:
+        rooms = [self.viewer.rooms[r] for r in self.room_ids]
+        late = [r for r in rooms if r.since > 1]
+        return {
+            "viewer": self.viewer.principal_id,
+            "labels": sorted(self.viewer.labels),
+            "rooms": [r.space_id for r in rooms],
+            "late": [r.space_id for r in late],
+            "since": [r.since for r in late],
+            "authors": self.authors,
+            "after": self.after,
+            "before": self.before,
+        }
+
+
+@dataclass
+class Hit:
+    kind: str
+    id: str
+    title: str
+    link: str
+    text: str = ""
+    space_id: str | None = None
+    author_id: str | None = None
+    author_name: str | None = None
+    created_at: datetime | None = None
+    rank: float = 0.0
+    key: Key | None = None
+    mark: str = ""
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class Found:
+    hits: list[Hit] = field(default_factory=list)
+    next_offset: int | None = None
+    next_key: Key | None = None
+    more_by_date: bool = False  # the best of the newest matches were shown; going by date finds the older ones too
+
+
+@dataclass(frozen=True)
+class Source:
+    kind: str
+    label: str
+    find: Callable[[Any, Ask], Found]
+    by_room: bool = True  # False: the filters for room, person and date have no meaning here, so it is left out
+
+
+SOURCES: dict[str, Source] = {}
+
+
+def register(source: Source) -> None:
+    SOURCES[source.kind] = source
+
+
+# ---------------------------------------------------------------- reading the index
+
+# `x` is a row with space_id, epoch, label_ids and created_at. A few private rooms were joined late; the rest are open
+# from the start, so only those few are looked up.
+_MAY_SEE = """x.space_id = any(%(rooms)s)
+  and (x.space_id <> all(%(late)s::text[])
+       or x.epoch >= (%(since)s::int[])[array_position(%(late)s::text[], x.space_id)])
+  and x.label_ids <@ %(labels)s::int[]"""
+# The check that counts, against the membership table as it is now.
+_IS_MEMBER = """join space_member sm on sm.space_id = x.space_id and sm.principal_id = %(viewer)s
+  join space sp on sp.space_id = x.space_id and (sp.kind <> 'private' or x.epoch >= sm.joined_epoch)"""
+
+
+def _limits(ask: Ask, author: str = "x.author") -> str:
+    out = ""
+    # One room or person is written as an equality, which lets Postgres read an index in date order.
+    if len(ask.room_ids) == 1:
+        out += " and x.space_id = (%(rooms)s::text[])[1]"
+    if ask.authors is not None and len(ask.authors) == 1:
+        out += f" and {author} = (%(authors)s::text[])[1]"
+    elif ask.authors is not None:
+        out += f" and {author} = any(%(authors)s)"
+    if ask.after:
+        out += " and x.created_at >= %(after)s"
+    if ask.before:
+        out += " and x.created_at < %(before)s"
+    return out
+
+
+def _newest(kind: str, rows: str) -> str:
+    """The newest of ``rows``: one per message or note, or one per file with the first of its sections that match."""
+    if kind == "file":
+        return f"""select created_at, parent_id, '' as ref_id, (array_agg(ref_id order by length(ref_id), ref_id))[1:{SECTIONS}] as refs
+                   from {rows} group by created_at, parent_id order by created_at desc, parent_id desc limit {BATCH}"""
+    return f"""select created_at, parent_id, ref_id, array[ref_id] as refs
+               from {rows} order by created_at desc, parent_id desc, ref_id desc limit {BATCH}"""
+
+
+def _entries(conn, ask: Ask, kind: str, words: str, phrase: str | None, key: Key | None) -> list[dict]:
+    """The newest index rows that match, after ``key``. ``phrase`` is checked on rows that have the ``words``: the index
+    doesn't know word order, and checking it row by row through a whole room's history would be slow."""
+    p = {**ask.params(), "kind": kind, "words": words, "phrase": phrase}
+    rows = f"search_entry x where x.kind = %(kind)s and {_MAY_SEE}{_limits(ask)}"
+    if words:
+        rows += " and x.tsv @@ %(words)s::tsquery"
+    if key:
+        rows += " and (x.created_at, x.parent_id, x.ref_id) < (%(k0)s, %(k1)s, %(k2)s)"
+        p |= {"k0": key[0], "k1": key[1], "k2": key[2]}
+    if not phrase:
+        return conn.execute(_newest(kind, rows), p).fetchall()
+    return conn.execute(
+        f"""with m as materialized (select x.ref_id, x.parent_id, x.created_at, x.tsv from {rows})
+            {_newest(kind, "m where tsv @@ %(phrase)s::tsquery")}""",
+        p,
+    ).fetchall()
+
+
+def _exact_entries(conn, ask: Ask, kind: str) -> list[dict]:
+    """Rows with the words exactly as typed, so an old exact answer isn't lost behind newer loose ones."""
+    exact = ask.query.exact_tsquery()
+    if not exact:
+        return []
+    rows = f"""(select x.ref_id, x.parent_id, x.created_at, x.tsv from search_entry x
+                where x.kind = %(kind)s and {_MAY_SEE}{_limits(ask)} and x.tsv @@ %(words)s::tsquery
+                order by created_at desc, parent_id desc, ref_id desc limit {OLDEST_CHECKED}) m
+               where tsv @@ %(phrase)s::tsquery"""
+    return conn.execute(
+        _newest(kind, rows), {**ask.params(), "kind": kind, "words": exact[0], "phrase": exact[1]}
+    ).fetchall()
+
+
+Load = Callable[[Any, Ask, list[dict]], list[Hit]]
+
+
+def _collect(conn, ask: Ask, kind: str, load: Load, want: int, key: Key | None) -> tuple[list[Hit], Key | None]:
+    """Hits, newest first, going back for more when some candidates turn out not to be for this viewer.
+    Also returns where it stopped, or None when nothing is left."""
+    titled = kind == "file"
+    if ask.query.has_phrase:
+        words, phrase = ask.query.tsquery(titled=titled, phrases=False), ask.query.tsquery(titled=titled)
+    else:
+        words, phrase = ask.query.tsquery(titled=titled), None
+    hits: list[Hit] = []
+    for _ in range(MAX_BATCHES):
+        rows = _entries(conn, ask, kind, words, phrase, key)
+        hits += load(conn, ask, rows)
+        if len(rows) < BATCH:
+            return hits, None
+        key = (rows[-1]["created_at"], rows[-1]["parent_id"], rows[-1]["ref_id"])
+        if len(hits) >= want:
+            break
+    return hits, key
+
+
+def _page(ask: Ask, hits: list[Hit], more: Key | None) -> Found:
+    """Cut one page: newest first with a place to continue from, or the best of the candidates, then by position."""
+    if ask.newest or not ask.query:
+        hits = [h for h in hits if more is None or h.key >= more]
+        hits.sort(key=lambda h: h.key, reverse=True)
+        page = hits[: ask.limit]
+        cut = len(hits) > ask.limit
+        return Found(page, next_key=page[-1].key if cut else more)
+    hits.sort(key=lambda h: (h.rank, h.key), reverse=True)
+    end = ask.offset + ask.limit
+    return Found(hits[ask.offset : end], next_offset=end if len(hits) > end else None, more_by_date=more is not None)
+
+
+def _want(ask: Ask) -> int:
+    """Best-first pages are cut from one set of candidates; a full results page looks at more of them than the box."""
+    return ask.limit + 1 if ask.newest or not ask.query else (40 if ask.limit <= 10 and not ask.offset else 120)
+
+
+def _text_source(kind: str, load: Load) -> Callable[[Any, Ask], Found]:
+    def find(conn, ask: Ask) -> Found:
+        by_time = ask.newest or not ask.query
+        exact = [] if by_time else load(conn, ask, _exact_entries(conn, ask, kind))
+        hits, more = _collect(conn, ask, kind, load, _want(ask), ask.key if by_time else None)
+        unique = {h.id: h for h in [*exact, *hits]}
+        return _page(ask, list(unique.values()), more)
+
+    return find
+
+
+# ---------------------------------------------------------------- messages, answers and notes
+
+def _load_messages(conn, ask: Ask, rows: list[dict]) -> list[Hit]:
+    if not rows:
+        return []
+    found = conn.execute(
+        f"""
+        select x.message_id, x.space_id, x.epoch, x.author, x.kind, x.label_ids, x.thread_root_id, x.created_at,
+               left(conclave_message_text(x.kind, x.body), 60000) as text,
+               coalesce(p.display_name, x.body ->> 'author_name') as author_name,
+               root.epoch as root_epoch, root.label_ids as root_labels
+        from message x {_IS_MEMBER}
+        left join principal p on p.principal_id = x.author
+        left join message root on root.message_id = x.thread_root_id and root.space_id = x.space_id
+        where x.message_id = any(%(ids)s)
+        """,
+        {"viewer": ask.viewer.principal_id, "ids": [r["ref_id"] for r in rows]},
+    ).fetchall()
+    out = []
+    for r in found:
+        if not ask.viewer.can_read(r["space_id"], r["epoch"], r["label_ids"]):
+            continue
+        # A reply is opened through the message it answers, so both have to be readable.
+        if r["thread_root_id"] and (
+            r["root_epoch"] is None or not ask.viewer.can_read(r["space_id"], r["root_epoch"], r["root_labels"])
+        ):
+            continue
+        agent = r["kind"] == "agent"
+        text = plain_text(r["text"])
+        out.append(
+            Hit(
+                kind="answer" if agent else "message",
+                id=r["message_id"],
+                title="",
+                text=text,
+                link=f"/spaces/{r['space_id']}/messages/{r['message_id']}",
+                space_id=r["space_id"],
+                author_id=AGENT if agent else r["author"],
+                author_name=None if agent else r["author_name"],
+                created_at=r["created_at"],
+                rank=ask.query.rank("", text),
+                key=(r["created_at"], "", r["message_id"]),
+                extra={"reply": bool(r["thread_root_id"]), "to_agent": r["kind"] == "task"},
+            )
+        )
+    return out
+
+
+def _load_notes(conn, ask: Ask, rows: list[dict]) -> list[Hit]:
+    if not rows:
+        return []
+    found = conn.execute(
+        f"""
+        select x.memory_id, x.space_id, x.epoch, x.label_ids, x.title, x.body, x.created_by, x.created_at,
+               p.display_name as author_name
+        from memory x {_IS_MEMBER}
+        join epoch e on e.space_id = x.space_id and e.epoch = sp.current_epoch and x.label_ids <@ e.permitted_label_ids
+        left join principal p on p.principal_id = x.created_by
+        where x.memory_id = any(%(ids)s)
+        """,
+        {"viewer": ask.viewer.principal_id, "ids": [r["ref_id"] for r in rows]},
+    ).fetchall()
+    out = []
+    for r in found:
+        if not ask.viewer.can_read(r["space_id"], r["epoch"], r["label_ids"]):
+            continue
+        title, text = r["title"] or "Pinned note", plain_text(r["body"])
+        out.append(
+            Hit(
+                kind="note",
+                id=r["memory_id"],
+                title=title,
+                text=text,
+                link=f"/spaces/{r['space_id']}/notes/{r['memory_id']}",
+                space_id=r["space_id"],
+                author_id=r["created_by"],
+                author_name=r["author_name"],
+                created_at=r["created_at"],
+                rank=ask.query.rank(title, text),
+                key=(r["created_at"], "", r["memory_id"]),
+            )
+        )
+    return out
+
+
+# ---------------------------------------------------------------- files and artifacts
+
+_FILE_COLUMNS = """x.artifact_id, x.series_id, x.version, x.space_id, x.epoch, x.label_ids, x.title, x.name, x.kind,
+  x.uploaded_by, x.page_count, x.created_at, p.display_name as author_name"""
+
+
+def _file_hit(ask: Ask, a: dict, *, rank: float, text: str = "", section: dict | None = None) -> Hit:
+    page = section["page"] if section else None
+    agent = not a["uploaded_by"]
+    return Hit(
+        kind="file",
+        id=a["artifact_id"],
+        title=a["title"] or a["name"],
+        text=text,
+        link=f"/spaces/{a['space_id']}/artifacts/{a['artifact_id']}" + (f"?page={page}" if page else ""),
+        space_id=a["space_id"],
+        author_id=AGENT if agent else a["uploaded_by"],
+        author_name=None if agent else a["author_name"],
+        created_at=a["created_at"],
+        rank=rank,
+        key=(a["created_at"], a["artifact_id"], ""),
+        mark=ask.query.mark(text) if section else "",
+        extra={
+            "series_id": a["series_id"],
+            "version": a["version"],
+            "file_kind": a["kind"],
+            "page": page,
+            "heading": section["heading"] if section else "",
+            "pages": [],
+        },
+    )
+
+
+def _load_sections(conn, ask: Ask, rows: list[dict]) -> list[Hit]:
+    """One hit per file: its best section, and the other pages that match."""
+    if not rows:
+        return []
+    files = {
+        a["artifact_id"]: a
+        for a in conn.execute(
+            f"""select {_FILE_COLUMNS},
+                       case when coalesce(x.inline_content, '') <> '' and x.artifact_id = any(%(refs)s)
+                         then left(conclave_artifact_text(x.render_mode, x.inline_content), 60000) end as inline_text
+                from artifact x {_IS_MEMBER} left join principal p on p.principal_id = x.uploaded_by
+                where x.artifact_id = any(%(ids)s)""",
+            {
+                "viewer": ask.viewer.principal_id,
+                "ids": list({r["parent_id"] for r in rows}),
+                "refs": [r["parent_id"] for r in rows if r["parent_id"] in r["refs"]],
+            },
+        ).fetchall()
+        if ask.viewer.can_read(a["space_id"], a["epoch"], a["label_ids"])
+    }
+    sections: dict[str, list[tuple[float, int, dict]]] = {}
+    for c in conn.execute(
+        "select chunk_id, artifact_id, page, ord, heading, text from space_file_chunk where chunk_id = any(%s) order by ord",
+        ([ref for r in rows if r["parent_id"] in files for ref in r["refs"]],),
+    ).fetchall():
+        body, title = f"{c['heading']} {c['text']}", files[c["artifact_id"]]["title"]
+        rank = ask.query.rank("", body)
+        if rank < 2:
+            rank = min(ask.query.rank("", f"{title}\n{body}"), 2.0)
+        sections.setdefault(c["artifact_id"], []).append((rank, ask.query.coverage(body), c))
+    out = []
+    for aid, a in files.items():
+        if a["inline_text"]:
+            out.append(_file_hit(ask, a, rank=ask.query.rank("", a["inline_text"]), text=a["inline_text"]))
+        elif aid in sections:
+            rank, covered, best = max(sections[aid], key=lambda s: s[:2])
+            hit = _file_hit(ask, a, rank=rank, text=best["text"], section=best)
+            also = {c["page"] for r, n, c in sections[aid] if (r, n) >= (min(rank, 2.0), covered)}
+            hit.extra["pages"] = sorted(also - {None, best["page"]})[:6]
+            out.append(hit)
+    return out
+
+
+def _named_files(conn, ask: Ask, want: int, key: Key | None) -> list[Hit]:
+    p: dict[str, Any] = {**ask.params(), "limit": want}
+    where = _MAY_SEE + _limits(ask, "coalesce(x.uploaded_by, 'agent')")
+    for i, patterns in enumerate(ask.query.name_patterns()):
+        where += f" and conclave_search_name(x.title || ' ' || x.name) like any(%(n{i})s)"
+        p[f"n{i}"] = patterns
+    if key:
+        where += " and (x.created_at, x.artifact_id) < (%(k0)s, %(k1)s)"
+        p |= {"k0": key[0], "k1": key[1]}
+    rows = conn.execute(
+        f"""select {_FILE_COLUMNS} from artifact x {_IS_MEMBER} left join principal p on p.principal_id = x.uploaded_by
+            where {where} order by x.created_at desc, x.artifact_id desc limit %(limit)s""",
+        p,
+    ).fetchall()
+    out = []
+    for a in rows:
+        title = a["title"] or a["name"]
+        full = title if a["name"] in title else f"{title} {a['name']}"
+        if ask.viewer.can_read(a["space_id"], a["epoch"], a["label_ids"]) and ask.query.in_name(full):
+            out.append(_file_hit(ask, a, rank=max(ask.query.rank(full, ""), 3.5)))
+    return out
+
+
+def _find_files(conn, ask: Ask) -> Found:
+    by_time = ask.newest or not ask.query
+    key, want = (ask.key if by_time else None), _want(ask)
+    named = _named_files(conn, ask, want, key)
+    in_text: list[Hit] = []
+    more = named[-1].key if len(named) >= want else None
+    if ask.query:
+        if not by_time:
+            in_text = _load_sections(conn, ask, _exact_entries(conn, ask, "file"))
+        found, stopped = _collect(conn, ask, "file", _load_sections, want, key)
+        in_text += found
+        more = max((k for k in (more, stopped) if k), default=None)
+    best: dict[str, Hit] = {}
+    for h in [*in_text, *named]:
+        # Versions of one document are one result: the newest that matches. A match in its text says more than its name.
+        old = best.get(h.extra["series_id"])
+        if old is None or h.extra["version"] > old.extra["version"]:
+            best[h.extra["series_id"]] = h
+        elif h.extra["version"] == old.extra["version"]:
+            keep, other = (h, old) if h.text and (not old.text or h.rank > old.rank) else (old, h)
+            best[h.extra["series_id"]] = replace(
+                keep,
+                rank=max(h.rank, old.rank),
+                extra={**keep.extra, "pages": keep.extra["pages"] or other.extra["pages"]},
+            )
+    page = _page(ask, list(best.values()), more)
+    _say_if_older(conn, ask, page.hits)
+    return page
+
+
+def _say_if_older(conn, ask: Ask, hits: list[Hit]) -> None:
+    """Mark a match that is only in an earlier version, counting only versions this person can open."""
+    if not hits:
+        return
+    newest = {
+        r["series_id"]: r["version"]
+        for r in conn.execute(
+            f"""select x.series_id, max(x.version) as version from artifact x
+                where x.series_id = any(%(series)s) and {_MAY_SEE} group by x.series_id""",
+            {**ask.params(), "series": [h.extra["series_id"] for h in hits]},
+        ).fetchall()
+    }
+    for h in hits:
+        h.extra["older_version"] = newest.get(h.extra["series_id"], 0) > h.extra["version"]
+
+
+# ---------------------------------------------------------------- skills, rooms and people
+
+def _by_name(ask: Ask, hits: list[Hit]) -> Found:
+    hits.sort(key=lambda h: (-h.rank, h.title.lower(), h.id))
+    end = ask.offset + ask.limit
+    return Found(hits[ask.offset : end], next_offset=end if len(hits) > end else None)
+
+
+def _find_skills(conn, ask: Ask) -> Found:
+    p: dict[str, Any] = {"viewer": ask.viewer.principal_id}
+    where = ""
+    for i, patterns in enumerate(ask.query.name_patterns()):
+        where += f""" and conclave_search_name(name || ' ' || slug || ' ' || description || ' ' || array_to_string(tags, ' '))
+                          like any(%(n{i})s)"""
+        p[f"n{i}"] = patterns
+    rows = conn.execute(
+        f"""select * from skill where enabled and (scope <> 'personal' or owner_id = %(viewer)s) {where}
+            order by updated_at desc limit 200""",
+        p,
+    ).fetchall()
+    divisions = _viewer_divisions(conn, ask.viewer.principal_id) if any(r["scope"] == "division" for r in rows) else set()
+    out = []
+    for r in rows:
+        if not _can_read_skill(conn, r, ask.viewer.principal_id, divisions):
+            continue
+        name = f"{r['name']} {r['slug']}"
+        about = " ".join([name, r["description"], *r["tags"]])
+        named = bool(ask.query) and ask.query.in_name(name)
+        # Any part of its name counts, but only the start of a word in its description.
+        if not ask.query or named or (ask.query.in_name(about) and ask.query.coverage(about) == len(ask.query.groups)):
+            rank = 4.0 if named else (3.0 if ask.query else 0.0)
+            out.append(
+                Hit("skill", r["skill_id"], r["name"], f"/skills/{r['skill_id']}", text=r["description"], rank=rank,
+                    extra={"slug": r["slug"], "scope": r["scope"]})
+            )
+    return _by_name(ask, out)
+
+
+def _find_rooms(conn, ask: Ask) -> Found:
+    hits = [
+        Hit("room", r.space_id, r.name, f"/spaces/{r.space_id}", space_id=r.space_id,
+            rank=ask.query.rank(r.name, "") if ask.query else 0.0)
+        for r in ask.viewer.rooms.values()
+        if not ask.query or ask.query.in_name(r.name)
+    ]
+    return _by_name(ask, hits)
+
+
+# People are only ever found among those who share a room with the viewer.
+_SHARES_A_ROOM = """p.active and not p.is_service and p.principal_id in (
+  select m.principal_id from space_member m where m.space_id = any(%(rooms)s))"""
+
+
+def _find_people(conn, ask: Ask) -> Found:
+    rows = conn.execute(
+        f"select p.principal_id, p.display_name from principal p where {_SHARES_A_ROOM} order by p.display_name limit 2000",
+        {"rooms": list(ask.viewer.rooms)},
+    ).fetchall()
+    return _by_name(
+        ask,
+        [
+            Hit("person", r["principal_id"], r["display_name"], f"/search#from={r['principal_id']}",
+                rank=ask.query.rank(r["display_name"], "") if ask.query else 0.0)
+            for r in rows
+            if not ask.query or ask.query.in_name(f"{r['display_name']} {r['principal_id']}")
+        ],
+    )
+
+
+def people_called(conn, viewer: Viewer, name: str, limit: int = 20) -> list[dict]:
+    """People the viewer shares a room with whose name (any part of it) or id starts this way; everyone for ''."""
+    wanted = " ".join(name.lower().split())
+    rows = conn.execute(
+        f"select p.principal_id, p.display_name from principal p where {_SHARES_A_ROOM} order by p.display_name limit 2000",
+        {"rooms": list(viewer.rooms)},
+    ).fetchall()
+    exact = [r for r in rows if wanted in (r["display_name"].lower(), r["principal_id"].lower())]
+    return (exact or [r for r in rows if _starts(r["display_name"], wanted) or r["principal_id"].lower().startswith(wanted)])[:limit]
+
+
+def past_authors(conn, viewer: Viewer, name: str) -> list[dict]:
+    """People who have left, found only through something of theirs that the viewer can still read."""
+    wanted = " ".join(name.lower().split())
+    rows = conn.execute(
+        "select principal_id, display_name from principal where lower(display_name) like %s or lower(principal_id) = %s limit 50",
+        (f"%{wanted.replace('%', '').replace('_', '')}%", wanted),
+    ).fetchall()
+    ask = Ask(viewer, Query(), list(viewer.rooms), authors=[r["principal_id"] for r in rows if _starts(r["display_name"], wanted) or r["principal_id"].lower() == wanted])
+    if not ask.authors:
+        return []
+    seen = {
+        r["author"]
+        for r in conn.execute(
+            f"select distinct x.author from search_entry x where {_MAY_SEE}{_limits(ask)}", ask.params()
+        ).fetchall()
+    }
+    return [r for r in rows if r["principal_id"] in seen]
+
+
+def rooms_called(viewer: Viewer, name: str) -> list[Room]:
+    wanted = " ".join(name.lower().split())
+    rooms = list(viewer.rooms.values())
+    return (
+        [r for r in rooms if wanted in (r.name.lower(), r.space_id.lower())]
+        or [r for r in rooms if _starts(r.name, wanted)]
+        or [r for r in rooms if wanted in r.name.lower()]
+    )
+
+
+def _starts(name: str, wanted: str) -> bool:
+    low = " ".join(name.lower().split())
+    return low.startswith(wanted) or f" {wanted}" in low
+
+
+# ---------------------------------------------------------------- for other features
+
+def room_records(kind: str, label: str, link: str, rows_sql: str) -> Source:
+    """A source for rows that belong to a room. ``rows_sql`` selects id, space_id, epoch, label_ids, title, text,
+    author and created_at; ``link`` is the app path with ``{id}`` and ``{space_id}``. Made for tables of thousands of
+    rows, not millions: names and text are matched without an index."""
+
+    def find(conn, ask: Ask) -> Found:
+        by_time = ask.newest or not ask.query
+        p: dict[str, Any] = {**ask.params(), "limit": _want(ask)}
+        where = _MAY_SEE + _limits(ask)
+        for i, patterns in enumerate(ask.query.name_patterns()):
+            where += f" and conclave_search_name(x.title || ' ' || x.text) like any(%(n{i})s)"
+            p[f"n{i}"] = patterns
+        if by_time and ask.key:
+            where += " and (x.created_at, x.id) < (%(k0)s, %(k1)s)"
+            p |= {"k0": ask.key[0], "k1": ask.key[2]}
+        rows = conn.execute(
+            f"""select x.*, p.display_name as author_name from ({rows_sql}) x {_IS_MEMBER}
+                left join principal p on p.principal_id = x.author
+                where {where} order by x.created_at desc, x.id desc limit %(limit)s""",
+            p,
+        ).fetchall()
+        hits = [
+            Hit(
+                kind=kind,
+                id=r["id"],
+                title=r["title"],
+                text=plain_text(r["text"] or ""),
+                link=link.format(id=r["id"], space_id=r["space_id"]),
+                space_id=r["space_id"],
+                author_id=r["author"],
+                author_name=r["author_name"],
+                created_at=r["created_at"],
+                rank=ask.query.rank(r["title"], r["text"] or ""),
+                key=(r["created_at"], "", r["id"]),
+            )
+            for r in rows
+            if ask.viewer.can_read(r["space_id"], r["epoch"], r["label_ids"]) and ask.query.in_name(f"{r['title']} {r['text']}")
+        ]
+        full = len(rows) >= p["limit"]
+        last = (rows[-1]["created_at"], "", rows[-1]["id"]) if rows and full else None
+        return _page(ask, hits, last)
+
+    return Source(kind, label, find)
+
+
+register(Source("room", "Rooms", _find_rooms, by_room=False))
+register(Source("person", "People", _find_people, by_room=False))
+register(Source("file", "Files", _find_files))
+register(Source("answer", "Agent answers", _text_source("answer", _load_messages)))
+register(Source("message", "Messages", _text_source("message", _load_messages)))
+register(Source("note", "Pinned notes", _text_source("note", _load_notes)))
+register(Source("skill", "Skills", _find_skills, by_room=False))
