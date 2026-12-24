@@ -253,7 +253,8 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                     join space s on s.space_id = l.space_id
                     where c.ord <= c.group_limit
                     order by c.ord, c.created_at, l.launch_id
-                    for update of l, s skip locked
+                    for update of l skip locked
+                    for no key update of s skip locked
                     limit %s
                     """,
                     (room,),

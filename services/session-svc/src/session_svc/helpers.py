@@ -145,7 +145,7 @@ def _ensure_personal_space(conn, principal_id: str) -> str:
 
 def _space(conn, space_id: str, *, for_update: bool = False) -> dict:
     if for_update:
-        row = conn.execute("select * from space where space_id = %s for update", (space_id,)).fetchone()
+        row = conn.execute("select * from space where space_id = %s for no key update", (space_id,)).fetchone()
     else:
         row = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
     if not row:

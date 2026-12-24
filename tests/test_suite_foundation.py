@@ -442,3 +442,10 @@ def test_busy_or_locked_group_does_not_block_other_groups(apps, world, tx):
         assert [c["launch_id"] for c in got_r2] == [r2_lid]
         assert time.perf_counter() - t0 < 1.0
         holder.rollback()
+
+    # 4. Concurrent child-table FK inserts (FOR KEY SHARE on space, e.g. notifications/messages) must NOT skip claims.
+    with psycopg.connect(url, row_factory=dict_row) as fk_holder:
+        fk_holder.execute("select 1 from space where space_id = %s for key share", (world["room"],))
+        got_r1 = _claim_all(s, limit=4)
+        assert len(got_r1) == 1
+        fk_holder.rollback()
