@@ -26,6 +26,7 @@ _MONITOR_EVENT_KINDS = (
     "file.uploaded",
     "file.text_ready",
     "artifact.created",
+    "artifact.revised",
     "document.added",
     "document.changed",
     "data.changed",
@@ -38,7 +39,7 @@ def _on_events(conn) -> int:
     seen_files: set[str] = set()
     for e in events.drain(conn, "monitors", kinds=_MONITOR_EVENT_KINDS):
         kind = e["kind"]
-        if kind in ("file.uploaded", "file.text_ready", "artifact.created") and e["ref_id"]:
+        if kind in ("file.uploaded", "file.text_ready", "artifact.created", "artifact.revised") and e["ref_id"]:
             if e["ref_id"] in seen_files:
                 continue
             if _file_event(conn, e, noticed):
@@ -72,6 +73,8 @@ def _file_event(conn, e: dict, noticed: dict[str, dict[str, Any]]) -> bool:
     ).fetchone()
     if not art or not label_set_readable(art["label_ids"], set(art["permitted_label_ids"])):
         return False
+    if e["kind"] == "file.uploaded" and art["text_state"] is not None:
+        return False  # file_text emits file.text_ready when ready, so never handle the same file twice
     if art["text_state"] in ("waiting", "reading", "failed"):
         return False
     if art["epoch"] < newest_member_epoch(conn, art["space_id"], art["space_kind"]):

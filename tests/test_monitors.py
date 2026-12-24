@@ -1352,3 +1352,91 @@ def test_store1_query_totals_confirm_exact_names_and_reject_mismatches_or_ambigu
             {"status": "found", "server": "store1", "source_id": "", "group": "Northwind Logistics", "field": "total_exposure", "value": "182000000", "unit": "$"},
         )
         assert ambig_totals.status == "unverified"
+
+
+def test_revised_files_and_inline_artifacts_reach_monitors_once(w, tx, monkeypatch):
+    from session_svc import monitor_events as me
+    from session_svc.stored_files import StoredFile, save_artifact
+
+    assert "artifact.revised" in me._MONITOR_EVENT_KINDS
+
+    room = _room(w)
+    m = _create(w, room)
+    _check(w, m, 12.4)
+    mid = m["monitor_id"]
+
+    handled: list[tuple[str, str]] = []
+    orig_file_event = me._file_event
+
+    def _spy(conn, e, noticed):
+        ok = orig_file_event(conn, e, noticed)
+        if ok:
+            handled.append((e["kind"], e["ref_id"]))
+        return ok
+
+    monkeypatch.setattr(me, "_file_event", _spy)
+
+    # 1. Agent-revised inline artifact (emits artifact.revised) reaches monitors once
+    task = _lead(w, room)
+    v1_inline = w["s"].post(
+        f"/v1/tasks/{task}/artifacts",
+        json={"render_mode": "markdown", "title": "Memo", "content": "General overview."},
+    ).json()["artifact_id"]
+    _job("monitor-events")
+    assert _due(tx, mid) is None
+    handled.clear()
+
+    v2_inline = w["s"].post(
+        f"/v1/tasks/{task}/artifacts/{v1_inline}/revise",
+        json={"content": "Northwind Logistics covenant headroom fell to 8.5%."},
+    ).json()["artifact_id"]
+    _job("monitor-events")
+    assert _due(tx, mid) is not None
+    assert handled == [("artifact.revised", v2_inline)]
+
+    # Reset event_due_at and verify stored file v2 (via save_artifact) reaches monitors once, not twice
+    with tx() as conn:
+        conn.execute("update monitor set event_due_at = null where monitor_id = %s", (mid,))
+    v1_file = _upload(w, room, "report.txt", "Initial report without subject.")
+    _job("monitor-events")
+    assert _due(tx, mid) is None
+    handled.clear()
+
+    with tx() as conn:
+        sp = conn.execute("select * from space where space_id = %s", (room,)).fetchone()
+        parent = conn.execute("select * from artifact where artifact_id = %s", (v1_file,)).fetchone()
+        v2_file = save_artifact(
+            conn,
+            StoredFile(
+                uri="file:///tmp/report_v2.txt", name="report.txt", kind="text", size_bytes=60,
+                chunks=[{"ord": 0, "page": 1, "text": "Northwind Logistics updated headroom: 8.2%"}],
+            ),
+            space=sp, saved_by=w["ada"], revises=parent,
+        )["artifact_id"]
+    # Drain events one at a time to verify file.uploaded + file.text_ready across separate batches still trigger once
+    from session_svc import events as ev_mod
+
+    orig_drain = ev_mod.drain
+    monkeypatch.setattr(ev_mod, "drain", lambda conn, consumer, kinds=None, limit=200: orig_drain(conn, consumer, kinds=kinds, limit=1))
+    for _ in range(4):
+        _job("monitor-events")
+    assert _due(tx, mid) is not None
+    assert handled == [("file.text_ready", v2_file)]
+
+    # 3. Inline document saved as v2 via save_artifact (inline_content set) also reaches monitors once, not twice
+    with tx() as conn:
+        conn.execute("update monitor set event_due_at = null where monitor_id = %s", (mid,))
+    handled.clear()
+    with tx() as conn:
+        sp = conn.execute("select * from space where space_id = %s", (room,)).fetchone()
+        parent_in = conn.execute("select * from artifact where artifact_id = %s", (v1_inline,)).fetchone()
+        v3_inline = save_artifact(
+            conn,
+            StoredFile(uri="inline://", name="memo.md", kind="markdown", size_bytes=50),
+            space=sp, saved_by=w["ada"], revises=parent_in,
+            inline_content="Northwind Logistics revised memo: 7.9%",
+        )["artifact_id"]
+    for _ in range(4):
+        _job("monitor-events")
+    assert _due(tx, mid) is not None
+    assert handled == [("file.text_ready", v3_inline)]
