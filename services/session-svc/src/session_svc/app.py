@@ -23,6 +23,7 @@ from .compliance import build_compliance_router
 from .config_api import build_config_router
 from .diffs import build_diffs_router
 from .events import build_events_router
+from .file_text import build_file_text_router
 from .grids_api import build_grids_router
 from .helpers import _ensure_personal_space, _rescope_principal_spaces, _space
 from .jobs import JobLoop
@@ -35,6 +36,7 @@ from .notifications_api import build_notifications_router
 from .principals_api import build_principals_router
 from .realtime_api import build_realtime_router
 from .reviews_api import build_reviews_router
+from .room_files import build_room_files_router
 from .scenarios_api import build_scenarios_router
 from .scheduler import build_scheduler_router
 from .scim import build_scim_router
@@ -77,6 +79,8 @@ app.include_router(build_config_router(db))
 app.include_router(build_scheduler_router(db, _create_task_in_tx, _post_task_message_in_tx))
 app.include_router(build_bridge_router(db, _decide_approval_in_tx))
 app.include_router(build_uploads_router(db, _space))
+app.include_router(build_file_text_router(db))
+app.include_router(build_room_files_router(db))
 app.include_router(build_artifacts_router(db, _space))
 app.include_router(build_skills_router(db, _space))
 app.include_router(build_diffs_router(db, _space))

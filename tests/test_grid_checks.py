@@ -1,0 +1,163 @@
+"""What the grid's checker decides by rule: typed values, where a quote is, which cell it is, and how sure to be."""
+
+from __future__ import annotations
+
+import pytest
+from session_svc.grid_checks import FileText, cell_of, check_answer, find_quote
+from session_svc.grid_questions import (
+    STARTER_SETS,
+    Question,
+    dates_in,
+    display_value,
+    parse_answer,
+    rule_flag,
+    spell_out,
+)
+
+PAGES = {
+    1: "CREDIT AGREEMENT dated as of the 4th day of March, 2024, among Meridian Holdings LLC and the Lenders.",
+    12: "The Borrower shall not permit the Leverage Ratio to exceed 4.50 to 1.00 on the last day of any fiscal quarter.",
+    40: "The aggregate Commitments are $250,000,000. Notices must be given within ninety days. The term is two (2) years.",
+    41: "Any assignment requires the prior written",
+    42: "consent of the Administrative Agent, which may not be unreasonably withheld.",
+}
+SHEET = [
+    {"heading": "Sheet: Debt · rows 1-3", "text": "Tranche | Amount | Leverage\nTerm Loan B | 250 | 4.5\n | 1,204 | "},
+    {"heading": "Sheet: Cash · rows 11-12", "text": "Opening | 57.4\nTerm Loan B | 12"},
+]
+
+
+class Pages(FileText):
+    """The same lookups as the database makes, over a few pages held here."""
+
+    def __init__(self, chunks):
+        super().__init__(None, "art_1")
+        self.chunks = [
+            {"chunk_id": f"art_1#{i}", "page": None, "heading": "", **c, "ord": i} for i, c in enumerate(chunks)
+        ]
+
+    def page(self, page):
+        return [c for c in self.chunks if c["page"] == page]
+
+    def candidates(self, quote, sheet):
+        return [c for c in self.chunks if not sheet or c["heading"].startswith(f"Sheet: {sheet}")]
+
+
+DOC = Pages([{"page": p, "text": t} for p, t in PAGES.items()])
+BOOK = Pages(SHEET)
+
+
+def col(answer_type="number", unit="", options=()):
+    return {"answer_type": answer_type, "unit": unit, "options": list(options)}
+
+
+def ans(value, quote, page=None, sheet=None, confidence="high", **kw):
+    return {"stated": True, "value": value, "sources": [{"quote": quote, "page": page, "sheet": sheet}], "confidence": confidence, **kw}
+
+
+@pytest.mark.parametrize(
+    ("raw", "kind", "unit", "value", "shown"),
+    [
+        ("4.50x", "number", "x", 4.5, "4.5x"),
+        ("$250 million", "number", "$m", 250, "$250m"),
+        ("$1.2bn", "number", "$m", 1200, "$1,200m"),
+        ("3.25%", "number", "bps", 325, "325 bps"),
+        ("(12.5)", "number", "$m", -12.5, "-$12.5m"),
+        ("2 years", "number", "months", 24, "24 months"),
+        ("June 30, 2027", "date", "", "2027-06-30", "30 Jun 2027"),
+        ("Yes, both parties", "yes_no", "", True, "Yes"),
+        ("- Term loan\n- Revolver", "list", "", ["Term loan", "Revolver"], "Term loan; Revolver"),
+    ],
+)
+def test_answers_become_typed_values(raw, kind, unit, value, shown):
+    assert parse_answer(raw, kind, unit) == value
+    assert display_value(value, kind, unit) == shown
+
+
+@pytest.mark.parametrize(
+    ("raw", "kind", "unit"),
+    [("about", "number", ""), ("1 or 2", "number", ""), ("30 days", "number", "months"), ("4.5x", "number", "%"),
+     ("03/04/2024", "date", ""), ("soon", "date", ""), ("maybe", "yes_no", ""), ("Other", "choice", ""), ("", "text", "")],
+)  # fmt: skip
+def test_an_unclear_answer_is_refused_with_a_reason(raw, kind, unit):
+    with pytest.raises(ValueError, match=r"^(write|answer|pick)"):
+        parse_answer(raw, kind, unit, ["Yes", "No"])
+
+
+def test_dates_and_number_words_are_read():
+    assert dates_in("the 4th day of March, 2024") == {"2024-03-04"}
+    assert dates_in("30 June 2027 or Jun 2028") >= {"2027-06-30", "2028-06"}
+    assert dates_in("99/99/2024") == set()
+    assert "120 days" in spell_out("one hundred and twenty days")
+
+
+def test_a_right_answer_is_confirmed_and_a_wrong_page_put_right():
+    out = check_answer(DOC, col(unit="x"), ans("4.50x", "exceed 4.50 to 1.00", page=11), task_id="t")
+    assert (out.value, out.confidence, out.check_flag) == (4.5, "high", "")
+    assert out.evidence[0]["page"] == 12 and any("page number was corrected" in r for r in out.reasons)
+    out = check_answer(DOC, col(unit="$m"), ans("250", "aggregate Commitments are $250,000,000", page=40), task_id="t")
+    assert (out.confidence, out.check_flag) == ("high", "")
+    out = check_answer(DOC, col("date"), ans("2024-03-04", "4th day of March, 2024", page=1), task_id="t")
+    assert out.confidence == "high"
+    out = check_answer(DOC, col(unit="months"), ans("24", "The term is two (2) years", page=40), task_id="t")
+    assert (out.confidence, out.check_flag) == ("high", "")
+
+
+def test_what_the_file_does_not_say_is_flagged_however_sure_the_agent_is():
+    out = check_answer(DOC, col(unit="x"), ans("4.50x", "Leverage shall never exceed 5.25 to 1.00", page=12), task_id="t")
+    assert (out.confidence, out.check_flag) == ("low", "Couldn't find this in the document")
+    assert out.evidence[0]["missing"] is True
+    out = check_answer(DOC, col(unit="x"), ans("5.25x", "exceed 4.50 to 1.00", page=12), task_id="t")
+    assert (out.confidence, out.check_flag) == ("low", "The number isn't in the quoted words")
+    out = check_answer(DOC, col("yes_no"), {"stated": True, "value": "yes", "sources": [], "confidence": "high"}, task_id="t")
+    assert (out.confidence, out.check_flag) == ("low", "No supporting quote was given")
+    out = check_answer(DOC, col("text"), ans("Meridian, with $900 million", "Meridian Holdings LLC", page=1), task_id="t")
+    assert out.check_flag == "The figure isn't in the quoted words"
+
+
+def test_the_agents_doubt_lowers_confidence_and_never_raises_it():
+    out = check_answer(DOC, col(unit="x"), ans("4.5", "exceed 4.50 to 1.00", page=12, confidence="low"), task_id="t")
+    assert out.confidence == "low" and out.check_flag == ""
+    none = check_answer(DOC, col(), {"stated": False, "confidence": "high"}, task_id="t")
+    assert (none.display, none.confidence) == ("Not stated", "medium")
+    cut = check_answer(DOC, col(), {"stated": False, "confidence": "high"}, task_id="t", notice="Pages 2,001 on were not read.")
+    assert cut.confidence == "low" and "Pages 2,001 on" in cut.reasons[-1]
+
+
+def test_a_quote_over_a_page_break_is_found():
+    place = find_quote(DOC, "prior written consent of the Administrative Agent", 42)
+    assert place and place.match == "exact" and place.chunk["page"] == 41
+
+
+def test_the_cell_is_worked_out_from_the_sheet():
+    out = check_answer(BOOK, col(unit="x"), ans("4.5", "Term Loan B | 250 | 4.5", sheet="Debt"), task_id="t")
+    assert (out.evidence[0]["sheet"], out.evidence[0]["cell"]) == ("Debt", "C2")
+    place = find_quote(BOOK, "1,204", sheet="Debt")
+    assert cell_of(place, "1,204") == ("Debt", "B3")  # an empty first cell keeps its place
+    assert cell_of(find_quote(BOOK, "Term Loan B | 12", sheet="Cash"), "Term Loan B | 12") == ("Cash", "A12:B12")
+
+
+def test_flag_rules_compare_values():
+    num = col(unit="x")
+    assert rule_flag({"when": "above", "value": "6x", "note": "High."}, True, 6.5, num) == "Above 6x. High."
+    assert rule_flag({"when": "above", "value": "6"}, True, 6.0, num) == ""
+    assert rule_flag({"when": "above", "value": "6"}, False, None, num) == ""
+    assert rule_flag({"when": "not_stated"}, False, None, num) == "Not stated in the document"
+    date = col("date")
+    assert rule_flag({"when": "before", "value": "2027-06-30"}, True, "2026-01", date).startswith("Before 30 Jun 2027")
+    assert rule_flag({"when": "after", "value": "2027-06-30"}, True, "2027", date) == ""
+    assert rule_flag({"when": "contains", "value": "affiliate"}, True, ["Lenders", "Affiliates"], col("list"))
+
+
+def test_questions_must_make_sense():
+    base = {"title": "T", "question": "Q?"}
+    for bad in (
+        {**base, "answer_type": "choice", "options": ["Only one"]},
+        {**base, "answer_type": "text", "flag_rule": {"when": "above", "value": "1"}},
+        {**base, "answer_type": "number", "flag_rule": {"when": "above", "value": "lots"}},
+        {**base, "title": "nul\x00"},
+        {**base, "question": " "},
+    ):
+        with pytest.raises(ValueError):
+            Question(**bad)
+    assert len(STARTER_SETS) == 4 and all(len({q["title"] for q in s["questions"]}) == len(s["questions"]) for s in STARTER_SETS)
