@@ -35,11 +35,9 @@ def _event(conn, space_id: str, epoch: int, text: str, **extra: Any) -> None:
 
 
 def _require_compliance(conn, principal_id: str) -> dict:
-    row = conn.execute("select * from principal where principal_id = %s", (principal_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "unknown principal")
-    if not row.get("active", True):
-        raise HTTPException(403, "account is inactive")
+    from .viewer_access import require_active_principal
+
+    row = require_active_principal(conn, principal_id)
     if not row.get("is_compliance"):
         raise HTTPException(403, "compliance officer authority required")
     return row
@@ -264,14 +262,10 @@ def build_compliance_router(db: Database) -> APIRouter:
     @router.get("/v1/wall-crossings")
     def list_wall_crossings(viewer: str, status: str | None = None, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
+            from .viewer_access import require_active_principal
+
             expire_wall_crossings(conn)
-            person = conn.execute(
-                "select is_compliance, active from principal where principal_id = %s", (viewer,)
-            ).fetchone()
-            if not person:
-                raise HTTPException(404, "unknown principal")
-            if not person.get("active", True):
-                raise HTTPException(403, "account is inactive")
+            person = require_active_principal(conn, viewer)
             if person["is_compliance"]:
                 rows = conn.execute(
                     """
@@ -488,13 +482,9 @@ def build_compliance_router(db: Database) -> APIRouter:
     @router.get("/v1/releases")
     def list_releases(viewer: str, status: str | None = None, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
-            person = conn.execute(
-                "select is_compliance, active from principal where principal_id = %s", (viewer,)
-            ).fetchone()
-            if not person:
-                raise HTTPException(404, "unknown principal")
-            if not person.get("active", True):
-                raise HTTPException(403, "account is inactive")
+            from .viewer_access import require_active_principal
+
+            person = require_active_principal(conn, viewer)
             if person["is_compliance"]:
                 rows = conn.execute(
                     """
@@ -625,11 +615,9 @@ def build_compliance_router(db: Database) -> APIRouter:
           `viewer_permitted`); cross-space source task trees, approvals, and release justifications are never leaked.
         """
         with db.tx() as conn:
-            person = conn.execute("select * from principal where principal_id = %s", (viewer,)).fetchone()
-            if not person:
-                raise HTTPException(404, "unknown principal")
-            if not person.get("active", True):
-                raise HTTPException(403, "account is inactive")
+            from .viewer_access import require_active_principal
+
+            person = require_active_principal(conn, viewer)
             expire_wall_crossings(conn, principal_id=viewer)
             is_comp = bool(person["is_compliance"])
             mine = set(viewer_permitted(conn, viewer))
@@ -960,7 +948,9 @@ def build_compliance_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             if viewer:
                 from .config_common import has_role
+                from .viewer_access import require_active_principal
 
+                require_active_principal(conn, viewer)
                 if not (has_role(conn, viewer, "compliance_admin") or has_role(conn, viewer, "platform_admin")):
                     raise HTTPException(403, "compliance_admin or platform_admin role required")
             return conn.execute(

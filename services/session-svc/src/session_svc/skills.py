@@ -52,8 +52,15 @@ def _clean_single_line(val: str, max_len: int) -> str:
 
 
 def _require_active(conn, principal_id: str) -> dict:
-    p = conn.execute("select * from principal where principal_id = %s", (principal_id,)).fetchone()
-    if not p or not p.get("active", True) or p.get("is_service"):
+    from .viewer_access import require_active_principal
+
+    try:
+        p = require_active_principal(conn, principal_id)
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            raise HTTPException(403, "account is inactive or unauthorized") from exc
+        raise
+    if p.get("is_service"):
         raise HTTPException(403, "account is inactive or unauthorized")
     return p
 

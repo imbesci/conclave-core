@@ -387,11 +387,14 @@ def verify_audit_chain(db: Database, *, verify_blobs: bool = True) -> dict[str, 
 def _require_compliance_actor(conn, actor: str | None) -> None:
     if not actor:
         raise HTTPException(403, "compliance_admin actor required")
-    row = conn.execute(
-        "select active, is_compliance from principal where principal_id = %s", (actor,)
-    ).fetchone()
-    if not row or not row.get("active", True):
-        raise HTTPException(403, "account is inactive")
+    from .viewer_access import require_active_principal
+
+    try:
+        row = require_active_principal(conn, actor)
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            raise HTTPException(403, "account is inactive") from exc
+        raise
     if row.get("is_compliance"):
         return
     has_comp = conn.execute(

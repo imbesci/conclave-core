@@ -558,9 +558,7 @@ def build_spaces_router(db: Database) -> APIRouter:
     def list_spaces(principal_id: str, include_archived: bool = False, _=ServiceCaller) -> list[dict]:
         """The directory: spaces you're in (with live working/idle activity status), plus joinable division spaces."""
         with db.tx() as conn:
-            person = _principal(conn, principal_id)
-            if not person.get("active", True):
-                raise HTTPException(403, "account is inactive")
+            person = require_active_principal(conn, principal_id)
             expire_wall_crossings(conn, principal_id=principal_id)
             readable = sorted(viewer_permitted(conn, principal_id))
             mine_rows = conn.execute(

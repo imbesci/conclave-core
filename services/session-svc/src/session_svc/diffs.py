@@ -350,9 +350,9 @@ def build_diffs_router(db, _space_fn) -> APIRouter:
     ) -> dict:
         """Compare two playbook runs side-by-side with numeric deltas, added/removed sources, and line diff."""
         with db.tx() as conn:
-            p = conn.execute("select active from principal where principal_id = %s", (viewer,)).fetchone()
-            if not p or not p.get("active", True):
-                raise HTTPException(403, "account is inactive")
+            from .viewer_access import require_active_principal
+
+            require_active_principal(conn, viewer)
             expire_wall_crossings(conn, principal_id=viewer)
             pb = conn.execute("select * from playbook where playbook_id = %s", (playbook_id,)).fetchone()
             if not pb or not can_view_playbook(conn, pb, viewer):

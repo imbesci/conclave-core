@@ -23,7 +23,7 @@ from .config_api import (
     evaluate_approval_policies,
     has_role,
 )
-from .helpers import _context_label_set, _principal, _space, _task
+from .helpers import _context_label_set, _space, _task
 from .send_gate import approval_requested, may_send, require_passed_approval
 
 
@@ -332,9 +332,9 @@ def build_approvals_router(db: Database) -> APIRouter:
     def inbox(principal_id: str, _=ServiceCaller) -> dict:
         """Cross-space inbox: pending approvals (including multi-stage & peer 4-eyes), recently finished tasks, and mentions."""
         with db.tx() as conn:
-            person = _principal(conn, principal_id)
-            if not person.get("active", True):
-                raise HTTPException(403, "account is inactive")
+            from .viewer_access import require_active_principal
+
+            person = require_active_principal(conn, principal_id)
             expire_wall_crossings(conn, principal_id=principal_id)
             expire_pending_approvals(conn)
             mine = viewer_permitted(conn, principal_id)

@@ -277,6 +277,50 @@ def test_deactivated_account_refused_everywhere(apps):
     assert s.post(f"/v1/spaces/{room}/python-session/reset", json={"actor": alice}).status_code == 403
     assert s.get("/v1/approvals", params={"principal_id": alice}).status_code == 403
     assert s.get("/v1/principals", params={"viewer": alice}).status_code == 403
+    assert s.get("/v1/barriers/conflicts", params={"viewer": alice}).status_code == 403
+
+
+def test_expired_wall_crossing_hides_division_space_playbooks_immediately(apps):
+    """Sweep finding: can_view_playbook must expire overdue wall-crossings before checking space_member."""
+    s = apps["session"]
+    t = _tag()
+    g_pub = f"pb_pub_{t}"
+    s.post("/v1/groups", json={"group_id": g_pub, "display_name": g_pub, "allow_release": True}).raise_for_status()
+    owner, crossed, comp = f"pb_owner_{t}", f"pb_crossed_{t}", f"pb_comp_{t}"
+    s.post("/v1/principals", json={"principal_id": owner, "display_name": "PB Owner", "barrier": "public", "groups": [g_pub]}).raise_for_status()
+    s.post("/v1/principals", json={"principal_id": crossed, "display_name": "PB Crossed", "barrier": "private", "groups": [g_pub]}).raise_for_status()
+    s.post("/v1/principals", json={"principal_id": comp, "display_name": "PB Comp", "is_compliance": True, "groups": [g_pub]}).raise_for_status()
+
+    div_space = s.post(
+        "/v1/spaces",
+        json={"kind": "division", "name": f"PBDiv {t}", "created_by": owner, "admission": [[g_pub]], "members": [owner]},
+    ).json()["space_id"]
+    pb_id = s.post(
+        "/v1/playbooks",
+        json={
+            "actor": "system",
+            "space_id": div_space,
+            "slug": f"pb-wc-{t}",
+            "name": f"WC Playbook {t}",
+            "prompt_template": "Summarize the latest update",
+            "role": "lead",
+        },
+    ).json()["playbook_id"]
+
+    wc_id = s.post(
+        "/v1/wall-crossings",
+        json={"principal_id": crossed, "space_id": div_space, "requested_by": owner, "purpose": "deal", "duration_hours": 1},
+    ).json()["crossing_id"]
+    s.post(f"/v1/wall-crossings/{wc_id}/decide", json={"approver": comp, "allow": True, "auto_join": True}).raise_for_status()
+
+    # While active, crossed sees the playbook
+    assert s.get(f"/v1/playbooks/{pb_id}", params={"viewer": crossed}).status_code == 200
+    assert pb_id in [p["playbook_id"] for p in s.get("/v1/playbooks", params={"viewer": crossed}).json()]
+
+    # Immediately after expiry, FIRST call to /v1/playbooks refuses access
+    _expire(wc_id)
+    assert pb_id not in [p["playbook_id"] for p in s.get("/v1/playbooks", params={"viewer": crossed}).json()]
+    assert s.get(f"/v1/playbooks/{pb_id}", params={"viewer": crossed}).status_code == 404
 
 
 def assert_status(resp, expected: int) -> None:
