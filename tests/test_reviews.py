@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 
 import pytest
@@ -256,6 +257,169 @@ def test_a_version_saved_meanwhile_is_never_overwritten_and_edits_can_be_reappli
     assert s.post(f"/v1/spaces/{room}/reviews/{rid}/reapply", json={"actor": world["ada"]}).status_code == 409
 
 
+def test_concurrent_apply_comments_and_db_unique_index_enforce_one_active_review(apps, world):
+    """Concurrent POST /reviews requests serialize to [201, 409], backed by a partial unique index in Postgres."""
+    from psycopg.errors import UniqueViolation
+    from session_svc.app import db
+
+    s = apps["session"]
+    room = _room(s, world, "ada", "bo")
+    art = _make(s, room, world["ada"])["artifact_id"]
+    c1 = _comment(s, room, art, world["ada"], "Update leverage to 4.8x", TEXT).json()["comment_id"]
+
+    barrier = threading.Barrier(2)
+    statuses: list[int] = [0, 0]
+
+    def _call(idx: int) -> None:
+        barrier.wait()
+        resp = _apply(s, room, art, world["ada"], [c1])
+        statuses[idx] = resp.status_code
+
+    t1 = threading.Thread(target=_call, args=(0,))
+    t2 = threading.Thread(target=_call, args=(1,))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert sorted(statuses) == [201, 409], f"Expected [201, 409], got {statuses}"
+
+    # Verify the database itself enforces at most one active review per document series.
+    with db.tx() as conn:
+        active = conn.execute(
+            "select review_id from artifact_review where space_id = %s and series_id = %s and status in ('running', 'ready', 'applying')",
+            (room, art),
+        ).fetchall()
+        assert len(active) == 1
+        with pytest.raises(UniqueViolation), conn.transaction():
+            conn.execute(
+                """insert into artifact_review
+                     (review_id, space_id, epoch, label_ids, series_id, artifact_id, requested_by, role, comment_ids, status)
+                   values (%s, %s, 1, '{}', %s, %s, %s, 'lead', %s, 'ready')""",
+                (f"rvw_dup_{uuid.uuid4().hex[:8]}", room, art, art, world["ada"], [c1]),
+            )
+
+
+def test_reapply_uses_only_still_open_comments_and_respects_archive_and_active_reviews(apps, world):
+    """Reapply refuses when all comments are resolved, prunes resolved comments when some stay open, and respects active runs and archive."""
+    from session_svc.app import db
+
+    s = apps["session"]
+    # 1. All comments resolved -> reapply returns 409 and does not create a new version.
+    room = _room(s, world, "ada", "bo")
+    art = _make(s, room, world["ada"])["artifact_id"]
+    c1 = _comment(s, room, art, world["ada"], "4.8x", TEXT).json()["comment_id"]
+    rid = _apply(s, room, art, world["ada"], [c1]).json()["review_id"]
+    s.post(f"/v1/spaces/{room}/artifacts/{art}/edits", json={"actor": world["bo"], "content": NOTE.replace("weak", "thin")}).raise_for_status()
+    _answer(s, rid, [{"comment": 1, "edits": [{"ref": "L3", "old": "4.2x", "new": "4.8x"}]}])
+    assert _review(s, room, rid, world["ada"])["status"] == "stale"
+    s.patch(f"/v1/spaces/{room}/artifacts/{art}/comments/{c1}", json={"actor": world["ada"], "status": "resolved"}).raise_for_status()
+    r = s.post(f"/v1/spaces/{room}/reviews/{rid}/reapply", json={"actor": world["ada"]})
+    assert r.status_code == 409, r.text
+
+    # 2. Two comments, one resolved before reapply -> only the still-open comment is applied.
+    room2 = _room(s, world, "ada", "bo")
+    art2 = _make(s, room2, world["ada"])["artifact_id"]
+    ca = _comment(s, room2, art2, world["ada"], "4.8x", TEXT).json()["comment_id"]
+    cb = _comment(s, room2, art2, world["bo"], "Make coverage solid", {"kind": "text", "quote": "Coverage is weak."}).json()["comment_id"]
+    rid2 = _apply(s, room2, art2, world["ada"], [ca, cb]).json()["review_id"]
+    s.post(f"/v1/spaces/{room2}/artifacts/{art2}/edits", json={"actor": world["bo"], "content": NOTE + "\nExtra note.\n"}).raise_for_status()
+    _answer(
+        s,
+        rid2,
+        [
+            {"comment": 1, "edits": [{"ref": "L3", "old": "4.2x", "new": "4.8x"}]},
+            {"comment": 2, "edits": [{"ref": "L5", "old": "Coverage is weak.", "new": "Coverage is solid."}]},
+        ],
+    )
+    assert _review(s, room2, rid2, world["ada"])["status"] == "stale"
+    s.patch(f"/v1/spaces/{room2}/artifacts/{art2}/comments/{ca}", json={"actor": world["ada"], "status": "resolved"}).raise_for_status()
+
+    # While another review is active on the same series, reapply is blocked with 409.
+    blocker = _apply(s, room2, art2, world["bo"], [cb]).json()["review_id"]
+    assert s.post(f"/v1/spaces/{room2}/reviews/{rid2}/reapply", json={"actor": world["ada"]}).status_code == 409
+    s.post(f"/v1/spaces/{room2}/reviews/{blocker}/cancel", json={"actor": world["bo"]}).raise_for_status()
+
+    # While the space is archived, reapply is blocked with 409.
+    with db.tx() as conn:
+        conn.execute("update space set archived_at = now() where space_id = %s", (room2,))
+    assert s.post(f"/v1/spaces/{room2}/reviews/{rid2}/reapply", json={"actor": world["ada"]}).status_code == 409
+    with db.tx() as conn:
+        conn.execute("update space set archived_at = null where space_id = %s", (room2,))
+
+    # Now reapply succeeds and applies ONLY cb (not resolved ca).
+    reapplied = s.post(f"/v1/spaces/{room2}/reviews/{rid2}/reapply", json={"actor": world["ada"]})
+    assert reapplied.status_code == 200, reapplied.text
+    body = reapplied.json()
+    assert body["status"] == "done" and body["comment_ids"] == [cb]
+    detail = s.get(f"/v1/spaces/{room2}/artifacts/{body['new_artifact_id']}/detail", params={"viewer": world["ada"]}).json()
+    content = detail["artifact"]["inline_content"]
+    assert "4.2x" in content and "4.8x" not in content
+    assert "Coverage is solid." in content and "Extra note." in content
+
+
+def test_dead_worker_reviews_do_not_block_document_forever(apps, world):
+    """A review whose agent or edge worker died is reaped to failed so the next apply_comments is unblocked."""
+    from session_svc.app import db
+
+    s = apps["session"]
+    room = _room(s, world, "ada", "bo")
+    art = _stored(s, room, world["ada"], "memo.docx", "docx")["artifact_id"]
+    c1 = _comment(s, room, art, world["ada"], "4.8x", {"kind": "paragraph", "ref": "p1", "quote": "4.2x"}).json()["comment_id"]
+    blocks = [{"ref": "p1", "text": "Leverage was 4.2x"}]
+
+    # 1. Agent task failed without notifying review -> reaped immediately.
+    r1 = _apply(s, room, art, world["ada"], [c1], blocks=blocks).json()["review_id"]
+    run1 = _claim(s, r1)
+    with db.tx() as conn:
+        conn.execute("update task set status = 'failed', ended_at = now() where task_id = %s", (run1["task_id"],))
+    r2_resp = _apply(s, room, art, world["ada"], [c1], blocks=blocks)
+    assert r2_resp.status_code == 201, r2_resp.text
+    r2 = r2_resp.json()["review_id"]
+    assert _review(s, room, r1, world["ada"])["status"] == "failed"
+
+    # 2. Agent run hung silently for >30 min -> reaped.
+    with db.tx() as conn:
+        conn.execute("update artifact_review set updated_at = now() - interval '35 minutes' where review_id = %s", (r2,))
+    r3_resp = _apply(s, room, art, world["ada"], [c1], blocks=blocks)
+    assert r3_resp.status_code == 201, r3_resp.text
+    r3 = r3_resp.json()["review_id"]
+    assert _review(s, room, r2, world["ada"])["status"] == "failed"
+
+    # 3. Edge worker claimed review; active lease still blocks (409), brief 1s expiry with retries left still blocks (409),
+    #    exhausted attempts with expired lease -> reaped (201).
+    _answer(s, r3, [{"comment": 1, "edits": [{"ref": "p1", "old": "4.2x", "new": "4.8x"}]}])
+    s.post("/v1/reviews/claim", json={"limit": 10}).raise_for_status()
+    assert _apply(s, room, art, world["ada"], [c1], blocks=blocks).status_code == 409
+    with db.tx() as conn:
+        conn.execute("update artifact_review set lease_until = now() - interval '1 second' where review_id = %s", (r3,))
+    assert _apply(s, room, art, world["ada"], [c1], blocks=blocks).status_code == 409
+    with db.tx() as conn:
+        conn.execute("update artifact_review set attempts = 3, lease_until = now() - interval '5 seconds' where review_id = %s", (r3,))
+    r4_resp = _apply(s, room, art, world["ada"], [c1], blocks=blocks)
+    assert r4_resp.status_code == 201, r4_resp.text
+    r4 = r4_resp.json()["review_id"]
+    assert _review(s, room, r3, world["ada"])["status"] == "failed"
+
+    # 4. Edge worker vanished while 'applying' (attempts=1, lease expired > LEASE_SECONDS ago) -> reaped.
+    _answer(s, r4, [{"comment": 1, "edits": [{"ref": "p1", "old": "4.2x", "new": "4.8x"}]}])
+    s.post("/v1/reviews/claim", json={"limit": 10}).raise_for_status()
+    with db.tx() as conn:
+        conn.execute("update artifact_review set lease_until = now() - interval '5 minutes' where review_id = %s", (r4,))
+    r5_resp = _apply(s, room, art, world["ada"], [c1], blocks=blocks)
+    assert r5_resp.status_code == 201, r5_resp.text
+    r5 = r5_resp.json()["review_id"]
+    assert _review(s, room, r4, world["ada"])["status"] == "failed"
+
+    # 5. Review left unclaimed in 'ready' for >6 min (edge worker never came up) -> reaped.
+    _answer(s, r5, [{"comment": 1, "edits": [{"ref": "p1", "old": "4.2x", "new": "4.8x"}]}])
+    with db.tx() as conn:
+        conn.execute("update artifact_review set updated_at = now() - interval '10 minutes' where review_id = %s", (r5,))
+    r6_resp = _apply(s, room, art, world["ada"], [c1], blocks=blocks)
+    assert r6_resp.status_code == 201, r6_resp.text
+    assert _review(s, room, r5, world["ada"])["status"] == "failed"
+
+
 def test_who_may_apply_and_what_the_result_carries(apps, world):
     s = apps["session"]
     room = _room(s, world, "ada", "bo")
@@ -366,6 +530,39 @@ def test_chart_edits_go_through_the_chart_checks(apps, world):
     assert [c["status"] for c in end["changes"]] == ["applied", "applied", "refused"]
     spec = json.loads(s.get(f"/v1/spaces/{room}/artifacts/{end['new_artifact_id']}/detail", params={"viewer": world["ada"]}).json()["artifact"]["inline_content"])
     assert [(r["year"], r["lev"]) for r in spec["data"]] == [("FY24", 4.2), ("FY25", 4.1), ("FY26", 3.5)]
+
+
+def test_chart_and_text_edits_refuse_non_finite_numbers_and_bad_edits():
+    from session_svc.text_edits import apply_chart_edits, apply_text_edits
+
+    updated, outcomes = apply_chart_edits(
+        json.dumps(CHART),
+        [
+            {"ref": "data:0:lev", "old": "4.2", "new": "1e500"},
+            {"ref": "data:0:lev", "old": "4.2", "new": "NaN"},
+            {"ref": "data:0:lev", "old": "4.2", "new": "Infinity"},
+            {"ref": "data:1:lev", "old": "3.9", "action": "insert_after", "new": '{"year": "FY26", "lev": Infinity}'},
+            {"ref": "data:1:lev", "old": "3.9", "action": "bogus", "new": "4.0"},
+            "not-a-dict",  # type: ignore[list-item]
+            {"ref": "data:1:lev", "old": "3.9", "new": "4.5"},
+        ],
+    )
+    assert [o["status"] for o in outcomes] == ["refused"] * 6 + ["applied"], outcomes
+    assert all(o["reason"] for o in outcomes[:6])
+    spec = json.loads(updated)
+    assert [(r["year"], r["lev"]) for r in spec["data"]] == [("FY24", 4.2), ("FY25", 4.5)]
+
+    new_text, text_outcomes = apply_text_edits(
+        NOTE,
+        [
+            "not-a-dict",  # type: ignore[list-item]
+            {"ref": "L3", "old": "4.2x", "new": "4.9x", "action": "bogus"},
+            {"ref": "L3", "old": "4.2x", "new": "4.8x"},
+        ],
+        paragraphs=True,
+    )
+    assert [o["status"] for o in text_outcomes] == ["refused", "refused", "applied"]
+    assert "4.8x at close." in new_text
 
 
 def test_pdf_comments_go_to_the_document_it_was_made_from(apps, world):

@@ -455,9 +455,64 @@ def build_reviews_router(db: Database) -> APIRouter:
             raise HTTPException(404, "unknown review")
         return r, space, mem, mine
 
+    def _reap_dead_reviews(conn, space_id: str, series_id: str) -> list[dict]:
+        """Fail active reviews whose worker died so they never block the document forever; return those still alive."""
+        active = conn.execute(
+            """select r.*,
+                      (r.lease_until is not null and r.lease_until < now()) as lease_expired,
+                      (r.lease_until is not null and r.lease_until < now() - make_interval(secs => %s)) as lease_abandoned,
+                      (r.updated_at < now() - make_interval(secs => %s)) as ready_abandoned,
+                      (r.updated_at < now() - make_interval(secs => %s)) as run_abandoned
+               from artifact_review r
+               where r.space_id = %s and r.series_id = %s and r.status = any(%s)
+               for update""",
+            (LEASE_SECONDS, LEASE_SECONDS * MAX_ATTEMPTS, 1800, space_id, series_id, list(ACTIVE)),
+        ).fetchall()
+        alive: list[dict] = []
+        for b in active:
+            status = b["status"]
+            dead = False
+            if status == "applying":
+                dead = (
+                    (b["attempts"] >= MAX_ATTEMPTS and b["lease_expired"])
+                    or b["lease_abandoned"]
+                    or (b["lease_until"] is None and b["ready_abandoned"])
+                )
+            elif status == "ready":
+                dead = b["attempts"] >= MAX_ATTEMPTS or b["ready_abandoned"]
+            elif status == "running":
+                if b["run_abandoned"]:
+                    dead = True
+                else:
+                    launches = conn.execute(
+                        """select l.status as launch_status,
+                                  (l.status = 'claimed' and l.claimed_at < now() - make_interval(secs => %s)) as claim_abandoned,
+                                  t.status as task_status
+                           from agent_launch l
+                           left join task t on t.task_id = l.task_id
+                           where l.purpose = %s and l.purpose_ref = %s""",
+                        (LEASE_SECONDS * MAX_ATTEMPTS, PURPOSE, b["review_id"]),
+                    ).fetchall()
+                    if launches and all(
+                        row["launch_status"] in ("failed", "cancelled")
+                        or row["claim_abandoned"]
+                        or (row["task_status"] is not None and row["task_status"] != "running")
+                        for row in launches
+                    ):
+                        dead = True
+            if dead:
+                if status == "running":
+                    cancel_runs(conn, purpose_ref=b["review_id"])
+                _fail(conn, b, "This review stopped responding before it finished. Try applying the comments again.")
+            else:
+                alive.append(b)
+        return alive
+
     @router.post("/v1/spaces/{space_id}/artifacts/{artifact_id}/reviews", status_code=201)
     def apply_comments(space_id: str, artifact_id: str, body: ApplyIn, _=EdgeOrCoreCaller) -> dict:
         """Ask an agent for the edits that settle these comments."""
+        from psycopg.errors import UniqueViolation
+
         _reject_nul(space_id, artifact_id, body.model_dump())
         wanted = list(dict.fromkeys(body.comment_ids))
         with db.tx() as conn:
@@ -467,6 +522,8 @@ def build_reviews_router(db: Database) -> APIRouter:
             mode = _mode(art)
             if mode not in TEXT_MODES | OFFICE_MODES:
                 raise HTTPException(400, "comments can't be applied to this type of document")
+            # Serialize review starts on this document series before checking active runs.
+            conn.execute("select artifact_id from artifact where series_id = %s for update", (art["series_id"],))
             # An agent sees only what everyone in the room may see now, so the same goes for what it is asked to edit.
             epoch = int(space["current_epoch"])
             permitted = set(epoch_info(conn, space_id, epoch)["permitted_label_ids"])
@@ -488,11 +545,7 @@ def build_reviews_router(db: Database) -> APIRouter:
             if any(i not in found for i in wanted):
                 raise HTTPException(409, "Some of these comments were resolved, deleted, or can't be used by the agent. Refresh and try again.")
             comments = [found[i] for i in wanted]
-            busy = conn.execute(
-                "select * from artifact_review where space_id = %s and series_id = %s and status = any(%s)",
-                (space_id, art["series_id"], list(ACTIVE)),
-            ).fetchall()
-            if any(label_set_readable(b["label_ids"], mine) for b in busy):
+            if _reap_dead_reviews(conn, space_id, art["series_id"]):
                 raise HTTPException(409, "Comments are already being applied to this document. Wait for that to finish.")
 
             if art["inline_content"] is not None or body.content is not None:
@@ -511,15 +564,19 @@ def build_reviews_router(db: Database) -> APIRouter:
             review_id = new_id("rvw")
             labels = sorted({*(art["label_ids"] or []), *comment_labels(comments)})
             conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))
-            review = conn.execute(
-                """insert into artifact_review
-                     (review_id, space_id, epoch, label_ids, series_id, artifact_id, requested_by, role, instruction, comment_ids)
-                   values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) returning *""",
-                (
-                    review_id, space_id, epoch, labels, art["series_id"], artifact_id, body.actor, body.role,
-                    body.instruction.strip(), wanted,
-                ),
-            ).fetchone()
+            try:
+                with conn.transaction():
+                    review = conn.execute(
+                        """insert into artifact_review
+                             (review_id, space_id, epoch, label_ids, series_id, artifact_id, requested_by, role, instruction, comment_ids)
+                           values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) returning *""",
+                        (
+                            review_id, space_id, epoch, labels, art["series_id"], artifact_id, body.actor, body.role,
+                            body.instruction.strip(), wanted,
+                        ),
+                    ).fetchone()
+            except UniqueViolation as exc:
+                raise HTTPException(409, "Comments are already being applied to this document. Wait for that to finish.") from exc
             enqueue_run(
                 conn,
                 space_id=space_id,
@@ -575,19 +632,74 @@ def build_reviews_router(db: Database) -> APIRouter:
     @router.post("/v1/spaces/{space_id}/reviews/{review_id}/reapply")
     def reapply(space_id: str, review_id: str, body: ActorIn, _=EdgeOrCoreCaller) -> dict:
         """Put the same edits into the newest version, after somebody else saved one first. Edits that no longer fit are refused."""
+        from psycopg.errors import UniqueViolation
+
         _reject_nul(space_id, review_id, body.actor)
         with db.tx() as conn:
+            preview, *_ = _visible(conn, space_id, review_id, body.actor, lock=False)
+            # Lock the document series before locking artifact_review to match apply_comments and prevent deadlocks.
+            conn.execute("select artifact_id from artifact where series_id = %s for update", (preview["series_id"],))
             r, space, mem, mine = _visible(conn, space_id, review_id, body.actor, lock=True)
+            if space.get("archived_at") is not None:
+                raise HTTPException(409, "this session is archived; unarchive it to apply comments")
             if r["status"] != "stale":
                 raise HTTPException(409, "There is nothing to apply again.")
+            if space["current_epoch"] != r["epoch"]:
+                raise HTTPException(409, "The people in this room changed since these edits were prepared. Apply the comments again.")
+            if _reap_dead_reviews(conn, space_id, r["series_id"]):
+                raise HTTPException(409, "Comments are already being applied to this document. Wait for that to finish.")
             top = latest_version(conn, space, mem, r["series_id"], mine)
             permitted = set(epoch_info(conn, space_id, int(space["current_epoch"]))["permitted_label_ids"])
-            if not label_set_readable(top["label_ids"], permitted):
+            since = _room_file_min_epoch(conn, space)
+            if (space["kind"] == "private" and top["epoch"] < since) or not label_set_readable(top["label_ids"], permitted):
                 raise HTTPException(403, "The newest version can't be changed by the agent in this room.")
-            r = _set(
-                conn, {**r, "requested_by": body.actor}, "running", artifact_id=top["artifact_id"], requested_by=body.actor,
-                label_ids=sorted({*r["label_ids"], *(top["label_ids"] or [])}), attempts=0,
+            c_series = [
+                row["series_id"]
+                for row in conn.execute(
+                    "select distinct series_id from artifact_comment where space_id = %s and comment_id = any(%s)",
+                    (space_id, r["comment_ids"]),
+                ).fetchall()
+            ]
+            found = (
+                {
+                    c["comment_id"]: c
+                    for c in load_comments(
+                        conn, space_id, c_series, min_epoch=since, readers=[mine, permitted], open_only=True, limit=1000
+                    )
+                }
+                if c_series
+                else {}
             )
+            still_open = [cid for cid in r["comment_ids"] if cid in found]
+            if not still_open:
+                raise HTTPException(409, "All of these comments have already been resolved, deleted, or can't be applied now.")
+            proposal = r["proposal"]
+            if len(still_open) < len(r["comment_ids"]) and isinstance(proposal, dict):
+                new_index = {cid: idx for idx, cid in enumerate(still_open, start=1)}
+                kept = []
+                for item in proposal.get("comments", []):
+                    old_idx = item.get("comment")
+                    if isinstance(old_idx, int) and 1 <= old_idx <= len(r["comment_ids"]):
+                        cid = r["comment_ids"][old_idx - 1]
+                        if cid in new_index:
+                            kept.append({**item, "comment": new_index[cid]})
+                proposal = {**proposal, "comments": kept}
+            try:
+                with conn.transaction():
+                    r = _set(
+                        conn, {**r, "requested_by": body.actor}, "running",
+                        artifact_id=top["artifact_id"],
+                        requested_by=body.actor,
+                        comment_ids=still_open,
+                        proposal=proposal,
+                        changes=[],
+                        error=None,
+                        lease_until=None,
+                        label_ids=sorted({*r["label_ids"], *(top["label_ids"] or [])}),
+                        attempts=0,
+                    )
+            except UniqueViolation as exc:
+                raise HTTPException(409, "Comments are already being applied to this document. Wait for that to finish.") from exc
             return _shown(conn, _go(conn, r))
 
     # ------------------------------------------------------------ the edge writes Office and stored text files
