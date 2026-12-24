@@ -51,6 +51,7 @@ class PlatformConfigIn(BaseModel):
     disabled_servers: list[str] | None = None
     disabled_tools: list[str] | None = None
     export_deny_regex: str | None = None
+    verification_floor: Literal["off", "on", "required"] | None = None
 
 
 class ConnectorIn(BaseModel):
@@ -199,9 +200,10 @@ def build_platform_config_router(db: Database) -> APIRouter:
                     body.specialist_model,
                     body.max_task_runtime_seconds,
                     body.max_concurrent_tasks_per_room,
+                    body.verification_floor,
                 )
             ):
-                raise HTTPException(403, "platform_admin role required for model and runtime limits")
+                raise HTTPException(403, "platform_admin role required for model, runtime and answer-checking settings")
             if (
                 body.default_label_mode == "per_person"
                 and cur["default_label_mode"] == "strict"
@@ -238,9 +240,9 @@ def build_platform_config_router(db: Database) -> APIRouter:
                 insert into platform_config (
                   model_provider, lead_model, specialist_model, default_label_mode, max_task_runtime_seconds,
                   max_concurrent_tasks_per_room, actions_frozen, disabled_servers, disabled_tools,
-                  export_deny_regex, changed_by, reason
+                  export_deny_regex, verification_floor, changed_by, reason
                 )
-                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 returning *
                 """,
                 (
@@ -260,6 +262,7 @@ def build_platform_config_router(db: Database) -> APIRouter:
                     body.export_deny_regex
                     if body.export_deny_regex is not None
                     else cur["export_deny_regex"],
+                    body.verification_floor if body.verification_floor is not None else cur["verification_floor"],
                     body.actor,
                     body.reason,
                 ),

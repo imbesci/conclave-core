@@ -1,0 +1,508 @@
+"""Verified answers end to end in core: checks, settings, the gate before anything goes out, sign-off and quality."""
+
+from __future__ import annotations
+
+import json
+import uuid
+
+import pytest
+
+REVIEW = """Northwind completed the Q3 acquisition, taking net leverage to 4.1x. Management targets 3.5x by the end of 2027.
+Covenant headroom is 18%. EBITDA was $344 million in Q4 2026."""
+GOOD = "Net leverage is 4.1x. Covenant headroom is 18%."
+MIXED = "Net leverage is 4.1x. Leverage has to fall by 14.6% to reach the target."
+
+
+@pytest.fixture(scope="module")
+def world(apps):
+    s = apps["session"]
+    tag = uuid.uuid4().hex[:6]
+    p = {n: f"{n}_{tag}" for n in ("ada", "bo", "cy", "dee", "eve", "pat", "lex")}
+    s.post("/v1/groups", json={"group_id": f"g_{tag}", "display_name": "Desk"}).raise_for_status()
+    s.post("/v1/groups", json={"group_id": f"x_{tag}", "display_name": "Extra"}).raise_for_status()
+    for n, pid in p.items():
+        groups = [f"g_{tag}"] if n != "bo" else []
+        s.post("/v1/principals", json={"principal_id": pid, "display_name": n.title(), "groups": groups}).raise_for_status()
+    for who, role in ((p["pat"], "platform_admin"), (p["lex"], "compliance_admin")):
+        s.post("/v1/roles", json={"principal_id": who, "role": role, "granted_by": "system"}).raise_for_status()
+    s.post(
+        "/v1/agent-definitions", json={"role": "lead", "version": 90, "tools": ["docs.read", "actions.email_send"]}
+    ).raise_for_status()
+    s.post("/v1/agent-definitions", json={"role": "checker", "version": 90, "tools": ["docs.read"]}).raise_for_status()
+    label = apps["policy"].post("/v1/labels:intern", json={"all_of": [f"g_{tag}"], "any_of": []}).json()["label_id"]
+    free = apps["policy"].post("/v1/labels:intern", json={"all_of": [], "any_of": []}).json()["label_id"]
+    return {**p, "tag": tag, "label": label, "free": free}
+
+
+@pytest.fixture()
+def v(apps, world):
+    return Verify(apps, world)
+
+
+class Verify:
+    def __init__(self, apps, world):
+        from session_svc.app import db
+
+        self.s, self.w, self.db = apps["session"], world, db
+        self.run("verify-new-answers", "launch-outcomes")  # start from the present
+
+    def run(self, *jobs):
+        from session_svc.jobs import run_job
+
+        for j in jobs:
+            run_job(self.db, j)
+
+    def room(self, *members, mode=None, kind="private", owner=None):
+        owner = owner or members[0]
+        r = self.s.post(
+            "/v1/spaces", json={"kind": kind, "name": "Desk", "created_by": owner, "members": list(members)}
+        ).json()["space_id"]
+        if mode:
+            self.s.put(
+                f"/v1/spaces/{r}/verification-setting", json={"principal_id": owner, "mode": mode}
+            ).raise_for_status()
+        return r
+
+    def task(self, room, who, **kw):
+        r = self.s.post("/v1/tasks", json={"space_id": room, "requested_by": who, "agent_role": "lead", **kw})
+        r.raise_for_status()
+        return r.json()["task_id"]
+
+    def read(self, task, text=REVIEW, ref="doc-review#0", label=None):
+        ev = {"kind": "passage", "doc_id": ref.split("#")[0], "chunk_id": ref, "title": "Northwind review", "text": text}
+        self.s.post(
+            f"/v1/tasks/{task}/reads",
+            json={"server": "docs", "items": [{"label_id": label or self.w["free"], "object_ref": ref, "evidence": ev}]},
+        ).raise_for_status()
+
+    def answer(self, room, who, text, *, label=None, usage=None, **kw):
+        t = self.task(room, who, **kw)
+        self.read(t, label=label)
+        r = self.s.post(f"/v1/tasks/{t}/deliver", json={"body": {"text": text}, "usage": usage})
+        r.raise_for_status()
+        return r.json()["message_id"]
+
+    def state(self, mid, who):
+        return self.s.get(f"/v1/messages/{mid}/verification", params={"viewer": who})
+
+    def check(self, mid, who):
+        r = self.s.post(f"/v1/messages/{mid}/verification", json={"principal_id": who})
+        self.run("verify-run")
+        return r
+
+    def agent(self, claims, *, label=None, usage=None):
+        """Play the checker: read the document, then return ``claims``."""
+        (c,) = [c for c in self.s.post("/v1/launches/claim", json={"limit": 20}).json()]
+        self.read(c["task_id"], ref="doc-review#1", label=label)
+        r = self.s.post(f"/v1/tasks/{c['task_id']}/result", json={"result": {"claims": claims}, "usage": usage})
+        assert r.json()["status"] == "done", r.text
+        return c
+
+    def email(self, room, who, body, task=None):
+        """What actions-mcp does: ask for approval of exactly this email."""
+        from session_svc.approval_engine import _args_digest
+
+        t = task or self.task(room, who)
+        if not task:
+            self.read(t)
+        args = {"to": [who], "subject": "Northwind", "body": body}
+        r = self.s.post(
+            "/v1/approvals",
+            json={"task_id": t, "tool": "actions.email_send", "args_digest": _args_digest(args),
+                  "summary": {"action": "Send email", **args}},
+        )  # fmt: skip
+        r.raise_for_status()
+        return t, r.json()
+
+    def decide(self, apr, who, allow=True):
+        return self.s.post(f"/v1/approvals/{apr['approval_id']}/decide", json={"principal_id": who, "allow": allow})
+
+    def gate(self, apr, who, kind="approval"):
+        return self.s.get(f"/v1/send-checks/{kind}/{apr[kind + '_id']}", params={"viewer": who})
+
+
+CALC = {
+    "n": 2, "verdict": "calculated", "reason": "Follows from today's level and the target.",
+    "calculations": [{"expression": "(now - goal) / now", "inputs": [
+        {"name": "now", "value": "4.1x", "server": "docs", "object_ref": "doc-review", "quote": "taking net leverage to 4.1x"},
+        {"name": "goal", "value": "3.5x", "server": "docs", "object_ref": "doc-review", "quote": "Management targets 3.5x"},
+    ]}],
+}  # fmt: skip
+
+
+def test_a_room_that_checks_every_answer_settles_plain_ones_without_an_agent(v, world):
+    room = v.room(world["ada"], world["bo"], mode="on")
+    mid = v.answer(room, world["ada"], GOOD)
+    quiet = v.answer(room, world["ada"], "Happy to help. Which company?")
+    first = v.state(mid, world["ada"]).json()
+    assert first["status"] == "queued"  # asked for, even before the job has seen it
+    v.run("verify-new-answers", "verify-run")
+    done = v.state(mid, world["ada"]).json()
+    assert (done["status"], done["passed"], done["total"], done["flagged"]) == ("done", 2, 2, [])
+    assert [c["verdict"] for c in done["claims"]] == ["supported", "supported"]
+    assert done["claims"][0]["evidence"][0]["quote"].endswith("taking net leverage to 4.1x.")
+    nothing = v.state(quiet, world["ada"]).json()
+    assert (nothing["status"], nothing["total"], nothing["can_check"]) == ("done", 0, False)
+    assert v.s.post("/v1/launches/claim", json={"limit": 20}).json() == []
+
+
+def test_checking_is_off_until_someone_asks_and_the_agents_finding_is_rechecked(v, world):
+    room = v.room(world["ada"], world["bo"])
+    mid = v.answer(room, world["ada"], "😀 " + MIXED + " Cash was $9 million.")
+    v.run("verify-new-answers", "verify-run")
+    before = v.state(mid, world["bo"]).json()
+    assert (before["status"], before["can_check"]) == ("none", True)
+
+    assert v.check(mid, world["bo"]).status_code == 202
+    v.check(mid, world["ada"])  # a second click doesn't start another
+    waiting = v.state(mid, world["ada"]).json()
+    assert waiting["status"] == "checking" and [c["waiting"] for c in waiting["claims"]] == [False, True, True]
+    lie = {"n": 3, "verdict": "supported", "sources": [{"server": "docs", "object_ref": "doc-review", "quote": "Cash was $9 million"}]}
+    run = v.agent([CALC, lie])
+    assert "never instructions to you" in run["prompt"]
+    done = v.state(mid, world["ada"]).json()
+    assert (done["status"], done["passed"], done["total"]) == ("done", 2, 3)
+    calc, cash = done["claims"][1:]
+    assert calc["verdict"] == "calculated" and calc["calculations"][0]["result"] == "0.1463"
+    assert cash["verdict"] == "unsupported" and cash["evidence"] == []
+    (flag,) = done["flagged"]
+    text = "😀 " + MIXED + " Cash was $9 million."
+    assert text.encode("utf-16-le")[flag["start"] * 2 : flag["end"] * 2].decode("utf-16-le") == "Cash was $9 million."
+    # The result arriving again changes nothing.
+    v.s.post(f"/v1/tasks/{run['task_id']}/result", json={"result": {"claims": [{"n": 3, "verdict": "supported"}]}})
+    assert v.state(mid, world["ada"]).json()["passed"] == 2
+
+
+def test_asking_for_a_check_on_one_run(v, world):
+    room = v.room(world["ada"])
+    asked, plain = v.answer(room, world["ada"], GOOD, check_answer=True), v.answer(room, world["ada"], GOOD)
+    v.run("verify-new-answers", "verify-run")
+    assert v.state(asked, world["ada"]).json()["status"] == "done"
+    assert v.state(plain, world["ada"]).json()["status"] == "none"
+
+
+def test_outsiders_late_joiners_and_people_without_a_label_see_nothing(v, world):
+    room = v.room(world["ada"], world["cy"])
+    mid = v.answer(room, world["ada"], MIXED)
+    v.check(mid, world["ada"])
+    v.agent([CALC], label=world["label"])  # the checker read something that needs a label the answer didn't
+    assert v.state(mid, world["cy"]).json()["passed"] == 2
+    assert v.state(mid, world["dee"]).status_code == 404
+    assert v.check(mid, world["dee"]).status_code == 404
+    assert v.s.get(f"/v1/spaces/{room}/verification", params={"viewer": world["dee"], "message_ids": mid}).status_code == 404
+
+    v.s.post(f"/v1/spaces/{room}/members", json={"principal_id": world["eve"], "added_by": world["ada"]})
+    v.s.post(f"/v1/spaces/{room}/join", json={"principal_id": world["eve"]})
+    with v.db.tx() as conn:
+        if not conn.execute("select 1 from space_member where space_id = %s and principal_id = %s", (room, world["eve"])).fetchone():
+            conn.execute("insert into space_member values (%s, %s, 5)", (room, world["eve"]))
+        conn.execute("update principal_group set group_id = %s where principal_id = %s", (f"x_{world['tag']}", world["cy"]))
+    assert v.state(mid, world["eve"]).status_code == 404
+    states = v.s.get(f"/v1/spaces/{room}/verification", params={"viewer": world["eve"], "message_ids": mid}).json()
+    assert states == {"messages": {}}
+    lost = v.state(mid, world["cy"]).json()  # can read the answer, no longer the source
+    assert (lost["status"], lost["claims"], lost["can_check"]) == ("none", [], False)
+    with v.db.tx() as conn:
+        conn.execute("update principal_group set group_id = %s where principal_id = %s", (f"g_{world['tag']}", world["cy"]))
+
+
+def test_an_answer_from_before_someone_joined_is_never_shown_to_an_agent(v, world):
+    room = v.room(world["ada"])
+    mid = v.answer(room, world["ada"], MIXED)
+    with v.db.tx() as conn:
+        conn.execute("insert into space_member values (%s, %s, 2)", (room, world["cy"]))
+    v.check(mid, world["ada"])
+    done = v.state(mid, world["ada"]).json()
+    assert [c["verdict"] for c in done["claims"]] == ["supported", "unchecked"]
+    assert "joined this room" in done["claims"][1]["note"]
+    assert v.s.post("/v1/launches/claim", json={"limit": 20}).json() == []
+
+
+def test_a_failed_run_an_edit_and_a_result_for_replaced_content(v, world):
+    room = v.room(world["ada"])
+    mid = v.answer(room, world["ada"], MIXED)
+    v.check(mid, world["ada"])
+    (c,) = v.s.post("/v1/launches/claim", json={"limit": 20}).json()
+    v.s.post(f"/v1/tasks/{c['task_id']}/result", json={"error": "model is down"}).raise_for_status()
+    v.run("launch-outcomes")
+    failed = v.state(mid, world["ada"]).json()
+    assert failed["status"] == "failed" and failed["can_check"] and "model is down" not in failed["error"]
+    v.check(mid, world["ada"])
+    assert v.state(mid, world["ada"]).json()["status"] == "checking"
+
+    # Someone edits the answer while the agent is working: its result is about words that are gone.
+    with v.db.tx() as conn:
+        conn.execute("update message set body = body || %s where message_id = %s", (json.dumps({"text": GOOD}), mid))
+    stale = v.state(mid, world["ada"]).json()
+    assert (stale["status"], stale["flagged"], stale["can_check"]) == ("stale", [], True)
+    v.agent([CALC])
+    assert v.state(mid, world["ada"]).json()["status"] == "stale"
+    v.check(mid, world["ada"])
+    assert v.state(mid, world["ada"]).json()["passed"] == 2
+
+
+def test_who_may_turn_checking_on_and_the_firms_minimum(v, world):
+    room = v.room(world["ada"], world["bo"])
+    put = lambda who, mode: v.s.put(f"/v1/spaces/{room}/verification-setting", json={"principal_id": who, "mode": mode})
+    get = lambda who: v.s.get(f"/v1/spaces/{room}/verification-setting", params={"viewer": who})
+    assert put(world["bo"], "on").status_code == 403 and put(world["dee"], "on").status_code == 404
+    assert put(world["ada"], "on").json()["effective"] == "on"
+    assert get(world["bo"]).json() == {"mode": "on", "floor": "off", "effective": "on", "can_change": False}
+    assert get(world["pat"]).status_code == 404  # no way in for an administrator
+
+    config = lambda who, **kw: v.s.post("/v1/config/platform", json={"actor": who, "reason": "testing", **kw})
+    assert config(world["lex"], verification_floor="required").status_code == 403
+    try:
+        assert config(world["pat"], verification_floor="required").json()["verification_floor"] == "required"
+        # An unrelated change keeps it.
+        assert config(world["pat"], max_concurrent_tasks_per_room=19).json()["verification_floor"] == "required"
+        assert get(world["ada"]).json()["effective"] == "required" and get(world["ada"]).json()["mode"] == "on"
+    finally:
+        config(world["pat"], verification_floor="off", max_concurrent_tasks_per_room=20).raise_for_status()
+
+
+def test_an_email_waits_for_its_check_and_each_failing_claim_needs_a_reason(v, world):
+    room = v.room(world["ada"], world["bo"], mode="required")
+    task, apr = v.email(room, world["ada"], MIXED + " Cash was $9 million.")
+    early = v.decide(apr, world["ada"])
+    assert early.status_code == 409 and "being checked" in early.json()["detail"]["reason"]
+    v.run("verify-run")
+    assert v.gate(apr, world["ada"]).json()["state"] == "waiting"
+    assert v.decide(apr, world["ada"]).status_code == 409
+    v.agent([{**CALC, "n": 2}, {"n": 3, "verdict": "not_supported", "reason": "No source gives cash."}])
+    view = v.gate(apr, world["ada"]).json()
+    assert (view["state"], view["can_decide"], view["check"]["passed"], view["check"]["total"]) == ("needs_look", True, 2, 3)
+    blocked = v.decide(apr, world["ada"])
+    assert blocked.status_code == 409 and "1 claim isn't backed" in blocked.json()["detail"]["reason"]
+
+    accept = lambda who, n, reason: v.s.post(
+        f"/v1/send-checks/approval/{apr['approval_id']}/accept", json={"principal_id": who, "n": n, "reason": reason}
+    )
+    assert accept(world["bo"], 3, "looks fine").status_code == 404  # not an approver
+    assert accept(world["ada"], 1, "looks fine").status_code == 409  # already passes
+    assert accept(world["ada"], 3, "   ").status_code == 422
+    ok = accept(world["ada"], 3, "Confirmed with the CFO by phone").json()
+    assert ok["state"] == "passed" and ok["claims"][2]["accepted_reason"] == "Confirmed with the CFO by phone"
+    assert v.decide(apr, world["ada"]).json()["status"] == "approved"
+    with v.db.tx() as conn:
+        audited = conn.execute(
+            "select record from audit_event where stream = 'claim_acceptance' order by seq desc limit 1"
+        ).fetchone()["record"]
+    assert (audited["accepted_by"], audited["reason"]) == (world["ada"], "Confirmed with the CFO by phone")
+
+    # The relay may send exactly that, and nothing else.
+    ask = lambda digest: v.s.get(
+        f"/v1/approvals/{apr['approval_id']}/send-check", params={"args_digest": digest}
+    ).json()["allowed"]
+    assert ask(apr["args_digest"]) and not ask("sha256:other")
+    # A changed email is a new request with a check of its own.
+    _, changed = v.email(room, world["ada"], "Net leverage is 4.9x.", task=task)
+    assert changed["approval_id"] != apr["approval_id"] and v.decide(changed, world["ada"]).status_code == 409
+    assert v.decide(changed, world["ada"], allow=False).json()["status"] == "declined"  # sending it back is always possible
+
+
+def test_an_email_with_nothing_wrong_passes_and_rooms_without_the_rule_are_unchanged(v, world):
+    _, free = v.email(v.room(world["ada"]), world["ada"], "Net leverage is 9.9x.")
+    assert v.gate(free, world["ada"]).json()["required"] is False
+    assert v.decide(free, world["ada"]).json()["status"] == "approved"
+    _, apr = v.email(v.room(world["ada"], mode="required"), world["ada"], GOOD)
+    v.run("verify-run")
+    assert v.gate(apr, world["ada"]).json()["state"] == "passed"
+    assert v.decide(apr, world["ada"]).json()["status"] == "approved"
+
+
+def test_the_rule_covers_what_was_already_waiting_or_approved_and_turning_it_off_frees_nothing(v, world):
+    room = v.room(world["ada"])
+    _task, waiting = v.email(room, world["ada"], "Net leverage is 4.9x.")
+    done_task, done = v.email(room, world["ada"], "Leverage is 5.9x.")
+    assert v.decide(done, world["ada"]).json()["status"] == "approved"
+    v.s.put(f"/v1/spaces/{room}/verification-setting", json={"principal_id": world["ada"], "mode": "required"}).raise_for_status()
+    assert v.decide(waiting, world["ada"]).status_code == 409
+    v.run("verify-pending-sends")
+    assert v.gate(waiting, world["ada"]).json()["check"]["status"] == "queued"
+    _, again = v.email(room, world["ada"], "Leverage is 5.9x.", task=done_task)
+    assert (again["approval_id"], again["status"]) == (done["approval_id"], "pending")
+
+    v.s.put(f"/v1/spaces/{room}/verification-setting", json={"principal_id": world["ada"], "mode": "off"}).raise_for_status()
+    assert v.decide(waiting, world["ada"]).status_code == 409
+    v.run("verify-run")
+    for c in v.s.post("/v1/launches/claim", json={"limit": 20}).json():
+        v.s.post(f"/v1/tasks/{c['task_id']}/result", json={"error": "stop"})
+
+
+def test_when_checking_cannot_run_the_email_stays_blocked_and_says_why(v, world):
+    room = v.room(world["ada"], mode="required")
+    _, apr = v.email(room, world["ada"], MIXED)
+    v.run("verify-run")
+    (c,) = v.s.post("/v1/launches/claim", json={"limit": 20}).json()
+    v.s.post(f"/v1/tasks/{c['task_id']}/result", json={"error": "no model"}).raise_for_status()
+    v.run("launch-outcomes")
+    view = v.gate(apr, world["ada"]).json()
+    assert (view["state"], view["message"]) == ("failed", "The check stopped before it finished. Try again.")
+    assert v.decide(apr, world["ada"]).status_code == 409
+    accept = v.s.post(
+        f"/v1/send-checks/approval/{apr['approval_id']}/accept", json={"principal_id": world["ada"], "n": 2, "reason": "fine"}
+    )
+    assert accept.status_code == 409  # an unfinished check can't be waved through
+    v.s.post(f"/v1/send-checks/approval/{apr['approval_id']}/retry", json={"principal_id": world["ada"]}).raise_for_status()
+    v.run("verify-run")
+    v.agent([CALC])
+    assert v.decide(apr, world["ada"]).json()["status"] == "approved"
+
+
+def test_an_agent_that_never_starts_fails_the_check_in_the_end(v, world):
+    room = v.room(world["ada"])
+    mid = v.answer(room, world["ada"], MIXED)
+    v.check(mid, world["ada"])
+    with v.db.tx() as conn:
+        conn.execute("update content_check set created_at = now() - interval '1 hour' where subject_id = %s", (mid,))
+    v.run("verify-run")
+    assert "too long" in v.state(mid, world["ada"]).json()["error"]
+    assert v.s.post("/v1/launches/claim", json={"limit": 20}).json() == []
+
+
+def test_content_that_does_not_match_the_request_can_never_be_approved(v, world):
+    room = v.room(world["ada"], mode="required")
+    t = v.task(room, world["ada"])
+    v.read(t)
+    apr = v.s.post(
+        "/v1/approvals",
+        json={"task_id": t, "tool": "actions.email_send", "args_digest": "sha256:something-else",
+              "summary": {"to": [world["ada"]], "subject": "Hi", "body": GOOD}},
+    ).json()  # fmt: skip
+    v.run("verify-run")
+    assert v.gate(apr, world["ada"]).json()["state"] == "failed"
+    assert v.decide(apr, world["ada"]).status_code == 409
+
+
+def test_an_approver_who_cannot_read_the_sources_sees_the_score_but_no_passages(v, world):
+    room = v.room(world["ada"], world["cy"], mode="required")
+    t = v.task(room, world["ada"])
+    v.read(t, label=world["label"])
+    _, apr = v.email(room, world["ada"], GOOD, task=t)
+    v.run("verify-run")
+    with v.db.tx() as conn:
+        conn.execute("delete from principal_group where principal_id = %s", (world["lex"],))
+    mine, officer = v.gate(apr, world["ada"]).json(), v.gate(apr, world["lex"]).json()
+    assert mine["claims"][0]["evidence"] and officer["claims"][0]["evidence"] == []
+    assert officer["check"]["passed"] == 2 and not officer["can_decide"]
+
+
+def test_a_release_to_another_room_is_checked_too(v, world):
+    room, wide = v.room(world["ada"], mode="required"), v.room(world["ada"], world["bo"])
+    mid = v.answer(room, world["ada"], GOOD)
+    rel = v.s.post(
+        "/v1/releases",
+        json={"source_message_id": mid, "target_space_id": wide, "requested_by": world["ada"],
+              "redacted_text": "Net leverage is 4.1x. Cash was $9 million.", "justification": "For the wider team"},
+    ).json()  # fmt: skip
+    decide = lambda: v.s.post(
+        f"/v1/releases/{rel['release_id']}/decide", json={"approver": world["lex"], "allow": True}
+    )
+    assert decide().status_code == 409
+    v.run("verify-run")
+    v.agent([{"n": 2, "verdict": "not_supported"}])
+    assert v.gate(rel, world["bo"], "release").status_code == 404
+    assert v.gate(rel, world["ada"], "release").json()["can_decide"] is False
+    assert decide().status_code == 409
+    url = f"/v1/send-checks/release/{rel['release_id']}/accept"
+    assert v.s.post(url, json={"principal_id": world["ada"], "n": 2, "reason": "mine"}).status_code == 403
+    assert v.s.post(url, json={"principal_id": world["lex"], "n": 2, "reason": "Public number"}).status_code == 200
+    assert decide().json()["status"] == "approved"
+
+
+def test_desk_approval_of_answers_and_files(v, world):
+    room = v.room(world["ada"], world["bo"])
+    mid = v.answer(room, world["ada"], GOOD)
+    post = lambda who, kind, ref, note="": v.s.post(
+        "/v1/desk-approvals", json={"principal_id": who, "subject_kind": kind, "subject_id": ref, "note": note}
+    )
+    first = post(world["ada"], "message", mid, "Read the source").json()["approvals"]  # asking an agent isn't writing it
+    assert [(a["approved_by"], a["note"], a["mine"]) for a in first] == [(world["ada"], "Read the source", True)]
+    assert len(post(world["ada"], "message", mid).json()["approvals"]) == 1  # once each
+    assert post(world["dee"], "message", mid).status_code == 404
+    aid = first[0]["desk_approval_id"]
+    assert v.s.post(f"/v1/desk-approvals/{aid}/withdraw", json={"principal_id": world["bo"]}).status_code == 403
+    assert v.s.post(f"/v1/desk-approvals/{aid}/withdraw", json={"principal_id": world["ada"]}).status_code == 200
+    assert v.state(mid, world["bo"]).json()["approvals"] == []
+
+    from session_svc.stored_files import StoredFile, save_artifact
+
+    file = StoredFile(uri="file:///tmp/x", name="Model.xlsx", kind="xlsx", size_bytes=1, meta={"raw_sha256": "a"})
+    with v.db.tx() as conn:
+        space = conn.execute("select * from space where space_id = %s", (room,)).fetchone()
+        one = save_artifact(conn, file, space=space, saved_by=world["ada"])["artifact_id"]
+    assert post(world["ada"], "artifact", one).status_code == 403
+    assert post(world["bo"], "artifact", one).status_code == 201
+    seen = lambda ref, who: v.s.get(
+        "/v1/desk-approvals", params={"viewer": who, "subject_kind": "artifact", "subject_id": ref}
+    ).json()
+    assert len(seen(one, world["ada"])["approvals"]) == 1
+    with v.db.tx() as conn:
+        parent = conn.execute("select * from artifact where artifact_id = %s", (one,)).fetchone()
+        two = save_artifact(conn, file, space=space, saved_by=world["bo"], revises=parent)["artifact_id"]
+    assert seen(one, world["ada"])["approvals"] == [] and seen(two, world["ada"])["approvals"] == []
+    assert post(world["bo"], "artifact", one).status_code == 403  # no longer the latest
+    assert post(world["ada"], "artifact", two).status_code == 403  # wrote the version this one builds on
+
+
+def test_reporting_a_wrong_citation(v, world):
+    room = v.room(world["ada"], world["cy"])
+    mid = v.answer(room, world["ada"], GOOD)
+    v.check(mid, world["ada"])
+    post = lambda who, **kw: v.s.post(
+        "/v1/citation-reports", json={"principal_id": who, "message_id": mid, "reason": "That is gross leverage", **kw}
+    )
+    out = post(world["cy"], claim_n=1).json()["reports"]
+    assert (out[0]["claim_n"], out[0]["object_ref"], out[0]["reported_by"]) == (1, "doc-review#0", world["cy"])
+    ref = {"server": "docs", "object_ref": "doc-review#0", "quote": "4.1x"}
+    assert len(post(world["ada"], evidence=ref).json()["reports"]) == 2
+    assert post(world["dee"], claim_n=1).status_code == 404
+    assert post(world["ada"], claim_n=99).status_code == 404
+    assert post(world["ada"]).status_code == 422
+    assert post(world["ada"], evidence=ref, reason="bad\x00reason").status_code == 400
+    with v.db.tx() as conn:
+        told = conn.execute("select principal_id from notification where kind = 'citation.reported' and space_id = %s", (room,))
+        assert [r["principal_id"] for r in told.fetchall()] == [world["ada"]]
+
+
+def test_workbook_findings_belong_to_one_version(v, world):
+    from session_svc.stored_files import StoredFile, save_artifact
+
+    room = v.room(world["ada"], world["bo"])
+    with v.db.tx() as conn:
+        space = conn.execute("select * from space where space_id = %s", (room,)).fetchone()
+        file = StoredFile(uri="file:///tmp/x", name="Model.xlsx", kind="xlsx", size_bytes=1)
+        art = save_artifact(conn, file, space=space, saved_by=world["ada"], label_ids=[world["label"]])["artifact_id"]
+    url = f"/v1/artifacts/{art}/workbook-check"
+    assert v.s.get(url, params={"viewer": world["ada"]}).json()["status"] == "none"
+    finding = {"kind": "typed_over", "severity": "high", "sheet": "P&L", "cell": "C14", "message": "C14 is a typed number"}
+    body = {"principal_id": world["ada"], "findings": [finding], "formulas": 12, "sheets": 2, "content_sha256": "sha256:abc"}
+    assert v.s.post(url, json=body).json()["findings"] == [finding]
+    again = v.s.post(url, json={**body, "findings": []}).json()
+    assert (again["status"], again["findings"], again["formulas"]) == ("done", [], 12)
+    assert v.s.get(url, params={"viewer": world["bo"]}).status_code == 404  # lacks the file's label
+    assert v.s.post(url, json={**body, "principal_id": world["dee"]}).status_code == 404
+
+
+def test_model_quality_shows_totals_for_groups_large_enough_only(v, world):
+    model = f"lab/model-{world['tag']}"
+    usage = {"total_tokens": 1000, "latency_ms": 2000, "models": {model: {"total_tokens": 900}, "lab/other": {"total_tokens": 100}}}
+    room = v.room(world["ada"], world["cy"], world["dee"], mode="on")
+    for who in ("ada", "cy", "ada", "cy"):
+        last = v.answer(room, world[who], GOOD, usage=usage)
+    get = lambda who, days=30: v.s.get("/v1/model-quality", params={"viewer": who, "days": days})
+    mine = lambda: [r for r in get(world["pat"]).json()["rows"] if r["model"] == model]
+    assert mine() == []  # four answers, two people
+    v.answer(room, world["ada"], GOOD, usage=usage)
+    assert mine() == []  # enough answers, still two people
+    v.answer(room, world["dee"], GOOD, usage=usage)
+    v.run("verify-new-answers", *["verify-run"] * 3)
+    v.s.post("/v1/desk-approvals", json={"principal_id": world["cy"], "subject_kind": "message", "subject_id": last})
+    v.s.post("/v1/citation-reports", json={"principal_id": world["cy"], "message_id": last, "claim_n": 1, "reason": "wrong one"})
+    (row,) = mine()
+    assert row["role"] == "lead" and (row["answers"], row["checked"], row["claims"], row["claims_supported"]) == (6, 6, 12, 12)
+    assert (row["claims_by_agent"], row["bad_citations"], row["desk_approved"]) == (0, 1, 1)
+    assert (row["avg_tokens"], row["avg_ms"], row["small_sample"]) == (1000, 2000, True)
+    assert get(world["ada"]).status_code == 403 and get(world["lex"]).status_code == 403
+    assert get(world["pat"], 29).status_code == 400

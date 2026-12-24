@@ -797,6 +797,9 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 policy_id=policy_id,
                 summary_doc=full_summary,
             )
+            from .send_gate import approval_requested
+
+            row = approval_requested(conn, row, task)
             if row["status"] == "pending":
                 existing_msg = conn.execute(
                     "select message_id from message where task_id = %s and kind = 'approval' and body->>'approval_id' = %s",
