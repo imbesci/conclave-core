@@ -442,7 +442,7 @@ def test_teams_and_slack_channel_bridge_cards_hmac_and_multistage_approvals(apps
         },
     ).json()
 
-    # Add a 2-stage requester -> compliance policy on actions.email_send.
+    # Add a 2-stage requester -> compliance policy on actions.email_send, opted in for outside-app bridge decisions.
     pol = s.post(
         "/v1/approval-policies",
         json={
@@ -454,6 +454,14 @@ def test_teams_and_slack_channel_bridge_cards_hmac_and_multistage_approvals(apps
             "enabled": True,
         },
     ).json()
+    s.put(
+        f"/v1/approval-policies/{pol['policy_id']}/outside",
+        json={"actor": "f5_elena", "allowed": True},
+    ).raise_for_status()
+    s.patch(
+        "/v1/notification-channels/teams",
+        json={"actor": "f5_frank", "enabled": True, "allow_decisions": True},
+    ).raise_for_status()
 
     try:
         # Delivering an agent answer publishes an Adaptive Card v1.5 (Teams) and Block Kit card (Slack).
@@ -623,6 +631,7 @@ def test_teams_and_slack_channel_bridge_cards_hmac_and_multistage_approvals(apps
                 json={"actor": "f5_elena", "actions_frozen": False, "reason": "Unfreeze after test"},
             ).raise_for_status()
     finally:
+        s.patch("/v1/notification-channels/teams", json={"actor": "f5_frank", "allow_decisions": False}).raise_for_status()
         s.patch(f"/v1/approval-policies/{pol['policy_id']}", json={"actor": "f5_elena", "enabled": False}).raise_for_status()
         s.delete(f"/v1/channel-bindings/{teams_b['binding_id']}", params={"actor": "f5_frank"}).raise_for_status()
         s.delete(f"/v1/channel-bindings/{slack_b['binding_id']}", params={"actor": "f5_frank"}).raise_for_status()

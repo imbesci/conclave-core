@@ -47,7 +47,7 @@ from .compliance import expire_wall_crossings
 from .config_api import _require_active, has_role, latest_platform_config
 from .live import hub
 from .notify_prefs import firm_channels, public_url
-from .send_gate import approval_requires_in_app_check, message_egress_block
+from .send_gate import message_egress_block
 
 log = logging.getLogger("conclave.bridge")
 
@@ -626,7 +626,15 @@ def publish_approval_to_bridges(
             (approval["task_id"],),
         ).fetchone()
         task_label_ids = sorted(row["ls"] or []) if row else []
+    from .chat_api import outside_block
+    from .notify_events import load_approval
+
     kind: Literal["approval_card", "approval_update"] = "approval_update" if is_update else "approval_card"
+    loaded_apr = load_approval(conn, approval["approval_id"]) or {
+        **approval,
+        "space_id": space["space_id"],
+        "space_kind": space["kind"],
+    }
     out: list[dict] = []
     for b in bindings:
         # M1: Enforce the exact same kill-switch and flow-check rules on approval cards too!
@@ -656,7 +664,7 @@ def publish_approval_to_bridges(
         card = build_approval_card(
             b["provider"], b, space, approval, names=approval_names(conn, approval),
             link=public_url(f"/inbox/{approval['approval_id']}"),
-            buttons=not approval_requires_in_app_check(conn, approval, space["space_id"]),
+            buttons=not outside_block(conn, b["provider"], loaded_apr, in_channel=True),
         )
         rec = _record_delivery(
             conn,
@@ -1210,33 +1218,30 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                 raise HTTPException(404, "unknown space")
 
             if action == "approval_decide":
+                from .chat_api import outside_block, outside_block_reason
+                from .notify_events import load_approval
+
                 approval_id = str(signed.get("approval_id") or "").strip()
                 allow = signed.get("allow")
                 if not approval_id or not isinstance(allow, bool):
                     raise HTTPException(400, "approval_id and boolean allow are required")
-                apr_row = conn.execute(
-                    """select a.approval_id, a.approver, a.status, a.stages, a.current_stage,
-                              t.space_id, t.epoch as task_epoch
-                       from approval a join task t using (task_id)
-                       where a.approval_id = %s""",
-                    (approval_id,),
-                ).fetchone()
+                apr_row = load_approval(conn, approval_id)
                 if not apr_row or apr_row["space_id"] != space_id:
                     raise HTTPException(404, "unknown approval for this bridged space")
 
+                # Shared outside-app decision gate (same check as chat_api): channel enabled,
+                # decisions allowed, not frozen, verification passed, private-room stage rule,
+                # and every governing policy opted in (fail closed).
+                blocked = outside_block_reason(conn, provider, apr_row, in_channel=True)
+                if blocked is not None:
+                    raise HTTPException(blocked[0], blocked[1])
+
                 # C2 Separation-of-Duties guard on shared bridge signing secrets:
-                # 1. Private-room bridges can ONLY decide the requester stage (stage role == 'requester').
-                # 2. If the binding creator (who received the plaintext secret) is NOT an independent platform_admin
-                #    OR is a party to this approval (requester or prior stage decider), that binding cannot approve
-                #    a DIFFERENT principal's stage!
+                # If the binding creator (who received the plaintext secret) is NOT an independent platform_admin
+                # OR is a party to this approval (requester or prior stage decider), that binding cannot approve
+                # a DIFFERENT principal's stage!
                 stages = apr_row.get("stages") or [{"role": "requester", "status": "pending"}]
                 cur_idx = int(apr_row.get("current_stage") or 0)
-                cur_stage = stages[cur_idx] if cur_idx < len(stages) else {}
-                if space["kind"] == "private" and cur_stage.get("role", "requester") != "requester":
-                    raise HTTPException(
-                        403,
-                        "non-requester policy stages on private rooms must be decided in Conclave, not via room bridge",
-                    )
                 creator = binding["created_by"]
                 creator_is_independent_platform = (
                     has_role(conn, creator, "platform_admin")
@@ -1257,14 +1262,16 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                     publish_approval_to_bridges(
                         conn,
                         space=space,
-                        epoch=apr_row["task_epoch"],
+                        epoch=apr_row["epoch"],
                         approval=decided,
                         is_update=True,
                         outbox=outbox,
                     )
+                decided_loaded = {**apr_row, **decided}
                 updated_card = build_approval_card(
                     provider, binding, space, decided, names=approval_names(conn, decided),
                     link=public_url(f"/inbox/{approval_id}"),
+                    buttons=not outside_block(conn, provider, decided_loaded, in_channel=True),
                 )
                 res = {
                     "ok": True,

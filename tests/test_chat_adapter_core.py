@@ -279,17 +279,26 @@ def test_deciding_from_chat_needs_the_firm_and_the_policy_to_allow_it(c):
 def test_an_approval_card_in_a_channel_is_updated_in_place(c):
     c.bind(c.desk, c.ch("C5"), provider="teams")
     c.link(c.ben, "teams")
-    _ok(c.s.patch("/v1/notification-channels/teams", json={"actor": c.admin(), "allow_decisions": True}))
-    c.event(f"U{c.ben}", type="installed", provider="teams", channel=c.ch("C5"))
-    apr = _approval(c, c.task(c.ben, c.desk), key="two")
-    card = next(i for i in c.outbox("teams") if i["kind"] == "room")
-    text = json.dumps(card["card"])
-    assert card["to"]["service_url"] == "https://smba.trafficmanager.net/amer/" and "Approve" in text and "Send email" in text
-    _ok(c.sent(card, "teams", ref="act-1"))
-    [r] = c.event(f"U{c.ben}", type="decide", provider="teams", channel=c.ch("C5"), approval_id=apr, allow=True)
-    assert r["text"] == f"Approved by Bix {c.tag}."
-    update = next(i for i in c.outbox("teams") if i["kind"] == "room")
-    assert update["to"]["update_ref"] == "act-1" and '"Approve"' not in json.dumps(update["card"]) and "Approved" in json.dumps(update["card"])
+    admin = c.admin()
+    pol = _ok(c.s.post("/v1/approval-policies", json={
+        "actor": admin, "name": f"Teams desk {c.tag}", "owner_tier": "platform", "tool_pattern": "actions.email_send",
+        "space_id": c.desk, "stages": [{"role": "requester"}],
+    }))
+    try:
+        _ok(c.s.put(f"/v1/approval-policies/{pol['policy_id']}/outside", json={"actor": admin, "allowed": True}))
+        _ok(c.s.patch("/v1/notification-channels/teams", json={"actor": admin, "allow_decisions": True}))
+        c.event(f"U{c.ben}", type="installed", provider="teams", channel=c.ch("C5"))
+        apr = _approval(c, c.task(c.ben, c.desk), key="two")
+        card = next(i for i in c.outbox("teams") if i["kind"] == "room")
+        text = json.dumps(card["card"])
+        assert card["to"]["service_url"] == "https://smba.trafficmanager.net/amer/" and "Approve" in text and "Send email" in text
+        _ok(c.sent(card, "teams", ref="act-1"))
+        [r] = c.event(f"U{c.ben}", type="decide", provider="teams", channel=c.ch("C5"), approval_id=apr, allow=True)
+        assert r["text"] == f"Approved by Bix {c.tag}."
+        update = next(i for i in c.outbox("teams") if i["kind"] == "room")
+        assert update["to"]["update_ref"] == "act-1" and '"Approve"' not in json.dumps(update["card"]) and "Approved" in json.dumps(update["card"])
+    finally:
+        c.s.delete(f"/v1/approval-policies/{pol['policy_id']}", params={"actor": admin})
 
 
 def test_the_admin_page_shows_the_state_of_each_channel(c):
@@ -411,3 +420,104 @@ def test_teams_channel_service_url_rejects_untrusted_and_unlinked_overwrites(c):
             (c.desk,),
         ).fetchone()
     assert deliv["status"] == "blocked" and "Teams service address" in (deliv["error"] or "")
+
+
+def test_outside_decisions_fail_closed_without_opted_in_policy_and_on_legacy_bridge_callback(c):
+    """Outside-app approval decisions require channel enabled, allow_decisions=true, and every governing policy opted in, on both chat and legacy bridge routes."""
+    import time
+
+    from session_svc.bridge import sign_bridge_payload
+    from session_svc.chat_api import load_approval, outside_block
+
+    admin = c.admin()
+    # 1) Unmatched approval (no approval_policy matched) fails closed even when allow_decisions=true.
+    with c.tx() as conn:
+        old_policies = conn.execute("select policy_id, enabled from approval_policy").fetchall()
+        conn.execute("update approval_policy set enabled = false")
+        conn.execute("update notification_channel set enabled = true, allow_decisions = true where channel = 'slack'")
+    try:
+        apr = _approval(c, c.task(c.ada), key=f"nopol-{c.tag}")
+        assert _ok(c.s.get(f"/v1/approvals/{apr}"))["policy_id"] is None
+        with c.tx() as conn:
+            loaded = load_approval(conn, apr)
+            assert outside_block(conn, "slack", loaded, in_channel=False) is True
+            assert outside_block(conn, "slack", loaded, in_channel=True) is True
+    finally:
+        with c.tx() as conn:
+            conn.execute("update notification_channel set allow_decisions = false where channel = 'slack'")
+            for row in old_policies:
+                conn.execute("update approval_policy set enabled = %s where policy_id = %s", (row["enabled"], row["policy_id"]))
+
+    # 2) Legacy POST /v1/bridges/{provider}/callback enforces channel enabled, allow_decisions, and decide_outside_app.
+    binding = _ok(
+        c.s.post(
+            "/v1/channel-bindings",
+            json={
+                "actor": c.ada,
+                "space_id": c.room,
+                "provider": "slack",
+                "external_channel_id": c.ch("C-leg"),
+                "external_channel_name": "desk",
+                "allowed_external_users": {"U_ADA": c.ada},
+            },
+        )
+    )
+    _ok(
+        c.s.post(
+            f"/v1/channel-bindings/{binding['binding_id']}/confirm-link",
+            json={"actor": c.ada, "external_user_id": "U_ADA"},
+        )
+    )
+    pol = _ok(
+        c.s.post(
+            "/v1/approval-policies",
+            json={
+                "actor": admin,
+                "owner_tier": "platform",
+                "name": f"strict_{c.tag}",
+                "tool_pattern": "actions.email_send",
+                "stages": [{"role": "requester"}],
+            },
+        )
+    )
+    apr2 = _approval(c, c.task(c.ada), key=f"legacy-{c.tag}")
+
+    def post_cb(nonce_offset: int):
+        raw = json.dumps(
+            {
+                "binding_id": binding["binding_id"],
+                "external_user_id": "U_ADA",
+                "action": "approval_decide",
+                "approval_id": apr2,
+                "allow": True,
+            }
+        )
+        ts = str(int(time.time()) + nonce_offset)
+        sig = sign_bridge_payload(binding["signing_secret"], ts, raw.encode("utf-8"))
+        return c.s.post(
+            "/v1/bridges/slack/callback",
+            json={"binding_id": binding["binding_id"], "timestamp": ts, "signature": sig, "raw_body": raw},
+        )
+
+    try:
+        # Channel off + allow_decisions off + policy decide_outside_app off -> blocked!
+        with c.tx() as conn:
+            conn.execute("update notification_channel set enabled = false, allow_decisions = false where channel = 'slack'")
+        assert post_cb(0).status_code in (403, 409)
+        # Channel on + allow_decisions on, but policy not opted in -> still blocked!
+        with c.tx() as conn:
+            conn.execute("update notification_channel set enabled = true, allow_decisions = true where channel = 'slack'")
+        assert post_cb(1).status_code == 403
+        # Policy opted in, but channel switched off -> still blocked!
+        _ok(c.s.put(f"/v1/approval-policies/{pol['policy_id']}/outside", json={"actor": admin, "allowed": True}))
+        with c.tx() as conn:
+            conn.execute("update notification_channel set enabled = false, allow_decisions = true where channel = 'slack'")
+        assert post_cb(2).status_code == 403
+        # All three on -> succeeds!
+        with c.tx() as conn:
+            conn.execute("update notification_channel set enabled = true, allow_decisions = true where channel = 'slack'")
+        assert post_cb(3).status_code == 200
+    finally:
+        with c.tx() as conn:
+            conn.execute("update notification_channel set enabled = true, allow_decisions = false where channel = 'slack'")
+            conn.execute("delete from approval_policy where policy_id = %s", (pol["policy_id"],))
