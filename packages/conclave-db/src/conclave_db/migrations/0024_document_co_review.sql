@@ -38,6 +38,8 @@ create table if not exists artifact_review (
 );
 create index if not exists artifact_review_series_idx on artifact_review (space_id, series_id, created_at desc);
 create index if not exists artifact_review_waiting_idx on artifact_review (updated_at) where status in ('ready', 'applying');
+create unique index if not exists artifact_review_one_active_idx
+  on artifact_review (space_id, series_id) where status in ('running', 'ready', 'applying');
 
 drop trigger if exists trg_audit_artifact_review on artifact_review;
 create trigger trg_audit_artifact_review after insert or update on artifact_review
