@@ -1,0 +1,477 @@
+"""Everything that leaves the app: which channels a notification goes to, when, and sending it once.
+
+A row in ``notification_delivery`` is one send of one thing to one address. Replicas claim rows with ``for update skip
+locked`` and a lease, send outside the transaction, and record the result against the attempt they claimed. Push and
+email are sent from here; Slack and Teams rows are claimed by the chat adapter through ``chat_api``. What may leave is
+decided at claim time, right before sending: the person's access, the firm's channel rules, and whether they have
+already read it in the app.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import secrets
+import smtplib
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from html import escape
+from typing import Any
+
+from conclave_db import Database, after_commit
+from conclave_labels import label_set_readable
+from conclave_policy import viewer_permitted
+from conclave_service import new_id
+
+from . import mailer, webpush
+from .config_common import latest_platform_config
+from .jobs import periodic
+from .live import hub
+from .notify_prefs import (
+    CATEGORIES,
+    OUTSIDE,
+    category_of,
+    firm_channels,
+    preferences,
+    public_url,
+    quiet_until,
+    reachable,
+    wants,
+)
+
+log = logging.getLogger("conclave.notifications")
+
+LEASE_SECONDS = 90
+MAX_ATTEMPTS = 6
+STALE_HOURS = 24
+WATCHING_GRACE = 45  # seconds to let somebody who has the room open read it there first
+EMAIL_GATHER = 120  # seconds a non-urgent email waits, so a burst becomes one mail and a quick read cancels it
+GATHER_AT = 4  # this many due at once for one person and channel become a single message
+_NAMES = {c: name for c, name, _ in CATEGORIES}
+
+
+# ---------------------------------------------------------------------------------------------- who, where, when
+@periodic("notification-fanout", seconds=1)
+def fan_out(conn) -> int:
+    rows = conn.execute(
+        """select *, extract(epoch from now() - created_at) as age from notification
+           where fanned_out_at is null order by created_at limit 200 for update skip locked"""
+    ).fetchall()
+    if not rows:
+        return 0
+    firm = firm_channels(conn)
+    made = 0
+    for n in rows:
+        pid = n["principal_id"]
+        watching = n["space_id"] and any(v["principal_id"] == pid for v in hub.active_presence(n["space_id"]))
+        if watching and n["age"] < WATCHING_GRACE and n["read_at"] is None:
+            continue
+        conn.execute("update notification set fanned_out_at = now() where notification_id = %s", (n["notification_id"],))
+        if n["read_at"] or n["cleared_at"] or n["age"] > STALE_HOURS * 3600 or n["kind"] == "brief":
+            continue  # the brief goes out by its own choice of channels, see queue_brief
+        pref, reach = preferences(conn, pid), reachable(conn, pid)
+        for ch in OUTSIDE:
+            if firm[ch]["usable"] and reach[ch] and _chosen(conn, n, pref, ch):
+                made += _queue(conn, n, ch, _not_before(n, pref, ch))
+    return made
+
+
+def _chosen(conn, n: dict, pref: dict, channel: str) -> bool:
+    if (n["source"].get("chat") or {}).get("provider") == channel:
+        return True  # they asked from there, so that is where the news goes
+    category = category_of(n["kind"], n["severity"])
+    if not wants(pref, category, channel):
+        return False
+    if category in ("replies", "other") and n["space_id"]:
+        muted = conn.execute(
+            "select muted from space_read where principal_id = %s and space_id = %s", (n["principal_id"], n["space_id"])
+        ).fetchone()
+        return not (muted and muted["muted"])
+    return True
+
+
+def _not_before(n: dict, pref: dict, channel: str) -> datetime:
+    now = datetime.now(UTC)
+    if (n["source"].get("chat") or {}).get("provider") == channel:
+        return now  # an answer to what they just asked there
+    urgent = n["severity"] == "alert"
+    if not (urgent and pref["urgent_in_quiet"]):
+        end = quiet_until(pref, now)
+        if end:
+            return end
+    return now + timedelta(seconds=EMAIL_GATHER) if channel == "email" and n["severity"] == "info" else now
+
+
+def _queue(conn, n: dict, channel: str, at: datetime) -> int:
+    targets = [""]
+    if channel == "push":
+        targets = [
+            r["subscription_id"]
+            for r in conn.execute(
+                "select subscription_id from push_subscription where principal_id = %s", (n["principal_id"],)
+            ).fetchall()
+        ]
+    for target in targets:
+        conn.execute(
+            """insert into notification_delivery
+                 (delivery_id, kind, channel, principal_id, notification_id, target, next_attempt_at)
+               values (%s, 'notification', %s, %s, %s, %s, %s) on conflict do nothing""",
+            (new_id("ndl"), channel, n["principal_id"], n["notification_id"], target, at),
+        )
+    return len(targets)
+
+
+def queue_brief(conn, brief_id: str, principal_id: str, channels: list[str]) -> None:
+    firm, reach = firm_channels(conn), reachable(conn, principal_id)
+    for ch in channels:
+        if ch not in firm or not firm[ch]["usable"] or not reach[ch]:
+            continue
+        targets = [""]
+        if ch == "push":
+            targets = [
+                r["subscription_id"]
+                for r in conn.execute(
+                    "select subscription_id from push_subscription where principal_id = %s", (principal_id,)
+                ).fetchall()
+            ]
+        for target in targets:
+            conn.execute(
+                """insert into notification_delivery (delivery_id, kind, channel, principal_id, brief_id, target)
+                   values (%s, 'brief', %s, %s, %s, %s) on conflict do nothing""",
+                (new_id("ndl"), ch, principal_id, brief_id, target),
+            )
+
+
+# ---------------------------------------------------------------------------------------------- claiming
+def frozen(conn) -> bool:
+    """The platform's stop switch holds everything that leaves the app, not only what agents send."""
+    pc = latest_platform_config(conn)
+    return bool(pc.get("actions_frozen") or "notifications" in (pc.get("disabled_servers") or []))
+
+
+def claim(conn, channels: list[str], limit: int, prepare_room=None) -> list[dict]:
+    """Take due rows and work out exactly what each may say now. The caller sends them after this commits."""
+    # A sender that died mid-send: a notification goes out again (push and mail clients fold the repeat by its id), a
+    # brief does not, because "never twice" matters more there and it is on the Notifications page anyway.
+    conn.execute(
+        """update notification_delivery set lease_until = null, error = 'interrupted',
+                  status = case when kind = 'brief' or attempts >= %s then 'failed' else 'queued' end
+           where status = 'sending' and lease_until < now()""",
+        (MAX_ATTEMPTS,),
+    )
+    if limit <= 0 or frozen(conn):
+        return []
+    rows = conn.execute(
+        """select * from notification_delivery
+           where status = 'queued' and channel = any(%s) and next_attempt_at <= now()
+           order by next_attempt_at limit %s for update skip locked""",
+        (channels, limit),
+    ).fetchall()
+    firm = firm_channels(conn)
+    out, gathered = [], set()
+    for r in rows:
+        if r["delivery_id"] in gathered:
+            continue
+        if r["kind"] == "room":
+            message, why = prepare_room(conn, r) if prepare_room else (None, "no sender")
+        else:
+            message, why = _prepare(conn, r, firm, gathered)
+        if message is None:
+            conn.execute(
+                "update notification_delivery set status = 'skipped', error = %s where delivery_id = %s",
+                (why, r["delivery_id"]),
+            )
+            continue
+        conn.execute(
+            """update notification_delivery set status = 'sending', attempts = attempts + 1,
+                      lease_until = now() + make_interval(secs => %s) where delivery_id = %s""",
+            (LEASE_SECONDS, r["delivery_id"]),
+        )
+        out.append({**r, "attempt": r["attempts"] + 1, "message": message})
+    return out
+
+
+def _prepare(conn, r: dict, firm: dict, gathered: set[str]) -> tuple[dict | None, str]:
+    pid, ch = r["principal_id"], r["channel"]
+    person = conn.execute("select * from principal where principal_id = %s", (pid,)).fetchone()
+    if not person or not person["active"]:
+        return None, "inactive"
+    if not firm[ch]["usable"]:
+        return None, "channel off"
+    if not reachable(conn, pid)[ch]:
+        return None, "no address"
+    if r["kind"] == "brief":
+        from .brief import build_brief, outside_brief
+
+        message = outside_brief(conn, build_brief(conn, pid), firm[ch]["allow_body"])
+        return {**message, "id": r["brief_id"], "to": _address(conn, person, r)}, ""
+    n = conn.execute("select * from notification where notification_id = %s", (r["notification_id"],)).fetchone()
+    if not n or n["read_at"] or n["cleared_at"]:
+        return None, "read"
+    if n["created_at"] < datetime.now(UTC) - timedelta(hours=STALE_HOURS * 2):
+        return None, "too old"
+    if not _chosen(conn, n, preferences(conn, pid), ch):
+        return None, "not wanted"
+    if not visible(conn, n):
+        return None, "no access"
+    message = _gather(conn, r, gathered) or outside_message(conn, n, firm[ch]["allow_body"])
+    return {**message, "id": n["notification_id"], "to": _address(conn, person, r)}, ""
+
+
+def visible(conn, n: dict) -> bool:
+    """The same rule as ``read_state.VISIBLE_SQL``, for one row."""
+    if n["space_id"]:
+        m = conn.execute(
+            """select m.joined_epoch, s.kind from space_member m join space s using (space_id)
+               where m.space_id = %s and m.principal_id = %s""",
+            (n["space_id"], n["principal_id"]),
+        ).fetchone()
+        if not m or (m["kind"] == "private" and n["epoch"] is not None and n["epoch"] < m["joined_epoch"]):
+            return False
+    return not n["safe_title"] or label_set_readable(n["label_ids"], viewer_permitted(conn, n["principal_id"]))
+
+
+def _restricted(conn, label_ids: list[int]) -> bool:
+    """Any label that asks something of its reader. A label we can't find counts as one."""
+    if not label_ids:
+        return False
+    rows = conn.execute("select all_of, any_of from label where label_id = any(%s)", (label_ids,)).fetchall()
+    return len(rows) != len(set(label_ids)) or any(x["all_of"] or x["any_of"] for x in rows)
+
+
+def body_may_leave(conn, space_id: str | None, label_ids: list[int], allow_body: bool) -> bool:
+    if not allow_body or _restricted(conn, label_ids):
+        return False
+    if not space_id:
+        return True
+    s = conn.execute("select kind from space where space_id = %s", (space_id,)).fetchone()
+    return bool(s and s["kind"] == "division")  # private rooms and personal workspaces never
+
+
+def outside_message(conn, n: dict, allow_body: bool) -> dict[str, Any]:
+    full = body_may_leave(conn, n["space_id"], n["label_ids"], allow_body)
+    return {
+        "title": n["title"] if full else (n["safe_title"] or n["title"]),
+        "body": n["body"][:600] if full else "",
+        "label": _NAMES[category_of(n["kind"], n["severity"])],
+        "path": n["link"] or "/notifications",
+        "link": public_url(n["link"] or "/notifications"),
+        "urgent": n["severity"] == "alert",
+        "kind": n["kind"],
+        "source": n["source"],
+        "items": [],
+    }
+
+
+def _gather(conn, r: dict, gathered: set[str]) -> dict | None:
+    """After quiet hours or a busy minute, send one "12 new notifications" instead of twelve messages."""
+    rows = conn.execute(
+        """select d.delivery_id, n.* from notification_delivery d join notification n using (notification_id)
+           where d.principal_id = %s and d.channel = %s and d.target = %s and d.status = 'queued' and d.kind = 'notification'
+             and d.next_attempt_at <= now() and n.read_at is null and n.cleared_at is null and n.severity <> 'alert'
+             and not n.source ? 'chat'
+           order by n.created_at desc limit 200 for update of d skip locked""",
+        (r["principal_id"], r["channel"], r["target"]),
+    ).fetchall()
+    ids = {x["delivery_id"] for x in rows}
+    if len(rows) < GATHER_AT or r["delivery_id"] not in ids:
+        return None
+    shown = [n for n in rows if visible(conn, n)]
+    others = [i for i in ids if i != r["delivery_id"]]
+    conn.execute(
+        "update notification_delivery set status = 'skipped', error = 'sent with others' where delivery_id = any(%s)", (others,)
+    )
+    gathered.update(others)
+    if len(shown) == 1:
+        return outside_message(conn, shown[0], False)
+    return {
+        "title": f"{len(shown)} new notifications", "body": "", "label": "", "path": "/notifications",
+        "link": public_url("/notifications"), "urgent": False, "kind": "summary", "source": {},
+        "items": [
+            {"title": n["safe_title"] or n["title"], "link": public_url(n["link"] or "/notifications")} for n in shown[:8]
+        ],
+    }
+
+
+def _address(conn, person: dict, r: dict) -> dict[str, Any]:
+    if r["channel"] == "push":
+        return conn.execute(
+            "select endpoint, p256dh, auth from push_subscription where subscription_id = %s", (r["target"],)
+        ).fetchone() or {}
+    if r["channel"] == "email":
+        what = "brief" if r["kind"] == "brief" else "email"
+        return {"email": mailer.address_of(person), "unsubscribe": unsubscribe_link(conn, person["principal_id"], what)}
+    return {}
+
+
+def unsubscribe_link(conn, principal_id: str, what: str) -> str:
+    token = secrets.token_urlsafe(32)
+    conn.execute(
+        "insert into notification_unsubscribe (token_hash, principal_id, what) values (%s, %s, %s)",
+        (hashlib.sha256(token.encode()).hexdigest(), principal_id, what),
+    )
+    return public_url(f"/api/notifications/unsubscribe?t={token}")
+
+
+# ---------------------------------------------------------------------------------------------- results
+def record_result(
+    conn, delivery_id: str, attempt: int, *, ok: bool, error: str = "", retry_after: float | None = None,
+    gone: bool = False, provider_ref: str = "",
+) -> str | None:
+    """Close or reschedule one attempt. A late answer for an attempt somebody else took over is ignored."""
+    r = conn.execute(
+        "select * from notification_delivery where delivery_id = %s and status = 'sending' and attempts = %s for update",
+        (delivery_id, attempt),
+    ).fetchone()
+    if not r:
+        return None
+    if ok:
+        status, at = "sent", None
+    elif gone or attempt >= MAX_ATTEMPTS:
+        status, at = "failed", None
+    else:
+        status = "queued"
+        at = datetime.now(UTC) + timedelta(seconds=min(3600, retry_after or 15 * 4 ** (attempt - 1)))
+    conn.execute(
+        """update notification_delivery set status = %s, error = %s, provider_ref = %s, lease_until = null,
+                  next_attempt_at = coalesce(%s, next_attempt_at), sent_at = case when %s then now() end
+           where delivery_id = %s""",
+        (status, "" if ok else error[:200], provider_ref[:200], at, ok, delivery_id),
+    )
+    if r["channel"] == "push":
+        if gone:
+            conn.execute("delete from push_subscription where subscription_id = %s", (r["target"],))
+        elif ok:
+            conn.execute("update push_subscription set last_ok_at = now() where subscription_id = %s", (r["target"],))
+    return status
+
+
+# ---------------------------------------------------------------------------------------------- sending push and email
+_db: Database | None = None
+_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="conclave-send")
+_busy: set[Future] = set()
+_busy_lock = threading.Lock()
+_MAX_BUSY = 16
+
+
+def use_database(db: Database) -> None:
+    global _db
+    _db = db
+
+
+@periodic("notification-send", seconds=1)
+def send_due(conn) -> int:
+    with _busy_lock:
+        room = _MAX_BUSY - len(_busy)
+    claimed = claim(conn, ["push", "email"], room)
+    for c in claimed:
+        after_commit(conn, lambda c=c: _start(c))
+    return len(claimed)
+
+
+def _start(c: dict) -> None:
+    f = _pool.submit(_send, c)
+    with _busy_lock:
+        _busy.add(f)
+    f.add_done_callback(_finished)
+
+
+def _finished(f: Future) -> None:
+    with _busy_lock:
+        _busy.discard(f)
+
+
+def wait_for_sends(timeout: float = 10) -> None:
+    """For tests and shutdown: let the sends that have started finish."""
+    with _busy_lock:
+        running = list(_busy)
+    for f in running:
+        f.result(timeout)
+
+
+def _send(c: dict) -> None:
+    outcome: dict[str, Any] = {"ok": True}
+    try:
+        _send_push(c) if c["channel"] == "push" else _send_email(c)
+    except webpush.PushGone:
+        outcome = {"ok": False, "gone": True, "error": "this device stopped accepting notifications"}
+    except smtplib.SMTPRecipientsRefused:
+        outcome = {"ok": False, "gone": True, "error": "the mail server refused the address"}
+    except Exception as exc:  # noqa: BLE001 - retried with back-off; the name only, messages can carry addresses
+        log.warning("sending %s by %s failed: %s", c["delivery_id"], c["channel"], type(exc).__name__)
+        outcome = {"ok": False, "error": str(exc)[:120] if isinstance(exc, RuntimeError) else type(exc).__name__}
+    try:
+        assert _db is not None
+        with _db.tx() as conn:
+            record_result(conn, c["delivery_id"], c["attempt"], **outcome)
+    except Exception:
+        log.exception("could not record the result of %s", c["delivery_id"])
+
+
+def _send_push(c: dict) -> None:
+    m, to = c["message"], c["message"]["to"]
+    if not to:
+        raise webpush.PushGone
+    webpush.send(
+        to["endpoint"], to["p256dh"], to["auth"],
+        {"title": m["title"], "body": m["body"] or (m["items"][0]["title"] if m["items"] else ""), "link": m["path"],
+         "tag": m["id"], "urgent": m["urgent"]},
+        topic=c["delivery_id"].replace("_", "-"), urgent=m["urgent"] or m["kind"] == "approval.waiting",
+    )
+
+
+def _send_email(c: dict) -> None:
+    m, to = c["message"], c["message"]["to"]
+    if not to.get("email"):
+        raise RuntimeError("no address")
+    text, html = render_email(m, to["unsubscribe"], brief=c["kind"] == "brief")
+    mailer.send(to["email"], m["title"], text, html, message_id=c["delivery_id"], unsubscribe_url=to["unsubscribe"] or None)
+
+
+def render_email(m: dict, unsubscribe: str, *, brief: bool = False) -> tuple[str, str]:
+    """The same content twice, as plain text and as HTML that needs no images or styles from elsewhere."""
+    settings = public_url("/notifications/settings")
+    stop = "Stop the morning brief" if brief else "Stop notification emails"
+    lines = [m["title"], ""]
+    if m["body"]:
+        lines += [m["body"], ""]
+    for s in m.get("sections") or ([{"title": "", "items": m["items"]}] if m["items"] else []):
+        lines += [s["title"]] if s["title"] else []
+        lines += [f"- {i['title']}" + (f"\n  {i['link']}" if i["link"] else "") for i in s["items"]] + [""]
+    lines += [f"Open Conclave: {m['link']}", "", f"{stop}: {unsubscribe}", f"Notification settings: {settings}"]
+    link = 'style="color:#1d4ed8;text-decoration:underline"'
+    parts = [f'<h1 style="font-size:18px;line-height:1.35;margin:0 0 12px">{escape(m["title"])}</h1>']
+    if m["body"]:
+        parts.append(f'<p style="margin:0 0 16px;white-space:pre-wrap">{escape(m["body"])}</p>')
+    for s in m.get("sections") or ([{"title": "", "items": m["items"]}] if m["items"] else []):
+        if s["title"]:
+            parts.append(f'<h2 style="font-size:14px;margin:18px 0 6px">{escape(s["title"])}</h2>')
+        rows = "".join(
+            f'<li style="margin:0 0 6px"><a href="{escape(i["link"])}" {link}>{escape(i["title"])}</a></li>' if i["link"]
+            else f'<li style="margin:0 0 6px">{escape(i["title"])}</li>'
+            for i in s["items"]
+        )
+        parts.append(f'<ul style="margin:0 0 12px;padding-left:20px">{rows}</ul>')
+    parts.append(
+        f'<p style="margin:20px 0"><a href="{escape(m["link"])}" style="background:#1d4ed8;color:#ffffff;padding:10px 16px;'
+        f'border-radius:6px;text-decoration:none;display:inline-block">Open in Conclave</a></p>'
+        f'<p style="margin:24px 0 0;font-size:12px;color:#52606d"><a href="{escape(unsubscribe)}" {link}>{stop}</a>'
+        f' · <a href="{escape(settings)}" {link}>Notification settings</a></p>'
+    )
+    html = (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+        f'<title>{escape(m["title"])}</title></head><body style="margin:0;padding:24px;font:15px/1.5 -apple-system,'
+        'Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#1f2933;background:#ffffff"><div style="max-width:560px;margin:0 auto">'
+        + "".join(parts) + "</div></body></html>"
+    )
+    return "\n".join(lines) + "\n", html
+
+
+@periodic("notification-prune", seconds=3600)
+def prune(conn) -> int:
+    conn.execute("delete from notification_unsubscribe where created_at < now() - interval '90 days'")
+    conn.execute("delete from chat_link_request where expires_at < now() - interval '1 day'")
+    conn.execute("delete from chat_event_seen where seen_at < now() - interval '2 days'")
+    conn.execute("delete from approval_wake where created_at < now() - interval '7 days'")
+    return conn.execute("delete from notification where updated_at < now() - interval '90 days' and read_at is not null").rowcount

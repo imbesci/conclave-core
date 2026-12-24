@@ -56,3 +56,30 @@ The integration suite walks the design's scenario with A {1,2,3} and B {1,2,4}: 
 | `CONCLAVE_LABEL_MODE` | `per_person` | `per_person` or `strict` intersection |
 | `CONCLAVE_BROKER_KMS_KEY_ID` | unset | KMS key for signing; unset = local ES256 key file |
 | `CONCLAVE_MCP_AUDIENCE_BASE` | `https://mcp.conclave.internal/` | Token audience prefix; audience = base + server |
+| `CONCLAVE_PUBLIC_URL` | unset | Address people open Conclave at, for links in email, Slack and Teams |
+| `CONCLAVE_VAPID_PRIVATE_KEY`, `CONCLAVE_VAPID_SUBJECT` | unset | Browser push. See below |
+| `CONCLAVE_PUSH_HOSTS` | unset | Extra push services besides those of Chrome, Edge, Firefox and Safari |
+| `CONCLAVE_EMAIL_FROM`, `CONCLAVE_EMAIL_DOMAIN` | unset | Email sender, and the domains mail may go to |
+| `CONCLAVE_NOTIFY_EMAIL` | unset | `ses` sends mail through Amazon SES with the pod's role |
+| `CONCLAVE_SMTP_HOST`, `_PORT`, `_USER`, `_PASSWORD`, `_TLS` | unset, `587`, unset, unset, `starttls` | Or a mail relay. `_TLS` is `starttls`, `tls` or `none` |
+
+## Notifications
+
+Features call `notify()` (`session_svc/notify.py`) inside their transaction. Everything else follows from the row it writes: the list in the app, the badge, and a queued delivery to each place the person chose.
+
+- **What leaves the app** is the short title, the kind and a link. A platform admin can allow the text itself per channel; even then it only goes out from division rooms and only when nothing in it is restricted. Access is checked again right before each send.
+- **Delivery** is a queue in Postgres (`notification_delivery`). Rows are claimed with a lease, sent outside the transaction, and retried with growing pauses. Several replicas share the work.
+- **Stop switch.** Pausing the platform's actions, or disabling `notifications`, holds everything back until it is lifted.
+- **Teams and Slack** are spoken by `conclave-edge/services/chat-adapter`, which may only call `/v1/chat/*` here.
+- **Morning brief.** A feature adds its own section with `@brief_section(name, title, order=)` in `session_svc/brief.py`.
+
+A push key pair is made once per installation. Only the private half is configured:
+
+```bash
+uv run python -c "
+import base64; from cryptography.hazmat.primitives.asymmetric import ec
+k = ec.generate_private_key(ec.SECP256R1()).private_numbers().private_value.to_bytes(32, 'big')
+print(base64.urlsafe_b64encode(k).rstrip(b'=').decode())"
+```
+
+Changing it later silently ends every browser's subscription; people have to switch push on again.

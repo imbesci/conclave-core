@@ -13,6 +13,9 @@ from .live import hub
 
 Severity = Literal["info", "action", "alert"]
 
+GROUP_HOURS = 6  # a burst stops growing after this, so tomorrow's comments are a new notification
+GROUP_ITEMS = 50
+
 
 def user_channel(principal_id: str) -> str:
     """The live channel for one person, next to the per-space ones."""
@@ -33,12 +36,22 @@ def notify(
     label_ids: Iterable[int] = (),
     source: dict[str, Any] | None = None,
     dedupe_key: str | None = None,
+    safe_title: str = "",
+    group_key: str | None = None,
+    group_title: str = "",
 ) -> list[str]:
     """Write one notification per person who may see it. Returns the people notified.
 
     Inactive people and service accounts are skipped, and so is anyone outside the space or, in a private room, anyone
     who joined after ``epoch``. ``title`` must be safe for any member of the space to read. ``body`` may quote content:
     it is kept only for people who can read every label in ``label_ids``. Readers must be checked again on display.
+
+    To name something that not every member may see (a labelled file, say), put the name in ``title`` and give a
+    ``safe_title`` without it. Then only people who can read every label are told at all, now and on display, and
+    email, push, Slack and Teams get the safe one.
+
+    To gather a burst into one line, give a ``group_key`` and a ``group_title`` with ``{n}``, e.g. "{n} new comments on
+    Q4 memo". While the person hasn't read it, later ones add to the count instead of adding a row.
     """
     labels = sorted(set(label_ids))
     told: list[str] = []
@@ -57,10 +70,21 @@ def notify(
             if not member or (member["kind"] == "private" and epoch is not None and epoch < member["joined_epoch"]):
                 continue
         readable = not labels or set(labels) <= viewer_permitted(conn, pid)
+        if safe_title and not readable:
+            continue
+        kept_body = body[:2000] if readable else ""
+        if group_key and _add_to_group(
+            conn, pid, group_key, group_title, title=title, safe_title=safe_title, body=kept_body, link=link,
+            epoch=epoch, labels=labels, source=source or {}, dedupe_key=dedupe_key,
+        ):
+            told.append(pid)
+            hub.publish_space_event(user_channel(pid), "notification", conn=conn)
+            continue
         row = conn.execute(
             """insert into notification
-                 (notification_id, principal_id, kind, severity, title, body, link, space_id, epoch, label_ids, source, dedupe_key)
-               values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 (notification_id, principal_id, kind, severity, title, safe_title, body, link, space_id, epoch,
+                  label_ids, source, dedupe_key, group_key)
+               values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                on conflict (principal_id, dedupe_key) where dedupe_key is not null do nothing
                returning notification_id""",
             (
@@ -69,16 +93,55 @@ def notify(
                 kind,
                 severity,
                 title[:300],
-                body[:2000] if readable else "",
+                safe_title[:300],
+                kept_body,
                 link,
                 space_id,
                 epoch,
                 labels,
                 json.dumps(source or {}, default=str),
                 dedupe_key,
+                group_key,
             ),
         ).fetchone()
         if row:
             told.append(pid)
             hub.publish_space_event(user_channel(pid), "notification", conn=conn)
     return told
+
+
+def _add_to_group(
+    conn, pid: str, group_key: str, group_title: str, *, title: str, safe_title: str, body: str, link: str,
+    epoch: int | None, labels: list[int], source: dict[str, Any], dedupe_key: str | None,
+) -> bool:
+    """Count one more thing on the person's unread notification for this group. False when there is none to add to."""
+    row = conn.execute(
+        """select notification_id, group_count, label_ids, source, dedupe_key from notification
+           where principal_id = %s and group_key = %s and read_at is null and cleared_at is null
+             and created_at > now() - make_interval(hours => %s)
+           order by created_at desc limit 1 for update""",
+        (pid, group_key, GROUP_HOURS),
+    ).fetchone()
+    if not row:
+        return False
+    seen = list(row["source"].get("grouped") or [])
+    if dedupe_key and (dedupe_key == row["dedupe_key"] or dedupe_key in seen):
+        return True
+    n = row["group_count"] + 1
+    merged = {**row["source"], **source, "grouped": (seen + ([dedupe_key] if dedupe_key else []))[-GROUP_ITEMS:]}
+    conn.execute(
+        """update notification set group_count = %s, title = %s, safe_title = %s, body = %s, link = %s, label_ids = %s,
+                  source = %s, epoch = least(epoch, %s), updated_at = now() where notification_id = %s""",
+        (
+            n,
+            (group_title.replace("{n}", str(n)) or title)[:300],
+            safe_title[:300],
+            body,
+            link,
+            sorted(set(row["label_ids"]) | set(labels)),
+            json.dumps(merged, default=str),
+            epoch,
+            row["notification_id"],
+        ),
+    )
+    return True

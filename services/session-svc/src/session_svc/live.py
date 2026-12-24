@@ -188,7 +188,7 @@ class LiveHub:
         event: dict[str, Any],
     ) -> None:
         for loop, q in targets:
-            if loop.is_closed():
+            if loop.is_closed() or (isinstance(q, _ChangesOnly) and event.get("type") != "space_event"):
                 continue
 
             def _put(queue=q, item=event) -> None:
@@ -759,6 +759,42 @@ class LiveHub:
                         self._subs.pop(space_id, None)
 
         return q, _unsub
+
+
+    def subscribe_changes(
+        self, channels: set[str]
+    ) -> tuple[asyncio.Queue[dict[str, Any]], Callable[[set[str]], None], Callable[[], None]]:
+        """One queue over many channels that hears only "something changed" events, never drafts or typing.
+
+        Returns the queue, a function that swaps the set of channels, and one that ends the subscription.
+        """
+        entry = (asyncio.get_running_loop(), _ChangesOnly(maxsize=256))
+        current: set[str] = set()
+
+        def _set(wanted: set[str]) -> None:
+            nonlocal current
+            with self._lock:
+                for ch in wanted - current:
+                    self._subs[ch].add(entry)
+                for ch in current - wanted:
+                    s = self._subs.get(ch)
+                    if s:
+                        s.discard(entry)
+                        if not s:
+                            self._subs.pop(ch, None)
+                current = set(wanted)
+
+        _set(channels)
+        return entry[1], _set, lambda: _set(set())
+
+
+class _ChangesOnly(asyncio.Queue):
+    def full(self) -> bool:  # a full queue already says "look again"; dropping the newest loses nothing
+        return False
+
+    def put_nowait(self, item: dict[str, Any]) -> None:
+        if self.qsize() < self.maxsize:
+            super().put_nowait(item)
 
 
 hub = LiveHub()

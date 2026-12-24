@@ -29,6 +29,7 @@ spec:
           ports: [{ name: http, containerPort: 8080 }]
           env:
             {{- include "conclave-core.env" $ | nindent 12 }}
+            {{- if eq $name "session" }}{{- include "conclave-core.notifyEnv" $ | nindent 12 }}{{- end }}
             - name: OTEL_SERVICE_NAME
               value: conclave-{{ $name }}
           readinessProbe: { httpGet: { path: /readyz, port: http }, periodSeconds: 5 }

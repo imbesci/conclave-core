@@ -41,13 +41,32 @@ scim:
     # Private ALB subnets only (10.0.0.0/19, 10.0.32.0/19) — excludes Fargate sandbox subnets (10.0.128.0/18).
     albSubnetCidr: 10.0.0.0/18
 
+# Notifications outside the app. Each channel is off until it is set up here; a platform admin can switch any of them
+# off again on the Channels page. Teams and Slack are set up in conclave-edge (chatAdapter).
+notifications:
+  # The address people open Conclave at. Links in email, Slack and Teams need it.
+  publicUrl: "" # e.g. https://conclave.corp.example
+  push:
+    # K8s Secret, key "key": the VAPID private key. README, "Notifications", shows how to make one.
+    vapidSecret: ""
+    subject: "" # mailto: or https: contact the browsers' push services can use, e.g. mailto:it@corp.example
+  email:
+    from: "" # e.g. "Conclave <conclave@corp.example>". Mail only goes to addresses in scim.emailDomain.
+    ses: false # true: Amazon SES with the pod's role (see conclave-platform/terraform)
+    smtp:
+      host: ""
+      port: 587
+      tls: starttls # starttls, tls or none
+      credentialsSecret: "" # optional K8s Secret, keys "username" and "password"
+      cidr: "" # the relay's address range, for the network policy, e.g. 10.0.40.10/32
+
 otel:
   endpoint: http://otel-collector.observability:4318
 
 serviceAuth:
   mode: k8s
   # namespace:serviceaccount pairs allowed to call core
-  allowedCallers: "edge:conclave-edge-api,agents:conclave-agents-worker,agents:conclave-agents-api,data:conclave-data,sandbox:conclave-sandbox-mcp,core:conclave-core"
+  allowedCallers: "edge:conclave-edge-api,agents:conclave-agents-worker,agents:conclave-agents-api,data:conclave-data,sandbox:conclave-sandbox-mcp,core:conclave-core,edge:conclave-chat-adapter"
 
 services:
   session:
