@@ -51,6 +51,7 @@ _NEVER_REPLAY_SAFE = {
     "sandbox.office_mutate",
     "sandbox.render_deliverable",
     "sandbox.release",
+    "sandbox.reset",
     "sandbox.load_data",
     "sandbox.acquire",
     "artifacts.create",

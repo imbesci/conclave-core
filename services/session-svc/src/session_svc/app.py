@@ -35,6 +35,7 @@ from .notifications_api import build_notifications_router
 from .principals_api import build_principals_router
 from .realtime_api import build_realtime_router
 from .reviews_api import build_reviews_router
+from .sandbox_api import build_sandbox_router
 from .scenarios_api import build_scenarios_router
 from .scheduler import build_scheduler_router
 from .scim import build_scim_router
@@ -90,3 +91,4 @@ app.include_router(build_monitors_router(db))
 app.include_router(build_notifications_router(db))
 app.include_router(build_reviews_router(db))
 app.include_router(build_scenarios_router(db))
+app.include_router(build_sandbox_router(db))
