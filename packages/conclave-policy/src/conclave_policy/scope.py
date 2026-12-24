@@ -107,6 +107,32 @@ def viewer_permitted(conn: psycopg.Connection, viewer: str) -> frozenset[int]:
     return permitted_label_ids(catalog, Audience.participants([groups_of(conn, viewer)], label_mode()))
 
 
+def who_cannot_read(conn: psycopg.Connection, principal_ids: Iterable[str], label_ids: Iterable[int]) -> set[str]:
+    """Those of ``principal_ids`` who alone couldn't read something carrying all of ``label_ids``.
+
+    The same answer as asking ``viewer_permitted`` for each, with one query however many people there are.
+    """
+    people, wanted = sorted(set(principal_ids)), sorted(set(label_ids))
+    if not people or not wanted:
+        return set()
+    catalog = load_catalog(conn)
+    labels = [catalog.get(lid) for lid in wanted]
+    if any(label is None for label in labels):
+        return set(people)
+    rows = conn.execute(
+        "select principal_id, array_agg(group_id) as groups from principal_group where principal_id = any(%s) group by principal_id",
+        (people,),
+    ).fetchall()
+    held = {r["principal_id"]: frozenset(r["groups"]) for r in rows}
+    mode = label_mode()
+
+    def blocked(person: str) -> bool:
+        audience = Audience.participants([held.get(person, frozenset()) | {f"user:{person}"}], mode)
+        return not all(readable_by_audience(label, audience) for label in labels)
+
+    return {p for p in people if blocked(p)}
+
+
 def flow_allowed(conn: psycopg.Connection, label_ids: Iterable[int], readers: Iterable[str]) -> bool:
     """The flow check: may content carrying ``label_ids`` reach this set of readers?"""
     readers = list(readers)

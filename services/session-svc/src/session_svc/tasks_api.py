@@ -364,9 +364,11 @@ def build_tasks_router(db: Database) -> APIRouter:
                     summary.pop("body", None)
                 approvals.append({**ap, "summary": summary})
             prompt_msg = conn.execute(
-                "select body from message where task_id = %s and kind = 'task' order by created_at limit 1",
+                "select body, label_ids from message where task_id = %s and kind = 'task' order by created_at limit 1",
                 (task["root_task_id"],),
             ).fetchone()
+            if prompt_msg and not label_set_readable(prompt_msg["label_ids"], mine):
+                prompt_msg = None  # the message itself is hidden from them in the conversation too
             ep = epoch_info(conn, task["space_id"], task["epoch"])
             # Only expose sources if the viewer can read the task's entire label set.
             sources = _task_sources(conn, task["root_task_id"]) if can_read_context else []
@@ -400,13 +402,15 @@ def build_tasks_router(db: Database) -> APIRouter:
                 """
                 select t.task_id, t.epoch, t.requested_by, t.agent_role, t.status, t.usage,
                        t.thread_root_id, t.created_at, t.ended_at,
-                       (select m.body->>'prompt' from message m where m.task_id = t.task_id and m.kind = 'task' order by m.created_at limit 1) as prompt
+                       case when q.label_ids <@ %s::int[] then q.body->>'prompt' end as prompt
                 from task t
+                left join lateral (select m.body, m.label_ids from message m
+                                   where m.task_id = t.task_id and m.kind = 'task' order by m.created_at limit 1) q on true
                 where t.space_id = %s and t.parent_task_id is null and t.purpose = 'chat' and t.epoch >= %s
                 order by t.created_at desc
                 limit %s
                 """,
-                (space_id, min_epoch, cap * 3),
+                (sorted(mine), space_id, min_epoch, cap * 3),
             ).fetchall()
             hidden = hidden_thread_roots(conn, space, min_epoch, mine, (r.get("thread_root_id") for r in rows))
             return [r for r in rows if not r.get("thread_root_id") or r["thread_root_id"] not in hidden][:cap]

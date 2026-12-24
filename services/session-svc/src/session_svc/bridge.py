@@ -117,6 +117,22 @@ def _resolve_pinned_public_ip(hostname: str, port: int) -> str:
     return addrs[0]
 
 
+def _may_read_delivered(conn, delivery: dict, viewer: str) -> bool:
+    """Whether ``viewer`` may open the message or approval a channel was told about."""
+    from .viewer_access import viewer_may_read_approval, visible_message
+
+    if not delivery["card_payload"]:
+        return True
+    if delivery["kind"] in ("approval_card", "approval_update"):
+        approval = conn.execute("select * from approval where approval_id = %s", (delivery["reference_id"],)).fetchone()
+        return bool(approval) and viewer_may_read_approval(conn, approval, viewer)
+    try:
+        visible_message(conn, delivery["reference_id"], viewer)
+    except HTTPException:
+        return False
+    return True
+
+
 def _deliver_webhook_sync(db: Database, delivery_id: str, webhook_url: str, card_payload: dict[str, Any]) -> None:
     """SSRF-safe outbound HTTP webhook sender: resolves & pins public IP, no redirects, 5s timeout."""
     try:
@@ -1146,7 +1162,7 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                 if not can_view:
                     raise HTTPException(404, "unknown channel binding")
                 min_epoch = 0
-            return conn.execute(
+            rows = conn.execute(
                 """
                 select * from channel_delivery
                 where binding_id = %s and epoch >= %s
@@ -1155,6 +1171,8 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                 """,
                 (binding_id, min_epoch, max(1, min(limit, 100))),
             ).fetchall()
+            # That something was sent is for whoever runs the channel; what it said only for those who may read it here.
+            return [r if _may_read_delivered(conn, r, viewer) else {**r, "card_payload": {}} for r in rows]
 
     @router.post("/v1/bridges/{provider}/callback")
     def handle_bridge_callback(

@@ -563,9 +563,12 @@ _SHARES_A_ROOM = """p.active and not p.is_service and p.principal_id in (
 
 
 def _find_people(conn, ask: Ask) -> Found:
+    where, params = _SHARES_A_ROOM, {"rooms": list(ask.viewer.rooms)}
+    for i, patterns in enumerate(ask.query.name_patterns()):
+        where += f" and conclave_search_name(p.display_name || ' ' || p.principal_id) like any(%(n{i})s)"
+        params[f"n{i}"] = patterns
     rows = conn.execute(
-        f"select p.principal_id, p.display_name from principal p where {_SHARES_A_ROOM} order by p.display_name limit 2000",
-        {"rooms": list(ask.viewer.rooms)},
+        f"select p.principal_id, p.display_name from principal p where {where} order by p.display_name limit 2000", params
     ).fetchall()
     return _by_name(
         ask,
@@ -581,9 +584,13 @@ def _find_people(conn, ask: Ask) -> Found:
 def people_called(conn, viewer: Viewer, name: str, limit: int = 20) -> list[dict]:
     """People the viewer shares a room with whose name (any part of it) or id starts this way; everyone for ''."""
     wanted = " ".join(name.lower().split())
+    part = "".join(f"\\{ch}" if ch in "\\%_" else ch for ch in wanted)
     rows = conn.execute(
-        f"select p.principal_id, p.display_name from principal p where {_SHARES_A_ROOM} order by p.display_name limit 2000",
-        {"rooms": list(viewer.rooms)},
+        f"""select p.principal_id, p.display_name from principal p
+            where {_SHARES_A_ROOM}
+              and (lower(regexp_replace(p.display_name, '\\s+', ' ', 'g')) like %(part)s or lower(p.principal_id) like %(start)s)
+            order by p.display_name limit 2000""",
+        {"rooms": list(viewer.rooms), "part": f"%{part}%", "start": f"{part}%"},
     ).fetchall()
     exact = [r for r in rows if wanted in (r["display_name"].lower(), r["principal_id"].lower())]
     return (exact or [r for r in rows if _starts(r["display_name"], wanted) or r["principal_id"].lower().startswith(wanted)])[:limit]
@@ -782,6 +789,14 @@ def _find_scenarios(conn, ask: Ask) -> Found:
     return _page(ask, list(best.values()), more)
 
 
+_READABLE_ANSWER = """ans.display <> ''
+                and (c.space_id <> all(%(late)s::text[])
+                     or (r.epoch >= (%(since)s::int[])[array_position(%(late)s::text[], c.space_id)]
+                         and ans.epoch >= (%(since)s::int[])[array_position(%(late)s::text[], c.space_id)]))
+                and r.label_ids <@ %(labels)s::int[]
+                and ans.label_ids <@ %(labels)s::int[]"""
+
+
 def _find_grids(conn, ask: Ask) -> Found:
     """Data-room review grids: title, readable questions, and readable cell answers."""
     by_time = ask.newest or not ask.query
@@ -804,12 +819,7 @@ def _find_grids(conn, ask: Ask) -> Found:
               select 1 from grid_cell c
               join grid_row r on r.row_id = c.row_id
               join grid_answer ans on ans.answer_id = coalesce(c.correction_id, c.answer_id)
-              where c.grid_id = x.grid_id and ans.display <> ''
-                and (c.space_id <> all(%(late)s::text[])
-                     or (r.epoch >= (%(since)s::int[])[array_position(%(late)s::text[], c.space_id)]
-                         and ans.epoch >= (%(since)s::int[])[array_position(%(late)s::text[], c.space_id)]))
-                and r.label_ids <@ %(labels)s::int[]
-                and ans.label_ids <@ %(labels)s::int[]
+              where c.grid_id = x.grid_id and {_READABLE_ANSWER}
                 and conclave_search_name(ans.display) like any(%(n{i})s)
             )
         )"""
@@ -847,23 +857,24 @@ def _find_grids(conn, ask: Ask) -> Found:
                 if ask.viewer.can_read(c["space_id"], c["epoch"], c["label_ids"]):
                     cols_by_grid.setdefault(c["grid_id"], []).append(f"{c['title']}: {c['question']}")
             ans_by_grid: dict[str, list[str]] = {}
+            # With words to look for, only the answers that have one of them, wherever they are in the grid.
+            # Those with an unwanted word come first, because one is enough to leave the grid out.
+            unwanted = ask.query.unwanted_patterns()
+            words = [p for g in ask.query.name_patterns() for p in g] + unwanted
+            first = "conclave_search_name(ans.display) like any(%(unwanted)s) desc, " if unwanted else ""
             for a in conn.execute(
-                """select c.grid_id, c.space_id, r.epoch as row_epoch, r.label_ids as row_labels,
-                          ans.epoch as ans_epoch, ans.label_ids as ans_labels, ans.display
-                   from grid_cell c
-                   join grid_row r on r.row_id = c.row_id
-                   join grid_answer ans on ans.answer_id = coalesce(c.correction_id, c.answer_id)
-                   where c.grid_id = any(%s) and ans.display <> ''
-                   order by r.position, c.column_id limit 1500""",
-                (gids,),
+                f"""select grid_id, display from (
+                     select c.grid_id, ans.display,
+                            row_number() over (partition by c.grid_id order by {first}r.position, c.column_id) as n
+                     from grid_cell c
+                     join grid_row r on r.row_id = c.row_id
+                     join grid_answer ans on ans.answer_id = coalesce(c.correction_id, c.answer_id)
+                     where c.grid_id = any(%(gids)s) and {_READABLE_ANSWER}
+                       {"and conclave_search_name(ans.display) like any(%(words)s)" if words else ""}
+                   ) x where n <= 30 order by grid_id, n""",
+                {**ask.params(), "gids": gids, "words": words, "unwanted": unwanted},
             ).fetchall():
-                if (
-                    ask.viewer.can_read(a["space_id"], a["row_epoch"], a["row_labels"])
-                    and ask.viewer.can_read(a["space_id"], a["ans_epoch"], a["ans_labels"])
-                ):
-                    bucket = ans_by_grid.setdefault(a["grid_id"], [])
-                    if len(bucket) < 30:
-                        bucket.append(a["display"])
+                ans_by_grid.setdefault(a["grid_id"], []).append(a["display"])
             for g in readable_grids:
                 title = g["title"]
                 parts = [*cols_by_grid.get(g["grid_id"], []), *ans_by_grid.get(g["grid_id"], [])]

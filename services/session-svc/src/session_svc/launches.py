@@ -35,7 +35,8 @@ AgentsCaller = require_caller_roles(
     "agents:conclave-agents-worker", "agents:conclave-agents-api", "core:conclave-core"
 )
 RECLAIM_SECONDS = 120
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = 3  # to start a run
+MAX_HANDLE_ATTEMPTS = events.MAX_EVENT_ATTEMPTS  # to hand its result to the feature that asked
 MAX_SCHEMA_BYTES = 40_000
 MAX_RESULT_BYTES = 400_000
 _CLAIM_LOCK_KEY = zlib.crc32(b"conclave.launches.claim")
@@ -170,11 +171,11 @@ def _fail_launch(conn, row: dict, error: str) -> None:
                 "error": error[:500],
             },
         )
-        attempts, status = events.record_failure(conn, "launch-outcomes", event_id, exc, max_attempts=MAX_ATTEMPTS)
+        attempts, status = events.record_failure(conn, "launch-outcomes", event_id, exc, max_attempts=MAX_HANDLE_ATTEMPTS)
         log.exception(
             "result handler failed for launch %s (purpose=%s ref=%s task=%s space=%s, attempt %d/%d -> %s)",
             row["launch_id"], row["purpose"], row["purpose_ref"], row.get("task_id"), row["space_id"],
-            attempts, MAX_ATTEMPTS, status,
+            attempts, MAX_HANDLE_ATTEMPTS, status,
         )
 
 
@@ -235,6 +236,8 @@ def _give_up_outcome(conn, e: dict, exc: BaseException) -> None:
             (err, e["ref_id"]),
         )
         return
+    # The launch before its task, in the same order as everywhere else.
+    conn.execute("select 1 from agent_launch where task_id = %s for update", (e["ref_id"],)).fetchall()
     t = conn.execute("select * from task where task_id = %s for update", (e["ref_id"],)).fetchone()
     if not t or t["purpose"] in (None, "chat", "unstarted"):
         return
@@ -286,7 +289,7 @@ def _report_unfinished(conn) -> int:
         "launch-outcomes",
         _one,
         kinds={"task.finished"},
-        max_attempts=MAX_ATTEMPTS,
+        max_attempts=MAX_HANDLE_ATTEMPTS,
         on_give_up=_give_up_outcome,
     )
     return n
@@ -535,12 +538,12 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                         )
                     )
                     attempts, fail_status = events.record_failure(
-                        conn, "launch-outcomes", event_id, exc, max_attempts=MAX_ATTEMPTS
+                        conn, "launch-outcomes", event_id, exc, max_attempts=MAX_HANDLE_ATTEMPTS
                     )
                     log.exception(
                         "result handler failed for task %s (purpose=%s ref=%s space=%s, attempt %d/%d -> %s)",
                         task_id, task["purpose"], task["purpose_ref"], task["space_id"],
-                        attempts, MAX_ATTEMPTS, fail_status,
+                        attempts, MAX_HANDLE_ATTEMPTS, fail_status,
                     )
         return {"ok": not error, "status": status, "error": error}
 

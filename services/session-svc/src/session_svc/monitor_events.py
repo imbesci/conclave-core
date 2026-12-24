@@ -36,27 +36,41 @@ _MONITOR_EVENT_KINDS = (
 @periodic("monitor-events", seconds=5)
 def _on_events(conn) -> int:
     seen_files: set[str] = set()
-    alerted: set[str] = set()
+    noticed: dict[str, dict[str, Any]] = {}
+    told_by: dict[str, list[int]] = {}  # monitor -> the events its alerts came from
 
     def _one(c, e: dict) -> None:
         kind = e["kind"]
         if kind in ("file.uploaded", "file.text_ready", "artifact.created", "artifact.revised") and e["ref_id"]:
             if e["ref_id"] in seen_files:
                 return
-            event_noticed: dict[str, dict[str, Any]] = {}
-            handled = _file_event(c, e, event_noticed)
-            for mid, n in event_noticed.items():
-                raise_alerts(c, n["monitor"], n["space"], n["alerts"], epoch=n["epoch"], skip=n["by"])
-                alerted.add(mid)
-            if handled:
+            mine: dict[str, dict[str, Any]] = {}
+            if _file_event(c, e, mine):
                 seen_files.add(e["ref_id"])
+            for mid, n in mine.items():
+                told_by.setdefault(mid, []).append(int(e["event_id"]))
+                if (all_of := noticed.setdefault(mid, n)) is not n:
+                    all_of["alerts"] += n["alerts"]
+                    all_of["epoch"] = min(all_of["epoch"], n["epoch"])
+                    all_of["by"] = n["by"] if n["by"] == all_of["by"] else None  # someone else's file is news to everyone
         elif kind in ("document.added", "document.changed") and e["ref_id"]:
             _document_event(c, e)
         elif kind == "data.changed":
             _data_event(c, e)
 
-    events.consume(conn, "monitors", _one, kinds=_MONITOR_EVENT_KINDS)
-    return len(alerted)
+    def _tell(c) -> dict[int, BaseException]:
+        """One message per monitor, however many files came in together."""
+        again: dict[int, BaseException] = {}
+        for mid, n in noticed.items():
+            try:
+                with c.transaction():
+                    raise_alerts(c, n["monitor"], n["space"], n["alerts"], epoch=n["epoch"], skip=n["by"])
+            except Exception as exc:
+                again |= dict.fromkeys(told_by[mid], exc)
+        return again
+
+    events.consume(conn, "monitors", _one, kinds=_MONITOR_EVENT_KINDS, finish=_tell)
+    return len(noticed)
 
 
 def _look_soon(conn, monitor_ids: list[str]) -> None:
@@ -127,16 +141,10 @@ def _file_event(conn, e: dict, noticed: dict[str, dict[str, Any]]) -> bool:
             )
         ]  # fmt: skip
         if alerts:
-            n = noticed.setdefault(
-                m["monitor_id"],
-                {
-                    "monitor": m, "epoch": art["epoch"], "alerts": [], "by": art["uploaded_by"],
-                    "space": conn.execute("select * from space where space_id = %s", (m["space_id"],)).fetchone(),
-                },
-            )  # fmt: skip
-            n["alerts"] += alerts
-            n["epoch"] = min(n["epoch"], art["epoch"])
-            n["by"] = n["by"] if n["by"] == art["uploaded_by"] else None  # someone else's file is news to everyone
+            noticed[m["monitor_id"]] = {
+                "monitor": m, "epoch": art["epoch"], "alerts": alerts, "by": art["uploaded_by"],
+                "space": conn.execute("select * from space where space_id = %s", (m["space_id"],)).fetchone(),
+            }  # fmt: skip
     _look_soon(conn, due)
     return True
 

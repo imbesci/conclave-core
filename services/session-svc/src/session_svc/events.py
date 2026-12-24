@@ -20,7 +20,8 @@ from pydantic import BaseModel, Field
 log = logging.getLogger("conclave.events")
 
 RETENTION_DAYS = 30
-MAX_EVENT_ATTEMPTS = 3
+MAX_EVENT_ATTEMPTS = 4
+RETRY_AFTER_SECONDS = (10, 60, 300)  # long enough apart to outlast a restart or a passing lock
 EXTERNAL_KINDS = {"data.changed", "document.added", "document.changed"}
 
 
@@ -131,21 +132,24 @@ def record_failure(
     *,
     max_attempts: int = MAX_EVENT_ATTEMPTS,
 ) -> tuple[int, str]:
-    """Record one failed attempt to handle ``event_id`` for ``consumer``. Returns ``(attempts, status)``."""
+    """Record one failed attempt to handle ``event_id`` for ``consumer`` and when to try next. Returns ``(attempts, status)``."""
     err = f"{type(exc).__name__}: {exc}"[:500]
     row = conn.execute(
         """
         insert into domain_event_failure (consumer, event_id, attempts, status, next_try_at, last_error, updated_at)
-        values (%s, %s, 1, case when 1 >= %s then 'failed' else 'retry' end, now(), %s, now())
+        values (%s, %s, 1, case when 1 >= %s then 'failed' else 'retry' end, now() + make_interval(secs => %s), %s, now())
         on conflict (consumer, event_id) do update
           set attempts = domain_event_failure.attempts + 1,
               status = case when domain_event_failure.attempts + 1 >= %s then 'failed' else 'retry' end,
-              next_try_at = now(),
+              next_try_at = now() + make_interval(secs => (%s::int[])[least(domain_event_failure.attempts + 1, %s)]),
               last_error = excluded.last_error,
               updated_at = now()
         returning attempts, status
         """,
-        (consumer, event_id, max_attempts, err, max_attempts),
+        (
+            consumer, event_id, max_attempts, RETRY_AFTER_SECONDS[0], err, max_attempts,
+            list(RETRY_AFTER_SECONDS), len(RETRY_AFTER_SECONDS),
+        ),
     ).fetchone()
     return int(row["attempts"]), str(row["status"])
 
@@ -160,12 +164,14 @@ def consume(
     limit: int = 200,
     max_attempts: int = MAX_EVENT_ATTEMPTS,
     on_give_up: Callable[[Any, dict, BaseException], None] | None = None,
+    finish: Callable[[Any], dict[int, BaseException]] | None = None,
 ) -> int:
     """Drain and retry events for ``consumer`` with a savepoint per event.
 
-    One raising event rolls back only itself, is logged with its ids, and is retried up to ``max_attempts`` times
-    before staying recorded as ``failed`` (and optionally calling ``on_give_up``). Events after it are never blocked.
-    Returns the number of events attempted (including retries).
+    One raising event rolls back only itself, is logged with its ids, and is retried up to ``max_attempts`` times, a
+    little later each time, before staying recorded as ``failed`` (and optionally calling ``on_give_up``). Events after
+    it are never blocked. ``finish`` does what is left once for all events together and returns the ids of events to
+    try again because it couldn't. Returns the number of events attempted (including retries).
     """
     retries = conn.execute(
         """
@@ -196,31 +202,42 @@ def consume(
     work: list[tuple[dict, bool]] = [({**r, "_retry": True}, True) for r in retries] + [
         (r, False) for r in fresh if int(r["event_id"]) not in tracked
     ]
+
+    def failed(e: dict, exc: BaseException) -> None:
+        attempts, status = record_failure(conn, consumer, int(e["event_id"]), exc, max_attempts=max_attempts)
+        log.error(
+            "consumer %s failed on event %s (%s ref=%s space=%s, attempt %d/%d -> %s)",
+            consumer, e["event_id"], e["kind"], e["ref_id"], e["space_id"], attempts, max_attempts, status,
+            exc_info=exc,
+        )  # fmt: skip
+        if status == "failed" and on_give_up is not None:
+            try:
+                with conn.transaction():
+                    on_give_up(conn, e, exc)
+            except Exception:
+                log.exception(
+                    "consumer %s give-up handler failed on event %s (%s ref=%s space=%s)",
+                    consumer, e["event_id"], e["kind"], e["ref_id"], e["space_id"],
+                )
+
+    handled: list[tuple[dict, bool]] = []
     for e, is_retry in work:
         try:
             with conn.transaction():
                 handle(conn, e)
         except Exception as exc:
-            attempts, status = record_failure(conn, consumer, int(e["event_id"]), exc, max_attempts=max_attempts)
-            log.exception(
-                "consumer %s failed on event %s (%s ref=%s space=%s, attempt %d/%d -> %s)",
-                consumer, e["event_id"], e["kind"], e["ref_id"], e["space_id"], attempts, max_attempts, status,
-            )
-            if status == "failed" and on_give_up is not None:
-                try:
-                    with conn.transaction():
-                        on_give_up(conn, e, exc)
-                except Exception:
-                    log.exception(
-                        "consumer %s give-up handler failed on event %s (%s ref=%s space=%s)",
-                        consumer, e["event_id"], e["kind"], e["ref_id"], e["space_id"],
-                    )
+            failed(e, exc)
         else:
-            if is_retry:
-                conn.execute(
-                    "delete from domain_event_failure where consumer = %s and event_id = %s",
-                    (consumer, int(e["event_id"])),
-                )
+            handled.append((e, is_retry))
+    late = finish(conn) if finish is not None and handled else {}
+    for e, is_retry in handled:
+        if int(e["event_id"]) in late:
+            failed(e, late[int(e["event_id"])])
+        elif is_retry:
+            conn.execute(
+                "delete from domain_event_failure where consumer = %s and event_id = %s",
+                (consumer, int(e["event_id"])),
+            )
     return len(work)
 
 

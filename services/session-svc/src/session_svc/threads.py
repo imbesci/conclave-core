@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 from conclave_db import Database
 from conclave_labels import label_set_readable
-from conclave_policy import viewer_permitted
+from conclave_policy import who_cannot_read
 from conclave_service import EdgeOrCoreCaller
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -18,6 +18,9 @@ from pydantic import BaseModel, Field
 from .epochs import epoch_info
 from .mentions import CHAT_ROLES, decide_audience
 from .viewer_access import room_scope, visible_artifact, visible_thread
+
+
+MAX_NAMED = 100  # people named one by one; the notice says how many there are in all
 
 
 class AddressIn(BaseModel):
@@ -174,12 +177,9 @@ def build_threads_router(db: Database) -> APIRouter:
                 thread_labels = sorted(set(root.get("label_ids") or [])) if root is not None else []
                 file_labels = sorted(file_labels_set)
 
-                perm_cache: dict[str, set[int]] = {}
-
-                def _perm(pid: str) -> set[int]:
-                    if pid not in perm_cache:
-                        perm_cache[pid] = set(viewer_permitted(conn, pid))
-                    return perm_cache[pid]
+                everyone = [m["principal_id"] for m in others]
+                cannot_read_thread = who_cannot_read(conn, everyone, thread_labels)
+                cannot_read_files = who_cannot_read(conn, everyone, file_labels)
 
                 thread_prejoin = is_private and thread_epoch is not None and thread_epoch < current_epoch
                 file_prejoin = is_private and min_art_epoch is not None and min_art_epoch < current_epoch
@@ -196,12 +196,8 @@ def build_threads_router(db: Database) -> APIRouter:
                 file_epoch_hidden = [
                     m for m in others if file_prejoin and min_art_epoch is not None and m["joined_epoch"] > min_art_epoch
                 ]
-                thread_label_hidden = [
-                    m for m in others if thread_labels and not label_set_readable(thread_labels, _perm(m["principal_id"]))
-                ]
-                file_label_hidden = [
-                    m for m in others if file_labels and not label_set_readable(file_labels, _perm(m["principal_id"]))
-                ]
+                thread_label_hidden = [m for m in others if m["principal_id"] in cannot_read_thread]
+                file_label_hidden = [m for m in others if m["principal_id"] in cannot_read_files]
 
                 thread_hidden = _public_people([*thread_epoch_hidden, *thread_label_hidden])
                 file_hidden = _public_people([*file_epoch_hidden, *file_label_hidden])
@@ -310,6 +306,11 @@ def build_threads_router(db: Database) -> APIRouter:
                                 f"{who_str} won't see this {reply_word}, because they don't have access to {file_noun}."
                             )
 
-            return {**decision, "hidden_from": hidden_from, "attachment_notice": attachment_notice}
+            return {
+                **decision,
+                "hidden_from": hidden_from[:MAX_NAMED],
+                "hidden_count": len(hidden_from),
+                "attachment_notice": attachment_notice,
+            }
 
     return router

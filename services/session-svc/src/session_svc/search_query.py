@@ -171,6 +171,9 @@ class Query:
         """The same rule as ``in_name``, as alternatives for ``like`` on ``conclave_search_name``."""
         return [[f"%{' '.join(t.words)}%" for t in g] + [f"%{t.stem}%" for t in g if t.stem] for g in self.groups]
 
+    def unwanted_patterns(self) -> list[str]:
+        return [f"%{' '.join(t.words)}%" for t in self.without] + [f"%{t.stem}%" for t in self.without if t.stem]
+
     def ranges(self, text: str) -> list[tuple[int, int]]:
         out: list[tuple[int, int]] = []
         for m in self._any.finditer(text) if self._any and text else ():

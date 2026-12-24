@@ -268,3 +268,47 @@ def test_mention_already_read_before_event_drain_does_not_resurrect_unread(apps)
     assert room_row["unread"] == 0 and room_row["mentions"] == 0
     notifs = _ok(s.get("/v1/notifications", params={"principal_id": w["ben"]}))["items"]
     assert all(n["read"] for n in notifs)
+
+
+def test_address_in_a_large_division_asks_once_for_everyone(apps):
+    """Who can't read a thread is one question however many members there are, and gives the same answer as one by one."""
+    import time
+
+    from conclave_policy import viewer_permitted, who_cannot_read
+
+    w = _setup_world(apps)
+    s, t = w["s"], w["t"]
+    div = _ok(s.post("/v1/spaces", json={
+        "kind": "division", "name": f"Big {t}", "created_by": w["ada"], "admission": [[w["g_open"]]],
+    }))["space_id"]  # fmt: skip
+    crowd = [f"m3_p{i:04d}_{t}" for i in range(2000)]
+    with _db().tx() as conn, conn.cursor() as cur:
+        cur.executemany(
+            "insert into principal (principal_id, display_name, barrier) values (%s, %s, 'public')",
+            [(p, f"Person {i:04d}") for i, p in enumerate(crowd)],
+        )
+        cur.executemany(
+            "insert into principal_group (principal_id, group_id) values (%s, %s)",
+            [(p, w["g_open"]) for p in crowd] + [(p, w["g_deal"]) for p in crowd[::2]],
+        )
+        cur.executemany(
+            "insert into space_member (space_id, principal_id, joined_epoch) values (%s, %s, 1)", [(div, p) for p in crowd]
+        )
+    root = _ok(s.post(f"/v1/spaces/{div}/messages", json={"author": w["ada"], "body": {"text": "Deal root"}}))["message_id"]
+    with _db().tx() as conn:
+        conn.execute("update message set label_ids = %s where message_id = %s", ([w["lbl_deal"]], root))
+        few = crowd[:6]
+        assert who_cannot_read(conn, few, [w["lbl_deal"]]) == {p for p in few if w["lbl_deal"] not in viewer_permitted(conn, p)}
+        assert who_cannot_read(conn, few, []) == set()
+        assert who_cannot_read(conn, few, [2_000_000_000]) == set(few)  # a label nobody knows is readable by nobody
+
+    ask = {"author": w["ada"], "text": "Reply", "to": "people", "thread_root_id": root}
+    s.post(f"/v1/spaces/{div}/address", json=ask)
+    took = []
+    for _ in range(5):
+        at = time.perf_counter()
+        got = _ok(s.post(f"/v1/spaces/{div}/address", json=ask))
+        took.append(time.perf_counter() - at)
+    assert got["hidden_count"] == 1000 and len(got["hidden_from"]) == 100
+    assert "and 998 others won't see this reply" in got["attachment_notice"]
+    assert min(took) < 0.1, took

@@ -17,6 +17,7 @@ from .scope import (
     label_mode,
     meets_admission,
     viewer_permitted,
+    who_cannot_read,
 )
 
 __all__ = [
@@ -37,4 +38,5 @@ __all__ = [
     "meets_admission",
     "tool_writes",
     "viewer_permitted",
+    "who_cannot_read",
 ]

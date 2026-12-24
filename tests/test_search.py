@@ -576,3 +576,99 @@ def test_older_scenarios_grids_and_monitors_are_found_behind_many_newer_rows(w):
 
         assert w.ids("antimony", "ivy", kind="monitor", sort=sort, limit=6) == [old_mon]
         assert w.ids("antimony leverage", "ivy", kind="monitor", sort=sort, limit=6) == [old_mon]
+
+
+def test_an_answer_deep_in_a_grid_and_a_colleague_far_down_the_alphabet_are_found(w):
+    room = w.make_room("Wide Room", "ivy", "joe")
+    gid, tag = f"grd_deep_{w.tag}", w.tag
+    file = w.upload("lease.pdf", ["Nothing"], room=room)
+    with w.tx() as conn, conn.cursor() as cur:
+        conn.execute(
+            "insert into grid (grid_id, space_id, epoch, label_ids, title, created_by) values (%s, %s, 1, '{}', 'Leases', %s)",
+            (gid, room, w.id("ivy")),
+        )
+        conn.execute(
+            """insert into grid_column (column_id, grid_id, space_id, epoch, label_ids, position, title, question, answer_type, created_by)
+               values (%s, %s, %s, 1, '{}', 0, 'Landlord', 'Who is the landlord?', 'text', %s)""",
+            (f"col_{tag}", gid, room, w.id("ivy")),
+        )
+        n = 200
+        cur.executemany(
+            """insert into artifact (artifact_id, space_id, epoch, label_ids, uri, kind, name, title, series_id, version, uploaded_by, created_at)
+               select %s, space_id, epoch, label_ids, uri, kind, name, title, %s, 1, uploaded_by, created_at from artifact where artifact_id = %s""",
+            [(f"art_deep_{tag}_{i}", f"art_deep_{tag}_{i}", file) for i in range(n)],
+        )
+        cur.executemany(
+            """insert into grid_row (row_id, grid_id, space_id, epoch, label_ids, artifact_id, position, added_by)
+               values (%s, %s, %s, 1, '{}', %s, %s, %s)""",
+            [(f"row_{tag}_{i}", gid, room, f"art_deep_{tag}_{i}", i, w.id("ivy")) for i in range(n)],
+        )
+        cur.executemany(
+            """insert into grid_answer (answer_id, grid_id, row_id, column_id, space_id, epoch, label_ids, attempt, kind, display, created_by)
+               values (%s, %s, %s, %s, %s, 1, %s, 1, 'agent', %s, 'agent:lead')""",
+            [(f"ans_{tag}_{i}", gid, f"row_{tag}_{i}", f"col_{tag}", room, [w.label] if i == 180 else [],
+              "Tellurium Estates" if i == 150 else "Rhodium Holdings" if i == 180 else f"Landlord {i}") for i in range(n)],
+        )  # fmt: skip
+        cur.executemany(
+            """insert into grid_cell (row_id, column_id, grid_id, space_id, epoch, state, answer_id)
+               values (%s, %s, %s, %s, 1, 'answered', %s)""",
+            [(f"row_{tag}_{i}", f"col_{tag}", gid, room, f"ans_{tag}_{i}") for i in range(n)],
+        )
+        crowd = [(f"crowd_{tag}_{i:04d}", f"Aaron Crowd {i:04d}") for i in range(2100)] + [(f"zz_{tag}", "Zenobia Zwicky")]
+        cur.executemany("insert into principal (principal_id, display_name, barrier) values (%s, %s, 'public')", crowd)
+        cur.executemany(
+            "insert into space_member (space_id, principal_id, joined_epoch) values (%s, %s, 1)", [(room, p) for p, _ in crowd]
+        )
+    (hit,) = w.hits("tellurium", kind="grid")
+    assert hit["id"] == gid and "Tellurium Estates" in hit["snippet"]
+    assert w.ids("landlord -tellurium", kind="grid") == []
+    assert w.ids("rhodium", kind="grid") == [gid] and w.ids("rhodium", "joe", kind="grid") == []
+
+    assert w.ids("zenobia", kind="person") == [f"zz_{tag}"]
+    for typed in ("zwi", "Zenobia", f"zz_{tag}", "zenobia  zw"):
+        found = w.s.post("/v1/search", params={"viewer": w.id("ivy")}, json={"q": f'from:"{typed}"'}).json()
+        assert not found["problems"], (typed, found["problems"])
+    assert w.ids("100% zwicky", kind="person") == []
+
+
+def test_hidden_prompts_and_answers_sent_to_a_channel_stay_hidden(w):
+    """The task list and the channel log say that something happened, not what it said, to people who can't read it."""
+    task, binding = f"tsk_h_{w.tag}", f"chb_{w.tag}"
+    answer = w.say("Zirconium price is 41", kind="agent", labels=[w.label])
+    open_answer = w.say("Lunch is at noon", kind="agent")
+    w.s.post("/v1/agent-definitions", json={"role": "sr_lead", "version": 1, "tools": []}).raise_for_status()
+    with w.tx() as conn:
+        conn.execute(
+            """insert into task (task_id, root_task_id, space_id, epoch, requested_by, agent_role, agent_version, status, purpose, scope)
+               values (%s, %s, %s, 1, %s, 'sr_lead', 1, 'done', 'chat', '{}')""",
+            (task, task, w.room, w.id("ivy")),
+        )
+        conn.execute(
+            """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id)
+               values (%s, %s, 1, %s, 'task', '{"prompt": "zirconium?"}', %s, %s)""",
+            (f"msg_h_{w.tag}", w.room, w.id("ivy"), [w.label], task),
+        )
+        conn.execute(
+            """insert into channel_binding (binding_id, space_id, provider, external_channel_id, external_channel_name, signing_secret, created_by)
+               values (%s, %s, 'slack', %s, 'deal', 'x', %s)""",
+            (binding, w.room, f"C{w.tag}", w.id("ivy")),
+        )
+        for mid, text in ((answer, "Zirconium price is 41"), (open_answer, "Lunch is at noon")):
+            conn.execute(
+                """insert into channel_delivery (delivery_id, binding_id, space_id, epoch, provider, kind, reference_id, card_payload)
+                   values (%s, %s, %s, 1, 'slack', 'agent_answer', %s, %s)""",
+                (f"cbd_{mid}", binding, w.room, mid, json.dumps({"text": text})),
+            )
+
+    def prompt(who: str):
+        rows = w.s.get(f"/v1/spaces/{w.room}/tasks", params={"viewer": w.id(who)}).json()
+        detail = w.s.get(f"/v1/tasks/{task}/details", params={"viewer": w.id(who)}).json()
+        return next(r["prompt"] for r in rows if r["task_id"] == task), detail["prompt"]
+
+    def sent(who: str) -> dict:
+        rows = w.s.get(f"/v1/channel-bindings/{binding}/deliveries", params={"viewer": w.id(who)}).json()
+        return {r["reference_id"]: r["card_payload"].get("text") for r in rows}
+
+    assert prompt("ivy") == ("zirconium?", "zirconium?") and prompt("joe") == (None, None)
+    assert sent("ivy") == {answer: "Zirconium price is 41", open_answer: "Lunch is at noon"}
+    assert sent("joe") == {answer: None, open_answer: "Lunch is at noon"}

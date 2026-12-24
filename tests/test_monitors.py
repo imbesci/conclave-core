@@ -631,6 +631,44 @@ def test_new_uploads_are_reported_once_without_a_run(w, tx):
     assert _claim(w) == []
 
 
+def test_many_files_at_once_are_one_message_and_a_failed_message_is_sent_later(w, tx, monkeypatch):
+    from session_svc import monitor_events
+
+    room = _room(w, w["bo"])
+    m = _create(w, room, tell="everyone", post_in_room=True, **NEWS)
+    n = len(_told(tx, w["ada"]))
+    for i in range(6):
+        _upload(w, room, f"report {i}.pdf", f"Northwind update {i}.", by=w["bo"])
+    send, calls = monitor_events.raise_alerts, []
+
+    def down_once(conn, monitor, *a, **kw):
+        if monitor["monitor_id"] == m["monitor_id"]:
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("can't tell anyone right now")
+        return send(conn, monitor, *a, **kw)
+
+    monkeypatch.setattr(monitor_events, "raise_alerts", down_once)
+    _job("monitor-events")
+    assert _told(tx, w["ada"])[n:] == []
+    with tx() as conn:
+        waiting = conn.execute(
+            """update domain_event_failure f set next_try_at = now() from domain_event e
+               where f.event_id = e.event_id and f.consumer = 'monitors' and f.status = 'retry' and e.space_id = %s returning 1""",
+            (room,),
+        ).fetchall()
+    assert len(waiting) == 6
+    _job("monitor-events")
+    (told,) = _told(tx, w["ada"])[n:]
+    assert all(f"report {i}.pdf" in told["body"] for i in range(6))
+    msgs = w["s"].get(f"/v1/spaces/{room}/messages", params={"viewer": w["ada"]}).json()
+    assert len([x for x in msgs if (x["body"] or {}).get("monitor_id") == m["monitor_id"]]) == 1
+    with tx() as conn:
+        assert not conn.execute(
+            "select 1 from domain_event_failure join domain_event using (event_id) where consumer = 'monitors' and space_id = %s", (room,)
+        ).fetchall()
+
+
 def test_new_library_documents_are_opened_and_judged_by_their_text(w, tx):
     m = _create(w, _room(w), **NEWS)
     n = len(_told(tx, w["ada"]))
