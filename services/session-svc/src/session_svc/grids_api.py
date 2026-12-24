@@ -119,11 +119,12 @@ def add_columns(conn, grid: dict, space: dict, reader: Reader, questions: list[Q
     labels = sorted({*grid["label_ids"], *set_labels(conn, set_ids, reader)})
     if not readable_by_space(conn, space, labels):
         raise HTTPException(403, "Those questions come from a space whose members aren't all here, so they can't be used in this one.")
-    have = conn.execute(
-        "select count(*)::int as n, coalesce(max(position), 0) as top from grid_column where grid_id = %s", (grid["grid_id"],)
-    ).fetchone()
-    if have["n"] + len(questions) > MAX_COLUMNS:
+    visible_n = len(columns_of(conn, grid["grid_id"], reader))
+    if visible_n + len(questions) > MAX_COLUMNS:
         raise HTTPException(409, f"A grid can have up to {MAX_COLUMNS} questions.")
+    top = conn.execute(
+        "select coalesce(max(position), 0) as top from grid_column where grid_id = %s", (grid["grid_id"],)
+    ).fetchone()["top"]
     ids = []
     for i, q in enumerate(questions, 1):
         ids.append(new_id("gcl"))
@@ -132,7 +133,7 @@ def add_columns(conn, grid: dict, space: dict, reader: Reader, questions: list[Q
                  unit, options, guidance, flag_rule, created_by)
                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
             (
-                ids[-1], grid["grid_id"], grid["space_id"], grid["epoch"], labels, have["top"] + i, q.title, q.question,
+                ids[-1], grid["grid_id"], grid["space_id"], grid["epoch"], labels, top + i, q.title, q.question,
                 q.answer_type, q.unit, q.options, q.guidance, json.dumps(q.flag_rule.model_dump()) if q.flag_rule else None,
                 reader.principal_id,
             ),
@@ -140,8 +141,8 @@ def add_columns(conn, grid: dict, space: dict, reader: Reader, questions: list[Q
     return ids
 
 
-def add_rows(conn, grid: dict, space: dict, reader: Reader, artifact_ids: list[str]) -> tuple[list[str], int]:
-    """Add files, in the order given. Returns the new rows and how many files agents here can't read any more."""
+def add_rows(conn, grid: dict, space: dict, reader: Reader, artifact_ids: list[str]) -> tuple[list[str], int, int]:
+    """Add files, in the order given. Returns (new_row_ids, files_too_old, already_visible)."""
     wanted = list(dict.fromkeys(artifact_ids))
     found = conn.execute(
         """select a.artifact_id, a.label_ids, a.epoch from unnest(%s::text[]) with ordinality as w (id, i)
@@ -154,11 +155,16 @@ def add_rows(conn, grid: dict, space: dict, reader: Reader, artifact_ids: list[s
         raise HTTPException(404, "Some of those files aren't available. Refresh the list and try again.")
     floor = _room_file_min_epoch(conn, space)
     usable = [f for f in files if f["epoch"] >= floor]
-    have = conn.execute(
-        "select count(*)::int as n, coalesce(max(position), 0) as top from grid_row where grid_id = %s", (grid["grid_id"],)
-    ).fetchone()
-    if have["n"] + len(usable) > MAX_ROWS:
+    visible_rows = conn.execute(
+        f"select r.artifact_id {VISIBLE_ROWS}", reader.args(grid["grid_id"])
+    ).fetchall()
+    visible_arts = {r["artifact_id"] for r in visible_rows}
+    already_visible = sum(1 for f in usable if f["artifact_id"] in visible_arts)
+    if len(visible_rows) + (len(usable) - already_visible) > MAX_ROWS:
         raise HTTPException(409, f"A grid can have up to {MAX_ROWS:,} files. Start another for the rest.")
+    top = conn.execute(
+        "select coalesce(max(position), 0) as top from grid_row where grid_id = %s", (grid["grid_id"],)
+    ).fetchone()["top"]
     rows = conn.execute(
         """insert into grid_row (row_id, grid_id, space_id, epoch, label_ids, artifact_id, position, added_by)
            select w.row_id, %s, %s, %s, a.label_ids, a.artifact_id, %s + w.i, %s
@@ -166,11 +172,11 @@ def add_rows(conn, grid: dict, space: dict, reader: Reader, artifact_ids: list[s
            join artifact a using (artifact_id)
            on conflict (grid_id, artifact_id) do nothing returning row_id""",
         (
-            grid["grid_id"], grid["space_id"], space["current_epoch"], have["top"], reader.principal_id,
+            grid["grid_id"], grid["space_id"], space["current_epoch"], top, reader.principal_id,
             [new_id("grw") for _ in usable], [f["artifact_id"] for f in usable],
         ),
     ).fetchall()
-    return [r["row_id"] for r in rows], len(files) - len(usable)
+    return [r["row_id"] for r in rows], len(files) - len(usable), already_visible
 
 
 def add_cells(conn, grid: dict, row_ids: list[str], column_ids: list[str]) -> list[dict]:
@@ -267,7 +273,7 @@ def build_grids_router(db: Database) -> APIRouter:
             columns = add_columns(conn, grid, space, reader, body.questions, body.from_set_ids)
             too_old = 0
             if body.artifact_ids:
-                rows, too_old = add_rows(conn, grid, space, reader, body.artifact_ids)
+                rows, too_old, _already = add_rows(conn, grid, space, reader, body.artifact_ids)
                 plan(conn, grid["grid_id"], body.created_by, add_cells(conn, grid, rows, columns))
                 feed(conn, grid["grid_id"])
             _changed(conn, grid)
@@ -347,12 +353,12 @@ def build_grids_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             grid, space, reader = open_grid(conn, grid_id, body.actor, lock=True)
             require_agents(conn, grid, space)
-            rows, too_old = add_rows(conn, grid, space, reader, body.artifact_ids)
-            columns = conn.execute("select column_id from grid_column where grid_id = %s", (grid_id,)).fetchall()
+            rows, too_old, already = add_rows(conn, grid, space, reader, body.artifact_ids)
+            columns = columns_of(conn, grid_id, reader)
             plan(conn, grid_id, body.actor, add_cells(conn, grid, rows, [c["column_id"] for c in columns]))
             feed(conn, grid_id)
             _changed(conn, grid)
-            return {"added": len(rows), "already_there": len(set(body.artifact_ids)) - len(rows) - too_old, "files_too_old": too_old}
+            return {"added": len(rows), "already_there": already, "files_too_old": too_old}
 
     @router.delete("/v1/grids/{grid_id}/rows/{row_id}")
     def remove_file(grid_id: str, row_id: str, actor: str, _=EdgeOrCoreCaller) -> dict:
@@ -370,13 +376,13 @@ def build_grids_router(db: Database) -> APIRouter:
     # ---------------------------------------------------------------- questions
     @router.post("/v1/grids/{grid_id}/columns")
     def add_questions(grid_id: str, body: ColumnsIn, _=EdgeOrCoreCaller) -> dict:
-        """Add questions and ask only those, of every file."""
+        """Add questions and ask only those, of every file this person can see."""
         with db.tx() as conn:
             grid, space, reader = open_grid(conn, grid_id, body.actor, lock=True)
             require_agents(conn, grid, space)
             columns = add_columns(conn, grid, space, reader, body.questions, body.from_set_ids)
-            rows = conn.execute("select row_id from grid_row where grid_id = %s", (grid_id,)).fetchall()
-            plan(conn, grid_id, body.actor, add_cells(conn, grid, [r["row_id"] for r in rows], columns))
+            rows = _visible_ids(conn, grid_id, reader, None)
+            plan(conn, grid_id, body.actor, add_cells(conn, grid, rows, columns))
             feed(conn, grid_id)
             _changed(conn, grid)
             return {"column_ids": columns}
@@ -404,11 +410,13 @@ def build_grids_router(db: Database) -> APIRouter:
                     body.actor, column_id,
                 ),
             ).fetchone()  # fmt: skip
+            visible_rows = _visible_ids(conn, grid_id, reader, None)
             for c in conn.execute(
                 """select e.row_id, n.stated, n.value, n.kind, n.agent_flag, n.check_flag, e.flag, e.flag_reason
                    from grid_cell e join grid_answer n on n.answer_id = coalesce(e.correction_id, e.answer_id)
-                   where e.column_id = %s""",
-                (column_id,),
+                   where e.column_id = %(col)s and e.row_id = any(%(rows)s)
+                     and n.epoch between %(floor)s and %(ceiling)s and n.label_ids <@ %(labels)s::int[]""",
+                reader.args(grid_id, col=column_id, rows=visible_rows),
             ).fetchall():
                 flag, reason = _flag_now(column, c)
                 if (flag, reason) != (c["flag"], c["flag_reason"]):
@@ -451,19 +459,27 @@ def build_grids_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             grid, space, reader = open_grid(conn, grid_id, body.actor, lock=True)
             require_agents(conn, grid, space)
-            args = {
-                "rows": _visible_ids(conn, grid_id, reader, body.row_ids), "columns": body.column_ids, "only": body.only,
-                "grid": grid_id, "replace": body.replace_corrections,
-            }  # fmt: skip
+            visible_cols = [c["column_id"] for c in columns_of(conn, grid_id, reader)]
+            visible_col_set = set(visible_cols)
+            cols = visible_cols if body.column_ids is None else [c for c in body.column_ids if c in visible_col_set]
+            args = reader.args(
+                grid_id,
+                rows=_visible_ids(conn, grid_id, reader, body.row_ids),
+                columns=cols,
+                only=body.only,
+                replace=body.replace_corrections,
+            )
             chosen = """
                 e.grid_id = %(grid)s and e.row_id = any(%(rows)s)
-                and (%(columns)s::text[] is null or e.column_id = any(%(columns)s))
+                and e.column_id = any(%(columns)s)
                 and e.state not in ('queued', 'running')
                 and case %(only)s
                       when 'failed' then e.state in ('failed', 'cancelled') or e.error <> ''
                       when 'flagged' then e.flag <> ''
                       when 'not_stated' then exists (
-                        select 1 from grid_answer n where n.answer_id = coalesce(e.correction_id, e.answer_id) and not n.stated)
+                        select 1 from grid_answer n
+                        where n.answer_id = coalesce(e.correction_id, e.answer_id) and not n.stated
+                          and n.epoch between %(floor)s and %(ceiling)s and n.label_ids <@ %(labels)s::int[])
                       else true end
             """
             kept = conn.execute(
@@ -486,8 +502,9 @@ def build_grids_router(db: Database) -> APIRouter:
     def stop_work(grid_id: str, body: StopIn, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             grid, _space_row, reader = open_grid(conn, grid_id, body.actor, lock=True)
-            rows = None if body.row_ids is None else _visible_ids(conn, grid_id, reader, body.row_ids)
-            stopped = stop(conn, db, grid, rows)
+            rows = _visible_ids(conn, grid_id, reader, body.row_ids)
+            cols = [c["column_id"] for c in columns_of(conn, grid_id, reader)]
+            stopped = stop(conn, db, grid, rows, cols)
             feed(conn, grid_id)
             _changed(conn, grid)
             return {"stopped": stopped}

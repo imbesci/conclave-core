@@ -621,3 +621,114 @@ def test_a_division_grid_carries_the_divisions_label(apps, world, tx):
         ).fetchone()["n"]
     assert all(labels) and set(labels[0]) <= set(labels[3]) and n == 1
     assert table(s, grid, world["dan"])["A.pdf"]["Law"]["text"] == "New York"
+
+
+def test_hidden_rows_and_columns_cannot_be_changed_counted_or_dropped_from_taint(apps, world, tx):
+    import uuid
+
+    s, p = apps["session"], apps["policy"]
+    t = uuid.uuid4().hex[:6]
+    g_sec = f"gsec_{t}"
+    s.post("/v1/groups", json={"group_id": g_sec, "display_name": g_sec, "allow_release": True}).raise_for_status()
+    lbl_sec = p.post("/v1/labels:intern", json={"all_of": [g_sec], "any_of": []}).json()["label_id"]
+
+    alice, bob = f"alice_{t}", f"bob_{t}"
+    s.post("/v1/principals", json={"principal_id": alice, "display_name": "Alice", "groups": [g_sec]}).raise_for_status()
+    s.post("/v1/principals", json={"principal_id": bob, "display_name": "Bob", "groups": []}).raise_for_status()
+
+    rm = new_room(s, alice, alice, bob)
+    art_pub1 = upload(s, rm, alice, "pub1.pdf")
+    art_sec = upload(s, rm, alice, "sec.pdf")
+    art_pub2 = upload(s, rm, alice, "pub2.pdf")
+    art_new = upload(s, rm, alice, "new.pdf")
+    grid = make(
+        s, rm, alice, [art_pub1, art_sec, art_pub2],
+        [
+            {"title": "PublicQ", "question": "Public?", "answer_type": "text"},
+            {"title": "SecretQ", "question": "Secret?", "answer_type": "text"},
+        ],
+    )
+    g_alice = s.get(f"/v1/grids/{grid}", params={"viewer": alice}).json()
+    _col_pub, col_sec = g_alice["columns"][0]["column_id"], g_alice["columns"][1]["column_id"]
+    rows_alice = rows(s, grid, alice)["rows"]
+    row_pub1 = next(r["row_id"] for r in rows_alice if r["artifact_id"] == art_pub1)
+    row_sec = next(r["row_id"] for r in rows_alice if r["artifact_id"] == art_sec)
+    row_pub2 = next(r["row_id"] for r in rows_alice if r["artifact_id"] == art_pub2)
+
+    with tx() as conn:
+        conn.execute("update grid_column set label_ids = %s where column_id = %s", ([lbl_sec], col_sec))
+        conn.execute("update artifact set label_ids = %s where artifact_id = %s", ([lbl_sec], art_sec))
+        conn.execute("update grid_row set label_ids = %s where row_id = %s", ([lbl_sec], row_sec))
+        conn.execute(
+            "update grid_cell set state = 'answered' where row_id = %s and column_id = %s",
+            (row_pub1, col_sec),
+        )
+        conn.execute(
+            "update grid_run set state = 'waiting' where grid_id = %s and row_id = %s",
+            (grid, row_sec),
+        )
+
+    # Dense visible positions: Bob must not see a position gap [1, 3] revealing hidden row 2
+    bob_rows = rows(s, grid, bob)["rows"]
+    assert [r["row_id"] for r in bob_rows] == [row_pub1, row_pub2]
+    assert [r["position"] for r in bob_rows] == [1, 2]
+
+    # (a) ask_again targeting hidden col_sec asks and counts 0
+    r_ask = s.post(f"/v1/grids/{grid}/ask-again", json={"actor": bob, "column_ids": [col_sec]})
+    assert r_ask.status_code == 200 and r_ask.json() == {"asked": 0, "corrected_kept": 0}
+
+    # (b) stop_work with row_ids=None does not cancel hidden row_sec runs or hidden col_sec cells
+    r_stop = s.post(f"/v1/grids/{grid}/stop", json={"actor": bob})
+    assert r_stop.status_code == 200
+    with tx() as conn:
+        sec_states = [
+            r["state"] for r in conn.execute("select state from grid_run where grid_id = %s and row_id = %s", (grid, row_sec)).fetchall()
+        ]
+        assert all(st != "cancelled" for st in sec_states)
+
+    # (c) add_questions only creates cells & runs on visible rows, never hidden row_sec
+    r_addq = s.post(
+        f"/v1/grids/{grid}/columns",
+        json={"actor": bob, "questions": [{"title": "NewQ", "question": "New?", "answer_type": "text"}]},
+    )
+    assert r_addq.status_code == 200
+    new_col_id = r_addq.json()["column_ids"][0]
+    with tx() as conn:
+        hidden_runs = conn.execute(
+            "select count(*)::int as n from grid_run where grid_id = %s and row_id = %s and %s = any(column_ids)",
+            (grid, row_sec, new_col_id),
+        ).fetchone()["n"]
+        assert hidden_runs == 0
+
+    # (d) add_files only queues runs for visible columns (not col_sec)
+    r_addf = s.post(f"/v1/grids/{grid}/rows", json={"actor": bob, "artifact_ids": [art_new]})
+    assert r_addf.status_code == 200 and r_addf.json()["added"] == 1
+    with tx() as conn:
+        new_row_id = conn.execute("select row_id from grid_row where grid_id = %s and artifact_id = %s", (grid, art_new)).fetchone()["row_id"]
+        sec_col_cells = conn.execute(
+            "select count(*)::int as n from grid_cell where row_id = %s and column_id = %s", (new_row_id, col_sec)
+        ).fetchone()["n"]
+        assert sec_col_cells == 0
+
+    # (e) grids.list and grids.read taint read_log with visible rows' restricted labels
+    rm2 = new_room(s, alice, alice)
+    art_r2_pub = upload(s, rm2, alice, "pub.pdf")
+    art_r2_sec = upload(s, rm2, alice, "sec.pdf")
+    g2 = make(s, rm2, alice, [art_r2_pub, art_r2_sec], [{"title": "Q", "question": "Q?", "answer_type": "text"}])
+    with tx() as conn:
+        conn.execute("update artifact set label_ids = %s where artifact_id = %s", ([lbl_sec], art_r2_sec))
+        conn.execute("update grid_row set label_ids = %s where grid_id = %s and artifact_id = %s", ([lbl_sec], g2, art_r2_sec))
+    tid_list = s.post("/v1/tasks", json={"space_id": rm2, "requested_by": alice, "agent_role": "gridder"}).json()["task_id"]
+    res_list = s.post(f"/v1/tasks/{tid_list}/grids/list", json={})
+    assert res_list.status_code == 200 and res_list.json()["items"][0]["files"] == 2
+    with tx() as conn:
+        logged_list = {r["label_id"] for r in conn.execute("select label_id from read_log where root_task_id = %s", (tid_list,)).fetchall()}
+    assert lbl_sec in logged_list
+
+    # Even when grids.read returns only pub.pdf, still_running / files_matching inspect the grid so lbl_sec is logged
+    tid_read = s.post("/v1/tasks", json={"space_id": rm2, "requested_by": alice, "agent_role": "gridder"}).json()["task_id"]
+    res_read = s.post(f"/v1/tasks/{tid_read}/grids/read", json={"grid_id": g2, "file": "pub.pdf"})
+    assert res_read.status_code == 200
+    with tx() as conn:
+        logged_read = {r["label_id"] for r in conn.execute("select label_id from read_log where root_task_id = %s", (tid_read,)).fetchall()}
+    assert lbl_sec in logged_read
