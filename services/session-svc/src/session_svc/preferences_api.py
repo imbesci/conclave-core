@@ -116,6 +116,11 @@ def build_preferences_router(db: Database) -> APIRouter:
     ) -> dict[str, Any]:
         with db.tx() as conn:
             _require_human(conn, principal_id)
+            # Ensure a row exists before locking so concurrent first-time PATCHes serialize cleanly (F15).
+            conn.execute(
+                "insert into user_preference (principal_id) values (%s) on conflict (principal_id) do nothing",
+                (principal_id,),
+            )
             cur = conn.execute(
                 "select * from user_preference where principal_id = %s for update",
                 (principal_id,),

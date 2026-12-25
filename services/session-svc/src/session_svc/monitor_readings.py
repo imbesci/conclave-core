@@ -232,7 +232,8 @@ def _as_of(raw: str, source: str) -> tuple[date | None, str]:
 
 
 _CLAUSE_RE = re.compile(
-    r"(?<!\bCorp\.)(?<!\bInc\.)(?<!\bLtd\.)(?<!\bCo\.)(?<=[.!?])\s+"
+    r"(?<!\bCorp\.)(?<!\bInc\.)(?<!\bLtd\.)(?<!\bCo\.)(?<!\bNo\.)(?<!\bSec\.)(?<!\bArt\.)"
+    r"(?<!\bSt\.)(?<!\bDr\.)(?<!\bMr\.)(?<!\bMs\.)(?<!\bMrs\.)(?<!\b[A-Za-z]\.)(?<=[.!?])\s+"
     r"|[,;|](?!\d)"
     r"|\b(?:and|but|while|whereas|versus|vs\.?|against|compared (?:to|with)|than)\b",
     re.IGNORECASE,

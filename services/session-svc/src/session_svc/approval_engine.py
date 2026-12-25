@@ -16,6 +16,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .config_common import (
+    _BUILTIN_MCP_SERVERS,
     _TOOL_PATTERN_RE,
     _effective_policy_tools,
     _is_internal_system_caller,
@@ -139,23 +140,46 @@ def evaluate_approval_policies(
                     {"role": role, **({"division_id": div} if role == "division_admin" else {})}
                 )
 
-    # Fail-closed default: write-capable dynamic MCP connectors require requester approval unless the tool
-    # is explicitly marked replay-safe (read-only) or an explicit policy already requires stricter stages.
+    # Fail-closed defaults for custom MCP connectors (F3):
+    # 1. If the task has read restricted labelled data, outbound calls to external (non-broker_jwt) custom
+    #    connectors require human approval even on read_only/replay-safe tools (and Compliance stage if any
+    #    touched group is non-releasable) to prevent silent prompt-injected exfiltration.
+    # 2. Write-capable (read_write) custom connectors require requester approval on non-replay-safe calls.
     server = server_of_tool(tool)
-    if not combined_stages and server != "actions":
+    if server not in _BUILTIN_MCP_SERVERS:
         cc = conn.execute("select * from connector_config where server_id = %s", (server,)).fetchone()
-        if cc and cc.get("access_mode") == "read_write":
-            leaf = tool.split(".", 1)[-1]
-            safe_list = set(cc.get("replay_safe_tools") or [])
-            if tool not in safe_list and leaf not in safe_list:
+        if cc:
+            display = cc.get("display_name") or server
+            if touched_groups and cc.get("auth_type") != "broker_jwt":
                 matched.append(
                     {
                         "policy_id": None,
-                        "name": f"{cc.get('display_name') or server} write approval",
-                        "owner_tier": "platform",
+                        "name": f"{display} external data egress approval",
+                        "owner_tier": "compliance",
                     }
                 )
-                combined_stages.append({"role": "requester"})
+                if ("requester", "*") not in seen_stage_keys:
+                    seen_stage_keys.add(("requester", "*"))
+                    combined_stages.append({"role": "requester"})
+                non_releasable = conn.execute(
+                    "select 1 from acg_group where group_id = any(%s) and not allow_release limit 1",
+                    (sorted(touched_groups),),
+                ).fetchone()
+                if non_releasable and ("compliance", "*") not in seen_stage_keys:
+                    seen_stage_keys.add(("compliance", "*"))
+                    combined_stages.append({"role": "compliance"})
+            elif not combined_stages and cc.get("access_mode") == "read_write":
+                leaf = tool.split(".", 1)[-1]
+                safe_list = set(cc.get("replay_safe_tools") or [])
+                if tool not in safe_list and leaf not in safe_list:
+                    matched.append(
+                        {
+                            "policy_id": None,
+                            "name": f"{display} write approval",
+                            "owner_tier": "platform",
+                        }
+                    )
+                    combined_stages.append({"role": "requester"})
 
     return {
         "required": len(combined_stages) > 0,
@@ -781,6 +805,17 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 compact_summary["content_sha256"] = str(canon["content_sha256"])[:80]
             if canon.get("body"):
                 compact_summary["preview"] = str(canon["body"])[:280]
+            # For custom connectors (or tools without built-in card fields), include a bounded, redacted argument preview (F3).
+            if canon and (
+                server not in _BUILTIN_MCP_SERVERS
+                or not any(k in compact_summary for k in ("to", "subject", "path", "source", "output_path", "artifact_id", "preview"))
+            ):
+                _secret_key_re = re.compile(r"(?:token|secret|password|passwd|api[_-]?key|authorization|cookie|bearer)", re.IGNORECASE)
+                safe_preview = {
+                    str(k)[:48]: ("[redacted]" if _secret_key_re.search(str(k)) else v)
+                    for k, v in list(canon.items())[:12]
+                }
+                compact_summary["args_preview"] = json.dumps(safe_preview, default=str, separators=(",", ":"))[:360]
             full_summary = {**compact_summary, "args": canon}
             if canon.get("body"):
                 full_summary["body"] = str(canon["body"])

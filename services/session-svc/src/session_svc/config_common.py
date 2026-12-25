@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import re
 import socket
@@ -18,7 +19,7 @@ from fastapi import HTTPException
 from .compliance import expire_wall_crossings, has_active_wall_crossing
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
-_SERVER_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,48}$")
+_SERVER_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,23}$")
 _BUILTIN_MCP_SERVERS = frozenset({"store1", "docs", "crm", "actions", "sandbox"})
 _RESERVED_CONNECTOR_IDS = frozenset(
     {
@@ -36,10 +37,65 @@ _RESERVED_CONNECTOR_IDS = frozenset(
     }
 )
 _BLOCKED_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "169.254.169.254", "fd00:ec2::254"})
+_OBFUSCATED_IPV4_PART_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)$", re.IGNORECASE)
+
+
+def is_valid_server_id(sid: str) -> bool:
+    """Validate connector server_id (<= 24 chars, no `__` separator, not a reserved internal namespace)."""
+    return bool(_SERVER_ID_RE.fullmatch(sid)) and "__" not in sid and sid not in _RESERVED_CONNECTOR_IDS
+
+
+def is_cluster_internal_host(host: str) -> bool:
+    h = host.strip().lower().rstrip(".")
+    return h.endswith((".svc", ".svc.cluster.local"))
+
+
+def _check_connector_ip(ip_text: str, *, allow_loopback: bool) -> None:
+    ip = ipaddress.ip_address(ip_text)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if (
+        ip.is_link_local
+        or ip.is_unspecified
+        or ip.is_multicast
+        or ip.is_reserved
+        or (not allow_loopback and ip.is_loopback)
+    ):
+        raise HTTPException(400, f"connector address {ip_text!r} is not allowed")
+
+
+def _reject_obfuscated_ip(host: str, *, allow_loopback: bool) -> None:
+    """Block decimal/hex/octal obfuscated IPv4 literals (e.g. 2852039166, 0xA9FEA9FE) that bypass ip_address()."""
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    try:
+        _check_connector_ip(host, allow_loopback=allow_loopback)
+        return
+    except ValueError:
+        pass
+    parts = host.split(".")
+    if 1 <= len(parts) <= 4 and all(_OBFUSCATED_IPV4_PART_RE.fullmatch(p) for p in parts):
+        # Any non-canonical numeric/hex/octal IPv4 literal is rejected outright (F6).
+        try:
+            canonical = socket.inet_ntoa(socket.inet_aton(host))
+        except OSError:
+            raise HTTPException(400, f"connector host {host!r} is not a valid hostname or canonical IP") from None
+        if canonical != host:
+            raise HTTPException(400, f"connector host {host!r} must use canonical IP notation")
+        _check_connector_ip(canonical, allow_loopback=allow_loopback)
+
+
+def connector_url_origin(raw: str) -> tuple[str, str, int]:
+    """Return canonical (scheme, hostname, port) origin for a connector URL."""
+    parsed = urlparse((raw or "").strip())
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    port = parsed.port or (443 if scheme == "https" else 80)
+    return (scheme, host, port)
 
 
 def validate_connector_url(raw: str, *, resolve_dns: bool = False) -> str:
-    """Validate an MCP connector URL and block cloud metadata / link-local SSRF targets."""
+    """Validate an MCP connector URL and block cloud metadata / link-local / obfuscated-IP SSRF targets."""
     url = (raw or "").strip()
     if not url:
         return ""
@@ -58,28 +114,38 @@ def validate_connector_url(raw: str, *, resolve_dns: bool = False) -> str:
     if host in _BLOCKED_METADATA_HOSTS:
         raise HTTPException(400, f"connector host {host!r} is not allowed")
 
-    def _check_ip(ip_text: str) -> None:
-        ip = ipaddress.ip_address(ip_text)
-        if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
-            raise HTTPException(400, f"connector address {ip_text!r} is not allowed")
-
-    try:
-        _check_ip(host)
-    except ValueError:
-        pass
     is_k8s = os.environ.get("CONCLAVE_SERVICE_AUTH", "static") == "k8s"
     allow_http = os.environ.get("CONCLAVE_CONNECTOR_ALLOW_HTTP", "").strip().lower() in ("1", "true", "yes")
-    is_cluster_dns = host.endswith((".svc", ".svc.cluster.local"))
+    is_cluster_dns = is_cluster_internal_host(host)
+    allow_loopback = not is_k8s
+    _reject_obfuscated_ip(host, allow_loopback=allow_loopback)
     if is_k8s and parsed.scheme != "https" and not (allow_http or is_cluster_dns):
         raise HTTPException(400, "connector URL must use https:// in production (or internal .svc cluster DNS)")
     if resolve_dns:
-        try:
-            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-        except OSError as exc:
-            raise HTTPException(400, f"could not resolve connector host {host!r}: {exc}") from exc
-        for info in infos:
-            _check_ip(str(info[4][0]))
+        resolve_connector_ips(url)
     return url
+
+
+def resolve_connector_ips(url: str) -> tuple[str, int, list[str]]:
+    """Resolve a validated connector URL once and return (host, port, safe_ips) for pinned-IP connections."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    is_k8s = os.environ.get("CONCLAVE_SERVICE_AUTH", "static") == "k8s"
+    allow_loopback = not is_k8s
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise HTTPException(400, f"could not resolve connector host {host!r}") from exc
+    ips: list[str] = []
+    for info in infos:
+        ip_text = str(info[4][0])
+        _check_connector_ip(ip_text, allow_loopback=allow_loopback)
+        if ip_text not in ips:
+            ips.append(ip_text)
+    if not ips:
+        raise HTTPException(400, f"could not resolve connector host {host!r}")
+    return host, port, ips
 
 
 def connector_permits_space(cc: dict[str, Any], space_id: str | None, division_id: str | None) -> bool:
@@ -341,13 +407,20 @@ def check_tool_policy_allowed(
             return f"connector {server} is not enabled for this division"
         if cc["rollout_scope"] == "spaces" and task["space_id"] not in (cc["allowed_spaces"] or []):
             return f"connector {server} is not enabled for this space"
-    is_custom_connector = bool(cc and server not in _BUILTIN_MCP_SERVERS)
-    if check_scope and div_id and not is_custom_connector:
+    if check_scope and div_id:
         div = conn.execute("select enabled_tools from division where division_id = %s", (div_id,)).fetchone()
         if div and div["enabled_tools"] and not all(
             any(tool_matches(p, t_name) for p in div["enabled_tools"]) for t_name in eff_tools
         ):
             return f"{tool} is disabled for division {div_id}"
+    # Enforce platform export DLP deny regex on outbound arguments sent to external custom connectors (F3).
+    if server not in _BUILTIN_MCP_SERVERS and args and (pc.get("export_deny_regex") or "").strip():
+        try:
+            serialized = json.dumps(args, sort_keys=True, default=str)
+            if re.search(pc["export_deny_regex"], serialized):
+                return "arguments matched platform export DLP deny policy"
+        except re.error:
+            pass
     return None
 
 

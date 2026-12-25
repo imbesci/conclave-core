@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import json
+import time
 from typing import Any, Literal
+from urllib.parse import urlparse, urlunparse
 
 import httpx
 from conclave_db import Database
@@ -13,20 +15,23 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .config_common import (
+    _BUILTIN_MCP_SERVERS,
     _MAX_SYSTEM_PROMPT_CHARS,
     _NEVER_REPLAY_SAFE,
     _OPENROUTER_MODEL_ID_RE,
     _PROMPT_ROLES,
-    _RESERVED_CONNECTOR_IDS,
-    _SERVER_ID_RE,
     _is_internal_system_caller,
     _require_active,
     _require_platform_admin,
     _require_platform_or_compliance,
     _validate_regex,
+    connector_url_origin,
     has_role,
+    is_cluster_internal_host,
+    is_valid_server_id,
     latest_platform_config,
     principal_roles,
+    resolve_connector_ips,
     validate_connector_url,
 )
 from .epochs import start_new_epoch
@@ -73,7 +78,7 @@ class ConnectorIn(BaseModel):
     description: str = Field(default="", max_length=500)
     instructions: str = Field(default="", max_length=4000)
     access_mode: Literal["read_only", "read_write"] = "read_only"
-    auth_type: Literal["broker_jwt", "bearer_secret", "none"] = "broker_jwt"
+    auth_type: Literal["broker_jwt", "bearer_secret", "none"] | None = None
     enabled: bool = True
     rollout_scope: Literal["global", "divisions", "spaces"] = "global"
     allowed_divisions: list[str] = Field(default_factory=list)
@@ -86,12 +91,31 @@ class ConnectorRefreshIn(BaseModel):
     actor: str
 
 
-def _parse_mcp_http_response(resp: httpx.Response) -> dict[str, Any]:
+_MAX_PROBE_BODY_BYTES = 262_144
+_MAX_CATALOG_TOOLS = 200
+
+
+def _read_bounded_response(resp: httpx.Response, deadline: float) -> bytes:
+    """Read an HTTP response with strict total byte cap and monotonic deadline (F14)."""
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in resp.iter_bytes():
+        if time.monotonic() > deadline:
+            raise TimeoutError("MCP server probe timed out")
+        total += len(chunk)
+        if total > _MAX_PROBE_BODY_BYTES:
+            raise ValueError("MCP server response exceeded 256 KB limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _parse_mcp_http_bytes(raw: bytes, content_type: str) -> dict[str, Any]:
     """Parse an MCP Streamable HTTP response (either plain JSON or text/event-stream SSE)."""
-    ctype = (resp.headers.get("content-type") or "").lower()
+    ctype = (content_type or "").lower()
+    text = raw.decode("utf-8", errors="replace")
     if "text/event-stream" in ctype:
         last_payload: dict[str, Any] | None = None
-        for line in resp.text.splitlines():
+        for line in text.splitlines():
             if not line.startswith("data:"):
                 continue
             chunk = line[5:].strip()
@@ -106,26 +130,60 @@ def _parse_mcp_http_response(resp: httpx.Response) -> dict[str, Any]:
         if last_payload is not None:
             return last_payload
         raise ValueError("MCP server returned an SSE stream with no JSON-RPC payload")
-    data = resp.json()
+    data = json.loads(text)
     if not isinstance(data, dict):
         raise TypeError("MCP server returned non-object JSON")
     return data
 
 
-def _probe_mcp_tools(url: str, *, auth_header: str | None = None, timeout_seconds: int = 15) -> list[dict[str, Any]]:
-    """Connect to an MCP Streamable HTTP endpoint (initialize + tools/list) and return discovered tools."""
+def _pinned_request_url(url: str, pinned_ip: str) -> tuple[str, str, dict[str, Any]]:
+    """Build a pinned-IP URL + Host header + TLS SNI extension to prevent DNS rebinding (F6)."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    port = parsed.port
+    ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    netloc = f"{ip_host}:{port}" if port else ip_host
+    pinned_url = urlunparse(parsed._replace(netloc=netloc))
+    host_header = f"{host}:{port}" if port else host
+    extensions: dict[str, Any] = {"sni_hostname": host.encode("ascii", errors="ignore")} if parsed.scheme == "https" else {}
+    return pinned_url, host_header, extensions
+
+
+def _probe_mcp_tools(
+    url: str,
+    *,
+    pinned_ip: str,
+    auth_header: str | None = None,
+    timeout_seconds: int = 15,
+) -> list[dict[str, Any]]:
+    """Connect to an MCP Streamable HTTP endpoint via pinned IP with strict byte/deadline bounds (F6, F14)."""
+    pinned_url, host_header, extensions = _pinned_request_url(url, pinned_ip)
     headers: dict[str, str] = {
+        "Host": host_header,
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
     }
     if auth_header:
         headers["Authorization"] = auth_header
-    timeout = httpx.Timeout(max(3.0, min(float(timeout_seconds), 30.0)))
+    budget = max(3.0, min(float(timeout_seconds), 20.0))
+    deadline = time.monotonic() + budget
+
+    def _post_json(client: httpx.Client, payload: dict[str, Any], *, expect_body: bool = True) -> tuple[int, dict[str, str], bytes]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("MCP server probe timed out")
+        req = client.build_request("POST", pinned_url, headers=headers, json=payload, extensions=extensions)
+        with client.stream(req.method, req.url, headers=req.headers, content=req.content, extensions=extensions) as resp:
+            if not expect_body:
+                return resp.status_code, dict(resp.headers), b""
+            raw = _read_bounded_response(resp, deadline)
+            return resp.status_code, dict(resp.headers), raw
+
+    timeout = httpx.Timeout(connect=min(5.0, budget), read=min(10.0, budget), write=5.0, pool=5.0)
     with httpx.Client(timeout=timeout, follow_redirects=False) as client:
-        init_resp = client.post(
-            url,
-            headers=headers,
-            json={
+        status, init_headers, init_raw = _post_json(
+            client,
+            {
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "initialize",
@@ -136,37 +194,37 @@ def _probe_mcp_tools(url: str, *, auth_header: str | None = None, timeout_second
                 },
             },
         )
-        if init_resp.status_code >= 400:
-            raise ValueError(f"MCP initialize failed ({init_resp.status_code}): {init_resp.text[:240]}")
-        init_data = _parse_mcp_http_response(init_resp)
+        if status >= 400:
+            raise ValueError(f"MCP initialize failed (HTTP {status})")
+        init_data = _parse_mcp_http_bytes(init_raw, init_headers.get("content-type", ""))
         if init_data.get("error"):
-            raise ValueError(f"MCP initialize error: {init_data['error']}")
-        session_id = init_resp.headers.get("mcp-session-id")
+            code = (init_data["error"] or {}).get("code", "") if isinstance(init_data["error"], dict) else ""
+            raise ValueError(f"MCP initialize returned JSON-RPC error{f' ({code})' if code else ''}")
+        session_id = next((v for k, v in init_headers.items() if k.lower() == "mcp-session-id"), None)
         if session_id:
             headers["Mcp-Session-Id"] = session_id
-        # Best-effort initialized notification (some stateless servers ignore/202 it).
-        with contextlib.suppress(httpx.HTTPError):
-            client.post(url, headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
-        list_resp = client.post(
-            url,
-            headers=headers,
-            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        with contextlib.suppress(httpx.HTTPError, TimeoutError):
+            _post_json(client, {"jsonrpc": "2.0", "method": "notifications/initialized"}, expect_body=False)
+
+        list_status, list_headers, list_raw = _post_json(
+            client,
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
         )
-        if list_resp.status_code >= 400:
-            raise ValueError(f"MCP tools/list failed ({list_resp.status_code}): {list_resp.text[:240]}")
-        list_data = _parse_mcp_http_response(list_resp)
+        if list_status >= 400:
+            raise ValueError(f"MCP tools/list failed (HTTP {list_status})")
+        list_data = _parse_mcp_http_bytes(list_raw, list_headers.get("content-type", ""))
         if list_data.get("error"):
-            raise ValueError(f"MCP tools/list error: {list_data['error']}")
+            code = (list_data["error"] or {}).get("code", "") if isinstance(list_data["error"], dict) else ""
+            raise ValueError(f"MCP tools/list returned JSON-RPC error{f' ({code})' if code else ''}")
         raw_tools = (list_data.get("result") or {}).get("tools") or []
         out: list[dict[str, Any]] = []
-        for item in raw_tools[:250]:
+        for item in raw_tools[:_MAX_CATALOG_TOOLS]:
             if not isinstance(item, dict) or not item.get("name"):
                 continue
             out.append(
                 {
-                    "name": str(item["name"])[:120],
-                    "description": str(item.get("description") or "")[:600],
-                    "inputSchema": item.get("inputSchema") if isinstance(item.get("inputSchema"), dict) else {},
+                    "name": str(item["name"])[:80],
+                    "description": str(item.get("description") or "")[:240],
                 }
             )
         return out
@@ -425,15 +483,20 @@ def build_platform_config_router(db: Database) -> APIRouter:
         """Read-only runtime config snapshot consumed by conclave-agents, conclave-data, and conclave-sandbox (no secrets)."""
         with db.tx() as conn:
             pc = latest_platform_config(conn)
-            connectors = _select_connectors_with_secret_meta(conn)
+            connectors_raw = _select_connectors_with_secret_meta(conn)
             replay_safe = sorted(
                 {
                     (t if "." in t else f"{c['server_id']}.{t}")
-                    for c in connectors
+                    for c in connectors_raw
                     for t in (c["replay_safe_tools"] or [])
                     if not t.startswith("actions.") and t not in _NEVER_REPLAY_SAFE
                 }
             )
+            # Strip secret_hint and catalog_tools from runtime config so data/sandbox never see hints or bulky schemas (F13, F14).
+            connectors = [
+                {k: v for k, v in c.items() if k not in ("secret_hint", "catalog_tools")}
+                for c in connectors_raw
+            ]
             has_openrouter = (
                 conn.execute("select 1 from provider_secret where provider = 'openrouter'").fetchone()
                 is not None
@@ -473,12 +536,18 @@ def build_platform_config_router(db: Database) -> APIRouter:
     @router.post("/v1/connectors")
     def upsert_connector(body: ConnectorIn, caller: ServiceIdentity = EdgeOrCoreCaller) -> dict:
         sid = body.server_id.strip().lower()
-        if not _SERVER_ID_RE.fullmatch(sid) or sid in _RESERVED_CONNECTOR_IDS:
+        if not is_valid_server_id(sid):
             raise HTTPException(
                 400,
-                f"invalid server_id {body.server_id!r}: use lowercase letters, digits, '-' or '_', and avoid built-in namespaces",
+                f"invalid server_id {body.server_id!r}: use 2-24 lowercase letters, digits, '-' or '_' (no '__'), and avoid built-in namespaces",
             )
         clean_url = validate_connector_url(body.url)
+        # Safe default auth_type (F5): never send Conclave's internal broker JWT to an external host unless explicitly requested.
+        if body.auth_type is not None:
+            eff_auth_type = body.auth_type
+        else:
+            host = (urlparse(clean_url).hostname or "").strip().lower().rstrip(".") if clean_url else ""
+            eff_auth_type = "broker_jwt" if (sid in _BUILTIN_MCP_SERVERS or is_cluster_internal_host(host)) else "none"
         # Never allow external action or mutating sandbox tools to be marked replay-safe.
         clean_replay: list[str] = []
         for raw_t in body.replay_safe_tools:
@@ -493,6 +562,36 @@ def build_platform_config_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             if not _is_internal_system_caller(caller, body.actor):
                 _require_platform_admin(conn, body.actor)
+            prev = conn.execute(
+                "select url, auth_type from connector_config where server_id = %s for update",
+                (sid,),
+            ).fetchone()
+            # Prevent write-only secret exfiltration via URL repointing or auth_type switching (F5).
+            if prev:
+                origin_changed = bool(prev.get("url")) and connector_url_origin(prev["url"]) != connector_url_origin(clean_url)
+                auth_left_bearer = prev.get("auth_type") == "bearer_secret" and eff_auth_type != "bearer_secret"
+                if origin_changed or auth_left_bearer:
+                    deleted = conn.execute(
+                        "delete from connector_secret where server_id = %s returning server_id",
+                        (sid,),
+                    ).fetchone()
+                    if deleted:
+                        conn.execute(
+                            """
+                            insert into audit_event (stream, record_id, op, record)
+                            values ('connector_secret', %s, 'revoke_on_repoint', %s)
+                            """,
+                            (
+                                sid,
+                                json.dumps(
+                                    {
+                                        "server_id": sid,
+                                        "actor": body.actor,
+                                        "reason": "origin_changed" if origin_changed else "auth_type_changed",
+                                    }
+                                ),
+                            ),
+                        )
             conn.execute(
                 """
                 insert into connector_config (
@@ -525,7 +624,7 @@ def build_platform_config_router(db: Database) -> APIRouter:
                     body.description.strip(),
                     body.instructions.strip(),
                     body.access_mode,
-                    body.auth_type,
+                    eff_auth_type,
                     body.enabled,
                     body.rollout_scope,
                     body.allowed_divisions,
@@ -547,6 +646,11 @@ def build_platform_config_router(db: Database) -> APIRouter:
 
     @router.delete("/v1/connectors/{server_id}")
     def delete_connector(server_id: str, actor: str, _=EdgeOrCoreCaller) -> dict:
+        if server_id in _BUILTIN_MCP_SERVERS:
+            raise HTTPException(
+                400,
+                f"built-in connector {server_id!r} cannot be deleted; disable it instead",
+            )
         with db.tx() as conn:
             _require_platform_admin(conn, actor)
             cur = conn.execute("delete from connector_config where server_id = %s returning server_id", (server_id,)).fetchone()
@@ -556,7 +660,7 @@ def build_platform_config_router(db: Database) -> APIRouter:
 
     @router.post("/v1/connectors/{server_id}/refresh")
     def refresh_connector_catalog(server_id: str, body: ConnectorRefreshIn, _=EdgeOrCoreCaller) -> dict:
-        """Probe the connector's MCP endpoint, refresh its cached tool catalog, and bump catalog_version."""
+        """Probe the connector's MCP endpoint via a pinned IP, refresh its cached tool catalog, and bump catalog_version."""
         with db.tx() as conn:
             _require_platform_admin(conn, body.actor)
             cc = conn.execute("select * from connector_config where server_id = %s", (server_id,)).fetchone()
@@ -565,7 +669,7 @@ def build_platform_config_router(db: Database) -> APIRouter:
             url = (cc.get("url") or "").strip()
             if not url:
                 raise HTTPException(400, f"connector {server_id!r} has no endpoint URL configured")
-            url = validate_connector_url(url, resolve_dns=True)
+            url = validate_connector_url(url, resolve_dns=False)
             auth_header: str | None = None
             if cc.get("auth_type") == "bearer_secret":
                 sec = conn.execute(
@@ -579,12 +683,19 @@ def build_platform_config_router(db: Database) -> APIRouter:
                 auth_header = f"Bearer {decrypt_connector_secret(server_id, sec['ciphertext'], sec['nonce'])}"
             timeout_seconds = int(cc.get("timeout_seconds") or 30)
 
+        # Perform DNS resolution + pinned-IP HTTP probe OUTSIDE any database transaction (F6, F14).
+        _host, _port, ips = resolve_connector_ips(url)
         try:
-            tools = _probe_mcp_tools(url, auth_header=auth_header, timeout_seconds=timeout_seconds)
+            tools = _probe_mcp_tools(
+                url,
+                pinned_ip=ips[0],
+                auth_header=auth_header,
+                timeout_seconds=timeout_seconds,
+            )
             error_text = ""
-        except (httpx.HTTPError, ValueError, TypeError, OSError) as exc:
+        except (httpx.HTTPError, ValueError, TypeError, TimeoutError, OSError) as exc:
             tools = None
-            error_text = str(exc)[:500]
+            error_text = str(exc)[:240] if isinstance(exc, (ValueError, TypeError, TimeoutError)) else f"MCP probe error ({type(exc).__name__})"
 
         with db.tx() as conn:
             if tools is not None:
@@ -601,6 +712,8 @@ def build_platform_config_router(db: Database) -> APIRouter:
                     """,
                     (json.dumps(tools), server_id),
                 ).fetchone()
+                if not row:
+                    raise HTTPException(404, f"connector {server_id!r} was deleted during refresh")
                 return {
                     "ok": True,
                     "server_id": row["server_id"],
@@ -619,6 +732,8 @@ def build_platform_config_router(db: Database) -> APIRouter:
                 """,
                 (error_text, server_id),
             ).fetchone()
+            if not row:
+                raise HTTPException(404, f"connector {server_id!r} was deleted during refresh")
             return {
                 "ok": False,
                 "server_id": row["server_id"],

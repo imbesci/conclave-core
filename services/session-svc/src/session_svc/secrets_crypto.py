@@ -109,11 +109,9 @@ def _decrypt_provider_secret(provider: str, ciphertext: bytes, nonce: bytes) -> 
 
 def _mask_secret_hint(secret: str) -> str:
     s = secret.strip()
-    if len(s) >= 14:
-        return f"{s[:6]}…{s[-4:]}"
-    if len(s) >= 6:
+    if len(s) >= 20:
         return f"…{s[-4:]}"
-    return "••••"
+    return "configured"
 
 
 class ProviderSecretIn(BaseModel):

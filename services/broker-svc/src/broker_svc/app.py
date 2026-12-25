@@ -219,8 +219,7 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
                     denial = f"connector {server} is not enabled for this division"
                 elif cc["rollout_scope"] == "spaces" and task["space_id"] not in (cc["allowed_spaces"] or []):
                     denial = f"connector {server} is not enabled for this space"
-            is_custom_connector = bool(cc and server not in {"store1", "docs", "crm", "actions", "sandbox"})
-            if not denial and div_id and not is_custom_connector:
+            if not denial and div_id:
                 div = conn.execute("select enabled_tools from division where division_id = %s", (div_id,)).fetchone()
                 if div and div["enabled_tools"] and not all(
                     any(tool_matches(p, t_name) for p in div["enabled_tools"]) for t_name in eff_tools

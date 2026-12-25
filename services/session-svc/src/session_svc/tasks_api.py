@@ -140,14 +140,26 @@ def _create_task_in_tx(
         if agent_role == "lead":
             disabled_servers = set(pc.get("disabled_servers") or [])
             div_id = space.get("division_id")
+            div_ceiling: list[str] = []
+            if div_id:
+                div_row = conn.execute(
+                    "select enabled_tools from division where division_id = %s", (div_id,)
+                ).fetchone()
+                if div_row and div_row["enabled_tools"]:
+                    div_ceiling = list(div_row["enabled_tools"])
             for cc in conn.execute(
                 "select * from connector_config where enabled = true and url <> ''"
             ).fetchall():
                 sid = cc["server_id"]
                 if sid in _BUILTIN_MCP_SERVERS or sid in disabled_servers:
                     continue
-                if connector_permits_space(cc, space_id, div_id):
-                    scope_set.add(f"{sid}.*")
+                if not connector_permits_space(cc, space_id, div_id):
+                    continue
+                if div_ceiling and not any(
+                    p == f"{sid}.*" or p == "*" or p.startswith(f"{sid}.") for p in div_ceiling
+                ):
+                    continue
+                scope_set.add(f"{sid}.*")
         scope = sorted(scope_set)
         if allowed_tools:
             scope = intersect_scope(allowed_tools, scope)
@@ -263,7 +275,7 @@ class StatusIn(BaseModel):
 
 
 class ReadItem(BaseModel):
-    label_id: int
+    label_id: int | None = None
     object_ref: str | None = None
     evidence: dict[str, Any] = Field(default_factory=dict)
 
@@ -552,16 +564,24 @@ def build_tasks_router(db: Database) -> APIRouter:
 
     @router.post("/v1/tasks/{task_id}/reads")
     def record_reads(task_id: str, body: ReadsIn, _=ServiceCaller) -> dict:
-        """Data servers report what they returned; this is the context's label high-water mark + citation evidence."""
+        """Data servers (and external MCP connectors) report reads: label high-water mark, taint, and citation evidence."""
         with db.tx() as conn:
             task = _task(conn, task_id)
+            public_lid: int | None = None
+            rows_to_insert = []
+            for i in body.items:
+                lid = i.label_id
+                if lid is None:
+                    if public_lid is None:
+                        public_lid = intern_label(conn, Label())
+                    lid = public_lid
+                rows_to_insert.append(
+                    (task_id, task["root_task_id"], lid, body.server, i.object_ref, _cap_evidence(i.evidence))
+                )
             with conn.cursor() as cur:
                 cur.executemany(
                     "insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence) values (%s, %s, %s, %s, %s, %s)",
-                    [
-                        (task_id, task["root_task_id"], i.label_id, body.server, i.object_ref, _cap_evidence(i.evidence))
-                        for i in body.items
-                    ],
+                    rows_to_insert,
                 )
         return {"recorded": len(body.items)}
 

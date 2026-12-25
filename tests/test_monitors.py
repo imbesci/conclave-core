@@ -1734,3 +1734,15 @@ def test_new_events_wake_monitor_during_retry_backoff_while_respecting_burst_and
             "select event_due_at, now() as ts from monitor where monitor_id = %s", (mid,)
         ).fetchone()
     assert after["event_due_at"] is not None and after["event_due_at"] > after["ts"]
+
+
+def test_sentence_split_preserves_entity_abbreviations_in_peer_check():
+    """F16: Single-letter-dot entity abbreviations like S.A., L.P., and U.S. do not split an entity from its figure."""
+    from session_svc.monitor_readings import _CLAUSE_RE
+
+    for text in (
+        "Acme S.A. leverage was 3.2x.",
+        "Apex L.P. headroom fell to 8.5%.",
+        "U.S. Steel net leverage was 2.9x.",
+    ):
+        assert len(_CLAUSE_RE.split(text)) == 1, f"unexpected split on {text!r}"

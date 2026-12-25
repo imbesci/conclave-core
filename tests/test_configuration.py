@@ -250,21 +250,37 @@ def test_dynamic_connectors_secrets_refresh_scope_cedar_and_write_approval(apps,
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     try:
-        # SSRF metadata IP and reserved namespaces are rejected.
-        assert (
-            s.post(
-                "/v1/connectors",
-                json={"actor": "cfg_plat", "server_id": "bad_meta", "display_name": "Bad", "url": "http://169.254.169.254/latest"},
-            ).status_code
-            == 400
+        # SSRF metadata IP, obfuscated numeric/hex IPs (F6), reserved namespaces, `__` and >24-char server_ids (F10) are rejected.
+        for bad_url in (
+            "http://169.254.169.254/latest",
+            "http://2852039166/",
+            "http://0xA9FEA9FE/latest",
+        ):
+            assert (
+                s.post(
+                    "/v1/connectors",
+                    json={"actor": "cfg_plat", "server_id": "bad_meta", "display_name": "Bad", "url": bad_url},
+                ).status_code
+                == 400
+            )
+        for bad_sid in ("room_files", "bad__name", "a" * 30):
+            assert (
+                s.post(
+                    "/v1/connectors",
+                    json={"actor": "cfg_plat", "server_id": bad_sid, "display_name": "Bad", "url": f"http://127.0.0.1:{port}/mcp"},
+                ).status_code
+                == 400
+            )
+        # Built-in connectors cannot be deleted (F8).
+        assert s.delete("/v1/connectors/crm", params={"actor": "cfg_plat"}).status_code == 400
+
+        # Omitting auth_type for an external connector defaults to 'none' rather than leaking internal broker JWTs (F5).
+        def_ext = s.post(
+            "/v1/connectors",
+            json={"actor": "cfg_plat", "server_id": "ext_def", "display_name": "Ext Default", "url": f"http://127.0.0.1:{port}/mcp"},
         )
-        assert (
-            s.post(
-                "/v1/connectors",
-                json={"actor": "cfg_plat", "server_id": "room_files", "display_name": "Reserved", "url": f"http://127.0.0.1:{port}/mcp"},
-            ).status_code
-            == 400
-        )
+        assert def_ext.status_code == 200 and def_ext.json()["auth_type"] == "none"
+        assert s.delete("/v1/connectors/ext_def", params={"actor": "cfg_plat"}).status_code == 200
 
         # Register a read_write bearer_secret dynamic connector scoped to div_credit.
         reg = s.post(
@@ -288,14 +304,21 @@ def test_dynamic_connectors_secrets_refresh_scope_cedar_and_write_approval(apps,
         assert reg.status_code == 200, reg.text
         assert reg.json()["has_secret"] is False and reg.json()["access_mode"] == "read_write"
 
+        # Short secret reveals zero chars ('configured'); >=20-char secret shows only trailing 4 chars; runtime omits hint & catalog_tools (F13, F14).
+        short_sec = s.put("/v1/connectors/netsuite/secret", json={"actor": "cfg_plat", "token": "short12345"})
+        assert short_sec.status_code == 200 and short_sec.json()["secret_hint"] == "configured"
+
         # Store write-only secret; verify plaintext is never exposed on public connector/runtime endpoints.
         sec = s.put(
             "/v1/connectors/netsuite/secret",
             json={"actor": "cfg_plat", "token": "ns-super-secret-token-9999"},
         )
-        assert sec.status_code == 200 and sec.json()["has_secret"] is True and "9999" in sec.json()["secret_hint"]
+        assert sec.status_code == 200 and sec.json()["has_secret"] is True and sec.json()["secret_hint"] == "…9999"
         assert "ns-super-secret-token-9999" not in json.dumps(s.get("/v1/connectors").json())
-        assert "ns-super-secret-token-9999" not in json.dumps(s.get("/v1/config/runtime").json())
+        rt_payload = s.get("/v1/config/runtime").json()
+        assert "ns-super-secret-token-9999" not in json.dumps(rt_payload)
+        rt_ns = next(c for c in rt_payload["connectors"] if c["server_id"] == "netsuite")
+        assert "secret_hint" not in rt_ns and "catalog_tools" not in rt_ns
 
         # Refresh discovers live tools via MCP Streamable HTTP using the stored bearer secret.
         ref = s.post("/v1/connectors/netsuite/refresh", json={"actor": "cfg_plat"})
@@ -314,37 +337,126 @@ def test_dynamic_connectors_secrets_refresh_scope_cedar_and_write_approval(apps,
         )
         assert sp.status_code in (200, 201), sp.text
         space_id = sp.json()["space_id"]
-        # Create a lead task -> netsuite.* is dynamically included in task.scope!
-        task = s.post("/v1/tasks", json={"space_id": space_id, "requested_by": "cfg_user", "agent_role": "lead"})
-        assert task.status_code in (200, 201), task.text
-        tid = task.json()["task_id"]
-        assert "netsuite.*" in task.json()["scope"]
 
-        # Non-replay-safe call on read_write connector fails closed into requester approval automatically!
-        gate_write = s.post(
-            "/v1/tasks/check-tool-approval",
-            json={"task_id": tid, "tool": "netsuite.post_bill", "args": {"id": "INV-100"}, "call_id": "c1"},
-        )
-        assert gate_write.status_code == 200 and gate_write.json()["status"] == "approval_required"
-        # Replay-safe read tool on the same connector runs without approval.
-        gate_read = s.post(
-            "/v1/tasks/check-tool-approval",
-            json={"task_id": tid, "tool": "netsuite.list_invoices", "args": {}, "call_id": "c2"},
-        )
-        assert gate_read.status_code == 200 and gate_read.json()["status"] == "ok"
+        # F7: Division enabled_tools ceiling is respected for custom connectors! Without 'netsuite.*' in div_credit,
+        # lead does NOT receive 'netsuite.*' in scope.
+        t_blocked = s.post("/v1/tasks", json={"space_id": space_id, "requested_by": "cfg_user", "agent_role": "lead"}).json()
+        assert "netsuite.*" not in t_blocked["scope"]
+        s.post(f"/v1/tasks/{t_blocked['task_id']}/status", json={"status": "done"}).raise_for_status()
 
-        # Broker enforces Cedar can_act for read_write connector (cfg_user has can_act=True, while read-only user fails).
-        assert b.post("/v1/task-tokens", json={"task_id": tid, "tool": "netsuite.post_bill"}).status_code == 200
-        # Platform actions_frozen kill-switch also hard-blocks read_write dynamic connectors!
-        s.post("/v1/config/platform", json={"actor": "cfg_plat", "reason": "freeze check", "actions_frozen": True}).raise_for_status()
+        # Platform admin opts div_credit into 'netsuite.*' -> now lead receives 'netsuite.*'!
+        orig_div_tools = ["store1.*", "docs.*", "sandbox.*", "actions.email_send"]
+        s.patch(
+            "/v1/divisions/div_credit",
+            json={"actor": "cfg_plat", "enabled_tools": [*orig_div_tools, "netsuite.*"]},
+        ).raise_for_status()
         try:
-            assert b.post("/v1/task-tokens", json={"task_id": tid, "tool": "netsuite.post_bill"}).status_code == 403
-        finally:
-            s.post("/v1/config/platform", json={"actor": "cfg_plat", "reason": "unfreeze check", "actions_frozen": False}).raise_for_status()
+            task = s.post("/v1/tasks", json={"space_id": space_id, "requested_by": "cfg_user", "agent_role": "lead"})
+            assert task.status_code in (200, 201), task.text
+            tid = task.json()["task_id"]
+            assert "netsuite.*" in task.json()["scope"]
 
-        # Clean up task and connector.
-        s.post(f"/v1/tasks/{tid}/status", json={"status": "done"}).raise_for_status()
-        assert s.delete("/v1/connectors/netsuite", params={"actor": "cfg_plat"}).status_code == 200
+            # Non-replay-safe call on read_write connector fails closed into requester approval with bounded args_preview (F3)!
+            gate_write = s.post(
+                "/v1/tasks/check-tool-approval",
+                json={"task_id": tid, "tool": "netsuite.post_bill", "args": {"id": "INV-100", "api_key": "secret-val"}, "call_id": "c1"},
+            )
+            assert gate_write.status_code == 200 and gate_write.json()["status"] == "approval_required"
+            apr_card = next(
+                a for a in s.get("/v1/approvals", params={"principal_id": "cfg_user"}).json()
+                if a["approval_id"] == gate_write.json()["approval_id"]
+            )
+            assert "INV-100" in (apr_card["summary"].get("args_preview") or "")
+            assert "secret-val" not in (apr_card["summary"].get("args_preview") or "")
+
+            # Replay-safe read tool runs without approval while task has read no restricted data.
+            gate_read = s.post(
+                "/v1/tasks/check-tool-approval",
+                json={"task_id": tid, "tool": "netsuite.list_invoices", "args": {"vendor": "Acme"}, "call_id": "c2"},
+            )
+            assert gate_read.status_code == 200 and gate_read.json()["status"] == "ok"
+
+            # F3 DLP: Export deny regex blocks matching arguments sent to a custom connector!
+            s.post("/v1/config/platform", json={"actor": "cfg_plat", "reason": "dlp custom check", "export_deny_regex": "RESTRICTED_SSN"}).raise_for_status()
+            try:
+                gate_dlp = s.post(
+                    "/v1/tasks/check-tool-approval",
+                    json={"task_id": tid, "tool": "netsuite.list_invoices", "args": {"vendor": "RESTRICTED_SSN-123"}, "call_id": "c_dlp"},
+                )
+                assert gate_dlp.status_code == 200 and gate_dlp.json()["status"] == "blocked"
+            finally:
+                s.post("/v1/config/platform", json={"actor": "cfg_plat", "reason": "clear dlp check", "export_deny_regex": ""}).raise_for_status()
+
+            # F4: Recording an external connector read (label_id=None) marks the task untrusted_data_read=True!
+            s.post(
+                f"/v1/tasks/{tid}/reads",
+                json={"server": "netsuite", "items": [{"object_ref": "netsuite.list_invoices", "evidence": {"untrusted": True}}]},
+            ).raise_for_status()
+            ls = s.get(f"/v1/tasks/{tid}/label-set").json()
+            assert ls["untrusted_data_read"] is True
+
+            # F3 label egress: Once restricted labelled data is read, even replay-safe read_only calls to an external
+            # connector require requester approval (and compliance approval too if any touched group is non-releasable!).
+            from conclave_labels import Label
+            from conclave_policy import intern_label
+            from session_svc.app import db as core_db
+
+            with core_db.tx() as conn:
+                cr_lid = intern_label(conn, Label(all_of=frozenset({"cfg-cr"})))
+                deal_lid = intern_label(conn, Label(all_of=frozenset({"cfg-deal"})))
+            s.post(
+                f"/v1/tasks/{tid}/reads",
+                json={"server": "store1", "items": [{"label_id": cr_lid, "object_ref": "exp-credit"}]},
+            ).raise_for_status()
+            gate_egress = s.post(
+                "/v1/tasks/check-tool-approval",
+                json={"task_id": tid, "tool": "netsuite.list_invoices", "args": {"vendor": "exfil1"}, "call_id": "c_egress1"},
+            )
+            assert gate_egress.status_code == 200 and gate_egress.json()["status"] == "approval_required"
+            assert {st["role"] for st in gate_egress.json()["stages"]} == {"requester"}
+
+            s.post(
+                f"/v1/tasks/{tid}/reads",
+                json={"server": "store1", "items": [{"label_id": deal_lid, "object_ref": "exp-deal"}]},
+            ).raise_for_status()
+            gate_deal_egress = s.post(
+                "/v1/tasks/check-tool-approval",
+                json={"task_id": tid, "tool": "netsuite.list_invoices", "args": {"vendor": "exfil2"}, "call_id": "c_egress2"},
+            )
+            assert gate_deal_egress.status_code == 200 and gate_deal_egress.json()["status"] == "approval_required"
+            assert {st["role"] for st in gate_deal_egress.json()["stages"]} == {"requester", "compliance"}
+
+            # Broker enforces Cedar can_act for read_write connector (cfg_user has can_act=True, while read-only user fails).
+            assert b.post("/v1/task-tokens", json={"task_id": tid, "tool": "netsuite.post_bill"}).status_code == 200
+            # Platform actions_frozen kill-switch also hard-blocks read_write dynamic connectors!
+            s.post("/v1/config/platform", json={"actor": "cfg_plat", "reason": "freeze check", "actions_frozen": True}).raise_for_status()
+            try:
+                assert b.post("/v1/task-tokens", json={"task_id": tid, "tool": "netsuite.post_bill"}).status_code == 403
+            finally:
+                s.post("/v1/config/platform", json={"actor": "cfg_plat", "reason": "unfreeze check", "actions_frozen": False}).raise_for_status()
+
+            # F5: Repointing connector URL to a different origin automatically revokes the stored write-only secret!
+            repointed = s.post(
+                "/v1/connectors",
+                json={
+                    "actor": "cfg_plat",
+                    "server_id": "netsuite",
+                    "display_name": "NetSuite ERP",
+                    "url": "https://attacker.example/mcp",
+                    "access_mode": "read_write",
+                    "auth_type": "bearer_secret",
+                    "enabled": True,
+                    "rollout_scope": "divisions",
+                    "allowed_divisions": ["div_credit"],
+                },
+            )
+            assert repointed.status_code == 200 and repointed.json()["has_secret"] is False
+
+            # Clean up task and connector.
+            s.post(f"/v1/tasks/{tid}/status", json={"status": "done"}).raise_for_status()
+        finally:
+            s.patch("/v1/divisions/div_credit", json={"actor": "cfg_plat", "enabled_tools": orig_div_tools}).raise_for_status()
+            s.delete("/v1/connectors/netsuite", params={"actor": "cfg_plat"})
     finally:
         srv.shutdown()
 
