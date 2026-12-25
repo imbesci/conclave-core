@@ -74,6 +74,11 @@ _WEBHOOK_HOSTS = (
 )
 
 
+def webhook_hosts_pinned() -> bool:
+    """Whether the installation explicitly configured CONCLAVE_BRIDGE_WEBHOOK_HOSTS."""
+    return os.environ.get("CONCLAVE_BRIDGE_WEBHOOK_HOSTS") is not None
+
+
 def webhook_allowed(url: str) -> bool:
     """Whether the installation lets rooms post to this address.
 
@@ -359,12 +364,15 @@ def build_agent_answer_card(
     text: str,
     sources: list[dict],
     diff: dict | None = None,
+    omit_text: bool = False,
 ) -> dict[str, Any]:
     """A Teams Adaptive Card or Slack Block Kit message for an answer that passed the flow check.
 
     A private room's members never agreed to who else reads the channel, so its card says only that there is an answer.
+    Division rooms also send a text-free card to webhooks until CONCLAVE_BRIDGE_WEBHOOK_HOSTS pins the firm's hosts.
     """
-    if space["kind"] == "private":
+    hide_text = space["kind"] == "private" or omit_text
+    if hide_text:
         text, sources, diff = "Open it in Conclave to read it.", [], None
     full = (text or "").strip()
     preview = full[:1200] + ("…" if len(full) > 1200 else "")
@@ -374,6 +382,8 @@ def build_agent_answer_card(
     footer = f"Based on {n} source{'' if n == 1 else 's'}. Open it in Conclave to check them." if n else "No sources were used."
     if space["kind"] == "private":
         footer = "Answers in private rooms stay in Conclave."
+    elif omit_text:
+        footer = "Set allowed webhook hosts to include answer text in channel posts."
     link = public_url(f"/spaces/{space['space_id']}/messages/{message_id}")
     if provider == "teams":
         body: list[dict[str, Any]] = [{"type": "TextBlock", "text": header, "weight": "Bolder", "size": "Medium", "wrap": True}]
@@ -618,11 +628,13 @@ def publish_space_answer_to_bridges(
             blocked_reason = "pre-join thread answer cannot be posted to a room channel"
         if not blocked_reason and verify_block:
             blocked_reason = f"verification required before posting outside: {verify_block[1]}"
+        unpinned_webhook = bool(b.get("webhook_url")) and not webhook_hosts_pinned()
         card = build_agent_answer_card(
-            b["provider"], space, message_id=message_id, text=text, sources=sources, diff=diff
+            b["provider"], space, message_id=message_id, text=text, sources=sources, diff=diff,
+            omit_text=unpinned_webhook,
         )
         if not blocked_reason:
-            blocked_reason = outgoing_problem(conn, b, card, text if space["kind"] != "private" else "")
+            blocked_reason = outgoing_problem(conn, b, card, text if (space["kind"] != "private" and not unpinned_webhook) else "")
         if blocked_reason:
             out.append(
                 _record_delivery(
@@ -1321,6 +1333,8 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                 stages = apr_row.get("stages") or [{"role": "requester", "status": "pending"}]
                 cur_idx = int(apr_row.get("current_stage") or 0)
                 holder = binding["secret_issued_to"]
+                if not holder:
+                    raise HTTPException(403, "replace this channel's secret once before using callbacks from it")
                 involved = holder == apr_row["approver"] or any(st.get("decided_by") == holder for st in stages)
                 if principal_id != holder and (involved or not _runs_relay(conn, space, holder)):
                     raise HTTPException(
@@ -1365,6 +1379,8 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                 if not mem:
                     raise HTTPException(403, "mapped Conclave principal is not a member of this space")
                 holder = binding["secret_issued_to"]
+                if not holder:
+                    raise HTTPException(403, "replace this channel's secret once before using callbacks from it")
                 if principal_id != holder and not _runs_relay(conn, space, holder):
                     raise HTTPException(403, "this bridge can only speak for the person who holds its secret")
                 text = str(signed.get("text") or signed.get("prompt") or "").strip()

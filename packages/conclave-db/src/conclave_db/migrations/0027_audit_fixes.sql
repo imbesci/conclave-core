@@ -20,9 +20,15 @@ begin
   return coalesce(new, old);
 end $$;
 
--- Who was last given a channel's signing secret. A signed callback speaks for that person only. Nobody recorded this
--- before, so the callbacks of an existing channel are refused until its secret is replaced once.
+-- Who was last given a channel's signing secret. A signed callback speaks for that person only. Bindings that were
+-- never changed since creation still belong to their creator; rotated bindings must have their secret replaced once.
 alter table channel_binding add column if not exists secret_issued_to text references principal (principal_id);
+update channel_binding b
+set secret_issued_to = b.created_by
+where b.secret_issued_to is null
+  and b.updated_at = b.created_at
+  and b.deleted_at is null
+  and exists (select 1 from principal p where p.principal_id = b.created_by);
 
 -- Posts to a channel's incoming webhook use the same queue as everything else that leaves, so they are retried.
 alter table notification_delivery drop constraint if exists notification_delivery_channel_check;

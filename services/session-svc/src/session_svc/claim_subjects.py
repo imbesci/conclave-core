@@ -41,7 +41,7 @@ _LIGHT = frozenset(
     """
     totaled totalled totaling stood reached remained reported reports ended ends came amounted equals equal carry carries bear
     bears pays currently latest recent recorded posted achieved delivered generated ratio level levels figure amount
-    company companys full-year annum according shows showed around across below above under over versus against
+    company companys full-year annum according shows showed covers covered around across below above under over versus against
     follows following based basis approximately consolidated reported
     however overall meanwhile additionally moreover furthermore also therefore thus hence today notably importantly finally
     specifically similarly likewise separately together again still yet first next last then instead despite although though
@@ -70,18 +70,22 @@ _STANDING = (
         """forecast forecasts forecasted forecasting expect expects expected expecting expectation expectations estimate
         estimates estimated projected projection projections projects consensus guidance guided target targets targeting targeted
         budget budgeted planned plans anticipate anticipates anticipated outlook could would might potential hypothetical assumes
-        assumed assuming scenario downside upside""".split()  # noqa: SIM905
+        assumed assuming scenario downside upside will should shall may likely seen set plan case stress if unless
+        proposed intended intends hopes""".split()  # noqa: SIM905
     ),
     # Was so once.
-    frozenset("previously formerly originally restated superseded initially amended revised".split()),  # noqa: SIM905
+    frozenset(
+        """previously formerly originally restated superseded initially amended revised prior previous earlier ago last
+        then prior-year year-ago""".split()  # noqa: SIM905
+    ),
 )
-_MOVES = frozenset(
-    """
-    rose rise rises rising up increase increased increases grew grow grows growing growth gain gained higher improved widened
-    expanded fell fall falls falling down decrease decreased decreases decline declined declines lower dropped drop shrank
-    narrowed contracted reduced reduction cut changed change
-    """.split()  # noqa: SIM905
+_UP_MOVES = frozenset(
+    "rose rise rises rising up increase increased increases grew grow grows growing growth gain gained higher improved widened expanded".split()  # noqa: SIM905
 )
+_DOWN_MOVES = frozenset(
+    "fell fall falls falling down decrease decreased decreases decline declined declines lower dropped drop shrank narrowed contracted reduced reduction cut".split()  # noqa: SIM905
+)
+_MOVES = _UP_MOVES | _DOWN_MOVES | frozenset({"changed", "change"})
 _WORD_RE = re.compile(r"[a-z][a-z&-]*")
 
 
@@ -91,6 +95,8 @@ def _tokens(text: str) -> list[str]:
 
 
 def _stem(w: str) -> str:
+    if w.endswith("ated") and len(w) >= 5:
+        return w[:-1]
     for tail in ("ings", "ing", "al", "ies", "ied", "ed", "es", "s", "y", "e"):
         if w.endswith(tail) and len(w) - len(tail) >= 4:
             return w[: -len(tail)]
@@ -121,16 +127,48 @@ def names_in(text: str, *, sure: bool = False) -> set[str]:
     return out
 
 
+def owners_in(text: str) -> set[str]:
+    """Whoever the text says something belongs to, also when the name is a common word: "Total's revenue"."""
+    owners = {m[1].casefold() for m in re.finditer(r"(?<!\w)([A-Z][\w&-]*)[’']s\b", text)}
+    return owners - {"it", "that", "there", "company", "group", "management", "borrower", "issuer", "today", "year", "here"}
+
+
 def _standing(words: Collection[str]) -> tuple[bool, ...]:
     return tuple(not group.isdisjoint(words) for group in _STANDING)
 
 
+def _unsaid(source_words: Iterable[str], my_stems: set[str], known: Collection[str]) -> bool:
+    """Whether the source says something about its figure that the claim leaves out. Any word that isn't plain grammar
+    counts: "debt service", "deferred revenue", "its parent", "the sector", "lower than", "in a stress case"."""
+    return any(
+        (len(w) > 2 or w in _SHORT_BUT_TELLING) and w not in _PLAIN and w not in known and _stem(w) not in my_stems
+        for w in source_words
+    )
+
+
+def told_after(after: str, *, more_figures: bool) -> str:
+    """The words that follow a figure and are still about it: up to the end of its clause."""
+    if after.startswith((")", "]")):
+        return ""
+    end = len(after)
+    if cut := re.search(r"[,;:!?|\n]|\.(?!\d)|\s[-–—]\s", after):
+        end = min(end, cut.start())
+    if more_figures and (
+        opens := re.search(r"[(\[]|\b(?:and|with|while|whereas|but|against|versus|vs\.?)\b", after, re.IGNORECASE)
+    ):
+        end = min(end, opens.start())  # "$344M (up 12%", "$344M and cash is $12M": the rest is about the next figure
+    return after[:end]
+
+
 def same_metric(
-    mine: str, theirs: str, *, more: str, earlier: str, before: str, after: str, ignore: Collection[str] = ()
-) -> bool:
+    mine: str, theirs: str, *, more: str, earlier: str, before: str, after: str, own: str = "", told: str = "",
+    ignore: Collection[str] = (), known: Collection[str] = (),
+) -> bool:  # fmt: skip
     """``mine`` and ``theirs`` are the clauses the two figures stand in. ``more`` is the part of the source's sentence
     that isn't about another figure, ``earlier`` the sentence before it; ``before`` and ``after`` are the words on
-    either side of the source's figure."""
+    either side of the source's figure, ``own`` those before it since the last figure and
+    ``told`` those after it that are still about it, and ``known`` words that say
+    nothing new, such as the rest of the company's name."""
     my_words, their_words = _tokens(re.sub(r"\[[^\]]*\]", " ", mine)), _tokens(theirs)
     my_stems, their_stems = _stems(my_words), _stems(their_words)
     # "Revenue was $344M" names the measure first; "$344M of revenue" after. What follows a named measure is an aside.
@@ -143,8 +181,11 @@ def same_metric(
     if not measures and not (_METRICS & set(more_words)):
         more_words += _tokens(earlier)  # "Leverage is 4.1x. Management targets 3.5x."
     reach = their_stems | {_stem(w) for w in more_words if not measures or w not in _METRICS}
+    in_range = bool(re.search(r"[-–—]\s*$", before) or re.match(r"\s*[-–—]", after) or re.search(r"\d\s*[-–—]\s*\$?\d", theirs))
     for w in my_words:
-        if len(w) <= 2 or w in _LIGHT or w in _MOVES or w in _GLUE or w in ignore or any(w in s for s in _STANDING):
+        if len(w) <= 2 or w in _LIGHT or w in _MOVES or w in _GLUE or w in _MONTHS or w in ignore or any(w in s for s in _STANDING):
+            continue
+        if in_range and w in ("upper", "lower"):
             continue
         if w not in ("total", "operating") and _stem(w) not in reach:
             return False
@@ -156,6 +197,27 @@ def same_metric(
     mine_is, theirs_is, sentence_is = _standing(my_words), _standing(their_words), _standing(_tokens(f"{more} {before}"))
     if any((t and not m) or (m and not t and not s) for m, t, s in zip(mine_is, theirs_is, sentence_is, strict=True)):
         return False
+    known = {*known, *(w for group, said in zip(_STANDING, mine_is, strict=True) if said for w in group)}
+    if "leverage" in my_words:
+        known.add("net")
+    if not _UP_MOVES.isdisjoint(my_words):
+        known |= _UP_MOVES
+    if not _DOWN_MOVES.isdisjoint(my_words):
+        known |= _DOWN_MOVES
+    # "Margin expanded to 18.2%" gives the level reached, unlike "up $344M" which gives a change.
+    if (reached := re.search(r"\b([a-z]+)\s+to\s*$", own, re.IGNORECASE)) and reached[1].casefold() in _MOVES:
+        known.add(reached[1].casefold())
+    told_clean = told
+    if "annum" in my_words or "annual" in my_words:
+        told_clean = re.sub(r"\b(?:payable|paid)\s+(?:quarterly|monthly|semi-?annually|annually)\b", " ", told_clean, flags=re.IGNORECASE)
+    if _unsaid([*_tokens(own), *_tokens(told_clean)], my_stems, known):
+        return False
+    # Another figure's words may open the sentence; what counts there is whom or which case all of it is about.
+    whose = {m[1].casefold() for m in re.finditer(r"([\w-]+)[’']s?\b", more)} | (_ELSEWHERE & set(_tokens(more)))
+    if _unsaid(whose - _METRICS, my_stems, known):
+        return False
+    if re.search(r"\d\S*\s*[(\[][^()\[\]]*$", before):
+        return False  # "Revenue was $310M (2024: $344M)": a second figure in brackets is there to compare
     # "From 5.0x to 4.0x" and "fell by 1,200" say what it was or how far it moved, not what it is.
     if re.search(r"\bfrom\s*$", before, re.IGNORECASE) and re.match(r"\s*to\b", after, re.IGNORECASE):
         return "from" in my_words
@@ -164,6 +226,11 @@ def same_metric(
         return last[0] in my_words or not _MOVES.isdisjoint(my_words)
     return True
 
+
+_MONTHS = frozenset(
+    """january february march april may june july august september october november december jan feb mar apr jun jul aug sep
+    sept oct nov dec""".split()  # noqa: SIM905
+)
 
 _GLUE = frozenset(
     """
@@ -175,6 +242,30 @@ _GLUE = frozenset(
     """.split()  # noqa: SIM905
 )
 
+# Somebody or something other than the company itself.
+_ELSEWHERE = frozenset(
+    """parent sponsor sector industry peer peers competitor competitors rival rivals subsidiary subsidiaries affiliate affiliates
+    guarantor guarantors segment division unit market median average pro-forma combined if unless case
+    stress assuming would could should will""".split()  # noqa: SIM905
+)
+# Two letters, and they change what is said.
+_SHORT_BUT_TELLING = frozenset({"if", "up", "no", "vs", "ex"})
+# Words of a source that add nothing to its figure. Everything else has to be in the claim too.
+_PLAIN = (
+    (_LIGHT - frozenset("""above below under over versus against first next last then again still instead despite although
+        though performance bear bears around across following separately""".split()))  # noqa: SIM905
+    | (_GLUE - frozenset("""would shall should can could may might must will not than then before after until since through
+        once per via out off only more less most between during upon while when where again""".split()))  # noqa: SIM905
+    | frozenset(
+        """january february march april may june july august september october november december jan feb mar apr jun jul
+        aug sep sept oct nov dec fiscal period date close closing closed actual total usd ebitda-based inc corp corporation ltd llc plc
+        holdings limited co during metric item value unit units borrower issuer committee board completed taking bringing
+        leaving maintains maintained providing provides holds held year-end quarter-end period-end month-end say says said source
+        per cent company's released ranges strong compliance identified run-rate
+        """.split()  # noqa: SIM905
+    )
+)  # fmt: skip
+
 
 def same_name(mine: str, theirs: str, *, about: Collection[str], source: str, title: str, at: int, after: str, in_table: bool) -> bool:
     """Whether the source's figure at ``at`` is about the company the claim names, or the one the answer was already
@@ -183,12 +274,12 @@ def same_name(mine: str, theirs: str, *, about: Collection[str], source: str, ti
     their_tokens = set(_tokens(theirs))
     named = {n for n in named if n in names_in(mine, sure=True) or n not in their_tokens}
     here = names_in(theirs)
-    if (named or about) and names_in(after, sure=True) - (named or set(about)) - _beside(f"{theirs} {after}", named or set(about)):
+    if (named or about) and names_in(after, sure=True) - (named or set(about)) - beside(f"{theirs} {after}", named or set(about)):
         return False  # "Cash was $50M, at Harbor"
     if named:
         if named <= here | their_tokens:
             # Both named in one clause: whose figure it is needs reading, unless the other words belong to the name.
-            return not (names_in(theirs, sure=True) - named - _beside(theirs, named))
+            return not (names_in(theirs, sure=True) - named - beside(theirs, named))
         if here - named:
             return False
         return _context_names(named, source, title, at, in_table)
@@ -200,7 +291,7 @@ def same_name(mine: str, theirs: str, *, about: Collection[str], source: str, ti
     return not _rival(sure, theirs, source)
 
 
-def _beside(text: str, names: set[str]) -> set[str]:
+def beside(text: str, names: set[str]) -> set[str]:
     """Capitalised words in one run with a name: "Logistics" in "Northwind Logistics"."""
     out: set[str] = set()
     for run in re.finditer(r"[A-Z][\w&’'-]*(?:\s+(?:of\s+)?[A-Z][\w&’'-]*)*", text):
@@ -219,7 +310,7 @@ def _context_names(named: set[str], source: str, title: str, at: int, in_table: 
         sure = names_in(sentence, sure=True)
         low = set(_tokens(sentence))
         if named <= low:
-            return not (sure - named - _beside(sentence, named))
+            return not (sure - named - beside(sentence, named))
         if sure:
             return False
     in_title = names_in(title.replace("_", " ").replace("-", " "))
@@ -239,3 +330,7 @@ def _rival(sure: set[str], theirs: str, source: str) -> bool:
             if other and other.isdisjoint(sure):
                 return True
     return False
+
+
+def words_of(text: str) -> set[str]:
+    return set(_tokens(text.replace("_", " ").replace("-", " ")))

@@ -304,6 +304,27 @@ def _deactivate_user(conn, pid: str) -> list[dict]:
     return changed
 
 
+def _rotate_personal_on_reactivation(conn, pid: str, *, was_inactive: bool) -> None:
+    """Rotate a reactivated user's personal epoch so groups stripped before an upgrade cannot return."""
+    person = conn.execute(
+        "select entitlements_updated_at from principal where principal_id = %s", (pid,)
+    ).fetchone()
+    ent_at = person["entitlements_updated_at"] if person else None
+    spaces = conn.execute(
+        """select s.*, e.started_at as epoch_started_at
+           from space s
+           join space_member m using (space_id)
+           left join epoch e on e.space_id = s.space_id and e.epoch = s.current_epoch
+           where m.principal_id = %s and s.kind = 'personal'
+           order by s.space_id for update of s""",
+        (pid,),
+    ).fetchall()
+    for sp in spaces:
+        stale = ent_at is not None and sp["epoch_started_at"] is not None and sp["epoch_started_at"] < ent_at
+        if was_inactive or stale:
+            start_new_epoch(conn, sp, "revocation")
+
+
 def _group_members(conn, group_id: str) -> list[str]:
     return [
         r["principal_id"]
@@ -438,6 +459,8 @@ def build_scim_router(
                 if not active:
                     _deactivate_user(conn, pid)
                 else:
+                    if prior is not None:
+                        _rotate_personal_on_reactivation(conn, pid, was_inactive=not bool(prior["active"]))
                     _sync_compliance_role(conn, pid, is_compliance)
                     if prior is not None and prior["barrier"] != barrier:
                         rescope_principal(conn, pid, "revocation", barrier_changed=True)
@@ -507,6 +530,7 @@ def build_scim_router(
             if not p:
                 raise HTTPException(404, "unknown user")
             prior_barrier = p["barrier"]
+            currently_active = bool(p["active"])
             barrier_changed = False
 
             def _apply_ext(ext: dict) -> None:
@@ -539,12 +563,15 @@ def build_scim_router(
                     act_val = _parse_scim_bool(val, "active")
                     if not act_val:
                         _deactivate_user(conn, pid)
+                        currently_active = False
                     else:
                         # HIGH #6: Do NOT silently restore a previously revoked can_act on reactivation!
                         conn.execute(
                             "update principal set active = true where principal_id = %s",
                             (pid,),
                         )
+                        _rotate_personal_on_reactivation(conn, pid, was_inactive=not currently_active)
+                        currently_active = True
                 elif low == "externalid":
                     valid_oid = _valid_scim_oid(val)
                     if valid_oid:
@@ -572,11 +599,14 @@ def build_scim_router(
                         act_val = _parse_scim_bool(val["active"], "active")
                         if not act_val:
                             _deactivate_user(conn, pid)
+                            currently_active = False
                         else:
                             conn.execute(
                                 "update principal set active = true where principal_id = %s",
                                 (pid,),
                             )
+                            _rotate_personal_on_reactivation(conn, pid, was_inactive=not currently_active)
+                            currently_active = True
                     if "externalId" in val:
                         valid_oid = _valid_scim_oid(val["externalId"])
                         if valid_oid:
@@ -738,11 +768,17 @@ def build_scim_router(
 
     @router.put("/scim/v2/Groups/{group_id}")
     def replace_group(group_id: str, body: dict, _=ScimCaller) -> dict:
-        """A full replacement is the same as a PATCH that replaces the members."""
-        members_in = [m for m in (body.get("members") or []) if isinstance(m, dict) and m.get("value")]
-        if name := str(body.get("displayName") or "").strip():
-            with db.tx() as conn:
+        """Replace group attributes; replace members only when the request includes a `members` key."""
+        with db.tx() as conn:
+            g = conn.execute("select * from acg_group where group_id = %s", (group_id,)).fetchone()
+            if not g:
+                raise HTTPException(404, "unknown group")
+            if name := str(body.get("displayName") or "").strip():
                 conn.execute("update acg_group set display_name = %s where group_id = %s", (name, group_id))
+                g = conn.execute("select * from acg_group where group_id = %s", (group_id,)).fetchone()
+            if "members" not in body or body["members"] is None:
+                return _scim_group_resource(g, _group_members(conn, group_id))
+        members_in = [m for m in (body.get("members") or []) if isinstance(m, dict) and m.get("value")]
         return patch_group(group_id, {"Operations": [{"op": "replace", "path": "members", "value": members_in}]})
 
     @router.delete("/scim/v2/Groups/{group_id}", status_code=204)

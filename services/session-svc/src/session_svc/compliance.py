@@ -95,6 +95,18 @@ def _separate(conn, a: str, b: str) -> list[dict]:
     return changed
 
 
+@periodic("enforce_ethical_walls", seconds=300)
+def enforce_ethical_walls(conn) -> int:
+    """Enforce every declared ethical wall on existing rooms, including walls that existed before an upgrade."""
+    rows = conn.execute(
+        "select barrier_a, barrier_b from barrier_conflict order by barrier_a, barrier_b"
+    ).fetchall()
+    changed = 0
+    for r in rows:
+        changed += len(_separate(conn, r["barrier_a"], r["barrier_b"]))
+    return changed
+
+
 def _remove_wall_crossed_member(
     conn, space_id: str, principal_id: str, notice: str, *, kind_detail: str = "wall_crossing_ended"
 ) -> dict:

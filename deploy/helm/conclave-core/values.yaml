@@ -46,8 +46,9 @@ scim:
 notifications:
   # The address people open Conclave at. Links in email, Slack and Teams need it.
   publicUrl: "" # e.g. https://conclave.corp.example
-  # Where a room's channel may post. null keeps Slack's and Microsoft's webhook hosts, "" allows nowhere, and
-  # "hooks.slack.com/services/T0123/" allows one Slack workspace. Comma-separated.
+  # Where a room's channel may post. null keeps Slack's and Microsoft's webhook hosts and sends text-free cards
+  # ("Open it in Conclave to read it.") for division rooms too; set a workspace host or prefix such as
+  # "hooks.slack.com/services/T0123/" to include answer text in division channel posts, or "" to allow nowhere.
   webhookHosts: null
   push:
     # K8s Secret, key "key": the VAPID private key. README, "Notifications", shows how to make one.

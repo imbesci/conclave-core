@@ -19,7 +19,7 @@ from typing import Any, Literal
 
 from conclave_contracts import EvidenceRef
 
-from .claim_subjects import names_in, same_metric, same_name
+from .claim_subjects import beside, names_in, owners_in, same_metric, same_name, told_after, words_of
 from .evidence import (
     _RANGE_GAP_RE,
     DateMention,
@@ -1586,14 +1586,20 @@ def _same_thing(
         hi = stop.end() if stop else hi
         spans, starts = (p.other_figs, p.other_fig_starts) if subj.is_figure else (p.other_dates, p.other_date_starts)
         inside = [x for x in spans[bisect_left(starts, lo) : bisect_left(starts, hi)] if x[1] <= hit.start or x[0] >= hit.end]
+        other_spans, other_starts = (p.other_dates, p.other_date_starts) if subj.is_figure else (p.other_figs, p.other_fig_starts)
+        also = [x for x in other_spans[bisect_left(other_starts, lo) : bisect_left(other_starts, hi)] if x[1] <= hit.start or x[0] >= hit.end]
         # What the sentence opens with is its subject for every figure in it; what stands by another figure is that one's.
         more = text[lo : inside[0][0]] if inside and inside[0][0] < hit.start else text[lo:hit.end]
-        next_one = next((s for s, _ in inside if s >= hit.end), hi)
+        next_one = min((s for s, _ in (*inside, *also) if s >= hit.end), default=hi)
         if not inside:
             more = text[lo:hi]
         after = text[hit.end : next_one]
+        ended = [e for _, e in inside if e <= hit.start]
+        own = re.split(r"[,;|]|\b(?:against|versus|vs\.?)\b", text[max(ended) if ended else lo : hit.start], flags=re.IGNORECASE)[-1]
+        told = "" if text[hit.start : hit.end].endswith(")") else told_after(after, more_figures=next_one < hi)
     else:
-        after = ""
+        after = told = ""
+        own = info.near
     mine = subj.near
     if not same_name(
         mine, info.near, about=about, source=text, title=p.source.title, at=lo if in_table else hit.start, after=after,
@@ -1602,9 +1608,17 @@ def _same_thing(
         return False
     earlier = text[max(0, lo - 400) : lo].rstrip()
     earlier = earlier[max((m.end() for m in _SENT_BREAK_RE.finditer(earlier)), default=0) :]
+    if whom := names_in(mine) | about | owners_in(mine):
+        # "Northwind" for "Northwind Logistics", when that is whom the document is about.
+        known = whom | (beside(f"{more}\n{info.near}", whom) & words_of(p.source.title))
+    else:
+        title_words = words_of(p.source.title)
+        known = beside(f"{more}\n{info.near}", names_in(f"{more}\n{info.near}", sure=True)) | (
+            names_in(f"{more}\n{info.near}") & title_words
+        )  # same_name has made sure there is nobody else it could be
     return same_metric(
         mine, info.near, more=more, earlier="" if in_table else earlier, before=text[lo : hit.start],
-        after=text[hit.end : hi], ignore=names_in(mine),
+        after=text[hit.end : hi], own=own, told=told, ignore=names_in(mine), known=known,
     )  # fmt: skip
 
 

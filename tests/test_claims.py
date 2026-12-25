@@ -592,14 +592,15 @@ def test_w1_w2_w5_w6_parenthetical_prose_tables_headers_and_credit_terms():
         ref="ca#0",
     )
     for ok_claim in (
-        "An Event of Default occurs above 5.0x net leverage.",
-        "Default interest rate is 2.0%.",
         "Non-GAAP Adjusted EBITDA was $84M.",
         "Non-current debt totaled $344M.",
         "Excluding one-time charges, Adjusted EBITDA was $84M.",
     ):
         got = verdicts(ok_claim, credit)[0][1]
         assert got is not None and got.verdict == "supported", f"missed credit claim: {ok_claim!r}"
+    # A condition, and a rate that is a margin on top of another: worth a reader.
+    for unsure in ("An Event of Default occurs above 5.0x net leverage.", "Default interest rate is 2.0%."):
+        assert verdicts(unsure, credit)[0][1] is None
     assert verdicts("An Event of Default occurs below 5.0x net leverage.", credit)[0][1] is None
     assert verdicts("An Event of Default occurred at 5.0x.", src("No Event of Default has occurred under the 5.0x covenant."))[0][1] is None
     assert verdicts("Adjusted EBITDA was $84M.", src("Excluding one-time charges, Adjusted EBITDA was $84M."))[0][1] is None
@@ -663,3 +664,81 @@ def test_a_source_that_names_the_company_only_in_its_title_counts():
     s = src("Revenue was $344M.")
     s.title = "Harbor_10-K_2025.pdf"
     assert verdicts("Northwind's revenue was $344M.", s)[0][1] is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "text"),
+    [
+        # another company
+        ("Northwind's revenue was $344M.", "Harbor revenue was $344M."),
+        ("Northwind's revenue was $344M.", "Harbor's revenue was $344M."),
+        ("Target's revenue was $344M.", "Walmart's revenue was $344M. Target's revenue was $290M."),
+        ("Total's revenue was $344M.", "Shell's revenue was $344M. Total's revenue was $290M."),
+        ("First Solar's revenue was $344M.", "Sunrun's revenue was $344M. First Solar's revenue was $290M."),
+        ("Capital One's revenue was $344M.", "Discover's revenue was $344M. Capital One's revenue was $290M."),
+        ("US Steel's revenue was $344M.", "Nucor's revenue was $344M. US Steel's revenue was $290M."),
+        ("Northwind's leverage is 4.5x.", "Leverage: Zephyr 4.5x, Northwind 6.1x."),
+        ("Northwind's leverage is 4.5x.", "Zephyr (4.5x) is less levered than Northwind (6.1x)."),
+        ("Northwind's leverage is 4.5x.", "Northwind is more levered than Zephyr, whose leverage is 4.5x."),
+        ("Northwind's revenue was $344M.", "Revenue was $344M for Harbor and $290M for Northwind."),
+        ("Northwind's revenue was $344M.", "Revenue of $344M was reported by Harbor, against $290M at Northwind."),
+        ("Northwind's leverage is 4.5x.", "Northwind's peer Zephyr has leverage of 4.5x."),
+        ("Northwind's leverage is 4.5x.", "Northwind's parent has leverage of 4.5x."),
+        ("Northwind's leverage is 4.5x.", "Northwind's leverage is 6.1x. Its parent's leverage is 4.5x."),
+        ("Northwind's leverage is 4.5x.", "Northwind's leverage is 6.1x. The sector's leverage is 4.5x."),
+        ("Leverage is 4.5x.", "Sector leverage is 4.5x."),
+        ("Leverage is 4.5x.", "Peer leverage is 4.5x."),
+        ("Northwind's leverage is 4.5x.", "northwind and zephyr: zephyr leverage is 4.5x."),
+        ("Acme's revenue was $344M.", "ACME EUROPE revenue was $344M."),
+        ("Northwind's revenue was $344M.", "Northwind Europe's revenue was $344M."),
+        ("Northwind's revenue was $344M.", "| Company | Revenue ($M) |\n|---|---|\n| Northwind Europe | 344 |\n| Northwind | 900 |"),
+        # another metric
+        ("Revenue was $344M.", "Segment revenue was $344M."),
+        ("Revenue was $344M.", "Deferred revenue was $344M."),
+        ("Revenue was $344M.", "Cost of revenue was $344M."),
+        ("Debt was $500M.", "Debt service was $500M."),
+        ("Debt was $500M.", "Debt capacity was $500M."),
+        ("Interest was $50M.", "Interest income was $50M."),
+        ("The interest rate is 5%.", "The default interest rate is 5%."),
+        ("Margin was 16.7%.", "Margin of safety was 16.7%."),
+        ("Leverage is 4.5x.", "The leverage covenant is 4.5x."),
+        ("Leverage is 4.5x.", "Maximum leverage is 4.5x."),
+        ("Liquidity was $50M.", "Minimum liquidity was $50M."),
+        ("Revenue grew 12%.", "Revenue per employee grew 12%."),
+        ("Revenue was $344M.", "Revenue growth was $344M."),
+        ("EBITDA was $80M.", "EBITDA less capex was $80M."),
+        ("EBITDA was $80M.", "EBITDAR was $80M."),
+        ("Net income was $80M.", "Net interest income was $80M."),
+        ("Revenue was $344M.", "Quarterly revenue was $344M."),
+        # standing
+        ("Revenue was $344M.", "Revenue will be $344M."),
+        ("Revenue was $344M.", "Revenue should reach $344M."),
+        ("Revenue was $344M.", "Revenue is likely to be $344M."),
+        ("Revenue was $344M.", "Revenue may reach $344M."),
+        ("Revenue was $344M.", "We forecast revenue of $344M."),
+        ("Revenue was $344M.", "Revenue is seen at $344M."),
+        ("Revenue was $344M.", "The budget has revenue at $344M."),
+        ("Revenue was $344M.", "Revenue was $344M lower than last year."),
+        ("Revenue was $344M.", "Revenue was $344M below plan."),
+        ("Revenue was $344M.", "Revenue was up $344M."),
+        ("Revenue was $344M.", "Revenue was $344M higher."),
+        ("Leverage is 4.5x.", "If EBITDA falls 10%, leverage is 4.5x."),
+        ("Leverage is 4.5x.", "In the stress case leverage is 4.5x."),
+        ("Leverage is 4.5x.", "Leverage was 4.5x last year; it is now 6.1x."),
+        ("Leverage is 4.5x.", "Leverage is no longer 4.5x."),
+        ("Leverage is 4.5x.", "Leverage is 4.5x before the acquisition and 6.1x after."),
+        ("Revenue was $344M.", "Revenue was restated to $310M from $344M."),
+        ("Revenue was $344M.", "Revenue was $344M (prior year)."),
+        ("Revenue was $344M.", "Prior-year revenue was $344M."),
+        ("Revenue was $344M.", "Revenue was $310M (2024: $344M)."),
+        ("Revenue was $344M.", "Revenue, which the company had guided to $344M, was $310M."),
+        ("The covenant is 5.0x.", "The covenant steps down from 5.0x to 4.0x."),
+        ("Leverage is 4.5x.", "Its parent's revenue was $500M and leverage is 4.5x."),
+        ("Leverage is 4.5x.", "The sponsor's revenue was $500M and leverage is 4.5x."),
+        ("Leverage is 4.5x.", "For the parent, revenue was $500M and leverage is 4.5x."),
+        ("The covenant is 5.0x.", "The covenant was reset to 4.0x (previously 5.0x)."),
+    ],
+)
+def test_a_source_that_says_more_than_the_claim_goes_to_the_checker(answer, text):
+    """Everyday wording no list of words covers: the source's figure is qualified and the claim leaves that out."""
+    assert verdicts(answer, src(text))[-1][1] is None

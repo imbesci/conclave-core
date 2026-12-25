@@ -9,7 +9,7 @@ from typing import Literal
 
 from conclave_db import Database
 from conclave_policy import viewer_permitted
-from conclave_service import AppCaller, EdgeOrCoreCaller, ServiceCaller, new_id
+from conclave_service import AppCaller, EdgeOrCoreCaller, ServiceCaller, new_id, require_caller_roles
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
@@ -300,8 +300,10 @@ def build_approvals_router(db: Database) -> APIRouter:
             allowed, reason = may_send(conn, approval_id, args_digest)
         return {"allowed": allowed, "reason": reason}
 
+    DataOrCoreCaller = require_caller_roles("data:conclave-data", "core:conclave-core")
+
     @router.post("/v1/approvals/{approval_id}/delivery")
-    def not_delivered(approval_id: str, body: DeliveryIn, _=ServiceCaller) -> dict:
+    def not_delivered(approval_id: str, body: DeliveryIn, _=DataOrCoreCaller) -> dict:
         """The outbound relay reports an approved email that did not go out, or may not have. Told once per email."""
         from .notify import notify
 
