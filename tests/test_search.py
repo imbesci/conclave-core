@@ -16,7 +16,7 @@ START = datetime(2026, 1, 5, 9, 0, tzinfo=UTC)
 
 class World:
     def __init__(self, apps) -> None:
-        self.s, self.p, self.tag = apps["session"], apps["policy"], uuid.uuid4().hex[:6]
+        self.s, self.p, self.tag = apps["session"], apps["policy"], "t" + uuid.uuid4().hex[:5]  # a tag like 5e26aa would read as a number
         self.group = f"sg_{self.tag}"
         self.s.post("/v1/groups", json={"group_id": self.group, "display_name": "Search desk"}).raise_for_status()
         for n, name, groups, barrier in (

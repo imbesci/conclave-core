@@ -200,7 +200,7 @@ def build_messages_router(db: Database) -> APIRouter:
             else:
                 space = _space(conn, space_id, for_update=False)
             if space.get("archived_at") is not None and body.kind in ("chat", "task"):
-                raise HTTPException(409, "this session is archived; unarchive it to post messages")
+                raise HTTPException(409, "this room is closed" if space.get("closed_by") else "this session is archived; unarchive it to post messages")
             if body.thread_root_id:
                 require_thread(conn, space, body.thread_root_id, body.author if body.kind in ("chat", "task") else None)
             message_id = new_id("msg")

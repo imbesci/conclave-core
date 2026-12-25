@@ -107,6 +107,10 @@ def copy_text(conn, artifact_id: str, new_artifact_id: str, new_space_id: str, e
            from space_file_chunk where artifact_id = %s""",
         (new_artifact_id, new_artifact_id, new_space_id, epoch, artifact_id),
     )
+    conn.execute(
+        "insert into file_page_layout (artifact_id, page, lines) select %s, page, lines from file_page_layout where artifact_id = %s",
+        (new_artifact_id, artifact_id),
+    )
     # A file still being read is read again for the copy.
     conn.execute(
         """insert into file_text (artifact_id, space_id, state, error, notice, sections, pages_read, finished_at)
@@ -136,11 +140,17 @@ class ClaimIn(BaseModel):
     kinds: list[str] = Field(default_factory=list, max_length=20)
 
 
+class LayoutIn(BaseModel):
+    page: int = Field(ge=1, le=MAX_PAGES)
+    lines: list[tuple[str, float, float, float, float]] = Field(max_length=2_000)  # text, left, top, width, height
+
+
 class AppendIn(BaseModel):
     claim: str = Field(min_length=1, max_length=80)
     from_ord: int = Field(ge=0, le=MAX_SECTIONS)
     sections: list[SectionIn] = Field(default_factory=list, max_length=MAX_INLINE_SECTIONS)
     pages_read: int = Field(default=0, ge=0, le=1_000_000)
+    layouts: list[LayoutIn] = Field(default_factory=list, max_length=100)  # where the lines of scanned pages are
 
 
 class FinishIn(BaseModel):
@@ -209,6 +219,7 @@ def build_file_text_router(db: Database) -> APIRouter:
                 (claim, row["artifact_id"]),
             )
             conn.execute("delete from space_file_chunk where artifact_id = %s", (row["artifact_id"],))
+            conn.execute("delete from file_page_layout where artifact_id = %s", (row["artifact_id"],))
             art = conn.execute(
                 "select artifact_id, space_id, epoch, label_ids, uri, name, kind, size_bytes from artifact where artifact_id = %s",
                 (row["artifact_id"],),
@@ -241,6 +252,12 @@ def build_file_text_router(db: Database) -> APIRouter:
             if total > MAX_SECTIONS:
                 raise HTTPException(413, "too many sections")
             _insert_sections(conn, art, [s.model_dump() for s in body.sections], start=body.from_ord)
+            for lay in body.layouts:
+                conn.execute(
+                    """insert into file_page_layout (artifact_id, page, lines) values (%s, %s, %s)
+                       on conflict (artifact_id, page) do update set lines = excluded.lines""",
+                    (artifact_id, lay.page, json.dumps(lay.lines).replace("\\u0000", "")),
+                )
             conn.execute(
                 "update file_text set sections = %s, pages_read = %s, claimed_at = now() where artifact_id = %s",
                 (total, max(row["pages_read"], body.pages_read), artifact_id),
@@ -302,6 +319,21 @@ def build_file_text_router(db: Database) -> APIRouter:
             return {"state": "waiting", "delete_bytes": False}
 
     # ---------------------------------------------------------------- reading a file's text
+    @router.get("/v1/spaces/{space_id}/uploads/{artifact_id}/scanned-pages")
+    def scanned_pages(space_id: str, artifact_id: str, viewer: str, page: int | None = None, _=EdgeOrCoreCaller) -> dict:
+        """Which pages were read from a picture, and with ``page`` where that page's lines are."""
+        with db.tx() as conn:
+            readable_file(conn, _space(conn, space_id), artifact_id, viewer)
+            if page is None:
+                rows = conn.execute(
+                    "select page from file_page_layout where artifact_id = %s order by page", (artifact_id,)
+                ).fetchall()
+                return {"pages": [r["page"] for r in rows]}
+            row = conn.execute(
+                "select lines from file_page_layout where artifact_id = %s and page = %s", (artifact_id, page)
+            ).fetchone()
+            return {"page": page, "lines": row["lines"] if row else []}
+
     @router.get("/v1/spaces/{space_id}/uploads/{artifact_id}/text")
     def read_text(
         space_id: str,

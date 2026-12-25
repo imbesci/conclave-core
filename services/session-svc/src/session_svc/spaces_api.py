@@ -27,6 +27,7 @@ from .helpers import (
     _space_barriers,
     check_cross_division_room_allowed,
 )
+from .room_closing import closing_state
 from .uploads import _division_upload_labels
 from .viewer_access import message_visible_in_scope, require_active_principal, room_scope
 
@@ -568,7 +569,7 @@ def build_spaces_router(db: Database) -> APIRouter:
             readable = sorted(viewer_permitted(conn, principal_id))
             mine_rows = conn.execute(
                 """
-                select s.space_id, s.kind, s.name, s.current_epoch, s.division_id, s.archived_at, s.created_at,
+                select s.space_id, s.kind, s.name, s.current_epoch, s.division_id, s.archived_at, s.closed_by is not null as closed, s.created_at,
                        true as member,
                        (select count(*)::int from task t
                         where t.space_id = s.space_id and t.status = 'running' and t.parent_task_id is null and t.purpose = 'chat'
@@ -694,6 +695,8 @@ def build_spaces_router(db: Database) -> APIRouter:
                 "label_mode": space.get("label_mode"),
                 "admission": space.get("admission", []),
                 "members": members(conn, space_id),
+                "archived_at": space.get("archived_at"),
+                **closing_state(conn, space, viewer),
             }
 
 

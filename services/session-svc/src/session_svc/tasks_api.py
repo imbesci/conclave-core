@@ -41,6 +41,7 @@ from .live import hub
 from .messages_api import latest_versions
 from .notify import notify
 from .scheduler import finalize_playbook_run, service_principal_id
+from .spend import require_budget
 from .threads import require_thread
 from .viewer_access import (
     effective_thread_visibility,
@@ -100,7 +101,7 @@ def _create_task_in_tx(
             raise HTTPException(403, "account is inactive")
         space = _space(conn, space_id, for_update=True)
         if space.get("archived_at") is not None:
-            raise HTTPException(409, "this session is archived; unarchive it to start new tasks")
+            raise HTTPException(409, "this room is closed" if space.get("closed_by") else "this session is archived; unarchive it to start new tasks")
         if requester.get("is_service"):
             if not allow_service_requester:
                 raise HTTPException(403, "service principals may only be triggered via scheduled playbooks")
@@ -135,6 +136,7 @@ def _create_task_in_tx(
             raise HTTPException(429, f"room concurrency limit ({cap} running tasks) reached")
         if thread_root_id:
             require_thread(conn, space, thread_root_id, None if requester.get("is_service") else requested_by)
+        require_budget(conn, space.get("division_id"))
         epoch = space["current_epoch"]
         scope_set = set(definition["tools"])
         # Dynamically include enabled custom MCP connectors permitted for this space/division on lead runs

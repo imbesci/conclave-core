@@ -97,7 +97,7 @@ def test_a_role_works_at_once_only_where_given_and_stops_when_taken_back(core):
     assert _perms(core, "other") == {"skills.manage": [P + "credit"]}
     assert core.post("/v1/skills", json=skill).status_code == 403, "one division is not the whole firm"
     assert _give(core, "super", role["role_id"], "other").status_code == 200
-    assert core.post("/v1/skills", json=skill).status_code == 200
+    assert core.post("/v1/skills", json=skill).status_code == 201
     # Taking the permission out of the role reaches everyone who has it.
     core.put(
         f"/v1/access/roles/{role['role_id']}", json={"actor": P + "super", "name": "Skill editor", "permissions": ["spend.view"]}

@@ -224,7 +224,7 @@ def test_a_file_still_being_read_waits_and_a_scan_says_so(apps, world, room, tx)
     scan = upload(s, room, ann, "Scan.pdf", chunks=[])
     grid = make(s, room, ann, [slow, scan], [LAW])
     got = table(s, grid, ann)
-    assert got["Scan.pdf"]["Law"]["state"] == "failed" and "looks like a scan" in got["Scan.pdf"]["Law"]["error"]
+    assert got["Scan.pdf"]["Law"]["state"] == "failed" and "No words could be read" in got["Scan.pdf"]["Law"]["error"]
     assert got["Slow.pdf"]["Law"]["state"] == "queued" and claim(s) == []
     with tx() as conn:
         conn.execute("update file_text set state = 'ready', finished_at = now() where artifact_id = %s", (slow,))

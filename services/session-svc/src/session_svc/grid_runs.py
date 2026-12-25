@@ -108,7 +108,7 @@ def feed(conn, grid_id: str) -> None:
         (grid_id,),
     ).fetchall():
         why = (
-            "This file has no text to read. It looks like a scan: upload a copy with readable text."
+            "No words could be read in this file. It may be a photo, a drawing or a very faint scan."
             if run["text_state"] == "no_text"
             else f"This file couldn't be read. {run['text_error']}".strip()
         )

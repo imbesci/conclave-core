@@ -13,6 +13,7 @@ import psycopg
 from conclave_db import Database
 from conclave_db.db import IamConnection
 from conclave_service import create_app
+from fastapi.responses import JSONResponse
 
 from .approvals_api import _decide_approval_in_tx, build_approvals_router
 from .artifacts_api import build_artifacts_router
@@ -26,6 +27,7 @@ from .diffs import build_diffs_router
 from .digest_api import build_digest_router
 from .event_bus import build_event_bus_router
 from .events import build_events_router
+from .file_sources_api import build_file_sources_router
 from .file_text import build_file_text_router
 from .grids_api import build_grids_router
 from .helpers import _ensure_personal_space, _rescope_principal_spaces, _space
@@ -40,6 +42,7 @@ from .preferences_api import build_preferences_router
 from .principals_api import build_principals_router
 from .realtime_api import build_realtime_router
 from .reviews_api import build_reviews_router
+from .room_closing import build_room_closing_router
 from .room_files import build_room_files_router
 from .sandbox_api import build_sandbox_router
 from .scenarios_api import build_scenarios_router
@@ -48,6 +51,7 @@ from .scim import build_scim_router
 from .search_api import build_search_router
 from .skills import build_skills_router
 from .spaces_api import build_spaces_router
+from .spend import build_spend_router
 from .tasks_api import _create_task_in_tx, _post_task_message_in_tx, build_tasks_router
 from .uploads import build_uploads_router
 from .verification_api import build_verification_router
@@ -106,3 +110,14 @@ app.include_router(build_reviews_router(db))
 app.include_router(build_scenarios_router(db))
 app.include_router(build_diagrams_router(db))
 app.include_router(build_sandbox_router(db))
+app.include_router(build_room_closing_router(db))
+app.include_router(build_spend_router(db))
+app.include_router(build_file_sources_router(db))
+
+
+@app.exception_handler(psycopg.DatabaseError)
+async def _database_refused(_request, exc: psycopg.DatabaseError):
+    """A closed room refuses writes in the database itself (migration 0034). Any other database error is still a 500."""
+    if exc.sqlstate == "CL001":
+        return JSONResponse({"detail": "This room is closed, so nothing in it can be changed."}, status_code=409)
+    raise exc

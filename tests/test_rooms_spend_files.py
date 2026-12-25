@@ -1,0 +1,228 @@
+"""Closing rooms, spending caps, the layout of scanned pages, and the places files come from."""
+
+import json
+import os
+
+import psycopg
+import pytest
+from psycopg.rows import dict_row
+
+P = "rsf_"
+
+
+def _sql(q, *args):
+    with psycopg.connect(os.environ["CONCLAVE_APP_DB_URL"], autocommit=True, row_factory=dict_row) as conn:
+        cur = conn.execute(q, args)
+        return cur.fetchall() if cur.description else None
+
+
+@pytest.fixture(scope="module")
+def core(apps):
+    s = apps["session"]
+    for g in ("g", "h"):
+        s.post("/v1/groups", json={"group_id": P + g, "display_name": g}).raise_for_status()
+    for who, groups in (("super", ["g"]), ("comp", ["g"]), ("ana", ["g"]), ("ben", ["g"]), ("head", ["g"]), ("out", ["h"])):
+        s.post(
+            "/v1/principals", json={"principal_id": P + who, "display_name": who.title(), "groups": [P + g for g in groups]}
+        ).raise_for_status()
+    s.post(
+        "/v1/divisions", json={"actor": "system", "division_id": P + "desk", "display_name": "Desk", "group_ids": [P + "g"]}
+    ).raise_for_status()
+    for who, role, scope in (("super", "super_admin", "*"), ("comp", "compliance_admin", "*"), ("head", "division_admin", P + "desk")):
+        s.post("/v1/roles", json={"principal_id": P + who, "role": role, "scope_id": scope}).raise_for_status()
+    s.post("/v1/agent-definitions", json={"role": "lead", "version": 1, "tools": ["docs.search"], "model": "m", "description": "d"})
+    return s
+
+
+def _room(s, name="Falcon"):
+    r = s.post("/v1/spaces", json={"kind": "private", "name": name, "created_by": P + "ana", "members": [P + "ben"]})
+    assert r.status_code in (200, 201), r.text
+    return r.json()["space_id"]
+
+
+def _say(s, room, who, text="hello"):
+    return s.post(f"/v1/spaces/{room}/messages", json={"author": P + who, "kind": "chat", "body": {"text": text}})
+
+
+def _ask(s, room, who="ana"):
+    return s.post("/v1/tasks", json={"agent_role": "lead", "space_id": room, "requested_by": P + who})
+
+
+def test_a_closed_room_can_be_read_but_not_changed(core):
+    room = _room(core)
+    assert _say(core, room, "ana").status_code == 200
+    task = _ask(core, room)
+    assert task.status_code in (200, 201), task.text
+    assert core.post(f"/v1/spaces/{room}/close", json={"actor": P + "out"}).status_code == 404
+    assert core.post(f"/v1/spaces/{room}/close", json={"actor": P + "super"}).status_code == 404, "no role opens a private room"
+    assert core.post(f"/v1/spaces/{room}/close", json={"actor": P + "ben"}).status_code == 403
+    done = core.post(f"/v1/spaces/{room}/close", json={"actor": P + "ana"})
+    assert done.status_code == 200 and done.json()["closed_by"] == "Ana", done.text
+    assert _sql("select status from task where task_id = %s", task.json()["task_id"])[0]["status"] == "cancelled"
+
+    assert _say(core, room, "ana").status_code == 409
+    assert _ask(core, room).status_code == 409
+    r = core.post(f"/v1/spaces/{room}/members", json={"principal_id": P + "head", "added_by": P + "ana"})
+    assert r.status_code == 409 and "closed" in r.json()["detail"], r.text
+    r = core.post(f"/v1/spaces/{room}/memories", json={"title": "x", "body": "x", "created_by": P + "ana"})
+    assert r.status_code == 409, r.text
+    with pytest.raises(psycopg.DatabaseError, match="closed"):
+        _sql("delete from message where space_id = %s", room)
+    texts = [m["body"].get("text", "") for m in core.get(f"/v1/spaces/{room}/messages", params={"viewer": P + "ben"}).json()]
+    assert "hello" in texts and any("closed this room" in t for t in texts)
+    ids = [x["space_id"] for x in core.get("/v1/spaces", params={"principal_id": P + "ben"}).json()]
+    assert room not in ids, "out of the way"
+    every = core.get("/v1/spaces", params={"principal_id": P + "ben", "include_archived": True}).json()
+    assert next(x for x in every if x["space_id"] == room)["closed"] is True
+
+    assert core.delete(f"/v1/spaces/{room}/members/{P}ben").status_code == 200, "people can still leave"
+    assert core.post(f"/v1/spaces/{room}/reopen", json={"actor": P + "ana"}).status_code == 200
+    assert _say(core, room, "ana").status_code == 200
+
+
+def test_anyone_left_can_close_a_room_its_maker_has_left(core):
+    room = _room(core, "Orphan")
+    assert not core.get(f"/v1/spaces/{room}", params={"viewer": P + "ben"}).json()["can_close"]
+    core.delete(f"/v1/spaces/{room}/members/{P}ana").raise_for_status()
+    assert core.get(f"/v1/spaces/{room}", params={"viewer": P + "ben"}).json()["can_close"]
+    assert core.post(f"/v1/spaces/{room}/close", json={"actor": P + "ben"}).status_code == 200
+
+
+def test_holds_and_keeping_are_for_compliance_and_show_no_content(core):
+    room = _room(core, "Held deal")
+    _say(core, room, "ana", "the secret number is 7")
+    hold = f"/v1/closed-rooms/{room}/hold"
+    assert core.put(hold, json={"actor": P + "comp", "held": True, "reason": "case 1"}).status_code == 404, "not closed yet"
+    core.post(f"/v1/spaces/{room}/close", json={"actor": P + "ana"}).raise_for_status()
+    assert core.put(hold, json={"actor": P + "ana", "held": True, "reason": "x"}).status_code == 403
+    assert core.put(hold, json={"actor": P + "comp", "held": True}).status_code == 400
+    assert core.put(hold, json={"actor": P + "comp", "held": True, "reason": "case 1"}).status_code == 200
+    r = core.post(f"/v1/spaces/{room}/reopen", json={"actor": P + "ana"})
+    assert r.status_code == 409 and "legal hold" in r.json()["detail"]
+    assert core.put("/v1/closed-rooms/keeping", json={"actor": P + "comp", "keep_days": 30}).status_code == 200
+    _sql("update space set archived_at = now() - interval '31 days' where space_id = %s", room)
+    listed = core.get("/v1/closed-rooms", params={"viewer": P + "comp"})
+    mine = next(x for x in listed.json()["rooms"] if x["space_id"] == room)
+    assert mine["past_keeping"] and mine["hold_reason"] == "case 1" and "secret" not in listed.text
+    assert core.get("/v1/closed-rooms", params={"viewer": P + "ana"}).status_code == 403
+    assert _sql("select 1 from message where space_id = %s", room), "nothing is deleted by itself"
+    core.put(hold, json={"actor": P + "comp", "held": False}).raise_for_status()
+    assert core.post(f"/v1/spaces/{room}/reopen", json={"actor": P + "ana"}).status_code == 200
+    core.put("/v1/closed-rooms/keeping", json={"actor": P + "comp", "keep_days": None}).raise_for_status()
+
+
+def _division_room(s):
+    r = s.post(f"/v1/divisions/{P}desk/spaces", json={"actor": P + "head", "name": "Desk room", "admission": [[P + "g"]]})
+    assert r.status_code in (200, 201), r.text
+    sid = r.json()["space_id"]
+    s.post(f"/v1/spaces/{sid}/members", json={"principal_id": P + "ana", "added_by": P + "head"}).raise_for_status()
+    return sid
+
+
+def test_a_division_space_is_closed_by_whoever_manages_it(core):
+    sid = _division_room(core)
+    assert core.post(f"/v1/spaces/{sid}/close", json={"actor": P + "ana"}).status_code == 403
+    assert core.post(f"/v1/spaces/{sid}/close", json={"actor": P + "head"}).status_code == 200
+
+
+def _cost(task_id, usd, when="now()"):
+    usage = {"cost_usd": usd, "models": {"maker/big": {"cost_usd": usd}}}
+    _sql(f"update task set usage = %s, status = 'done', created_at = {when} where task_id = %s", json.dumps(usage), task_id)
+
+
+def test_spend_is_shown_by_division_and_caps_stop_new_runs(core):
+    desk, room = _division_room(core), _room(core, "Costly")
+    _cost(_ask(core, desk).json()["task_id"], 4)
+    _cost(_ask(core, room).json()["task_id"], 6)
+    old = _ask(core, desk).json()["task_id"]
+    _cost(old, 100, "date_trunc('month', now() at time zone 'utc') at time zone 'utc' - interval '1 hour'")
+    assert core.get("/v1/spend", params={"viewer": P + "ana"}).status_code == 403
+
+    firm = core.get("/v1/spend", params={"viewer": P + "super"}).json()
+    assert firm["usd"] >= 10 and firm["last_month_usd"] >= 100
+    assert any(d["name"] == "Chats and private rooms" and d["usd"] >= 6 for d in firm["divisions"])
+    assert "Costly" not in json.dumps(firm)
+    head = core.get("/v1/spend", params={"viewer": P + "head"}).json()
+    assert head["usd"] == 4 and head["last_month_usd"] == 100 and not head["whole_firm"] and not head["can_set_caps"]
+    assert [d["id"] for d in head["divisions"]] == [P + "desk"] and head["models"][0]["usd"] == 4
+
+    cap = {"actor": P + "super", "scope_id": P + "desk", "monthly_usd": 4}
+    assert core.put("/v1/spend/caps", json={**cap, "actor": P + "head"}).status_code == 403
+    assert core.put("/v1/spend/caps", json=cap).status_code == 200
+    stopped = _ask(core, desk)
+    assert stopped.status_code == 429 and "This division" in stopped.json()["detail"], stopped.text
+    assert _ask(core, room).status_code in (200, 201), "other places go on"
+    core.put("/v1/spend/caps", json={**cap, "scope_id": "*", "monthly_usd": 1}).raise_for_status()
+    assert "The firm" in _ask(core, room).json()["detail"]
+    for scope in ("*", P + "desk"):
+        core.put("/v1/spend/caps", json={**cap, "scope_id": scope, "monthly_usd": None}).raise_for_status()
+    assert _ask(core, desk).status_code in (200, 201)
+
+
+def test_file_sources_are_set_by_admins_and_sign_ins_stay_personal(core):
+    ms = {
+        "actor": P + "super", "kind": "microsoft", "name": "Microsoft 365", "tenant_id": "firm.example",
+        "client_id": "00000000-1111-2222-3333-444444444444", "client_secret": "app-secret",
+    }
+    assert core.post("/v1/admin/file-sources", json={**ms, "actor": P + "comp"}).status_code == 403
+    assert core.post("/v1/admin/file-sources", json={**ms, "client_id": "../x"}).status_code == 400
+    assert core.post("/v1/admin/file-sources", json={**ms, "client_secret": None}).status_code == 400
+    sid = core.post("/v1/admin/file-sources", json=ms).json()["source_id"]
+    listed = core.get("/v1/admin/file-sources", params={"viewer": P + "super"})
+    assert "app-secret" not in listed.text and next(x for x in listed.json() if x["source_id"] == sid)["has_secret"]
+
+    sign = f"/v1/file-sources/{sid}/sign-in"
+    core.put(sign, json={"viewer": P + "ana", "token": '{"refresh_token":"ana-token"}', "account": "ana@firm"}).raise_for_status()
+    access = f"/v1/file-sources/{sid}/access"
+    mine = core.get(access, params={"viewer": P + "ana"}).json()
+    assert mine["client_secret"] == "app-secret" and "ana-token" in mine["token"]
+    assert core.get(access, params={"viewer": P + "ben"}).json()["token"] is None
+    assert b"ana-token" not in bytes(_sql("select ciphertext from file_source_sign_in where source_id = %s", sid)[0]["ciphertext"])
+
+    state = "s" * 40
+    core.post(f"/v1/file-sources/{sid}/pending", json={"viewer": P + "ana", "state": state, "verifier": "v" * 43}).raise_for_status()
+    claim = "/v1/file-sources/claim-pending"
+    assert core.post(claim, json={"viewer": P + "ben", "state": state}).status_code == 400, "someone else's sign-in"
+    assert core.post(claim, json={"viewer": P + "ana", "state": state}).json()["verifier"] == "v" * 43
+    assert core.post(claim, json={"viewer": P + "ana", "state": state}).status_code == 400, "used once"
+
+    # A different app: everyone signs in again, with a new secret.
+    moved = {**ms, "client_id": "99999999-1111-2222-3333-444444444444"}
+    assert core.put(f"/v1/admin/file-sources/{sid}", json={**moved, "client_secret": None}).status_code == 400
+    assert core.put(f"/v1/admin/file-sources/{sid}", json=moved).status_code == 200
+    assert core.get(access, params={"viewer": P + "ana"}).json()["token"] is None
+
+    folder = {"actor": P + "super", "kind": "folder", "name": "Deal drive", "path": "/mnt/deals"}
+    assert core.post("/v1/admin/file-sources", json=folder).status_code == 400, "must say who may browse it"
+    assert core.post("/v1/admin/file-sources", json={**folder, "path": "/mnt/../etc", "allowed_groups": [P + "h"]}).status_code == 400
+    fid = core.post("/v1/admin/file-sources", json={**folder, "allowed_groups": [P + "h"]}).json()["source_id"]
+    assert fid in [x["source_id"] for x in core.get("/v1/file-sources", params={"viewer": P + "out"}).json()]
+    assert fid not in [x["source_id"] for x in core.get("/v1/file-sources", params={"viewer": P + "ana"}).json()]
+    assert core.get(f"/v1/file-sources/{fid}/access", params={"viewer": P + "ana"}).status_code == 404
+    logged = json.dumps(_sql("select record from audit_event where stream = 'file_source'"), default=str)
+    assert "app-secret" not in logged and "ana-token" not in logged
+
+
+def test_the_layout_of_a_scanned_page_is_kept_with_the_file(core):
+    room = _room(core, "Scans")
+    up = core.post(
+        f"/v1/spaces/{room}/uploads",
+        json={"uploaded_by": P + "ana", "uri": "file:///x", "name": "s.pdf", "kind": "pdf", "size_bytes": 9, "text_pending": True,
+              "chunks": [], "meta": {"raw_sha256": "sha256:" + "0" * 64}},
+    )
+    assert up.status_code in (200, 201), up.text
+    aid = up.json()["artifact_id"]
+    while (f := core.post("/v1/file-text/claim", json={}).json()["file"]) and f["artifact_id"] != aid:
+        pass
+    line = ["Net leverage 4.1x", 0.1, 0.2, 0.5, 0.02]
+    batch = {
+        "claim": f["claim"], "from_ord": 0, "sections": [{"page": 1, "ord": 0, "text": line[0]}], "pages_read": 1,
+        "layouts": [{"page": 1, "lines": [line]}],
+    }
+    for _ in range(2):
+        assert core.post(f"/v1/file-text/{aid}/sections", json=batch).status_code == 200
+    core.post(f"/v1/file-text/{aid}/finish", json={"claim": f["claim"], "page_count": 1}).raise_for_status()
+    url = f"/v1/spaces/{room}/uploads/{aid}/scanned-pages"
+    assert core.get(url, params={"viewer": P + "ben"}).json() == {"pages": [1]}
+    assert core.get(url, params={"viewer": P + "ben", "page": 1}).json()["lines"] == [line]
+    assert core.get(url, params={"viewer": P + "super"}).status_code == 404
