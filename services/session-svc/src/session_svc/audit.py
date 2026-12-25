@@ -576,7 +576,7 @@ _SAFE_FIELDS: dict[str, frozenset[str]] = {
     }),
     "space": frozenset({
         "space_id", "kind", "created_by", "barriers", "current_epoch", "created_at",
-        "division_id", "label_mode", "archived_at",
+        "division_id", "label_mode", "archived_at", "closed_by", "held_at", "held_by",
     }),
     "playbook": frozenset({
         "playbook_id", "division_id", "space_id", "slug", "version", "role", "schedule_enabled",

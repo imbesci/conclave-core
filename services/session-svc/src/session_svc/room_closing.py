@@ -141,6 +141,17 @@ def build_room_closing_router(db: Database) -> APIRouter:
                 hub.publish_space_event(space_id, "epoch", epoch=int(space["current_epoch"]), conn=conn)
             return closing_state(conn, _space(conn, space_id, for_update=False), body.actor)
 
+    @router.post("/v1/spaces/{space_id}/exported")
+    def exported(space_id: str, body: ActorIn, _=EdgeOrCoreCaller) -> dict:
+        """Put on record that somebody is taking a copy of what they can read in this room."""
+        with db.tx() as conn:
+            room_scope(conn, space_id, body.actor)
+            conn.execute(
+                "insert into audit_event (stream, record_id, op, record) values ('space', %s, 'export', %s)",
+                (space_id, json.dumps({"space_id": space_id, "actor": body.actor})),
+            )
+        return {"ok": True}
+
     @router.get("/v1/closed-rooms")
     def closed_rooms(viewer: str, _=EdgeOrCoreCaller) -> dict:
         """Every closed room by name and date, for whoever manages holds. Never what was said in one."""
