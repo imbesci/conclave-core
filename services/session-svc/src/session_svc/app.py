@@ -33,6 +33,7 @@ from .memory_history_api import build_memory_history_router
 from .messages_api import build_messages_router
 from .monitors_api import build_monitors_router
 from .notifications_api import build_notifications_router
+from .preferences_api import build_preferences_router
 from .principals_api import build_principals_router
 from .realtime_api import build_realtime_router
 from .reviews_api import build_reviews_router
@@ -67,6 +68,7 @@ async def _lifespan(_app):
 app = create_app("session-svc", ready=lambda: db.check(), lifespan=_lifespan)
 
 app.include_router(build_principals_router(db))
+app.include_router(build_preferences_router(db))
 app.include_router(build_spaces_router(db))
 app.include_router(build_citations_router(db))
 app.include_router(build_tasks_router(db))
