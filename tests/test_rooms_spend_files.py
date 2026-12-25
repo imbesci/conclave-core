@@ -31,7 +31,8 @@ def core(apps):
     for who, role, scope in (("super", "super_admin", "*"), ("comp", "compliance_admin", "*"), ("head", "division_admin", P + "desk")):
         s.post("/v1/roles", json={"principal_id": P + who, "role": role, "scope_id": scope}).raise_for_status()
     s.post("/v1/agent-definitions", json={"role": "lead", "version": 1, "tools": ["docs.search"], "model": "m", "description": "d"})
-    return s
+    yield s
+    _sql("delete from principal_role where principal_id = %s", P + "super")  # other tests count the super admins
 
 
 def _room(s, name="Falcon"):
