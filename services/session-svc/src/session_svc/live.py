@@ -27,7 +27,7 @@ log = logging.getLogger("conclave.session.live")
 
 MAX_DRAFT_CHARS = 131_072
 MAX_ACTIVITIES = 40
-DRAFT_TTL_SECONDS = 300.0
+DRAFT_TTL_SECONDS = 3600.0  # a step can be silent for long; the end of a run clears its draft at once
 CLOSED_TOMBSTONE_TTL_SECONDS = 120.0
 PRESENCE_TTL_SECONDS = 40.0
 TYPING_TTL_SECONDS = 6.0
@@ -48,6 +48,8 @@ class TaskStreamDraft:
     thinking: str = ""
     activities: list[dict[str, Any]] = field(default_factory=list)
     steers: list[dict[str, Any]] = field(default_factory=list)
+    writing: dict[str, Any] | None = None  # the tool call the model is still writing: {"tool", "lines"}
+    phase: str = ""  # the kind of the last frame, so whoever opens the page later sees what is going on now
     seq: int = 0
     updated_at: float = field(default_factory=time.monotonic)
 
@@ -67,6 +69,8 @@ class TaskStreamDraft:
             "thinking": self.thinking,
             "activities": list(self.activities),
             "steers": list(self.steers),
+            "writing": self.writing,
+            "phase": self.phase,
             "seq": self.seq,
         }
         if self.thread_root_id:
@@ -605,7 +609,7 @@ class LiveHub:
 
         seq = int(event.get("seq") or 0)
         # Reject duplicate or out-of-order token/thinking frames (seq <= draft.seq) so deltas are strictly idempotent (H2).
-        if kind in ("token", "thinking") and seq and seq <= draft.seq:
+        if kind in ("token", "thinking", "writing") and seq and seq <= draft.seq:
             return False
         if seq and seq > draft.seq:
             draft.seq = seq
@@ -614,16 +618,23 @@ class LiveHub:
             draft.role = str(event["role"])
 
         reset = bool(event.get("reset"))
+        if kind != "steer":
+            draft.phase = str(kind)
+            draft.writing = (
+                {"tool": str(event.get("tool") or ""), "lines": int(event.get("lines") or 0)} if kind == "writing" else None
+            )
         if kind == "token":
             if isinstance(event.get("text"), str):
                 draft.text = event["text"][:MAX_DRAFT_CHARS]
             elif isinstance(event.get("delta"), str):
                 draft.text = (event["delta"] if reset else draft.text + event["delta"])[:MAX_DRAFT_CHARS]
         elif kind == "thinking":
-            if isinstance(event.get("thinking"), str):
+            if isinstance(event.get("delta"), str):
+                # Each model turn starts its reasoning afresh. The earlier turns stay, as they do on an open page.
+                sep = "\n\n" if reset and draft.thinking else ""
+                draft.thinking = (draft.thinking + sep + event["delta"])[-MAX_DRAFT_CHARS:]
+            elif isinstance(event.get("thinking"), str):
                 draft.thinking = event["thinking"][:MAX_DRAFT_CHARS]
-            elif isinstance(event.get("delta"), str):
-                draft.thinking = (event["delta"] if reset else draft.thinking + event["delta"])[:MAX_DRAFT_CHARS]
         elif kind == "activity":
             step_id = str(event.get("step_id") or event.get("tool") or len(draft.activities))
             entry: dict[str, Any] = {
@@ -752,6 +763,7 @@ class LiveHub:
         author: str | None = None,
         mode: str | None = None,
         applied: bool | None = None,
+        lines: int | None = None,
         vis_epoch: int | None = None,
         vis_labels: list[int] | None = None,
         conn=None,
@@ -803,6 +815,8 @@ class LiveHub:
             event["mode"] = mode[:32]
         if applied is not None:
             event["applied"] = bool(applied)
+        if lines is not None:
+            event["lines"] = int(lines)
 
         pg_event = dict(event)
         if kind == "token" and "delta" in pg_event:

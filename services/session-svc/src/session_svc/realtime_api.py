@@ -38,7 +38,7 @@ class TypingIn(BaseModel):
 
 
 class StreamEventIn(BaseModel):
-    kind: Literal["token", "thinking", "activity", "steer", "clear"]
+    kind: Literal["token", "thinking", "writing", "activity", "steer", "clear"]
     seq: int = Field(default=0, ge=0)
     role: str = Field(default="lead", max_length=40)
     text: str | None = Field(default=None, max_length=131_072)
@@ -56,6 +56,7 @@ class StreamEventIn(BaseModel):
     author: str | None = Field(default=None, max_length=120)
     mode: Literal["steer", "follow_up"] | None = None
     applied: bool | None = None
+    lines: int | None = Field(default=None, ge=0, le=1_000_000)
 
 
 def build_realtime_router(db: Database) -> APIRouter:
@@ -170,6 +171,7 @@ def build_realtime_router(db: Database) -> APIRouter:
                 author=body.author,
                 mode=body.mode,
                 applied=body.applied,
+                lines=body.lines,
                 conn=conn,
             )
         return {"ok": True}
@@ -177,6 +179,15 @@ def build_realtime_router(db: Database) -> APIRouter:
     @router.get("/v1/spaces/{space_id}/live-stream")
     async def space_live_stream(space_id: str, viewer: str, _=EdgeOrCoreCaller):
         """Per-viewer SSE stream of active task token/activity drafts and space refresh events."""
+        # Listen first and look second: what happens in between then comes twice, not never.
+        q, unsub = hub.subscribe(space_id)
+        try:
+            return _live_stream(space_id, viewer, q, unsub)
+        except BaseException:
+            unsub()
+            raise
+
+    def _live_stream(space_id: str, viewer: str, q, unsub) -> StreamingResponse:
         with db.tx() as conn:
             space, min_epoch, mine = room_scope(conn, space_id, viewer)
             is_private = space["kind"] == "private"
@@ -192,6 +203,7 @@ def build_realtime_router(db: Database) -> APIRouter:
                 if not s.get("thread_root_id") or s["thread_root_id"] not in hidden_init
             ]
             initial_presence = hub.active_presence(space_id)
+        told = {s["task_id"]: s["seq"] for s in initial}
 
         def _still_member() -> tuple[bool, int, set[int]]:
             with db.tx() as conn:
@@ -220,8 +232,6 @@ def build_realtime_router(db: Database) -> APIRouter:
             if tr_id and vis_ep is None:
                 return None
             return True
-
-        q, unsub = hub.subscribe(space_id)
 
         async def _gen():
             cur_min_epoch = min_epoch
@@ -258,6 +268,10 @@ def build_realtime_router(db: Database) -> APIRouter:
                             last_keepalive = now
                             yield ": keepalive\n\n"
                         continue
+                    if ev.get("kind") in ("token", "thinking", "writing") and 0 < (ev.get("seq") or 0) <= told.get(
+                        ev.get("task_id"), 0
+                    ):
+                        continue  # already in the snapshot this began with
                     if ev.get("type") == "space_event" and ev.get("kind") == "epoch":
                         ok, cur_min_epoch, cur_mine = await asyncio.to_thread(_still_member)
                         last_check = time.monotonic()

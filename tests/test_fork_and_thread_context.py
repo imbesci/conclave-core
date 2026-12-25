@@ -88,6 +88,18 @@ def test_thread_history_includes_prior_session_context_up_to_root_and_stream_tag
     snap = next(x for x in snaps if x["task_id"] == reply_task)
     assert snap.get("thread_root_id") == m2
 
+    # Whoever opens the page later sees what the run is doing now, and all of its reasoning so far.
+    def frame(**body):
+        s.post(f"/v1/tasks/{reply_task}/stream", json=body).raise_for_status()
+        return next(x for x in hub.active_snapshots(sid) if x["task_id"] == reply_task)
+
+    frame(kind="thinking", seq=2, delta="First turn.", reset=True)
+    assert frame(kind="writing", seq=3, tool="python.run", lines=140)["writing"] == {"tool": "python.run", "lines": 140}
+    late = frame(kind="writing", seq=3, tool="python.run", lines=1)
+    assert late["phase"] == "writing" and late["writing"]["lines"] == 140
+    later = frame(kind="thinking", seq=4, delta="Second turn.", reset=True)
+    assert later["thinking"] == "First turn.\n\nSecond turn." and later["writing"] is None and later["phase"] == "thinking"
+
     # History for reply_task includes Turn 1 -> Turn 2 (root) -> Side note, and EXCLUDES Turn 3!
     hist = s.get(f"/v1/tasks/{reply_task}/history").json()
     ids = [t["message_id"] for t in hist["turns"]]
