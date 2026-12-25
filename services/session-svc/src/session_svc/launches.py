@@ -18,7 +18,8 @@ from typing import Any, Literal
 
 import jsonschema
 from conclave_db import Database
-from conclave_labels import label_set_readable
+from conclave_labels import Label, label_set_readable
+from conclave_policy import intern_label
 from conclave_service import new_id, require_caller_roles
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -128,15 +129,89 @@ def enqueue_run(
     return launch_id
 
 
+def enqueue_workflow_run(
+    conn,
+    *,
+    space_id: str,
+    requested_by: str,
+    role: str,
+    prompt: str,
+    purpose_ref: str,
+    group_key: str,
+    group_limit: int = 1,
+    allowed_tools: list[str] | None = None,
+    model_id: str | None = None,
+    thinking_level: str | None = None,
+    untrusted: bool = False,
+    event_label_ids: list[int] | None = None,
+    workflow_id: str | None = None,
+    chain_depth: int = 0,
+    delay_seconds: float = 0,
+) -> str:
+    """Queue an autonomous workflow agent run (full interactive tool access, approvals, persistent state, no fixed JSON schema)."""
+    spec = {
+        "allowed_tools": allowed_tools,
+        "source_artifact_ids": [],
+        "model_id": model_id,
+        "thinking_level": thinking_level,
+        "untrusted": bool(untrusted),
+        "event_label_ids": sorted({int(x) for x in (event_label_ids or [])}),
+        "workflow_id": workflow_id,
+        "chain_depth": int(chain_depth),
+    }
+    launch_id = new_id("lnc")
+    conn.execute(
+        """insert into agent_launch
+             (launch_id, space_id, requested_by, role, prompt, purpose, purpose_ref, result_schema, spec, group_key,
+              group_limit, not_before)
+           values (%s, %s, %s, %s, %s, 'workflow', %s, null, %s, %s, %s, now() + make_interval(secs => %s))""",
+        (
+            launch_id,
+            space_id,
+            requested_by,
+            role,
+            prompt,
+            purpose_ref,
+            json.dumps(spec),
+            group_key,
+            group_limit,
+            delay_seconds,
+        ),
+    )
+    return launch_id
+
+
+@on_result("workflow")
+def _handle_workflow_outcome(conn, outcome: Outcome) -> None:
+    """Finalize workflow_run when a launch fails before task creation or a task fails/cancels without delivering."""
+    if outcome.status == "done":
+        return
+    err = (outcome.error or "workflow run failed")[:500]
+    if outcome.purpose_ref:
+        conn.execute(
+            """update workflow_run
+               set status = %s, error = case when %s <> '' then %s else error end, completed_at = now()
+               where run_id = %s and status in ('queued', 'running')""",
+            (outcome.status, err, err, outcome.purpose_ref),
+        )
+
+
 def cancel_runs(conn, *, group_key: str | None = None, purpose_ref: str | None = None) -> list[str]:
     """Drop queued runs and cancel claimed or running ones. A cancelled agent is refused its next tool and stops."""
     if (group_key is None) == (purpose_ref is None):
         raise ValueError("give either group_key or purpose_ref")
     column, value = ("group_key", group_key) if group_key is not None else ("purpose_ref", purpose_ref)
-    conn.execute(
-        f"update agent_launch set status = 'cancelled' where {column} = %s and status in ('queued', 'claimed', 'started')",
+    cancelled_launches = conn.execute(
+        f"update agent_launch set status = 'cancelled' where {column} = %s and status in ('queued', 'claimed', 'started') returning launch_id, purpose, purpose_ref",
         (value,),
-    )
+    ).fetchall()
+    # Finalize any queued/running workflow_run rows whose launches were cancelled so workflows never wedge (M5).
+    wf_run_ids = [r["purpose_ref"] for r in cancelled_launches if r["purpose"] == "workflow" and r.get("purpose_ref")]
+    if wf_run_ids:
+        conn.execute(
+            "update workflow_run set status = 'cancelled', completed_at = now() where run_id = any(%s) and status in ('queued', 'running')",
+            (wf_run_ids,),
+        )
     rows = conn.execute(
         f"""update task set status = 'cancelled', ended_at = now()
             where status = 'running' and root_task_id in (select task_id from agent_launch where {column} = %s and task_id is not null)
@@ -324,8 +399,14 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
         with db.tx() as conn:
             conn.execute("select pg_advisory_xact_lock(%s)", (_CLAIM_LOCK_KEY,))
             ceiling = int(os.environ.get("CONCLAVE_BACKGROUND_MAX_RUNS", "12"))
+            # Exclude tasks currently parked on an open human approval so parked workflow runs cannot
+            # exhaust the firm-wide background execution ceiling (H5).
             running = conn.execute(
-                "select count(*)::int as n from task where purpose <> 'chat' and parent_task_id is null and status = 'running'"
+                """select count(*)::int as n from task t
+                   where t.purpose <> 'chat' and t.parent_task_id is null and t.status = 'running'
+                     and not exists (
+                       select 1 from approval a where a.task_id = t.task_id and a.status = 'pending'
+                     )"""
             ).fetchone()["n"]
             # A worker that died between claiming and starting: hand out the same task again. The workflow id is
             # derived from the task id, so starting it twice is refused by Temporal.
@@ -378,6 +459,24 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                     spec = row["spec"]
                     try:
                         with conn.transaction():
+                            if row["purpose"] == "workflow":
+                                # Verify workflow_run & enabled workflow_agent still exist so deleted/paused
+                                # workflows can NEVER claim and run as plain lead tasks (M5).
+                                wfr = conn.execute(
+                                    """select r.run_id, w.enabled, w.space_id
+                                       from workflow_run r join workflow_agent w using (workflow_id)
+                                       where r.run_id = %s and r.status = 'queued'""",
+                                    (row["purpose_ref"],),
+                                ).fetchone()
+                                if not wfr or not wfr["enabled"]:
+                                    raise HTTPException(409, "workflow was deleted or paused before start")
+                                space_active = conn.execute(
+                                    """select count(*)::int as n from task
+                                       where space_id = %s and purpose = 'workflow' and status = 'running'""",
+                                    (row["space_id"],),
+                                ).fetchone()["n"]
+                                if space_active >= 3:
+                                    raise HTTPException(429, "per-space concurrent workflow limit (3) reached")
                             task = create_task(
                                 conn,
                                 agent_role=row["role"],
@@ -390,6 +489,33 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                                 purpose_ref=row["purpose_ref"],
                                 result_schema=row["result_schema"],
                             )
+                            if row["purpose"] == "workflow":
+                                ev_lids = [int(x) for x in (spec.get("event_label_ids") or [])]
+                                ep_row = epoch_info(conn, task["space_id"], int(task["epoch"]))
+                                if ev_lids and (
+                                    not ep_row or not label_set_readable(ev_lids, set(ep_row["permitted_label_ids"]))
+                                ):
+                                    raise HTTPException(403, "triggering event labels exceed target space epoch")
+                                if spec.get("untrusted") or ev_lids:
+                                    taint_lids = ev_lids or [int(intern_label(conn, Label()))]
+                                    for idx, lid in enumerate(sorted(set(taint_lids))):
+                                        conn.execute(
+                                            """insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
+                                               values (%s, %s, %s, 'event_bus', %s, %s)""",
+                                            (
+                                                task["task_id"],
+                                                task["root_task_id"],
+                                                lid,
+                                                row["purpose_ref"] or row["launch_id"],
+                                                json.dumps({"kind": "bus_event", "untrusted": bool(spec.get("untrusted"))})
+                                                if idx == 0
+                                                else "{}",
+                                            ),
+                                        )
+                                conn.execute(
+                                    "update workflow_run set task_id = %s, epoch = %s, status = 'running' where run_id = %s",
+                                    (task["task_id"], int(task["epoch"]), row["purpose_ref"]),
+                                )
                     except HTTPException as exc:
                         _fail_launch(conn, row, str(exc.detail))
                         failed_any = True

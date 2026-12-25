@@ -164,6 +164,10 @@ class _JsonSafetyMiddleware:
         if scope.get("method") not in ("POST", "PUT", "PATCH"):
             await self.app(scope, receive, send)
             return
+        # Public webhook ingest enforces a 256 KB cap and parses/validates JSON only AFTER cryptographic auth (L3).
+        if scope.get("path", "").startswith("/v1/events/ingest/"):
+            await self.app(scope, receive, send)
+            return
         headers = {k.lower(): v for k, v in scope.get("headers", [])}
         ct = headers.get(b"content-type", b"").decode("latin-1").split(";", 1)[0].strip().lower()
         if ct != "application/json" and not ct.endswith("+json"):

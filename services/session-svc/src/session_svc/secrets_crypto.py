@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from .config_common import _require_platform_admin
+from .config_common import _require_platform_admin, connector_permits_space, latest_platform_config
+from .viewer_access import require_active_principal
 
 _EPHEMERAL_DEV_SECRET_KEY: bytes | None = None
 _AGENTS_WORKER_OR_CORE = require_caller_roles("agents:conclave-agents-worker", "core:conclave-core")
@@ -131,12 +133,34 @@ class ConnectorSecretIn(BaseModel):
     reason: str = Field(default="Updated connector bearer secret", min_length=3, max_length=500)
 
 
+class ConnectorUserSecretIn(BaseModel):
+    actor: str
+    token: str = Field(min_length=4, max_length=4096)
+    expires_at: datetime | None = None
+
+
 def encrypt_connector_secret(server_id: str, secret: str) -> tuple[bytes, bytes]:
     return _encrypt_provider_secret(f"connector:{server_id}", secret)
 
 
 def decrypt_connector_secret(server_id: str, ciphertext: bytes, nonce: bytes) -> str:
     return _decrypt_provider_secret(f"connector:{server_id}", ciphertext, nonce)
+
+
+def encrypt_connector_user_secret(server_id: str, principal_id: str, secret: str) -> tuple[bytes, bytes]:
+    return _encrypt_provider_secret(f"connector_user:{server_id}:{principal_id}", secret)
+
+
+def decrypt_connector_user_secret(server_id: str, principal_id: str, ciphertext: bytes, nonce: bytes) -> str:
+    return _decrypt_provider_secret(f"connector_user:{server_id}:{principal_id}", ciphertext, nonce)
+
+
+def encrypt_event_source_secret(source_id: str, secret: str) -> tuple[bytes, bytes]:
+    return _encrypt_provider_secret(f"event_source:{source_id}", secret)
+
+
+def decrypt_event_source_secret(source_id: str, ciphertext: bytes, nonce: bytes) -> str:
+    return _decrypt_provider_secret(f"event_source:{source_id}", ciphertext, nonce)
 
 
 def build_secrets_router(db: Database) -> APIRouter:
@@ -327,6 +351,200 @@ def build_secrets_router(db: Database) -> APIRouter:
             token = decrypt_connector_secret(server_id, row["ciphertext"], row["nonce"])
         except Exception as exc:
             raise HTTPException(500, "stored connector secret could not be decrypted") from exc
+        return {"configured": True, "token": token}
+
+    @router.get("/v1/principals/{principal_id}/connector-connections")
+    def list_user_connector_connections(principal_id: str, _=EdgeOrCoreCaller) -> list[dict]:
+        """List enabled user_oauth connectors and whether this active human principal has a connected token."""
+        with db.tx() as conn:
+            require_active_principal(conn, principal_id)
+            my_spaces = {
+                r["space_id"]
+                for r in conn.execute(
+                    "select space_id from space_member where principal_id = %s", (principal_id,)
+                ).fetchall()
+            }
+            my_groups = {
+                r["group_id"]
+                for r in conn.execute(
+                    "select group_id from principal_group where principal_id = %s", (principal_id,)
+                ).fetchall()
+            }
+            my_divs = {
+                r["division_id"]
+                for r in conn.execute("select division_id, group_ids from division").fetchall()
+                if set(r["group_ids"] or []) & my_groups
+            }
+            rows = conn.execute(
+                """
+                select c.server_id, c.display_name, c.description, c.access_mode,
+                       c.oauth_config, c.allow_shared_room_reads, c.enabled,
+                       c.rollout_scope, c.allowed_divisions, c.allowed_spaces,
+                       (u.principal_id is not null) as connected,
+                       coalesce(u.key_hint, '') as key_hint,
+                       u.expires_at,
+                       u.updated_at as connected_at
+                from connector_config c
+                left join connector_user_secret u
+                  on u.server_id = c.server_id and u.principal_id = %s
+                where c.auth_type = 'user_oauth' and c.enabled = true
+                order by c.display_name, c.server_id
+                """,
+                (principal_id,),
+            ).fetchall()
+        now = datetime.now(UTC)
+        out: list[dict] = []
+        for r in rows:
+            scope = r.get("rollout_scope") or "global"
+            out_of_scope = (
+                scope == "divisions" and not (set(r.get("allowed_divisions") or []) & my_divs)
+            ) or (
+                scope == "spaces" and not (set(r.get("allowed_spaces") or []) & my_spaces)
+            )
+            if out_of_scope and not r["connected"]:
+                continue
+            exp = r.get("expires_at")
+            expired = bool(exp is not None and exp <= now)
+            out.append(
+                {
+                    k: v
+                    for k, v in r.items()
+                    if k not in ("rollout_scope", "allowed_divisions", "allowed_spaces")
+                }
+                | {"expired": expired}
+            )
+        return out
+
+    @router.put("/v1/connectors/{server_id}/user-secret")
+    def put_connector_user_secret(server_id: str, body: ConnectorUserSecretIn, _=EdgeOrCoreCaller) -> dict:
+        """Store an AES-256-GCM encrypted per-user OAuth/API token for a user_oauth connector (write-only)."""
+        cleaned = body.token.strip()
+        if len(cleaned) < 4 or any(ord(c) < 32 or c in "\r\n" for c in cleaned):
+            raise HTTPException(400, "token must be at least 4 printable characters without line breaks")
+        with db.tx() as conn:
+            require_active_principal(conn, body.actor)
+            cc = conn.execute(
+                "select server_id, auth_type, enabled from connector_config where server_id = %s",
+                (server_id,),
+            ).fetchone()
+            if not cc:
+                raise HTTPException(404, f"unknown connector {server_id!r}")
+            if cc["auth_type"] != "user_oauth":
+                raise HTTPException(400, f"connector {server_id!r} does not use per-user OAuth authentication")
+            if not cc["enabled"]:
+                raise HTTPException(400, f"connector {server_id!r} is disabled")
+            ct, nonce = encrypt_connector_user_secret(server_id, body.actor, cleaned)
+            hint = _mask_secret_hint(cleaned)
+            row = conn.execute(
+                """
+                insert into connector_user_secret (server_id, principal_id, ciphertext, nonce, key_hint, expires_at, updated_at)
+                values (%s, %s, %s, %s, %s, %s, now())
+                on conflict (server_id, principal_id) do update
+                  set ciphertext = excluded.ciphertext, nonce = excluded.nonce,
+                      key_hint = excluded.key_hint, expires_at = excluded.expires_at, updated_at = now()
+                returning server_id, principal_id, key_hint, expires_at, updated_at
+                """,
+                (server_id, body.actor, ct, nonce, hint, body.expires_at),
+            ).fetchone()
+            conn.execute(
+                """
+                insert into audit_event (stream, record_id, op, record)
+                values ('connector_user_secret', %s, 'upsert', %s)
+                """,
+                (
+                    f"{server_id}:{body.actor}",
+                    json.dumps({"server_id": server_id, "principal_id": body.actor, "key_hint": hint}),
+                ),
+            )
+        return {
+            "server_id": row["server_id"],
+            "connected": True,
+            "key_hint": row["key_hint"],
+            "expires_at": row["expires_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    @router.delete("/v1/connectors/{server_id}/user-secret")
+    def delete_connector_user_secret(server_id: str, actor: str, _=EdgeOrCoreCaller) -> dict:
+        """Remove the signed-in user's own stored OAuth token for a connector."""
+        with db.tx() as conn:
+            require_active_principal(conn, actor)
+            conn.execute(
+                "delete from connector_user_secret where server_id = %s and principal_id = %s",
+                (server_id, actor),
+            )
+            conn.execute(
+                """
+                insert into audit_event (stream, record_id, op, record)
+                values ('connector_user_secret', %s, 'delete', %s)
+                """,
+                (
+                    f"{server_id}:{actor}",
+                    json.dumps({"server_id": server_id, "principal_id": actor}),
+                ),
+            )
+        return {"server_id": server_id, "connected": False, "key_hint": ""}
+
+    @router.get("/v1/internal/connector-user-secrets/{server_id}")
+    def get_internal_connector_user_secret(
+        server_id: str,
+        task_id: str,
+        principal_id: str,
+        caller: ServiceIdentity = _AGENTS_WORKER_OR_CORE,
+    ) -> dict:
+        """Strictly internal per-user OAuth token fetch for conclave-agents-worker ONLY.
+
+        Enforces: running task owned by `principal_id`, active non-service human, enabled connector with
+        `auth_type='user_oauth'` permitted in task's space, not expired, and shared-room read guard
+        (`space.kind == 'personal'` unless `allow_shared_room_reads=True`).
+        """
+        if caller.name in ("edge", "conclave-edge-api", "data", "sandbox", "conclave-sandbox-mcp"):
+            raise HTTPException(403, f"service {caller.name!r} is not authorized to read user connector secrets")
+        with db.tx() as conn:
+            task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
+            if not task or task["status"] != "running":
+                return {"configured": False, "token": "", "blocked_reason": "task_not_running"}
+            if task["requested_by"] != principal_id:
+                raise HTTPException(403, "task principal mismatch for user connector secret")
+            person = conn.execute(
+                "select active, is_service from principal where principal_id = %s", (principal_id,)
+            ).fetchone()
+            if not person or not person.get("active", True) or person.get("is_service"):
+                return {"configured": False, "token": "", "blocked_reason": "principal_ineligible"}
+            space = conn.execute(
+                "select space_id, kind, division_id from space where space_id = %s", (task["space_id"],)
+            ).fetchone()
+            if not space:
+                return {"configured": False, "token": "", "blocked_reason": "unknown_space"}
+            pc = latest_platform_config(conn)
+            if server_id in (pc.get("disabled_servers") or []):
+                return {"configured": False, "token": "", "blocked_reason": "server_disabled"}
+            cc = conn.execute(
+                "select * from connector_config where server_id = %s", (server_id,)
+            ).fetchone()
+            if not cc or not cc.get("enabled") or cc.get("auth_type") != "user_oauth":
+                return {"configured": False, "token": "", "blocked_reason": "connector_unavailable"}
+            if not any(
+                p == f"{server_id}.*" or p == "*" or p.startswith(f"{server_id}.")
+                for p in (task.get("scope") or [])
+            ):
+                return {"configured": False, "token": "", "blocked_reason": "outside_task_scope"}
+            if not connector_permits_space(cc, space["space_id"], space.get("division_id")):
+                return {"configured": False, "token": "", "blocked_reason": "space_not_permitted"}
+            if space["kind"] != "personal" and not cc.get("allow_shared_room_reads"):
+                return {"configured": False, "token": "", "blocked_reason": "personal_space_only"}
+            row = conn.execute(
+                "select ciphertext, nonce, expires_at from connector_user_secret where server_id = %s and principal_id = %s",
+                (server_id, principal_id),
+            ).fetchone()
+            if not row:
+                return {"configured": False, "token": "", "blocked_reason": "not_connected"}
+            if row.get("expires_at") is not None and row["expires_at"] <= datetime.now(UTC):
+                return {"configured": False, "token": "", "blocked_reason": "token_expired"}
+        try:
+            token = decrypt_connector_user_secret(server_id, principal_id, row["ciphertext"], row["nonce"])
+        except Exception as exc:
+            raise HTTPException(500, "stored user connector secret could not be decrypted") from exc
         return {"configured": True, "token": token}
 
     return router

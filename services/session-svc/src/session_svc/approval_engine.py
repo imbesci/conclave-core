@@ -27,6 +27,8 @@ from .config_common import (
     canonical_tool_args,
     check_tool_policy_allowed,
     has_role,
+    is_connector_write_tool,
+    workflow_for_task,
 )
 from .live import hub
 
@@ -314,15 +316,86 @@ def ensure_approval_satisfies_stages(
     ).fetchone()
 
 
+def rewrite_stages_for_service_workflow(
+    stages: list[dict[str, Any]],
+    space: dict,
+    wf: dict,
+    *,
+    require_human_stage: bool = False,
+) -> list[dict[str, Any]]:
+    """Replace any unactionable ``requester`` stage on a service-principal workflow with a real human stage.
+
+    Guarantees (M6):
+    - Multi-stage separation of duties is preserved: rewriting ``requester`` never collapses a 2-stage
+      ``[requester, division_admin]`` policy into 1 stage.
+    - Every write approval always has an action-authorizing human stage (``division_admin`` or ``space_member``)
+      ahead of ``compliance`` so ``authorized_by`` is always stamped.
+    """
+    mode = wf.get("approver_mode") or "division_admin"
+    div_id = space.get("division_id") or "*"
+    primary: dict[str, Any] = (
+        {"role": "space_member"} if mode == "space_member" else {"role": "division_admin", "division_id": div_id}
+    )
+    alt: dict[str, Any] = (
+        {"role": "division_admin", "division_id": div_id} if mode == "space_member" else {"role": "space_member"}
+    )
+    has_explicit_div = any(
+        str(st.get("role") or "") == "division_admin" and str(st.get("division_id") or "*") == div_id
+        for st in stages
+    )
+    has_explicit_member = any(str(st.get("role") or "") in ("space_member", "peer") for st in stages)
+
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for st in stages:
+        role = str(st.get("role") or "requester")
+        if role == "requester":
+            # Avoid collapsing `[requester, division_admin]` into a single stage when approver_mode == 'division_admin'.
+            if (primary["role"] == "division_admin" and has_explicit_div and not has_explicit_member) or (
+                primary["role"] == "space_member" and has_explicit_member and not has_explicit_div
+            ):
+                cand = alt
+            else:
+                cand = primary
+        else:
+            cand = dict(st)
+        c_role = str(cand.get("role") or "division_admin")
+        c_div = str(cand.get("division_id") or "*") if c_role == "division_admin" else "*"
+        key = (c_role, c_div)
+        if key not in seen:
+            seen.add(key)
+            out.append({"role": c_role, **({"division_id": c_div} if c_role == "division_admin" else {})})
+
+    # Ensure at least one human action-authorizing stage precedes any compliance-only policy stage (M6).
+    has_action_stage = any(
+        s["role"] in ("space_member", "division_admin", "peer") for s in out
+    )
+    if require_human_stage and not has_action_stage:
+        out.insert(0, primary)
+    return out
+
+
 def can_decide_approval_stage(conn, approval: dict, principal_id: str) -> tuple[bool, str | None]:
     """Check whether ``principal_id`` may decide the current stage of ``approval`` (enforcing separation of duties)."""
+    from conclave_policy import barrier_conflicts
+
     from .viewer_access import is_active_compliance, visible_task
 
     p = conn.execute(
-        "select active, is_compliance, is_service from principal where principal_id = %s", (principal_id,)
+        "select active, is_compliance, is_service, can_act, barrier from principal where principal_id = %s",
+        (principal_id,),
     ).fetchone()
     if not p or not p.get("active", True) or p.get("is_service"):
         return False, "account is inactive"
+    task_row = conn.execute(
+        """select t.requested_by, t.space_id, pr.is_service as req_is_service, s.barriers as space_barriers
+           from task t
+           join principal pr on pr.principal_id = t.requested_by
+           join space s on s.space_id = t.space_id
+           where t.task_id = %s""",
+        (approval["task_id"],),
+    ).fetchone()
+    is_service_task = bool(task_row and task_row.get("req_is_service"))
     stages = approval.get("stages") or []
     idx = int(approval.get("current_stage") or 0)
     if not stages:
@@ -353,7 +426,17 @@ def can_decide_approval_stage(conn, approval: dict, principal_id: str) -> tuple[
             False,
             "separation of duties: second-stage approver must differ from requester and prior approvers",
         )
+    if role == "space_member":
+        if not p.get("can_act", False):
+            return False, "your account does not have permission to authorize actions"
+        try:
+            visible_task(conn, approval["task_id"], principal_id)
+        except HTTPException:
+            return False, "stage requires approval from a current member of this space"
+        return True, None
     if role == "peer":
+        if is_service_task and not p.get("can_act", False):
+            return False, "your account does not have permission to authorize actions"
         try:
             visible_task(conn, approval["task_id"], principal_id)
         except HTTPException:
@@ -367,12 +450,23 @@ def can_decide_approval_stage(conn, approval: dict, principal_id: str) -> tuple[
         div = str(stage.get("division_id") or "*")
         if not has_role(conn, principal_id, "division_admin", div):
             return False, f"stage requires division_admin authority for {div}"
+        if is_service_task:
+            if not approval.get("authorized_by") and not p.get("can_act", False):
+                return False, "your account does not have permission to authorize actions"
+            # Enforce barrier separation for division_admin deciding a service-workflow approval (M6).
+            p_barrier = (p.get("barrier") or "").strip().lower()
+            sp_barriers = [str(b).strip().lower() for b in (task_row.get("space_barriers") or []) if b]
+            if p_barrier and sp_barriers:
+                conflicts = barrier_conflicts(conn)
+                for sb in sp_barriers:
+                    if (p_barrier, sb) in conflicts or (sb, p_barrier) in conflicts:
+                        return False, "ethical barrier conflict prevents deciding this approval"
         return True, None
     return False, f"unknown approval stage role {role!r}"
 
 
 class ApprovalStageSpec(BaseModel):
-    role: Literal["requester", "peer", "division_admin", "compliance"]
+    role: Literal["requester", "peer", "space_member", "division_admin", "compliance"]
     division_id: str | None = None
 
 
@@ -682,12 +776,17 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 raise HTTPException(409, f"task is {task['status']}")
             space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
             canon = canonical_tool_args(body.tool, body.args)
-            blocked_reason = check_tool_policy_allowed(conn, task, space, body.tool, args=canon)
+            blocked_reason = check_tool_policy_allowed(
+                conn, task, space, body.tool, args=canon, for_approval_gate=True
+            )
             if blocked_reason:
                 return {"status": "blocked", "reason": blocked_reason}
             requester = conn.execute(
                 "select * from principal where principal_id = %s", (task["requested_by"],)
             ).fetchone()
+            wf = workflow_for_task(conn, task)
+            cc = conn.execute("select * from connector_config where server_id = %s", (server,)).fetchone()
+            is_write_connector = is_connector_write_tool(cc, server, body.tool)
 
             reads = conn.execute(
                 "select distinct label_id from read_log where root_task_id = %s order by label_id",
@@ -703,6 +802,20 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 (task["root_task_id"],),
             ).fetchone()
             untrusted = bool(untrusted_row and untrusted_row["u"])
+            # Tier 1 `auto_internal` is stricter (H1): history and any untrusted workflow_state/event/manual input count as tainted!
+            tier1_tainted_row = conn.execute(
+                """select exists (
+                     select 1 from read_log
+                     where root_task_id = %s
+                       and (server <> 'memory' or coalesce((evidence->>'untrusted')::boolean, false) = true)
+                   ) as u""",
+                (task["root_task_id"],),
+            ).fetchone()
+            tier1_tainted = bool(
+                untrusted
+                or (tier1_tainted_row and tier1_tainted_row["u"])
+                or (wf and wf.get("untrusted_trigger"))
+            )
 
             # For outbound actions with recipients, run recipient existence + flow check BEFORE creating any approval!
             if server == "actions" and isinstance(canon.get("to"), list):
@@ -732,13 +845,65 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 untrusted_data_read=untrusted,
                 args=canon,
             )
-            if not ev["required"]:
-                return {"status": "ok", "matched_policies": []}
             if requester.get("is_service"):
-                return {
-                    "status": "blocked",
-                    "reason": "scheduled service runs cannot request interactive approvals",
+                if not wf:
+                    if not ev["required"]:
+                        return {"status": "ok", "matched_policies": []}
+                    return {
+                        "status": "blocked",
+                        "reason": "scheduled service runs cannot request interactive approvals",
+                    }
+                # Division/service workflow: Tier 1 (auto_internal) is permitted ONLY when the workflow is
+                # explicitly auto_internal, the task has NOT read untrusted data, the target is a clean internal
+                # broker_jwt connector (never actions.*), and no explicit approval_policy or compliance egress rule matched.
+                explicit_policy_matched = any(
+                    p.get("policy_id") is not None or p.get("owner_tier") == "compliance"
+                    for p in ev["matched_policies"]
+                )
+                auto_internal_ok = (
+                    wf.get("write_policy") == "auto_internal"
+                    and not tier1_tainted
+                    and server != "actions"
+                    and cc is not None
+                    and cc.get("auth_type") == "broker_jwt"
+                    and not explicit_policy_matched
+                )
+                if not is_write_connector and not ev["required"]:
+                    return {"status": "ok", "matched_policies": []}
+                if is_write_connector and auto_internal_ok:
+                    return {"status": "ok", "matched_policies": []}
+                # Tier 2: park an approval card with real human stages (division_admin or space_member).
+                ev = {
+                    **ev,
+                    "required": True,
+                    "stages": rewrite_stages_for_service_workflow(
+                        ev["stages"], space, wf, require_human_stage=True
+                    ),
                 }
+                if not ev["matched_policies"]:
+                    ev["matched_policies"] = [
+                        {
+                            "policy_id": None,
+                            "name": f"Workflow write approval ({wf['name']})",
+                            "owner_tier": "platform",
+                        }
+                    ]
+            else:
+                if wf and is_write_connector and server == "actions" and not ev["required"]:
+                    ev = {
+                        **ev,
+                        "required": True,
+                        "stages": [{"role": "requester"}],
+                        "matched_policies": [
+                            {
+                                "policy_id": None,
+                                "name": f"Workflow outbound action approval ({wf['name']})",
+                                "owner_tier": "platform",
+                            }
+                        ],
+                    }
+                if not ev["required"]:
+                    return {"status": "ok", "matched_policies": []}
 
             # Bind actions.* to canonical args (shared with actions-mcp outbox); bind other tools to call_id when given
             # so a second invocation of the same tool in the same task cannot replay an earlier approval.
@@ -823,6 +988,9 @@ def build_approval_policy_router(db: Database) -> APIRouter:
             policy_id = ev["matched_policies"][0]["policy_id"]
             expire_pending_approvals(conn, space_id=task["space_id"])
             ttl_min = int(ev.get("ttl_minutes") or 4320)
+            if wf:
+                # Cap unattended workflow approval TTL to 24h so parked runs don't linger for days (H5).
+                ttl_min = min(ttl_min, 1440)
             expires_at = datetime.now(UTC) + timedelta(minutes=ttl_min)
             row = conn.execute(
                 """

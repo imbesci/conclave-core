@@ -24,7 +24,7 @@ from .bridge import publish_space_answer_to_bridges
 from .citations_api import _task_sources
 from .compliance import expire_wall_crossings
 from .config_api import latest_platform_config
-from .config_common import _BUILTIN_MCP_SERVERS, connector_permits_space
+from .config_common import _BUILTIN_MCP_SERVERS, connector_permits_space, workflow_for_task
 from .epochs import epoch_info, members
 from .helpers import (
     _context_label_set,
@@ -39,6 +39,7 @@ from .helpers import (
 from .jobs import periodic
 from .live import hub
 from .messages_api import latest_versions
+from .notify import notify
 from .scheduler import finalize_playbook_run, service_principal_id
 from .threads import require_thread
 from .viewer_access import (
@@ -47,6 +48,7 @@ from .viewer_access import (
     room_scope,
     visible_task,
 )
+from .workflows_api import finalize_workflow_run
 
 
 class TaskIn(BaseModel):
@@ -163,6 +165,11 @@ def _create_task_in_tx(
         scope = sorted(scope_set)
         if allowed_tools:
             scope = intersect_scope(allowed_tools, scope)
+        if purpose == "workflow" and agent_role == "lead":
+            for wf_tool in ("workflow_state.*", "digest.*", "events.emit"):
+                if wf_tool not in scope:
+                    scope.append(wf_tool)
+            scope.sort()
         root = None
     task_id = new_id("t")
     conn.execute(
@@ -368,6 +375,7 @@ def end_run(conn, task_id: str, status: str, usage: dict[str, Any] | None = None
             )
             for tid in tree_ids:
                 finalize_playbook_run(conn, tid, status=status)
+                finalize_workflow_run(conn, tid, status=status)
 
 
 # A run is left "running" for good when its worker or workflow is lost. The margin covers waiting for a sandbox or a retry.
@@ -384,7 +392,7 @@ def end_lost_runs(conn) -> int:
     lost = conn.execute(
         """select t.task_id from task t
            where t.status = 'running' and t.parent_task_id is null
-             and case when t.purpose <> 'chat' then t.created_at < now() - make_interval(secs => %(limit)s)
+             and case when t.purpose not in ('chat', 'workflow') then t.created_at < now() - make_interval(secs => %(limit)s)
                  else t.created_at < now() - make_interval(secs => %(chat)s)
                    and not exists (select 1 from task c join approval a using (task_id)
                                    where c.root_task_id = t.task_id
@@ -463,7 +471,19 @@ def build_tasks_router(db: Database) -> APIRouter:
                 ).fetchone()
                 if div and div.get("token_budget_per_task") is not None:
                     token_budget = int(div["token_budget_per_task"])
-            return {**t, "token_budget": token_budget}
+            wf_extra: dict[str, Any] = {}
+            wf = workflow_for_task(conn, t)
+            if wf:
+                wf_extra = {
+                    "workflow_id": wf["workflow_id"],
+                    "workflow_instructions": wf.get("instructions") or "",
+                    "workflow_write_policy": wf.get("write_policy") or "propose_writes",
+                    "workflow_output_mode": wf.get("output_mode") or "room",
+                }
+                if wf.get("token_budget") is not None:
+                    wf_b = int(wf["token_budget"])
+                    token_budget = min(token_budget, wf_b) if token_budget is not None else wf_b
+            return {**t, "token_budget": token_budget, **wf_extra}
 
     @router.get("/v1/tasks/{task_id}/details")
     def get_task_details(task_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict:
@@ -557,7 +577,7 @@ def build_tasks_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             if body.status == "done":
                 t = conn.execute("select purpose, parent_task_id from task where task_id = %s", (task_id,)).fetchone()
-                if t and t["purpose"] != "chat" and t["parent_task_id"] is None:
+                if t and t["purpose"] not in ("chat", "workflow") and t["parent_task_id"] is None:
                     raise HTTPException(409, "a background run ends with a result")
             end_run(conn, task_id, body.status, body.usage)
         return {"ok": True}
@@ -638,9 +658,10 @@ def build_tasks_router(db: Database) -> APIRouter:
                     "repeat": True,
                 }
             root = _task(conn, task["root_task_id"])
-            if root["purpose"] != "chat":
+            if root["purpose"] not in ("chat", "workflow"):
                 # The feature that asked is waiting for it at /result; nobody in the room asked for a message.
                 raise HTTPException(409, {"error": "task_not_deliverable", "reason": "a background run ends with a result"})
+            wf = workflow_for_task(conn, root) if root["purpose"] == "workflow" else None
             info = epoch_info(conn, space["space_id"], task["epoch"])
             if task["status"] != "running" or (info and info["end_reason"] == "revocation"):
                 raise HTTPException(
@@ -658,6 +679,10 @@ def build_tasks_router(db: Database) -> APIRouter:
                 enriched_body["artifacts"] = latest_versions(conn, enriched_body["artifacts"])
             if payload.usage and "usage" not in enriched_body:
                 enriched_body["usage"] = payload.usage
+            if wf:
+                enriched_body["workflow_id"] = wf["workflow_id"]
+                enriched_body["workflow_name"] = wf["name"]
+                enriched_body["workflow_run_id"] = wf["workflow_run_id"]
             same_epoch = space["current_epoch"] == task["epoch"]
             permitted = set(info["permitted_label_ids"]) if info else set()
             if same_epoch:
@@ -673,9 +698,60 @@ def build_tasks_router(db: Database) -> APIRouter:
                         "update task set status = 'failed', ended_at = now() where task_id = %s and status = 'running'",
                         (task_id,),
                     )
+                    if wf:
+                        finalize_workflow_run(
+                            conn, task_id, status="failed", error="read log exceeds epoch scope"
+                        )
                     blocked_exc = HTTPException(
                         403, {"error": "delivery_blocked", "reason": "read log exceeds epoch scope"}
                     )
+                elif wf and wf.get("output_mode") in ("digest", "inbox") and not payload.failed:
+                    # Quiet workflow delivery: items go to Daily Digest or Inbox without flooding the room feed.
+                    summary_txt = str(enriched_body.get("text") or "")
+                    finalize_workflow_run(
+                        conn,
+                        task_id,
+                        status="done",
+                        summary=summary_txt,
+                        label_ids=eff_labels,
+                        epoch=eff_epoch,
+                    )
+                    if wf.get("output_mode") == "inbox":
+                        recipients = (
+                            [wf["owner_principal_id"]]
+                            if wf.get("owner_principal_id")
+                            else [
+                                r["principal_id"]
+                                for r in conn.execute(
+                                    "select principal_id from space_member where space_id = %s",
+                                    (space["space_id"],),
+                                ).fetchall()
+                            ]
+                        )
+                        readable_recipients = [
+                            pid for pid in recipients if label_set_readable(eff_labels, viewer_permitted(conn, pid))
+                        ]
+                        if readable_recipients:
+                            notify(
+                                conn,
+                                readable_recipients,
+                                kind="workflow.completed",
+                                title=f"{wf['name']} finished",
+                                body=summary_txt[:400],
+                                link="/workflows",
+                                space_id=space["space_id"],
+                                epoch=eff_epoch,
+                                label_ids=eff_labels,
+                                dedupe_key=f"wf:{wf['workflow_run_id']}",
+                                source={"workflow_id": wf["workflow_id"], "run_id": wf["workflow_run_id"]},
+                            )
+                    result = {
+                        "delivered_to": wf["output_mode"],
+                        "space_id": space["space_id"],
+                        "message_id": None,
+                        "label_ids": eff_labels,
+                        "workflow_run_id": wf["workflow_run_id"],
+                    }
                 else:
                     message_id = new_id("msg")
                     conn.execute(
@@ -699,6 +775,10 @@ def build_tasks_router(db: Database) -> APIRouter:
                             status="failed",
                             epoch=task["epoch"],
                         )
+                        if wf:
+                            finalize_workflow_run(
+                                conn, task_id, status="failed", error=str(enriched_body.get("text") or "failed")[:500]
+                            )
                     else:
                         pb_run = finalize_playbook_run(
                             conn,
@@ -710,18 +790,36 @@ def build_tasks_router(db: Database) -> APIRouter:
                             epoch=eff_epoch,
                             label_ids=eff_labels,
                         )
-                        # Publish flow-checked Adaptive Card / Slack Block Kit card to any bound Teams/Slack channels.
-                        publish_space_answer_to_bridges(
-                            conn,
-                            space=space,
-                            epoch=eff_epoch,
-                            permitted_label_ids=permitted,
-                            message_id=message_id,
-                            text=str(enriched_body.get("text") or ""),
-                            label_ids=eff_labels,
-                            sources=sources,
-                            diff=pb_run["diff_summary"] if pb_run else None,
+                        if wf:
+                            finalize_workflow_run(
+                                conn,
+                                task_id,
+                                status="done",
+                                summary=str(enriched_body.get("text") or ""),
+                                label_ids=eff_labels,
+                                epoch=eff_epoch,
+                            )
+                        # M9: Never bridge answers into external Teams/Slack channels if personal user_oauth data was read in a shared room.
+                        read_user_oauth_shared = space["kind"] != "personal" and bool(
+                            conn.execute(
+                                """select 1 from read_log rl
+                                   join connector_config cc on cc.server_id = rl.server
+                                   where rl.root_task_id = %s and cc.auth_type = 'user_oauth' limit 1""",
+                                (task["root_task_id"],),
+                            ).fetchone()
                         )
+                        if not read_user_oauth_shared:
+                            publish_space_answer_to_bridges(
+                                conn,
+                                space=space,
+                                epoch=eff_epoch,
+                                permitted_label_ids=permitted,
+                                message_id=message_id,
+                                text=str(enriched_body.get("text") or ""),
+                                label_ids=eff_labels,
+                                sources=sources,
+                                diff=pb_run["diff_summary"] if pb_run else None,
+                            )
                     result = {
                         "delivered_to": "space",
                         "space_id": space["space_id"],
@@ -732,6 +830,7 @@ def build_tasks_router(db: Database) -> APIRouter:
                             if pb_run
                             else {}
                         ),
+                        **({"workflow_run_id": wf["workflow_run_id"]} if wf else {}),
                     }
             else:
                 requester_row = _principal(conn, root["requested_by"])
@@ -741,6 +840,10 @@ def build_tasks_router(db: Database) -> APIRouter:
                         (task_id,),
                     )
                     finalize_playbook_run(conn, task_id, status="cancelled", epoch=task["epoch"])
+                    if wf:
+                        finalize_workflow_run(
+                            conn, task_id, status="cancelled", error="division policy changed during workflow run"
+                        )
                     blocked_exc = HTTPException(
                         409,
                         {"error": "task_not_deliverable", "reason": "division policy changed during scheduled brief"},
@@ -756,6 +859,10 @@ def build_tasks_router(db: Database) -> APIRouter:
                         "update task set status = 'cancelled', ended_at = now() where task_id = %s and status = 'running'",
                         (task_id,),
                     )
+                    if wf:
+                        finalize_workflow_run(
+                            conn, task_id, status="cancelled", error="requester can no longer read task sources"
+                        )
                     blocked_exc = HTTPException(
                         409,
                         {"error": "task_not_deliverable", "reason": "requester can no longer read task sources"},
@@ -810,6 +917,18 @@ def build_tasks_router(db: Database) -> APIRouter:
                     finalize_playbook_run(
                         conn, task_id, status="failed" if payload.failed else "cancelled", epoch=task["epoch"]
                     )
+                    if wf:
+                        # H4: Cross-epoch answer was delivered privately to requester — do NOT store summary on the
+                        # shared workflow_run or emit workflow.completed into the room's bus!
+                        finalize_workflow_run(
+                            conn,
+                            task_id,
+                            status="failed" if payload.failed else "done",
+                            label_ids=eff_labels,
+                            epoch=eff_epoch,
+                            store_summary=False,
+                            emit_event=False,
+                        )
                     # Never include the pre-join prompt or task_id in the new-epoch room event (M1).
                     _event(
                         conn,
@@ -847,7 +966,7 @@ def build_tasks_router(db: Database) -> APIRouter:
                     vis_labels=eff_labels,
                     conn=conn,
                 )
-                if result and result.get("space_id"):
+                if result and result.get("space_id") and result.get("message_id"):
                     is_same = result["space_id"] == space["space_id"]
                     hub.publish_space_event(
                         result["space_id"],

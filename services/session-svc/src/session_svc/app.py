@@ -22,6 +22,8 @@ from .citations_api import build_citations_router
 from .compliance import build_compliance_router
 from .config_api import build_config_router
 from .diffs import build_diffs_router
+from .digest_api import build_digest_router
+from .event_bus import build_event_bus_router
 from .events import build_events_router
 from .file_text import build_file_text_router
 from .grids_api import build_grids_router
@@ -48,6 +50,7 @@ from .spaces_api import build_spaces_router
 from .tasks_api import _create_task_in_tx, _post_task_message_in_tx, build_tasks_router
 from .uploads import build_uploads_router
 from .verification_api import build_verification_router
+from .workflows_api import build_workflows_router
 
 db = Database()
 
@@ -89,6 +92,9 @@ app.include_router(build_skills_router(db, _space))
 app.include_router(build_diffs_router(db, _space))
 app.include_router(build_realtime_router(db))
 app.include_router(build_events_router(db))
+app.include_router(build_event_bus_router(db))
+app.include_router(build_workflows_router(db))
+app.include_router(build_digest_router(db))
 app.include_router(build_launches_router(db, _create_task_in_tx))
 app.include_router(build_grids_router(db))
 app.include_router(build_verification_router(db))

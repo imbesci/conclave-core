@@ -451,7 +451,7 @@ def viewer_may_read_approval(
     )
     if (
         approval.get("status") == "pending"
-        and (cur_role not in ("requester", "peer") or member_visible)
+        and (cur_role not in ("requester", "peer", "space_member") or member_visible)
         and can_decide_approval_stage(conn, approval, viewer)[0]
     ):
         return True
@@ -469,7 +469,7 @@ def viewer_may_read_approval(
         decided_by_me = st.get("decided_by") == viewer
         if not decided_by_me and not include_future_stages:
             continue
-        if role in ("requester", "peer") and member_visible:
+        if role in ("requester", "peer", "space_member") and member_visible:
             return True
         if role == "compliance" and is_active_compliance(conn, viewer, person=person):
             return True
@@ -487,11 +487,18 @@ def cancel_member_work_in_space(conn, space_id: str, principal_id: str) -> list[
     """
     from .live import hub
 
-    conn.execute(
+    cancelled_launches = conn.execute(
         """update agent_launch set status = 'cancelled'
-           where space_id = %s and requested_by = %s and status in ('queued', 'claimed', 'started')""",
+           where space_id = %s and requested_by = %s and status in ('queued', 'claimed', 'started')
+           returning purpose, purpose_ref""",
         (space_id, principal_id),
-    )
+    ).fetchall()
+    wf_run_ids = [r["purpose_ref"] for r in cancelled_launches if r["purpose"] == "workflow" and r.get("purpose_ref")]
+    if wf_run_ids:
+        conn.execute(
+            "update workflow_run set status = 'cancelled', completed_at = now() where run_id = any(%s) and status in ('queued', 'running')",
+            (wf_run_ids,),
+        )
     cancelled = conn.execute(
         """update task set status = 'cancelled', ended_at = now()
            where space_id = %s and status = 'running'
@@ -534,10 +541,29 @@ def approval_still_authorized_to_send(conn, approval: dict) -> tuple[bool, str]:
     ep = epoch_info(conn, task["space_id"], task["epoch"])
     if ep and ep.get("end_reason") == "revocation":
         return False, "blocked: access to this room was revoked"
-    try:
-        visible_task(conn, task["task_id"], approval["approver"])
-    except HTTPException:
-        return False, "blocked: requester no longer has access to this room"
+    approver_row = conn.execute(
+        "select active, is_service from principal where principal_id = %s",
+        (approval["approver"],),
+    ).fetchone()
+    if approver_row and approver_row.get("is_service"):
+        from conclave_policy import authorize_tool
+
+        if task.get("purpose") != "workflow":
+            return False, "blocked: service run cannot send without workflow authorization"
+        auth_by = approval.get("authorized_by")
+        if not auth_by:
+            return False, "blocked: missing human authorizer for service workflow"
+        try:
+            auth_person = require_active_principal(conn, str(auth_by))
+        except HTTPException:
+            return False, "blocked: authorizing approver account is inactive"
+        if not authorize_tool(auth_person, approval["tool"], writes=True):
+            return False, "blocked: authorizing approver no longer has action permission"
+    else:
+        try:
+            visible_task(conn, task["task_id"], approval["approver"])
+        except HTTPException:
+            return False, "blocked: requester no longer has access to this room"
     for st in approval.get("stages") or []:
         if not isinstance(st, dict) or st.get("status") != "approved":
             continue
@@ -545,7 +571,7 @@ def approval_still_authorized_to_send(conn, approval: dict) -> tuple[bool, str]:
         if not decider:
             continue
         role = st.get("role", "requester")
-        if role in ("requester", "peer"):
+        if role in ("requester", "peer", "space_member"):
             try:
                 visible_task(conn, task["task_id"], str(decider))
             except HTTPException:

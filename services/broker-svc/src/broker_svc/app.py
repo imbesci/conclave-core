@@ -181,7 +181,24 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
                     (task["space_id"], task["epoch"]),
                 ).fetchone()
         cc = conn.execute("select * from connector_config where server_id = %s", (server,)).fetchone()
-        is_write_connector = bool(cc and cc.get("access_mode") == "read_write") or server == "actions"
+        safe_tools = set((cc.get("replay_safe_tools") or []) if cc else [])
+        leaf = req.tool.split(".", 1)[-1]
+        is_write_connector = server == "actions" or (
+            bool(cc and cc.get("access_mode") == "read_write") and req.tool not in safe_tools and leaf not in safe_tools
+        )
+        wf_row = None
+        if task.get("purpose") == "workflow":
+            run_ref = task.get("purpose_ref")
+            if not run_ref and task.get("root_task_id") and task["root_task_id"] != task["task_id"]:
+                rt = conn.execute("select purpose_ref from task where task_id = %s", (task["root_task_id"],)).fetchone()
+                run_ref = rt["purpose_ref"] if rt else None
+            if run_ref:
+                wf_row = conn.execute(
+                    """select w.workflow_id, w.write_policy, w.approver_mode, r.untrusted_trigger
+                       from workflow_run r join workflow_agent w using (workflow_id)
+                       where r.run_id = %s""",
+                    (run_ref,),
+                ).fetchone()
         if task["status"] != "running":
             denial = f"task is {task['status']}"
         elif not requester.get("active", True):
@@ -190,8 +207,134 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
             denial = "epoch ended by an entitlement change"
         elif not any(tool_matches(p, req.tool) for p in task["scope"]):
             denial = f"{req.tool} is outside this agent's scope"
+        elif wf_row and wf_row.get("write_policy") == "read_only" and is_write_connector:
+            denial = "workflow agent is configured as read-only"
         elif not authorize_tool(requester, req.tool, writes=is_write_connector):
-            denial = f"{task['requested_by']} may not use {req.tool}"
+            # Service-principal workflow agents (svc:space:<id>, can_act=false) may ONLY mint write tokens when:
+            # (a) Tier 2: an approved approval exists for (task_id, tool) (bound to req.approval_id when provided,
+            #     with no pending approval when unpinned) whose active non-service human `authorized_by` still
+            #     passes Cedar `authorize_tool(..., writes=True)` and whose stage deciders still hold live authority;
+            # (b) Tier 1: write_policy='auto_internal', server!='actions', internal broker_jwt connector, strictly
+            #     zero tainted reads in read_log (including history and untrusted workflow_state/triggers), and no
+            #     enabled approval_policy matching this space/tool.
+            service_write_ok = False
+            if (
+                requester.get("is_service")
+                and is_write_connector
+                and wf_row is not None
+                and wf_row.get("write_policy") in ("propose_writes", "auto_internal")
+            ):
+                space_meta = conn.execute(
+                    "select space_id, kind, division_id from space where space_id = %s", (task["space_id"],)
+                ).fetchone()
+                if req.approval_id:
+                    approved_row = conn.execute(
+                        """select approval_id, authorized_by, stages from approval
+                           where approval_id = %s and task_id = %s and tool = %s
+                             and status = 'approved' and authorized_by is not null""",
+                        (req.approval_id, task["task_id"], req.tool),
+                    ).fetchone()
+                else:
+                    has_pending = conn.execute(
+                        "select 1 from approval where task_id = %s and tool = %s and status = 'pending' limit 1",
+                        (task["task_id"], req.tool),
+                    ).fetchone()
+                    approved_row = (
+                        None
+                        if has_pending
+                        else conn.execute(
+                            """select approval_id, authorized_by, stages from approval
+                               where task_id = %s and tool = %s and status = 'approved' and authorized_by is not null
+                               order by decided_at desc limit 1""",
+                            (task["task_id"], req.tool),
+                        ).fetchone()
+                    )
+                if approved_row:
+                    auth_p = conn.execute(
+                        "select * from principal where principal_id = %s",
+                        (approved_row["authorized_by"],),
+                    ).fetchone()
+                    stages_ok = bool(
+                        auth_p
+                        and auth_p.get("active", True)
+                        and not auth_p.get("is_service")
+                        and authorize_tool(auth_p, req.tool, writes=True)
+                    )
+                    if stages_ok:
+                        for st in approved_row.get("stages") or []:
+                            if not isinstance(st, dict) or st.get("status") != "approved":
+                                continue
+                            decider = st.get("decided_by")
+                            if not decider:
+                                continue
+                            st_role = st.get("role", "requester")
+                            dp = conn.execute(
+                                "select active, is_service, is_compliance from principal where principal_id = %s",
+                                (decider,),
+                            ).fetchone()
+                            if not dp or not dp.get("active", True) or dp.get("is_service"):
+                                stages_ok = False
+                                break
+                            if st_role in ("space_member", "peer"):
+                                mem = conn.execute(
+                                    "select 1 from space_member where space_id = %s and principal_id = %s",
+                                    (task["space_id"], decider),
+                                ).fetchone()
+                                if not mem:
+                                    stages_ok = False
+                                    break
+                            elif st_role == "division_admin":
+                                div_scope = str(st.get("division_id") or "*")
+                                has_div = conn.execute(
+                                    "select 1 from principal_role where principal_id = %s and role = 'division_admin' and scope_id in ('*', %s) limit 1",
+                                    (decider, div_scope),
+                                ).fetchone()
+                                if not has_div:
+                                    stages_ok = False
+                                    break
+                            elif st_role == "compliance":
+                                has_comp = bool(dp.get("is_compliance")) or bool(
+                                    conn.execute(
+                                        "select 1 from principal_role where principal_id = %s and role = 'compliance_admin' limit 1",
+                                        (decider,),
+                                    ).fetchone()
+                                )
+                                if not has_comp:
+                                    stages_ok = False
+                                    break
+                    service_write_ok = stages_ok
+                elif (
+                    not req.approval_id
+                    and wf_row.get("write_policy") == "auto_internal"
+                    and not wf_row.get("untrusted_trigger")
+                    and server != "actions"
+                    and cc is not None
+                    and cc.get("auth_type") == "broker_jwt"
+                    and space_meta is not None
+                ):
+                    tainted_row = conn.execute(
+                        """select exists (
+                             select 1 from read_log
+                             where root_task_id = %s
+                               and (server <> 'memory' or coalesce((evidence->>'untrusted')::boolean, false) = true)
+                           ) as u""",
+                        (task["root_task_id"],),
+                    ).fetchone()
+                    if not (tainted_row and tainted_row["u"]):
+                        pols = conn.execute(
+                            "select tool_pattern, space_kind, space_id, division_id, require_when_untrusted_only from approval_policy where enabled = true"
+                        ).fetchall()
+                        policy_blocks = any(
+                            tool_matches(pol["tool_pattern"], req.tool)
+                            and (not pol["space_kind"] or pol["space_kind"] == space_meta["kind"])
+                            and (not pol["space_id"] or pol["space_id"] == space_meta["space_id"])
+                            and (not pol["division_id"] or pol["division_id"] == space_meta.get("division_id"))
+                            and not pol["require_when_untrusted_only"]
+                            for pol in pols
+                        )
+                        service_write_ok = not policy_blocks
+            if not service_write_ok:
+                denial = f"{task['requested_by']} may not use {req.tool}"
         eff_tools = [req.tool]
         if req.tool == "sandbox.snapshot":
             eff_tools.append("sandbox.export")
@@ -219,7 +362,7 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
                     denial = f"connector {server} is not enabled for this division"
                 elif cc["rollout_scope"] == "spaces" and task["space_id"] not in (cc["allowed_spaces"] or []):
                     denial = f"connector {server} is not enabled for this space"
-            if not denial and div_id:
+            if not denial and div_id and server not in ("workflow_state", "digest", "events"):
                 div = conn.execute("select enabled_tools from division where division_id = %s", (div_id,)).fetchone()
                 if div and div["enabled_tools"] and not all(
                     any(tool_matches(p, t_name) for p in div["enabled_tools"]) for t_name in eff_tools

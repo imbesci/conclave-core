@@ -78,7 +78,9 @@ class ConnectorIn(BaseModel):
     description: str = Field(default="", max_length=500)
     instructions: str = Field(default="", max_length=4000)
     access_mode: Literal["read_only", "read_write"] = "read_only"
-    auth_type: Literal["broker_jwt", "bearer_secret", "none"] | None = None
+    auth_type: Literal["broker_jwt", "bearer_secret", "user_oauth", "none"] | None = None
+    oauth_config: dict[str, Any] = Field(default_factory=dict)
+    allow_shared_room_reads: bool = False
     enabled: bool = True
     rollout_scope: Literal["global", "divisions", "spaces"] = "global"
     allowed_divisions: list[str] = Field(default_factory=list)
@@ -570,6 +572,7 @@ def build_platform_config_router(db: Database) -> APIRouter:
             if prev:
                 origin_changed = bool(prev.get("url")) and connector_url_origin(prev["url"]) != connector_url_origin(clean_url)
                 auth_left_bearer = prev.get("auth_type") == "bearer_secret" and eff_auth_type != "bearer_secret"
+                auth_left_user_oauth = prev.get("auth_type") == "user_oauth" and eff_auth_type != "user_oauth"
                 if origin_changed or auth_left_bearer:
                     deleted = conn.execute(
                         "delete from connector_secret where server_id = %s returning server_id",
@@ -592,14 +595,47 @@ def build_platform_config_router(db: Database) -> APIRouter:
                                 ),
                             ),
                         )
+                if origin_changed or auth_left_user_oauth:
+                    deleted_users = conn.execute(
+                        "delete from connector_user_secret where server_id = %s returning principal_id",
+                        (sid,),
+                    ).fetchall()
+                    if deleted_users:
+                        conn.execute(
+                            """
+                            insert into audit_event (stream, record_id, op, record)
+                            values ('connector_user_secret', %s, 'revoke_on_repoint', %s)
+                            """,
+                            (
+                                sid,
+                                json.dumps(
+                                    {
+                                        "server_id": sid,
+                                        "actor": body.actor,
+                                        "revoked_count": len(deleted_users),
+                                        "reason": "origin_changed" if origin_changed else "auth_type_changed",
+                                    }
+                                ),
+                            ),
+                        )
+            # Validate oauth_config stays compact and free of embedded secrets.
+            clean_oauth: dict[str, Any] = {}
+            for k in ("provider_name", "scopes", "docs_url", "authorize_url"):
+                if k in (body.oauth_config or {}):
+                    v = body.oauth_config[k]
+                    if isinstance(v, str):
+                        clean_oauth[k] = v.strip()[:400]
+                    elif isinstance(v, list) and k == "scopes":
+                        clean_oauth[k] = [str(x).strip()[:80] for x in v[:20] if str(x).strip()]
             conn.execute(
                 """
                 insert into connector_config (
                   server_id, display_name, url, description, instructions, access_mode, auth_type,
+                  oauth_config, allow_shared_room_reads,
                   enabled, rollout_scope, allowed_divisions, allowed_spaces, replay_safe_tools,
                   timeout_seconds, catalog_version, updated_by
                 )
-                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, %s)
+                values (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, 1, %s)
                 on conflict (server_id) do update
                   set display_name = excluded.display_name,
                       url = excluded.url,
@@ -607,6 +643,8 @@ def build_platform_config_router(db: Database) -> APIRouter:
                       instructions = excluded.instructions,
                       access_mode = excluded.access_mode,
                       auth_type = excluded.auth_type,
+                      oauth_config = excluded.oauth_config,
+                      allow_shared_room_reads = excluded.allow_shared_room_reads,
                       enabled = excluded.enabled,
                       rollout_scope = excluded.rollout_scope,
                       allowed_divisions = excluded.allowed_divisions,
@@ -625,6 +663,8 @@ def build_platform_config_router(db: Database) -> APIRouter:
                     body.instructions.strip(),
                     body.access_mode,
                     eff_auth_type,
+                    json.dumps(clean_oauth),
+                    bool(body.allow_shared_room_reads),
                     body.enabled,
                     body.rollout_scope,
                     body.allowed_divisions,

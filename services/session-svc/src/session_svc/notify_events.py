@@ -231,7 +231,7 @@ def deciders(conn, a: dict) -> list[str]:
     role = stage.get("role", "requester")
     if role == "requester":
         ids = [a["approver"]]
-    elif role == "peer":
+    elif role in ("peer", "space_member"):
         ids = [
             r["principal_id"]
             for r in conn.execute(

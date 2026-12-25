@@ -34,6 +34,9 @@ _RESERVED_CONNECTOR_IDS = frozenset(
         "delegate",
         "tool_search",
         "codemode",
+        "workflow_state",
+        "digest",
+        "events",
     }
 )
 _BLOCKED_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "169.254.169.254", "fd00:ec2::254"})
@@ -355,6 +358,42 @@ def _effective_policy_tools(tool: str, args: dict[str, Any]) -> list[str]:
     return tools
 
 
+def workflow_for_task(conn, task: dict) -> dict | None:
+    """Return the workflow_agent row governing ``task`` when ``task.purpose == 'workflow'``."""
+    if not task or task.get("purpose") != "workflow":
+        return None
+    run_id = task.get("purpose_ref")
+    if not run_id and task.get("root_task_id") and task["root_task_id"] != task.get("task_id"):
+        root = conn.execute("select purpose, purpose_ref from task where task_id = %s", (task["root_task_id"],)).fetchone()
+        if root and root.get("purpose") == "workflow":
+            run_id = root.get("purpose_ref")
+    if not run_id:
+        return None
+    return conn.execute(
+        """
+        select w.*, r.run_id as workflow_run_id, r.untrusted_trigger, r.chain_depth
+        from workflow_run r
+        join workflow_agent w using (workflow_id)
+        where r.run_id = %s
+        """,
+        (run_id,),
+    ).fetchone()
+
+
+_WORKFLOW_INTERNAL_SERVERS = frozenset({"workflow_state", "digest", "events"})
+
+
+def is_connector_write_tool(cc: dict[str, Any] | None, server: str, tool: str) -> bool:
+    """True when ``tool`` is a write/mutating call on ``server`` (respecting explicit replay_safe read lists)."""
+    if server == "actions":
+        return True
+    if not cc or cc.get("access_mode") != "read_write":
+        return False
+    leaf = tool.split(".", 1)[-1]
+    safe = set(cc.get("replay_safe_tools") or [])
+    return not (tool in safe or leaf in safe)
+
+
 def check_tool_policy_allowed(
     conn,
     task: dict,
@@ -363,15 +402,19 @@ def check_tool_policy_allowed(
     *,
     check_scope: bool = True,
     args: dict[str, Any] | None = None,
+    for_approval_gate: bool = False,
 ) -> str | None:
     """Enforce live platform/division/connector kill-switches, requester active status, epoch, scope, and Cedar.
 
     Returns a denial reason string if blocked, or None if the tool call is permitted by static/live policy.
+    When ``for_approval_gate=True``, service-principal workflow agents with ``write_policy != 'read_only'`` are
+    allowed past the static ``can_act`` check so the approval gate can enforce Tier 1 (clean internal) vs Tier 2
+    (human-authorized approval card) — ``broker-svc`` independently enforces the exact same rule before minting.
     """
     server = server_of_tool(tool)
     pc = latest_platform_config(conn)
     cc = conn.execute("select * from connector_config where server_id = %s", (server,)).fetchone()
-    is_write_connector = bool(cc and cc.get("access_mode") == "read_write") or server == "actions"
+    is_write_connector = is_connector_write_tool(cc, server, tool)
     if pc.get("actions_frozen") and is_write_connector:
         return "outbound actions are frozen by platform policy"
     if server in (pc.get("disabled_servers") or []):
@@ -397,8 +440,21 @@ def check_tool_policy_allowed(
         return "epoch ended by an entitlement change"
     if check_scope and not any(tool_matches(p, tool) for p in (task.get("scope") or [])):
         return f"{tool} is outside this agent's scope"
+
+    wf = workflow_for_task(conn, task)
+    if wf and wf.get("write_policy") == "read_only" and is_write_connector:
+        return "this workflow agent is configured as read-only"
+
     if not authorize_tool(requester, tool, writes=is_write_connector):
-        return f"{task['requested_by']} may not use {tool}"
+        allow_service_workflow_gate = (
+            for_approval_gate
+            and bool(requester.get("is_service"))
+            and is_write_connector
+            and wf is not None
+            and wf.get("write_policy") in ("propose_writes", "auto_internal")
+        )
+        if not allow_service_workflow_gate:
+            return f"{task['requested_by']} may not use {tool}"
 
     div_id = space.get("division_id") if space else None
     if cc:
@@ -408,7 +464,7 @@ def check_tool_policy_allowed(
             return f"connector {server} is not enabled for this division"
         if cc["rollout_scope"] == "spaces" and task["space_id"] not in (cc["allowed_spaces"] or []):
             return f"connector {server} is not enabled for this space"
-    if check_scope and div_id:
+    if check_scope and div_id and server not in _WORKFLOW_INTERNAL_SERVERS:
         div = conn.execute("select enabled_tools from division where division_id = %s", (div_id,)).fetchone()
         if div and div["enabled_tools"] and not all(
             any(tool_matches(p, t_name) for p in div["enabled_tools"]) for t_name in eff_tools

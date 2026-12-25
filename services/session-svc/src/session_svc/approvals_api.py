@@ -13,7 +13,7 @@ from conclave_service import AppCaller, EdgeOrCoreCaller, ServiceCaller, new_id,
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from .approval_engine import expire_pending_approvals
+from .approval_engine import expire_pending_approvals, rewrite_stages_for_service_workflow
 from .bridge import publish_approval_to_bridges
 from .compliance import expire_wall_crossings
 from .config_api import (
@@ -21,6 +21,7 @@ from .config_api import (
     ensure_approval_satisfies_stages,
     evaluate_approval_policies,
 )
+from .config_common import workflow_for_task
 from .helpers import _context_label_set, _space, _task
 from .live import hub
 from .send_gate import approval_requested, may_send, require_passed_approval
@@ -108,12 +109,14 @@ def _decide_approval_in_tx(
     idx = int(row.get("current_stage") or 0)
     if not stages:
         status = "approved" if allow else "declined"
+        auth_by = principal_id if (allow and person.get("can_act", False)) else None
         updated = conn.execute(
-            "update approval set status = %s, decision_reason = %s, decided_at = now() where approval_id = %s returning *",
-            (status, clean_reason, approval_id),
+            "update approval set status = %s, decision_reason = %s, authorized_by = coalesce(%s, authorized_by), decided_at = now() where approval_id = %s returning *",
+            (status, clean_reason, auth_by, approval_id),
         ).fetchone()
     else:
         now_iso = datetime.now(UTC).isoformat()
+        stage_role = str(stages[idx].get("role") or "requester")
         stage_entry = {
             **stages[idx],
             "status": "approved" if allow else "declined",
@@ -123,6 +126,17 @@ def _decide_approval_in_tx(
         if clean_reason:
             stage_entry["reason"] = clean_reason
         stages[idx] = stage_entry
+        # Stamp authorized_by with the active human with can_act=True who approves an action stage
+        # (preserved if a later Compliance officer signs the final stage).
+        auth_by = (
+            principal_id
+            if (
+                allow
+                and person.get("can_act", False)
+                and stage_role in ("requester", "space_member", "division_admin", "peer")
+            )
+            else None
+        )
         if not allow:
             updated = conn.execute(
                 """update approval set status = 'declined', stages = %s, decision_reason = %s, decided_at = now()
@@ -132,16 +146,18 @@ def _decide_approval_in_tx(
         elif idx + 1 < len(stages):
             updated = conn.execute(
                 """update approval set stages = %s, current_stage = %s,
+                       authorized_by = coalesce(authorized_by, %s),
                        decision_reason = coalesce(%s, decision_reason)
                    where approval_id = %s returning *""",
-                (json.dumps(stages), idx + 1, clean_reason, approval_id),
+                (json.dumps(stages), idx + 1, auth_by, clean_reason, approval_id),
             ).fetchone()
         else:
             updated = conn.execute(
                 """update approval set status = 'approved', stages = %s, current_stage = %s,
+                       authorized_by = coalesce(authorized_by, %s),
                        decision_reason = coalesce(%s, decision_reason), decided_at = now()
                    where approval_id = %s returning *""",
-                (json.dumps(stages), len(stages), clean_reason, approval_id),
+                (json.dumps(stages), len(stages), auth_by, clean_reason, approval_id),
             ).fetchone()
     hub.publish_space_event(
         task["space_id"], "approval", epoch=int(task["epoch"]), thread_root_id=task.get("thread_root_id"), conn=conn
@@ -181,6 +197,19 @@ def build_approvals_router(db: Database) -> APIRouter:
                 untrusted_data_read=untrusted,
                 args=body.summary,
             )
+            approver_row = conn.execute(
+                "select is_service from principal where principal_id = %s", (approver,)
+            ).fetchone()
+            if approver_row and approver_row.get("is_service"):
+                wf = workflow_for_task(conn, task)
+                if not wf:
+                    raise HTTPException(403, "scheduled service runs cannot request interactive approvals")
+                ev = {
+                    **ev,
+                    "stages": rewrite_stages_for_service_workflow(
+                        ev["stages"], space, wf, require_human_stage=True
+                    ),
+                }
             policy_id = ev["matched_policies"][0]["policy_id"] if ev["matched_policies"] else None
             stages_init = [
                 {
@@ -453,7 +482,7 @@ def build_approvals_router(db: Database) -> APIRouter:
                 ) st
                 where a.status = 'pending' and t.status = 'running'
                   and case when a.approver = %(me)s then st.role = 'requester'
-                           when st.role = 'peer' then exists (
+                           when st.role in ('peer', 'space_member') then exists (
                              select 1 from space_member sm where sm.space_id = t.space_id and sm.principal_id = %(me)s)
                            when st.role = 'compliance' then %(compliance)s
                            when st.role = 'division_admin' then st.division_id = any(%(divisions)s) or '*' = any(%(divisions)s)

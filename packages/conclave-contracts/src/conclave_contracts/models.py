@@ -69,11 +69,19 @@ class TaskRecord(BaseModel):
     result_schema: dict[str, Any] | None = Field(
         default=None, description="Set on background runs: the agent must end with a result matching this JSON schema"
     )
+    workflow_id: str | None = None
+    workflow_instructions: str | None = None
+    workflow_write_policy: str | None = None
+    workflow_output_mode: str | None = None
 
 
 class TaskTokenRequest(BaseModel):
     task_id: str
     tool: str = Field(description="Namespaced tool, e.g. store1.search")
+    approval_id: str | None = Field(
+        default=None,
+        description="Optional approved approval_id binding a service-workflow write mint to one exact approved call",
+    )
 
 
 class TaskTokenClaims(BaseModel):
