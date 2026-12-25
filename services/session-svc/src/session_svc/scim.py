@@ -278,6 +278,9 @@ def _deactivate_user(conn, pid: str) -> list[dict]:
         "update principal set active = false, can_act = false, is_compliance = false, entitlements_updated_at = now() where principal_id = %s",
         (pid,),
     )
+    from .helpers import evict_entra_group_cache
+
+    evict_entra_group_cache(conn, principal_id=pid)
     if roles and not conn.execute("select 1 from principal_permission where permission = 'roles.manage' limit 1").fetchone():
         # Someone who left must lose access whatever they were, so this is said, not refused.
         log.error("Nobody can manage roles any more. Name the next super admin in CONCLAVE_FIRST_SUPER_ADMIN.")

@@ -33,6 +33,7 @@ PRESENCE_TTL_SECONDS = 40.0
 TYPING_TTL_SECONDS = 6.0
 SWEEP_INTERVAL_SECONDS = 5.0
 NOTIFY_CHANNEL = "conclave_live"
+AUTH_EVICT_CHANNEL = "auth:evict"
 
 
 @dataclass
@@ -879,6 +880,27 @@ class LiveHub:
             event["_vis_labels"] = list(vis_labels)
         self._pg_notify(conn, event)
         after_commit(conn, lambda sid=space_id, ev=event: self._dispatch_local(sid, ev))
+
+    def publish_auth_evict(
+        self,
+        conn,
+        *,
+        external_oid: str | None = None,
+        principal_id: str | None = None,
+    ) -> None:
+        """Broadcast an immediate L1 auth-cache eviction to all edge replicas over PostgreSQL LISTEN/NOTIFY."""
+        if not external_oid and not principal_id:
+            return
+        event: dict[str, Any] = {
+            "type": "auth_evict",
+            "space_id": AUTH_EVICT_CHANNEL,
+        }
+        if external_oid:
+            event["external_oid"] = external_oid
+        if principal_id:
+            event["principal_id"] = principal_id
+        self._pg_notify(conn, event)
+        after_commit(conn, lambda ev=event: self._dispatch_local(AUTH_EVICT_CHANNEL, ev))
 
     def active_snapshots(
         self,

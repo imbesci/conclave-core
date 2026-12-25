@@ -189,6 +189,9 @@ def _take(conn, role: dict, principal_id: str, scope_id: str, actor: str, *, int
     )
     # So an older Entra sign-in can't bring the role back.
     conn.execute("update principal set entitlements_updated_at = now() where principal_id = %s", (principal_id,))
+    from .helpers import evict_entra_group_cache
+
+    evict_entra_group_cache(conn, principal_id=principal_id)
     if role["role_id"] == "compliance_admin":
         conn.execute(
             """update principal set is_compliance = false where principal_id = %s and not exists (

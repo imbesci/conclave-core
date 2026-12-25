@@ -34,6 +34,8 @@ def require_active_principal(conn, principal_id: str, *, allow_service: bool = F
         raise HTTPException(404, "unknown principal")
     if not person.get("active", True) or (person.get("is_service") and not allow_service):
         raise HTTPException(403, "account is inactive")
+    if person.get("entry_denied"):
+        raise HTTPException(403, "missing required site access group")
     return person
 
 
@@ -49,13 +51,15 @@ def room_scope(
 ) -> tuple[dict, int, set[int]]:
     """The room, the first epoch ``viewer`` may see in it, and the labels they can read."""
     person = conn.execute(
-        "select active from principal where principal_id = %s",
+        "select active, entry_denied from principal where principal_id = %s",
         (viewer,),
     ).fetchone()
     if not person:
         raise HTTPException(404, "unknown space")
     if not person.get("active", True):
         raise HTTPException(403, "account is inactive")
+    if person.get("entry_denied"):
+        raise HTTPException(403, "missing required site access group")
     space = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
     if not space:
         raise HTTPException(404, "unknown space")

@@ -120,7 +120,34 @@ def _rescope_principal_spaces(
             "update principal set entitlements_updated_at = now() where principal_id = %s",
             (principal_id,),
         )
+        evict_entra_group_cache(conn, principal_id=principal_id)
     return changed
+
+
+def evict_entra_group_cache(
+    conn,
+    *,
+    principal_id: str | None = None,
+    external_oid: str | None = None,
+) -> None:
+    """Clear L2 shared Entra group cache and broadcast immediate L1 eviction to all edge replicas."""
+    ext_oid = (external_oid or "").strip() or None
+    pid = (principal_id or "").strip() or None
+    if pid and not ext_oid:
+        row = conn.execute("select external_oid from principal where principal_id = %s", (pid,)).fetchone()
+        if row and row.get("external_oid"):
+            ext_oid = str(row["external_oid"]).strip() or None
+    if ext_oid and pid:
+        conn.execute(
+            "delete from entra_group_cache where external_oid = %s or principal_id = %s",
+            (ext_oid, pid),
+        )
+    elif ext_oid:
+        conn.execute("delete from entra_group_cache where external_oid = %s", (ext_oid,))
+    elif pid:
+        conn.execute("delete from entra_group_cache where principal_id = %s", (pid,))
+    if ext_oid or pid:
+        hub.publish_auth_evict(conn, external_oid=ext_oid, principal_id=pid)
 
 
 def _advisory_lock_key(tag: str) -> int:
