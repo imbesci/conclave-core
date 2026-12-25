@@ -46,6 +46,7 @@ class TaskStreamDraft:
     vis_labels: list[int] = field(default_factory=list)
     text: str = ""
     thinking: str = ""
+    thinking_before: str = ""  # the reasoning of the model's earlier turns, kept in front of the present one
     activities: list[dict[str, Any]] = field(default_factory=list)
     steers: list[dict[str, Any]] = field(default_factory=list)
     writing: dict[str, Any] | None = None  # the tool call the model is still writing: {"tool", "lines"}
@@ -629,12 +630,14 @@ class LiveHub:
             elif isinstance(event.get("delta"), str):
                 draft.text = (event["delta"] if reset else draft.text + event["delta"])[:MAX_DRAFT_CHARS]
         elif kind == "thinking":
-            if isinstance(event.get("delta"), str):
-                # Each model turn starts its reasoning afresh. The earlier turns stay, as they do on an open page.
-                sep = "\n\n" if reset and draft.thinking else ""
-                draft.thinking = (draft.thinking + sep + event["delta"])[-MAX_DRAFT_CHARS:]
-            elif isinstance(event.get("thinking"), str):
-                draft.thinking = event["thinking"][:MAX_DRAFT_CHARS]
+            # Each model turn starts its reasoning afresh. The earlier turns stay, as they do on an open page.
+            if reset:
+                draft.thinking_before = f"{draft.thinking}\n\n" if draft.thinking else ""
+                draft.thinking = draft.thinking_before
+            if isinstance(event.get("thinking"), str):
+                draft.thinking = (draft.thinking_before + event["thinking"])[-MAX_DRAFT_CHARS:]
+            elif isinstance(event.get("delta"), str):
+                draft.thinking = (draft.thinking + event["delta"])[-MAX_DRAFT_CHARS:]
         elif kind == "activity":
             step_id = str(event.get("step_id") or event.get("tool") or len(draft.activities))
             entry: dict[str, Any] = {

@@ -99,6 +99,10 @@ def test_thread_history_includes_prior_session_context_up_to_root_and_stream_tag
     assert late["phase"] == "writing" and late["writing"]["lines"] == 140
     later = frame(kind="thinking", seq=4, delta="Second turn.", reset=True)
     assert later["thinking"] == "First turn.\n\nSecond turn." and later["writing"] is None and later["phase"] == "thinking"
+    # A frame that was lost on the way is made up for by the next one, which carries the whole turn.
+    assert frame(kind="thinking", seq=6, delta=" End.", thinking="Second turn. Lost. End.")["thinking"] == (
+        "First turn.\n\nSecond turn. Lost. End."
+    )
 
     # History for reply_task includes Turn 1 -> Turn 2 (root) -> Side note, and EXCLUDES Turn 3!
     hist = s.get(f"/v1/tasks/{reply_task}/history").json()

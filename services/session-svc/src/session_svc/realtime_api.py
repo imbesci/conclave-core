@@ -258,6 +258,7 @@ def build_realtime_router(db: Database) -> APIRouter:
                     try:
                         ev = await asyncio.wait_for(q.get(), timeout=wait_for_s)
                     except TimeoutError:
+                        told.clear()  # what was queued while the snapshot was taken has been dealt with
                         now = time.monotonic()
                         ok, cur_min_epoch, cur_mine = await asyncio.to_thread(_still_member)
                         last_check = now
@@ -268,10 +269,10 @@ def build_realtime_router(db: Database) -> APIRouter:
                             last_keepalive = now
                             yield ": keepalive\n\n"
                         continue
-                    if ev.get("kind") in ("token", "thinking", "writing") and 0 < (ev.get("seq") or 0) <= told.get(
-                        ev.get("task_id"), 0
-                    ):
-                        continue  # already in the snapshot this began with
+                    if ev.get("kind") in ("token", "thinking", "writing", "clear") and ev.get("task_id") in told:
+                        if 0 < (ev.get("seq") or 0) <= told[ev["task_id"]]:
+                            continue  # already in the snapshot this began with
+                        del told[ev["task_id"]]
                     if ev.get("type") == "space_event" and ev.get("kind") == "epoch":
                         ok, cur_min_epoch, cur_mine = await asyncio.to_thread(_still_member)
                         last_check = time.monotonic()
