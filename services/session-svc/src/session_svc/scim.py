@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import os
 import re
 from collections.abc import Callable
@@ -23,6 +24,8 @@ from pydantic import BaseModel, Field
 from .epochs import start_new_epoch
 
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+log = logging.getLogger("conclave.scim")
 
 
 def _scim_lock_key(tag: str) -> int:
@@ -269,7 +272,12 @@ def _deactivate_user(conn, pid: str) -> list[dict]:
             "insert into entitlement_event (principal_id, group_id, op) values (%s, %s, 'remove')",
             (pid, r["group_id"]),
         )
-    conn.execute("delete from principal_role where principal_id = %s", (pid,))
+    roles = conn.execute("delete from principal_role where principal_id = %s returning role", (pid,)).fetchall()
+    if "super_admin" in {r["role"] for r in roles} and not conn.execute(
+        "select 1 from principal_role join principal using (principal_id) where role = 'super_admin' and active limit 1"
+    ).fetchone():
+        # Someone who left must lose access whatever they were, so this is said, not refused.
+        log.error("The last super admin was removed by the directory. Set CONCLAVE_FIRST_SUPER_ADMIN to name the next one.")
     conn.execute("delete from access_role_member where principal_id = %s", (pid,))
     conn.execute(
         "update principal set active = false, can_act = false, is_compliance = false, entitlements_updated_at = now() where principal_id = %s",

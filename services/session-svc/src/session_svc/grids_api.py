@@ -239,6 +239,7 @@ def build_grids_router(db: Database) -> APIRouter:
     # ---------------------------------------------------------------- the grids someone can open
     @router.get("/v1/grids")
     def list_grids(viewer: str, space_id: str | None = None, limit: int = MAX_GRIDS_LISTED, _=EdgeOrCoreCaller) -> list[dict]:
+        """The grids of one room, also when it is closed; or, without one, of every room still open."""
         limit = max(1, min(limit, MAX_GRIDS_LISTED))
         with db.tx() as conn:
             from .compliance import expire_wall_crossings
@@ -253,7 +254,7 @@ def build_grids_router(db: Database) -> APIRouter:
                    from grid g join space s using (space_id)
                    join space_member m on m.space_id = g.space_id and m.principal_id = %(me)s
                    left join principal p on p.principal_id = g.created_by
-                   where (%(space)s::text is null or g.space_id = %(space)s) and s.archived_at is null
+                   where case when %(space)s::text is null then s.archived_at is null else g.space_id = %(space)s end
                      and (s.kind <> 'private' or g.epoch >= m.joined_epoch) and g.label_ids <@ %(labels)s::int[]
                    order by g.updated_at desc limit %(limit)s""",
                 {"me": viewer, "space": space_id, "labels": mine, "limit": limit},

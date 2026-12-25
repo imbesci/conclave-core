@@ -98,7 +98,9 @@ def build_room_closing_router(db: Database) -> APIRouter:
 
     def _mine(conn, space_id: str, actor: str) -> dict:
         """The locked room, if ``actor`` is in it (or runs the division it belongs to) and may close it."""
-        space = _space(conn, space_id, for_update=True)
+        # The full lock waits for writes under way, and later ones wait for it: see conclave_refuse_closed_room().
+        conn.execute("select 1 from space where space_id = %s for update", (space_id,))
+        space = _space(conn, space_id)
         if space["kind"] == "personal":
             raise HTTPException(400, "a chat is archived, not closed")
         if space["kind"] == "private" or not can(conn, actor, "spaces.manage", space.get("division_id")):
@@ -147,7 +149,7 @@ def build_room_closing_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             room_scope(conn, space_id, body.actor)
             conn.execute(
-                "insert into audit_event (stream, record_id, op, record) values ('space', %s, 'export', %s)",
+                "insert into audit_event (stream, record_id, op, record) values ('room_export', %s, 'export', %s)",
                 (space_id, json.dumps({"space_id": space_id, "actor": body.actor})),
             )
         return {"ok": True}

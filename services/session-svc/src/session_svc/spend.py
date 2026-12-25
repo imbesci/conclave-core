@@ -18,7 +18,13 @@ from pydantic import BaseModel, Field
 from .permissions import can, permission_scopes, require_permission
 from .viewer_access import require_active_principal
 
-_COST = "coalesce((t.usage ->> 'cost_usd')::numeric, 0)"
+
+def _usd(usage: str) -> str:
+    """The cost in a run's report; one that isn't a number counts as nothing, it never stops the firm's runs."""
+    return f"(case when jsonb_typeof({usage} -> 'cost_usd') = 'number' then ({usage} ->> 'cost_usd')::numeric else 0 end)"
+
+
+_COST = _usd("t.usage")
 
 
 class CapIn(BaseModel):
@@ -33,6 +39,8 @@ def _month(text: str | None) -> tuple[date, date]:
             first = datetime.strptime(text, "%Y-%m").date()
         except ValueError as exc:
             raise HTTPException(400, "give the month as YYYY-MM") from exc
+        if not 2000 <= first.year <= 2100:
+            raise HTTPException(400, "give a month between 2000 and 2100")
     else:
         first = datetime.now(UTC).date().replace(day=1)
     return first, _next(first)
@@ -113,10 +121,10 @@ def build_spend_router(db: Database) -> APIRouter:
             ).fetchall()
             models = conn.execute(
                 base
-                + """ select m.key as id, m.key as name, sum(coalesce((m.value ->> 'cost_usd')::numeric, 0))::float8 as usd,
+                + f""" select m.key as id, m.key as name, sum({_usd('m.value')})::float8 as usd,
                              count(*)::int as runs
                       from run, jsonb_each(case when jsonb_typeof(run.usage -> 'models') = 'object'
-                                                then run.usage -> 'models' else '{}'::jsonb end) m
+                                                then run.usage -> 'models' else '{{}}'::jsonb end) m
                       group by 1 order by 3 desc, 1""",
                 args,
             ).fetchall()

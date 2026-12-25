@@ -407,6 +407,8 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                 raise HTTPException(400, "admission alternatives cannot be empty")
             div_id = space.get("division_id")
             require_permission(conn, body.actor, "spaces.manage", division_id=div_id)
+            if space["closed_by"] is not None:
+                raise HTTPException(409, "this room is closed. Reopen it to change who can join")
             if div_id:
                 _validate_division_admission(conn, div_id, body.admission)
 
@@ -600,6 +602,10 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             if body.schedule_enabled and not pb.get("space_id"):
                 raise HTTPException(400, "playbook has no target space_id")
             require_permission(conn, body.actor, "automations.manage", division_id=pb["division_id"])
+            if body.schedule_enabled and conn.execute(
+                "select 1 from space where space_id = %s and closed_by is not null", (pb["space_id"],)
+            ).fetchone():
+                raise HTTPException(409, "the room this runs in is closed")
             return conn.execute(
                 "update playbook set schedule_enabled = %s, updated_at = now() where playbook_id = %s returning *",
                 (body.schedule_enabled, playbook_id),

@@ -2,6 +2,8 @@
 
 import json
 import os
+import threading
+import uuid
 
 import psycopg
 import pytest
@@ -227,3 +229,122 @@ def test_the_layout_of_a_scanned_page_is_kept_with_the_file(core):
     assert core.get(url, params={"viewer": P + "ben"}).json() == {"pages": [1]}
     assert core.get(url, params={"viewer": P + "ben", "page": 1}).json()["lines"] == [line]
     assert core.get(url, params={"viewer": P + "super"}).status_code == 404
+
+
+def _file(s, room, name="Loan.pdf"):
+    r = s.post(
+        f"/v1/spaces/{room}/uploads",
+        json={
+            "uploaded_by": P + "ana", "uri": f"file:///x/{uuid.uuid4().hex}", "name": name, "kind": "pdf", "size_bytes": 9,
+            "post_message": False, "meta": {"raw_sha256": uuid.uuid4().hex}, "page_count": 1,
+            "chunks": [{"page": 1, "text": "CREDIT AGREEMENT governed by the laws of New York."}],
+        },
+    )  # fmt: skip
+    assert r.status_code in (200, 201), r.text
+    return r.json()["artifact_id"]
+
+
+def test_what_is_in_a_closed_room_cannot_be_edited(core):
+    room = _room(core, "Evidence")
+    art = _file(core, room)
+    url = f"/v1/spaces/{room}/artifacts/{art}/comments"
+    note = core.post(url, json={"author": P + "ben", "body": "The covenant was breached."}).json()["comment_id"]
+    question = {"title": "Law", "question": "Which law governs?", "answer_type": "text"}
+    grid = core.post(f"/v1/spaces/{room}/grids", json={"created_by": P + "ana", "title": "Loans", "questions": [question], "artifact_ids": [art]})
+    assert grid.status_code == 201, grid.text
+    core.post(f"/v1/spaces/{room}/close", json={"actor": P + "ana"}).raise_for_status()
+
+    tries = [
+        core.patch(f"{url}/{note}", json={"actor": P + "ben", "body": "Nothing to see."}),
+        core.patch(f"{url}/{note}", json={"actor": P + "ben", "status": "resolved"}),
+        core.delete(f"{url}/{note}", params={"actor": P + "ben"}),
+        core.patch(f"/v1/grids/{grid.json()['grid_id']}", json={"actor": P + "ana", "title": "Other"}),
+        core.put(f"/v1/spaces/{room}/verification-setting", json={"principal_id": P + "ana", "mode": "on"}),
+    ]
+    assert [r.status_code for r in tries] == [409] * len(tries), [r.text for r in tries]
+    assert _sql("select body from artifact_comment where comment_id = %s", note)[0]["body"] == "The covenant was breached."
+    for change in ("name = 'x'", "archived_at = null"):
+        with pytest.raises(psycopg.DatabaseError, match="closed"):
+            _sql(f"update space set {change} where space_id = %s", room)
+
+    listed = core.get("/v1/grids", params={"viewer": P + "ana", "space_id": room}).json()
+    assert [g["title"] for g in listed] == ["Loans"], "the record needs a closed room's data rooms"
+    assert room not in [g["space_id"] for g in core.get("/v1/grids", params={"viewer": P + "ana"}).json()]
+
+    core.post(f"/v1/spaces/{room}/exported", json={"actor": P + "ana"}).raise_for_status()
+    events = core.get("/v1/audit/events", params={"actor": P + "comp", "stream": "room_export"})
+    assert events.status_code == 200 and P + "ana" in events.text, "who took the copy is on record: " + events.text[:300]
+
+
+def test_a_closed_division_space_keeps_its_rules(core):
+    made = core.post(f"/v1/divisions/{P}desk/spaces", json={"actor": P + "head", "name": "Rules", "admission": [[P + "g"]]}).json()["space_id"]
+    core.post(f"/v1/spaces/{made}/close", json={"actor": P + "head"}).raise_for_status()
+    r = core.patch(f"/v1/spaces/{made}/admission", json={"actor": P + "head", "admission": [[P + "g"], [P + "g", P + "h"]]})
+    assert r.status_code == 409 and "closed" in r.json()["detail"]
+
+
+def test_a_message_sent_while_the_room_closes_never_lands_after(core):
+    room = _room(core, "Race")
+    with psycopg.connect(os.environ["CONCLAVE_APP_DB_URL"]) as closing:
+        closing.execute("select 1 from space where space_id = %s for update", (room,))
+        closing.execute("update space set archived_at = now(), closed_by = %s where space_id = %s", (P + "ana", room))
+        out = []
+
+        def late():
+            try:
+                _sql("insert into memory (memory_id, space_id, epoch, title, body, created_by) values ('rsf_late', %s, 1, 'a', 'b', %s)", room, P + "ana")
+                out.append("landed")
+            except psycopg.DatabaseError as exc:
+                out.append(exc.sqlstate)
+
+        t = threading.Thread(target=late)
+        t.start()
+        t.join(0.5)
+        assert t.is_alive(), f"it waits for the closing to finish: {out}"
+        closing.commit()
+        t.join(10)
+    assert out == ["CL001"]
+
+
+def test_strange_costs_and_months_do_no_harm(core):
+    room = _room(core, "Costly")
+    task = _ask(core, room).json()["task_id"]
+    core.put("/v1/spend/caps", json={"actor": P + "super", "scope_id": "*", "monthly_usd": 1_000_000}).raise_for_status()
+    try:
+        _sql("update task set status = 'done', usage = %s where task_id = %s", json.dumps({"cost_usd": "n/a", "models": {"m": {"cost_usd": None}}}), task)
+        assert _ask(core, room).status_code in (200, 201)
+        assert core.get("/v1/spend", params={"viewer": P + "super"}).status_code == 200
+        for month in ("9999-12", "0001-01", "2026-13"):
+            assert core.get("/v1/spend", params={"viewer": P + "super", "month": month}).status_code == 400
+    finally:
+        core.put("/v1/spend/caps", json={"actor": P + "super", "scope_id": "*", "monthly_usd": None}).raise_for_status()
+
+
+def test_files_read_again_after_an_upgrade_wait_for_new_ones(core):
+    room = _room(core, "Queue")
+    old, new = _file(core, room, "Old.pdf"), _file(core, room, "New.pdf")
+    _sql("update file_text set state = 'ready' where state <> 'ready'")
+    _sql(
+        """insert into file_text (artifact_id, space_id, state, later, created_at)
+           values (%s, %s, 'waiting', true, now() - interval '1 year'), (%s, %s, 'waiting', false, now())
+           on conflict (artifact_id) do update set state = 'waiting', later = excluded.later, created_at = excluded.created_at""",
+        old, room, new, room,
+    )  # fmt: skip
+    got = [core.post("/v1/file-text/claim", json={}).json()["file"]["artifact_id"] for _ in range(2)]
+    assert got == [new, old]
+
+
+def test_a_reached_cap_also_stops_work_in_the_background(core):
+    room = _room(core, "Capped")
+    art = _file(core, room)
+    core.put("/v1/spend/caps", json={"actor": P + "super", "scope_id": "*", "monthly_usd": 0}).raise_for_status()
+    try:
+        question = {"title": "Law", "question": "Which law governs?", "answer_type": "text"}
+        grid = core.post(f"/v1/spaces/{room}/grids", json={"created_by": P + "ana", "title": "Loans", "questions": [question], "artifact_ids": [art]})
+        assert grid.status_code == 201, grid.text
+        core.post("/v1/launches/claim", json={"limit": 10}).raise_for_status()
+        assert not _sql("select 1 from task where space_id = %s", room)
+        [cell] = _sql("select state, error from grid_cell where grid_id = %s", grid.json()["grid_id"])
+        assert cell["state"] == "failed" and "spending cap" in cell["error"], cell
+    finally:
+        core.put("/v1/spend/caps", json={"actor": P + "super", "scope_id": "*", "monthly_usd": None}).raise_for_status()

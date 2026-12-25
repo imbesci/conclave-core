@@ -413,6 +413,7 @@ _GLOBAL_GOVERNANCE_STREAMS: frozenset[str] = frozenset({
     "spend_cap",
     "room_keeping",
     "legal_hold",
+    "room_export",
     "file_source",
     "entitlement_event",
     "barrier_conflict",

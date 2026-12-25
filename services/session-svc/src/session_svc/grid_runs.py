@@ -278,7 +278,7 @@ def _end_run(
     return True
 
 
-_HOPELESS = ("not in this space", "account is inactive", "archived")
+_HOPELESS = ("not in this space", "account is inactive", "archived", "room is closed", "spending cap")
 
 
 def _plain_error(outcome: Outcome) -> str:
@@ -290,6 +290,8 @@ def _plain_error(outcome: Outcome) -> str:
         "not in this space": "The person who asked is no longer in this space, so agents can't answer for them.",
         "account is inactive": "The person who asked no longer has an active account.",
         "archived": "This session is archived. Unarchive it to carry on.",
+        "room is closed": "This room is closed.",
+        "spending cap": "This month's spending cap has been reached. Ask again once an admin has raised it.",
         "too large": "The agent's answers were too long to save.",
         "token": "The agent ran out of its reading limit before it finished this file.",
         "budget": "The agent ran out of its reading limit before it finished this file.",

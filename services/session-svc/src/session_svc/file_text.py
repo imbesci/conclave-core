@@ -204,7 +204,8 @@ def build_file_text_router(db: Database) -> APIRouter:
                 select f.artifact_id from file_text f
                 where f.state = 'waiting'
                    or (f.state = 'reading' and f.claimed_at < now() - make_interval(secs => %s))
-                order by (select count(*) from file_text b where b.space_id = f.space_id and b.state = 'reading'),
+                order by f.later,
+                         (select count(*) from file_text b where b.space_id = f.space_id and b.state = 'reading'),
                          f.created_at
                 limit 1 for update of f skip locked
                 """,
@@ -409,7 +410,7 @@ def build_file_text_router(db: Database) -> APIRouter:
             conn.execute(
                 """insert into file_text (artifact_id, space_id) values (%s, %s)
                    on conflict (artifact_id) do update
-                     set state = 'waiting', error = '', notice = '', attempts = 0, finished_at = null
+                     set state = 'waiting', error = '', notice = '', attempts = 0, finished_at = null, later = false
                      where file_text.state in ('ready', 'no_text', 'failed')""",
                 (artifact_id, space_id),
             )

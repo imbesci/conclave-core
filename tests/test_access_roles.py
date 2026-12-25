@@ -180,3 +180,40 @@ def test_the_list_says_what_the_viewer_can_do(core):
     assert "already" in _make(core, "super", " twice ", ["audit.view"], 409)["detail"]
     trail = _sql("select 1 from audit_event where stream = 'access_role' limit 1")
     assert trail, "changes to roles are in the audit log"
+
+
+def test_the_first_super_admin_is_named_by_the_operator(core, monkeypatch):
+    from session_svc.access_roles_api import give_first_super_admin
+
+    def run():
+        with psycopg.connect(os.environ["CONCLAVE_APP_DB_URL"], autocommit=False, row_factory=dict_row) as conn:
+            return give_first_super_admin(conn)
+
+    held = _sql("delete from principal_role where role = 'super_admin' returning principal_id, scope_id, granted_by")
+    try:
+        assert run() is None, "nothing happens unless it is set"
+        monkeypatch.setenv("CONCLAVE_FIRST_SUPER_ADMIN", P + "nobody_yet")
+        assert run() is None
+        monkeypatch.setenv("CONCLAVE_FIRST_SUPER_ADMIN", P + "staff")
+        assert run() == P + "staff" and "roles.manage" in _perms(core, "staff")
+        monkeypatch.setenv("CONCLAVE_FIRST_SUPER_ADMIN", P + "other")
+        assert run() is None, "only while nobody is one"
+        # The directory removes them: their access ends whatever they were, and the setting is the way back in.
+        gone = core.delete(f"/scim/v2/Users/{P}staff")
+        assert gone.status_code == 204, gone.text
+        assert _perms(core, "staff") == {}
+        assert run() == P + "other"
+    finally:
+        _sql("delete from principal_role where role = 'super_admin'")
+        for r in held:
+            _sql("insert into principal_role (principal_id, role, scope_id, granted_by) values (%s, 'super_admin', %s, %s)",
+                 r["principal_id"], r["scope_id"], r["granted_by"])  # fmt: skip
+
+
+def test_division_rules_for_the_whole_firm_are_all_listed(core):
+    role = _make(core, "super", "Rule keeper", ["policies.division"])
+    assert _give(core, "super", role["role_id"], "other").status_code == 200
+    rule = {"actor": P + "other", "name": "Desk rule", "owner_tier": "division", "division_id": P + "credit",
+            "tool_pattern": "email.send", "stages": [{"role": "requester"}]}  # fmt: skip
+    assert core.post("/v1/approval-policies", json=rule).status_code in (200, 201)
+    assert "Desk rule" in [r["name"] for r in core.get("/v1/approval-policies", params={"viewer": P + "other"}).json()]

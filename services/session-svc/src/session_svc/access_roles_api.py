@@ -7,6 +7,8 @@ always had to give their own role and division admin.
 
 from __future__ import annotations
 
+import logging
+import os
 import re
 from typing import Literal
 
@@ -17,10 +19,12 @@ from pydantic import BaseModel, Field
 
 from .config_common import _is_internal_system_caller, _require_active, principal_roles
 from .helpers import new_id
+from .jobs import periodic
 from .permissions import BY_ID, CATALOG, can, can_any
 
 BuiltInRole = Literal["super_admin", "platform_admin", "division_admin", "compliance_admin"]
 _ALWAYS_ONE_DIVISION = "division_admin"
+log = logging.getLogger("conclave.access")
 
 
 class RoleGrantIn(BaseModel):
@@ -191,6 +195,34 @@ def _take(conn, role: dict, principal_id: str, scope_id: str, actor: str, *, int
                  select 1 from principal_role where principal_id = %s and role = 'compliance_admin')""",
             (principal_id, principal_id),
         )
+
+
+@periodic("first_super_admin", seconds=30)
+def give_first_super_admin(conn) -> str | None:
+    """Make the person named in CONCLAVE_FIRST_SUPER_ADMIN (id or sign-in name) super admin while nobody active is one.
+
+    This is how a new firm starts, and the way back in if the last super admin leaves the company.
+    """
+    name = os.environ.get("CONCLAVE_FIRST_SUPER_ADMIN", "").strip()
+    if not name:
+        return None
+    conn.execute("select pg_advisory_xact_lock(hashtext('conclave.super_admin'))")
+    if conn.execute("select 1 from principal_permission where role_id = 'super_admin' limit 1").fetchone():
+        return None
+    person = conn.execute(
+        """select principal_id from principal where (principal_id = %(n)s or lower(upn) = lower(%(n)s)) and active and not is_service
+           order by principal_id = %(n)s desc limit 1""",
+        {"n": name},
+    ).fetchone()
+    if not person:
+        return None  # until they sign in for the first time
+    conn.execute(
+        """insert into principal_role (principal_id, role, scope_id, granted_by) values (%s, 'super_admin', '*', 'system')
+           on conflict do nothing""",
+        (person["principal_id"],),
+    )
+    log.warning("%s is now super admin: nobody was", person["principal_id"])
+    return person["principal_id"]
 
 
 def build_access_roles_router(db: Database) -> APIRouter:

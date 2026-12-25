@@ -531,19 +531,21 @@ def build_approval_policy_router(db: Database) -> APIRouter:
             my_divs = permission_scopes(conn, viewer, "policies.division")
             if not my_divs:
                 return []
+            everywhere = "*" in my_divs
             my_div_spaces = {
                 r["space_id"]
                 for r in conn.execute(
-                    "select space_id from space where division_id = any(%s)", (sorted(my_divs),)
+                    "select space_id from space where division_id = any(%s) or (%s and division_id is not null)",
+                    (sorted(my_divs), everywhere),
                 ).fetchall()
             }
             visible = []
             for r in rows:
                 if r["owner_tier"] == "division":
-                    if r["division_id"] in my_divs:
+                    if everywhere or r["division_id"] in my_divs:
                         visible.append(r)
                 else:
-                    if r["division_id"] and r["division_id"] not in my_divs:
+                    if not everywhere and r["division_id"] and r["division_id"] not in my_divs:
                         continue
                     if r["space_id"] and r["space_id"] not in my_div_spaces:
                         continue

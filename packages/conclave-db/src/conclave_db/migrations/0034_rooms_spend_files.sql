@@ -22,12 +22,15 @@ insert into room_keeping default values on conflict do nothing;
 -- The last word on "read-only": whatever route a write takes, a closed room refuses it.
 create or replace function conclave_refuse_closed_room() returns trigger language plpgsql as $$
 declare
-  sid text := case when tg_op = 'DELETE' then old.space_id else new.space_id end;
+  sid  text := case when tg_op = 'DELETE' then old.space_id else new.space_id end;
+  shut text;
 begin
   if tg_table_name = 'message' and tg_op = 'INSERT' and to_jsonb(new) ->> 'kind' = 'event' then
     return new;  -- "Someone left" is still noted
   end if;
-  if exists (select 1 from space where space_id = sid and closed_by is not null) then
+  -- Closing locks the row "for update", which waits for this lock and is waited for by it: no write lands just after.
+  select closed_by into shut from space where space_id = sid for key share;
+  if shut is not null then
     raise exception 'This room is closed, so nothing in it can be changed.' using errcode = 'CL001';
   end if;
   return case when tg_op = 'DELETE' then old else new end;
@@ -38,17 +41,44 @@ do $$
 declare t text;
 begin
   foreach t in array array['message', 'artifact', 'memory', 'artifact_comment', 'grid', 'grid_row', 'grid_column',
-                           'monitor', 'workflow_agent', 'channel_binding', 'task', 'space_member']
+                           'monitor', 'workflow_agent', 'channel_binding', 'task', 'space_member', 'space_verification']
   loop
     execute format('drop trigger if exists trg_closed_room_insert on %I', t);
     execute format('create trigger trg_closed_room_insert before insert on %I for each row execute function conclave_refuse_closed_room()', t);
   end loop;
-  foreach t in array array['message', 'artifact', 'memory', 'artifact_comment', 'grid', 'grid_row', 'grid_column']
+  foreach t in array array['message', 'artifact', 'memory', 'artifact_comment', 'grid', 'grid_row', 'grid_column', 'monitor']
   loop
     execute format('drop trigger if exists trg_closed_room_delete on %I', t);
     execute format('create trigger trg_closed_room_delete before delete on %I for each row execute function conclave_refuse_closed_room()', t);
   end loop;
+  foreach t in array array['memory', 'artifact_comment', 'space_verification']
+  loop
+    execute format('drop trigger if exists trg_closed_room_update on %I', t);
+    execute format('create trigger trg_closed_room_update before update on %I for each row execute function conclave_refuse_closed_room()', t);
+  end loop;
 end $$;
+
+-- What people wrote can't be changed either. The rest of these rows is bookkeeping that goes on after closing: a file
+-- still being read, a run being wound up, a person being removed.
+drop trigger if exists trg_closed_room_update on grid;
+create trigger trg_closed_room_update before update of title on grid
+  for each row execute function conclave_refuse_closed_room();
+drop trigger if exists trg_closed_room_update on grid_column;
+create trigger trg_closed_room_update before update of title, question, options, guidance, flag_rule, position on grid_column
+  for each row execute function conclave_refuse_closed_room();
+drop trigger if exists trg_closed_room_update on monitor;
+create trigger trg_closed_room_update before update of name, subjects, figures, conditions, tell_people on monitor
+  for each row execute function conclave_refuse_closed_room();
+drop trigger if exists trg_closed_room_update on channel_binding;
+create trigger trg_closed_room_update before update on channel_binding
+  for each row when (new.enabled and not old.enabled) execute function conclave_refuse_closed_room();
+drop trigger if exists trg_closed_room_update on space;
+create trigger trg_closed_room_update before update on space
+  for each row when (
+    old.closed_by is not null and new.closed_by is not null
+    and (new.archived_at is null
+         or (old.name, old.admission, old.label_mode, old.division_id) is distinct from (new.name, new.admission, new.label_mode, new.division_id)))
+  execute function conclave_refuse_closed_room();
 
 -- 2 ------------------------------------------------------------------------------------------------ spending caps
 create table if not exists spend_cap (
@@ -66,8 +96,9 @@ create table if not exists file_page_layout (
   lines       jsonb not null,  -- [[text, left, top, width, height], ...], as fractions of the page
   primary key (artifact_id, page)
 );
+alter table file_text add column if not exists later boolean not null default false;  -- read only when nothing new waits
 -- Scans that were given up on are read again, now that scans can be read.
-update file_text f set state = 'waiting', error = '', notice = '', attempts = 0, finished_at = null
+update file_text f set state = 'waiting', error = '', notice = '', attempts = 0, finished_at = null, later = true
 from artifact a where a.artifact_id = f.artifact_id and f.state = 'no_text' and a.kind = 'pdf' and a.uri <> '';
 
 -- 4 ------------------------------------------------------------------------------------------------ file sources

@@ -54,6 +54,7 @@ The integration suite walks the design's scenario with A {1,2,3} and B {1,2,4}: 
 | `CONCLAVE_APP_DB_IAM` | `0` | `1` = RDS IAM auth tokens instead of a password |
 | `CONCLAVE_SERVICE_AUTH` | `static` | `static` (dev shared token) or `k8s` (TokenReview) |
 | `CONCLAVE_LABEL_MODE` | `per_person` | `per_person` or `strict` intersection |
+| `CONCLAVE_FIRST_SUPER_ADMIN` | unset | Id or sign-in name of the person who becomes super admin while nobody is one. Set it for a new firm; it is also the way back in if the last super admin leaves. Super admins make roles and give them to people under Admin > Access |
 | `CONCLAVE_BROKER_KMS_KEY_ID` | unset | KMS key for signing; unset = local ES256 key file |
 | `CONCLAVE_MCP_AUDIENCE_BASE` | `https://mcp.conclave.internal/` | Token audience prefix; audience = base + server |
 | `CONCLAVE_PUBLIC_URL` | unset | Address people open Conclave at, for links in email, Slack and Teams |
