@@ -611,6 +611,8 @@ def _end_check(
 def _plain_error(error: str) -> str:
     """A run's own error in words that help; the raw text stays in the task's record."""
     low = (error or "").casefold()
+    if "spending cap" in low:
+        return "This month's spending cap has been reached."
     if "token" in low or "budget" in low or "turn" in low:
         return "The check ran out of its allowance before finishing. Watch fewer names or figures in one monitor."
     if "not in this space" in low or "inactive" in low:

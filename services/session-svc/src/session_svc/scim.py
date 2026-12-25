@@ -273,16 +273,14 @@ def _deactivate_user(conn, pid: str) -> list[dict]:
             (pid, r["group_id"]),
         )
     roles = conn.execute("delete from principal_role where principal_id = %s returning role", (pid,)).fetchall()
-    if "super_admin" in {r["role"] for r in roles} and not conn.execute(
-        "select 1 from principal_role join principal using (principal_id) where role = 'super_admin' and active limit 1"
-    ).fetchone():
-        # Someone who left must lose access whatever they were, so this is said, not refused.
-        log.error("The last super admin was removed by the directory. Set CONCLAVE_FIRST_SUPER_ADMIN to name the next one.")
     conn.execute("delete from access_role_member where principal_id = %s", (pid,))
     conn.execute(
         "update principal set active = false, can_act = false, is_compliance = false, entitlements_updated_at = now() where principal_id = %s",
         (pid,),
     )
+    if roles and not conn.execute("select 1 from principal_permission where permission = 'roles.manage' limit 1").fetchone():
+        # Someone who left must lose access whatever they were, so this is said, not refused.
+        log.error("Nobody can manage roles any more. Name the next super admin in CONCLAVE_FIRST_SUPER_ADMIN.")
     cancelled = conn.execute(
         "update task set status = 'cancelled', ended_at = now() where requested_by = %s and status = 'running' returning task_id",
         (pid,),
