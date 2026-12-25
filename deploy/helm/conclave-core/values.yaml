@@ -41,6 +41,9 @@ scim:
     # Private ALB subnets only (10.0.0.0/19, 10.0.32.0/19) — excludes Fargate sandbox subnets (10.0.128.0/18).
     albSubnetCidr: 10.0.0.0/18
 
+# Id or sign-in name of the person who becomes super admin while nobody is one.
+firstSuperAdmin: ""
+
 # Notifications outside the app. Each channel is off until it is set up here; a platform admin can switch any of them
 # off again on the Channels page. Teams and Slack are set up in conclave-edge (chatAdapter).
 notifications:

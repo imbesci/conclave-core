@@ -47,8 +47,12 @@
   value: {{ .Values.otel.endpoint | quote }}
 {{- end -}}
 
-{{/* Only the session service sends anything to people. */}}
+{{/* Settings only the session service needs: the first super admin, and sending things to people. */}}
 {{- define "conclave-core.notifyEnv" -}}
+{{- if .Values.firstSuperAdmin }}
+- name: CONCLAVE_FIRST_SUPER_ADMIN
+  value: {{ .Values.firstSuperAdmin | quote }}
+{{- end }}
 {{- with .Values.notifications }}
 {{- if .publicUrl }}
 - name: CONCLAVE_PUBLIC_URL
