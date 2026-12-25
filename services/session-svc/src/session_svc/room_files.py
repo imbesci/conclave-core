@@ -139,6 +139,12 @@ def build_room_files_router(db) -> APIRouter:
             blocked = check_tool_policy_allowed(conn, task, space, "room_files.search")
             if blocked is not None:
                 raise HTTPException(403, blocked)
+            from .features import is_feature_enabled
+
+            allow_scenario_files = is_feature_enabled(
+                conn, "calculators.agents", task["requested_by"], space_id=space["space_id"]
+            )
+            scenario_clause = "" if allow_scenario_files else "and a.kind <> 'scenario'"
             q = body.query.replace("\x00", "").strip()
             only = _only_file(conn, task)
             args: dict[str, Any] = {
@@ -148,13 +154,14 @@ def build_room_files_router(db) -> APIRouter:
                 # Never pass raw user input to to_tsquery() (M2): only safe alphanumeric terms are joined with OR.
                 "any": " | ".join([t for t in re.findall(r"[A-Za-z0-9]+", q) if len(t) >= 2][:12]),
             }  # fmt: skip
-            base = """
+            base = f"""
                 select c.chunk_id, c.artifact_id, c.page, c.ord, c.heading, c.text,
-                       a.name, a.kind, a.label_ids, a.uploaded_by, {rank} as rank
+                       a.name, a.kind, a.label_ids, a.uploaded_by, {{rank}} as rank
                 from space_file_chunk c join artifact a on a.artifact_id = c.artifact_id
                 where c.space_id = %(space)s and c.epoch >= %(low)s and c.epoch <= %(high)s
                   and a.label_ids <@ %(permitted)s::int[]
-                  and (%(art)s::text is null or c.artifact_id = %(art)s) {where}
+                  {scenario_clause}
+                  and (%(art)s::text is null or c.artifact_id = %(art)s) {{where}}
                 order by rank desc, a.created_at desc, c.ord asc limit %(k)s
             """
             rows: list[dict] = []
@@ -198,10 +205,11 @@ def build_room_files_router(db) -> APIRouter:
             if args["art"]:
                 visible_art = bool(items) or bool(
                     conn.execute(
-                        """
-                        select 1 from artifact
-                        where artifact_id = %s and space_id = %s and epoch >= %s and epoch <= %s
-                          and label_ids <@ %s::int[]
+                        f"""
+                        select 1 from artifact a
+                        where a.artifact_id = %s and a.space_id = %s and a.epoch >= %s and a.epoch <= %s
+                          and a.label_ids <@ %s::int[]
+                          {scenario_clause}
                         """,
                         (args["art"], space["space_id"], min_epoch, task["epoch"], sorted(permitted)),
                     ).fetchone()
@@ -234,6 +242,11 @@ def build_room_files_router(db) -> APIRouter:
                 or (only is not None and art["artifact_id"] != only)
             ):
                 raise HTTPException(404, "no such file in room")
+            if art["kind"] == "scenario":
+                from .features import is_feature_enabled
+
+                if not is_feature_enabled(conn, "calculators.agents", task["requested_by"], space_id=space["space_id"]):
+                    raise HTTPException(404, "no such file in room")
             last_page = max(body.page, body.to_page or body.page) if body.page is not None else None
             sheet = _escape_ilike(body.sheet.strip().replace("\x00", "")) if body.sheet else None
             chunks = conn.execute(
@@ -298,7 +311,8 @@ def build_room_files_router(db) -> APIRouter:
                 select a.artifact_id, a.name, a.kind, a.size_bytes, a.page_count, a.uploaded_by, a.meta,
                        coalesce(f.state, 'ready') as text_state, coalesce(f.notice, '') as notice
                 from artifact a left join file_text f using (artifact_id)
-                where a.space_id = %(space)s and a.uploaded_by is not null and a.epoch >= %(low)s and a.epoch <= %(high)s
+                where a.space_id = %(space)s and a.uploaded_by is not null and a.kind <> 'scenario'
+                  and a.epoch >= %(low)s and a.epoch <= %(high)s
                   and a.label_ids <@ %(permitted)s::int[]
                   and (%(only)s::text is null or a.artifact_id = %(only)s)
                 order by a.created_at desc

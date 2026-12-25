@@ -628,9 +628,45 @@ def build_approvals_router(db: Database) -> APIRouter:
                                 "can_decide": True,
                             }
                         )
+            # Pending calculator promotion requests this person can decide right now (metadata only — never fetch snapshots).
+            from .calculator_library import can_decide_promotion_stage
+            from .calculator_library_api import _scope_label
+            from .features import is_feature_enabled
+
+            calculator_promotions = []
+            if is_feature_enabled(conn, "calculators", principal_id):
+                pending_cpr_rows = conn.execute(
+                    """
+                    select r.request_id, r.request_kind, r.source_calc_id, r.source_version,
+                           r.target_scope, r.target_space_id, r.target_group_id, r.target_division_id,
+                           r.target_slug, r.target_calc_id, r.desired_agent_discoverable,
+                           r.title, r.description, r.when_to_use, r.category, r.tags,
+                           r.document_sha256, r.test_results, r.rationale, r.requested_by,
+                           r.workflow_id, r.stages, r.current_stage, r.allow_self_approve,
+                           r.reminder_hours, r.ttl_hours, r.status, r.decision_reason,
+                           r.applied_calc_id, r.applied_version, r.applied_at,
+                           r.created_at, r.updated_at, p.display_name as requested_by_name
+                    from calculator_promotion_request r
+                    left join principal p on p.principal_id = r.requested_by
+                    where r.status = 'pending'
+                    order by r.created_at desc
+                    limit 100
+                    """
+                ).fetchall()
+                for cr in pending_cpr_rows:
+                    crd = dict(cr)
+                    if can_decide_promotion_stage(conn, crd, principal_id)[0]:
+                        calculator_promotions.append(
+                            {
+                                **crd,
+                                "target_scope_label": _scope_label(conn, crd),
+                                "can_decide": True,
+                            }
+                        )
         return {
             "approvals": approvals,
             "feature_requests": feature_requests[:20],
+            "calculator_promotions": calculator_promotions[:20],
             "alerts": alerts,
             "finished": finished,
             "mentions": mentions,

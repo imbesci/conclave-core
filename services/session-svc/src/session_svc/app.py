@@ -19,6 +19,7 @@ from .approvals_api import _decide_approval_in_tx, build_approvals_router
 from .artifacts_api import build_artifacts_router
 from .audit import build_audit_router
 from .bridge import build_bridge_router
+from .calculator_library_api import build_calculator_library_router
 from .citations_api import build_citations_router
 from .compliance import build_compliance_router
 from .config_api import build_config_router
@@ -109,6 +110,7 @@ app.include_router(build_monitors_router(db))
 app.include_router(build_notifications_router(db))
 app.include_router(build_reviews_router(db))
 app.include_router(build_scenarios_router(db))
+app.include_router(build_calculator_library_router(db))
 app.include_router(build_diagrams_router(db))
 app.include_router(build_sandbox_router(db))
 app.include_router(build_room_closing_router(db))

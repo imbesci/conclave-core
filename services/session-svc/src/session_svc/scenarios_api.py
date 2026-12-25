@@ -141,6 +141,7 @@ def _build_meta(
     save_note: str = "",
     author_role: str | None = None,
     template_id: str | None = None,
+    extra_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     doc = model.doc
     meta: dict[str, Any] = {
@@ -162,6 +163,8 @@ def _build_meta(
         meta["author_role"] = author_role
     if template_id:
         meta["template_id"] = template_id
+    if extra_meta:
+        meta.update(extra_meta)
     return meta
 
 
@@ -181,6 +184,7 @@ def _insert_scenario_version(
     parent: dict[str, Any] | None = None,
     save_note: str = "",
     template_id: str | None = None,
+    extra_meta: dict[str, Any] | None = None,
     post_message: bool = False,
     message_text: str | None = None,
     thread_root_id: str | None = None,
@@ -258,6 +262,7 @@ def _insert_scenario_version(
         save_note=save_note,
         author_role=author_role,
         template_id=template_id,
+        extra_meta=extra_meta,
     )
     conn.execute("select set_config('conclave.actor', %s, true)", (actor_id,))
     row = conn.execute(
@@ -816,7 +821,13 @@ class ExportExcelIn(BaseModel):
 
 
 class AgentScenarioCreateIn(BaseModel):
-    document: dict[str, Any]
+    document: dict[str, Any] | None = None
+    from_slug: str | None = Field(default=None, max_length=48)
+    from_calc_id: str | None = Field(default=None, max_length=120)
+    title: str | None = Field(default=None, max_length=160)
+    description: str | None = Field(default=None, max_length=1000)
+    defaults: dict[str, Any] | None = None
+    cases: list[dict[str, Any]] | None = None
     note: str = Field(default="", max_length=500)
 
 
@@ -861,6 +872,9 @@ def build_scenarios_router(db: Database) -> APIRouter:
         needle = (q or "").strip().casefold()
         with db.tx() as conn:
             space, mem, mine = _require_viewer_space(conn, space_id, viewer)
+            from .calculator_library import require_calculators_enabled
+
+            require_calculators_enabled(conn, viewer, space_id=space_id)
             min_ep = mem["joined_epoch"] if space["kind"] == "private" else 0
             rows = conn.execute(
                 """
@@ -944,8 +958,13 @@ def build_scenarios_router(db: Database) -> APIRouter:
 
         with db.tx() as conn:
             space, mem, mine = _require_viewer_space(conn, space_id, body.created_by)
+            from .calculator_library import require_calculators_enabled, require_user_authoring_enabled
+
+            require_calculators_enabled(conn, body.created_by, space_id=space_id)
             if space.get("archived_at") is not None:
                 raise HTTPException(409, "this session is archived")
+            if body.document is not None:
+                require_user_authoring_enabled(conn, body.created_by, space_id=space_id)
             actor = _principal(conn, body.created_by)
             if body.document is not None:
                 stamp = _server_stamp(actor)
@@ -979,6 +998,9 @@ def build_scenarios_router(db: Database) -> APIRouter:
         _reject_nul(scenario_id, viewer)
         with db.tx() as conn:
             space, mem, art, mine = _require_viewer_scenario(conn, scenario_id, viewer)
+            from .calculator_library import require_calculators_enabled
+
+            require_calculators_enabled(conn, viewer, space_id=space["space_id"])
             versions = _visible_versions(conn, space, mem, art["series_id"], mine)
             return _serialize_scenario(conn, space, art, versions, viewer=viewer)
 
@@ -999,8 +1021,13 @@ def build_scenarios_router(db: Database) -> APIRouter:
         )
         with db.tx() as conn:
             space, mem, parent, mine = _require_viewer_scenario(conn, scenario_id, body.saved_by)
+            from .calculator_library import require_calculators_enabled, require_user_authoring_enabled
+
+            require_calculators_enabled(conn, body.saved_by, space_id=space["space_id"])
             if space.get("archived_at") is not None:
                 raise HTTPException(409, "This session is archived.")
+            if body.document is not None:
+                require_user_authoring_enabled(conn, body.saved_by, space_id=space["space_id"])
             actor = _principal(conn, body.saved_by)
             parent_doc = json.loads(parent["inline_content"])
             candidate = _prepare_human_candidate(parent_doc, body)
@@ -1048,6 +1075,9 @@ def build_scenarios_router(db: Database) -> APIRouter:
         _reject_nul(scenario_id, body.viewer, body.values)
         with db.tx() as conn:
             space, _mem, art, _mine = _require_viewer_scenario(conn, scenario_id, body.viewer)
+            from .calculator_library import require_calculators_enabled
+
+            require_calculators_enabled(conn, body.viewer, space_id=space["space_id"])
             doc = json.loads(art["inline_content"])
             model = sm.load(doc)
             try:
@@ -1096,6 +1126,9 @@ def build_scenarios_router(db: Database) -> APIRouter:
         _reject_nul(scenario_id, body.saved_by, body.note, body.export_id, body.file.model_dump())
         with db.tx() as conn:
             space, _mem, art, _mine = _require_viewer_scenario(conn, scenario_id, body.saved_by)
+            from .calculator_library import require_calculators_enabled
+
+            require_calculators_enabled(conn, body.saved_by, space_id=space["space_id"])
             require_room_save(
                 conn, space, int(art["epoch"]),
                 detail="Someone joined this room after this calculator was created, so the Excel export can't be saved into it. Download it instead.",
@@ -1140,10 +1173,92 @@ def build_scenarios_router(db: Database) -> APIRouter:
         task_id: str, body: AgentScenarioCreateIn, _=AgentsOrCoreCaller
     ) -> dict[str, Any]:
         """Agent tool `scenarios.create`: validate, verify cited sources, evaluate base case, and store v1."""
-        _reject_nul(task_id, body.document, body.note)
+        _reject_nul(
+            task_id,
+            body.document,
+            body.from_slug,
+            body.from_calc_id,
+            body.title,
+            body.description,
+            body.defaults,
+            body.cases,
+            body.note,
+        )
         with db.tx() as conn:
-            task, space, _ep, permitted = _require_active_task(conn, task_id, "scenarios.create")
-            raw_doc = deepcopy(body.document)
+            task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.create")
+            template_ref: str | None = None
+            extra_meta: dict[str, Any] | None = None
+            lib_labels: set[int] = set()
+            if body.from_slug or body.from_calc_id:
+                from .calculator_library import visible_library_for_task
+
+                visible = visible_library_for_task(
+                    conn, task, space, only_discoverable=True, min_ep=min_ep, permitted=permitted
+                )
+                match = None
+                if body.from_calc_id:
+                    match = next((c for c in visible if c["calc_id"] == body.from_calc_id), None)
+                elif body.from_slug:
+                    want = body.from_slug.strip().lower().lstrip("/")
+                    match = next((c for c in visible if c["slug"] == want), None)
+                if not match:
+                    raise HTTPException(404, "discoverable library calculator not found in this space")
+                raw_doc = deepcopy(
+                    match["document"] if isinstance(match["document"], dict) else json.loads(match["document"])
+                )
+                template_ref = match["slug"]
+                extra_meta = {
+                    "library_calc_id": match["calc_id"],
+                    "library_version": int(match["active_version"]),
+                    "library_sha256": match["document_sha256"],
+                }
+                lib_labels = set(match.get("label_ids") or [])
+                log_reads(
+                    conn,
+                    task,
+                    "scenarios",
+                    [
+                        (
+                            f"{match['calc_id']}@v{match['active_version']}",
+                            sorted(lib_labels),
+                            {
+                                "kind": "library_instantiate",
+                                "slug": match["slug"],
+                                "scope": match["scope"],
+                                "version": int(match["active_version"]),
+                                "sha256": match["document_sha256"],
+                                "title": match["title"],
+                            },
+                        )
+                    ],
+                )
+                if body.title and body.title.strip():
+                    raw_doc["title"] = body.title.strip()
+                if body.description and body.description.strip():
+                    raw_doc["description"] = body.description.strip()
+                if body.defaults:
+                    known_inputs = {inp["name"] for inp in raw_doc.get("inputs") or [] if isinstance(inp, dict) and inp.get("name")}
+                    unknown_keys = sorted(k for k in body.defaults if k not in known_inputs)
+                    if unknown_keys:
+                        raise HTTPException(
+                            422,
+                            {
+                                "message": f"unknown input default(s): {', '.join(unknown_keys)}",
+                                "problems": [f"defaults.{k}: unknown input for calculator '{match['slug']}'" for k in unknown_keys],
+                            },
+                        )
+                    for inp in raw_doc.get("inputs") or []:
+                        if inp["name"] in body.defaults:
+                            inp["default"] = body.defaults[inp["name"]]
+                if body.cases is not None:
+                    raw_doc["cases"] = deepcopy(body.cases)
+            elif body.document is not None:
+                from .calculator_library import require_user_authoring_enabled
+
+                require_user_authoring_enabled(conn, task["requested_by"], space_id=space["space_id"])
+                raw_doc = deepcopy(body.document)
+            else:
+                raise HTTPException(400, "provide either document, from_slug, or from_calc_id")
             _strip_client_stamps(raw_doc, strip_sources=False)
             try:
                 doc, warnings = sm.normalise(raw_doc)
@@ -1157,7 +1272,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
             warnings = [*warnings, *src_warnings]
             _scan_doc_dlp(conn, doc, body.note)
             model = sm.load(doc)
-            lids = sorted(set(_task_taint_labels(conn, task, space)) | extra_labels)
+            lids = sorted(set(_task_taint_labels(conn, task, space)) | extra_labels | lib_labels)
             if not label_set_readable(lids, permitted):
                 raise HTTPException(403, "task labels exceed current room epoch")
             eff_epoch, lids, root_id = effective_thread_visibility(
@@ -1176,6 +1291,8 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 task_id=task_id,
                 author_role=task["agent_role"],
                 save_note=body.note,
+                template_id=template_ref,
+                extra_meta=extra_meta,
                 thread_root_id=root_id,
             )
             run = model.run()
@@ -1259,6 +1376,13 @@ def build_scenarios_router(db: Database) -> APIRouter:
         # Phase 1: check visibility and commit parent taint before validating edits (so failed probes cannot read without taint).
         with db.tx() as conn:
             task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.update")
+            if body.document is not None or any(
+                getattr(body, f) is not None
+                for f in ("periods", "inputs", "tables", "formulas", "outputs", "sensitivity", "charts")
+            ):
+                from .calculator_library import require_user_authoring_enabled
+
+                require_user_authoring_enabled(conn, task["requested_by"], space_id=space["space_id"])
             parent = conn.execute(
                 "select * from artifact where artifact_id = %s and space_id = %s and kind = %s",
                 (scenario_id, space["space_id"], SCENARIO_KIND),
@@ -1297,6 +1421,13 @@ def build_scenarios_router(db: Database) -> APIRouter:
         # Phase 2: re-check task/epoch atomically, validate, check sources/DLP, lock series, and insert v(N+1).
         with db.tx() as conn:
             task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.update")
+            if body.document is not None or any(
+                getattr(body, f) is not None
+                for f in ("periods", "inputs", "tables", "formulas", "outputs", "sensitivity", "charts")
+            ):
+                from .calculator_library import require_user_authoring_enabled
+
+                require_user_authoring_enabled(conn, task["requested_by"], space_id=space["space_id"])
             parent = conn.execute(
                 "select * from artifact where artifact_id = %s and space_id = %s and kind = %s",
                 (parent_art_id, space["space_id"], SCENARIO_KIND),

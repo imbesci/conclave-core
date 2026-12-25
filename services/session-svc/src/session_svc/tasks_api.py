@@ -51,7 +51,6 @@ from .viewer_access import (
 )
 from .workflows_api import finalize_workflow_run
 
-
 MAX_ATTACHED_ARTIFACTS = 50
 
 

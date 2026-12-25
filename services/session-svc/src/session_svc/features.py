@@ -75,6 +75,21 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         tool_patterns=("scenarios.*",),
     ),
     FeatureSpec(
+        "calculators.agents",
+        "workspaces",
+        "Agent calculator use & discovery",
+        "Allow agents to discover, list, run, create, and update calculators.",
+        parent_key="calculators",
+        tool_patterns=("scenarios.*",),
+    ),
+    FeatureSpec(
+        "calculators.user_authoring",
+        "workspaces",
+        "User-created calculators",
+        "Allow users to create calculators from scratch, edit formulas and structure, and submit calculators for shared approval.",
+        parent_key="calculators",
+    ),
+    FeatureSpec(
         "diagrams",
         "workspaces",
         "Diagrams",
