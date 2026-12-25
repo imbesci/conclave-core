@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import ipaddress
+import os
 import re
+import socket
 from typing import Any
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from conclave_contracts import server_of_tool, tool_matches
@@ -14,6 +18,81 @@ from fastapi import HTTPException
 from .compliance import expire_wall_crossings, has_active_wall_crossing
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
+_SERVER_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,48}$")
+_BUILTIN_MCP_SERVERS = frozenset({"store1", "docs", "crm", "actions", "sandbox"})
+_RESERVED_CONNECTOR_IDS = frozenset(
+    {
+        "room_files",
+        "grids",
+        "scenarios",
+        "monitors",
+        "artifacts",
+        "skills",
+        "memory",
+        "history",
+        "delegate",
+        "tool_search",
+        "codemode",
+    }
+)
+_BLOCKED_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "169.254.169.254", "fd00:ec2::254"})
+
+
+def validate_connector_url(raw: str, *, resolve_dns: bool = False) -> str:
+    """Validate an MCP connector URL and block cloud metadata / link-local SSRF targets."""
+    url = (raw or "").strip()
+    if not url:
+        return ""
+    if len(url) > 1000:
+        raise HTTPException(400, "connector URL is too long (max 1000 chars)")
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise HTTPException(400, "connector URL must use http:// or https://")
+    if parsed.username or parsed.password:
+        raise HTTPException(400, "connector URL must not contain embedded credentials; store a write-only secret instead")
+    if parsed.fragment:
+        raise HTTPException(400, "connector URL must not contain a fragment")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise HTTPException(400, "connector URL must include a hostname")
+    if host in _BLOCKED_METADATA_HOSTS:
+        raise HTTPException(400, f"connector host {host!r} is not allowed")
+
+    def _check_ip(ip_text: str) -> None:
+        ip = ipaddress.ip_address(ip_text)
+        if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+            raise HTTPException(400, f"connector address {ip_text!r} is not allowed")
+
+    try:
+        _check_ip(host)
+    except ValueError:
+        pass
+    is_k8s = os.environ.get("CONCLAVE_SERVICE_AUTH", "static") == "k8s"
+    allow_http = os.environ.get("CONCLAVE_CONNECTOR_ALLOW_HTTP", "").strip().lower() in ("1", "true", "yes")
+    is_cluster_dns = host.endswith((".svc", ".svc.cluster.local"))
+    if is_k8s and parsed.scheme != "https" and not (allow_http or is_cluster_dns):
+        raise HTTPException(400, "connector URL must use https:// in production (or internal .svc cluster DNS)")
+    if resolve_dns:
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise HTTPException(400, f"could not resolve connector host {host!r}: {exc}") from exc
+        for info in infos:
+            _check_ip(str(info[4][0]))
+    return url
+
+
+def connector_permits_space(cc: dict[str, Any], space_id: str | None, division_id: str | None) -> bool:
+    if not cc.get("enabled"):
+        return False
+    scope = cc.get("rollout_scope") or "global"
+    if scope == "global":
+        return True
+    if scope == "divisions":
+        return bool(division_id and division_id in (cc.get("allowed_divisions") or []))
+    if scope == "spaces":
+        return bool(space_id and space_id in (cc.get("allowed_spaces") or []))
+    return False
 _DIVISION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_]{1,48}$")
 _SPACE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,60}$")
 _TOOL_PATTERN_RE = re.compile(r"^[a-z0-9_-]+\.(\*|[a-z0-9_-]+)$")
@@ -224,7 +303,9 @@ def check_tool_policy_allowed(
     """
     server = server_of_tool(tool)
     pc = latest_platform_config(conn)
-    if pc.get("actions_frozen") and server == "actions":
+    cc = conn.execute("select * from connector_config where server_id = %s", (server,)).fetchone()
+    is_write_connector = bool(cc and cc.get("access_mode") == "read_write") or server == "actions"
+    if pc.get("actions_frozen") and is_write_connector:
         return "outbound actions are frozen by platform policy"
     if server in (pc.get("disabled_servers") or []):
         return f"server {server} is disabled by platform policy"
@@ -249,11 +330,10 @@ def check_tool_policy_allowed(
         return "epoch ended by an entitlement change"
     if check_scope and not any(tool_matches(p, tool) for p in (task.get("scope") or [])):
         return f"{tool} is outside this agent's scope"
-    if not authorize_tool(requester, tool):
+    if not authorize_tool(requester, tool, writes=is_write_connector):
         return f"{task['requested_by']} may not use {tool}"
 
     div_id = space.get("division_id") if space else None
-    cc = conn.execute("select * from connector_config where server_id = %s", (server,)).fetchone()
     if cc:
         if not cc["enabled"]:
             return f"connector {server} is disabled"
@@ -261,7 +341,8 @@ def check_tool_policy_allowed(
             return f"connector {server} is not enabled for this division"
         if cc["rollout_scope"] == "spaces" and task["space_id"] not in (cc["allowed_spaces"] or []):
             return f"connector {server} is not enabled for this space"
-    if check_scope and div_id:
+    is_custom_connector = bool(cc and server not in _BUILTIN_MCP_SERVERS)
+    if check_scope and div_id and not is_custom_connector:
         div = conn.execute("select enabled_tools from division where division_id = %s", (div_id,)).fetchone()
         if div and div["enabled_tools"] and not all(
             any(tool_matches(p, t_name) for p in div["enabled_tools"]) for t_name in eff_tools

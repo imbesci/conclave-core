@@ -204,6 +204,151 @@ def test_platform_system_prompts_rbac_validation_merge_and_runtime(apps, cfg_wor
     assert r4.status_code == 200 and r4.json()["system_prompts"] == {}
 
 
+def test_dynamic_connectors_secrets_refresh_scope_cedar_and_write_approval(apps, cfg_world):
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    s, b = apps["session"], apps["broker"]
+    seen_auth: list[str] = []
+
+    class FakeMcpHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            seen_auth.append(self.headers.get("Authorization", ""))
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length) or b"{}")
+            method = req.get("method")
+            if method == "initialize":
+                payload = {"jsonrpc": "2.0", "id": req.get("id"), "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}}}
+            elif method == "tools/list":
+                payload = {
+                    "jsonrpc": "2.0",
+                    "id": req.get("id"),
+                    "result": {
+                        "tools": [
+                            {"name": "list_invoices", "description": "List open AP invoices", "inputSchema": {"type": "object", "properties": {}}},
+                            {"name": "post_bill", "description": "Post an approved vendor bill to ERP", "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}}},
+                        ]
+                    },
+                }
+            else:
+                self.send_response(202)
+                self.end_headers()
+                return
+            raw = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = HTTPServer(("127.0.0.1", 0), FakeMcpHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        # SSRF metadata IP and reserved namespaces are rejected.
+        assert (
+            s.post(
+                "/v1/connectors",
+                json={"actor": "cfg_plat", "server_id": "bad_meta", "display_name": "Bad", "url": "http://169.254.169.254/latest"},
+            ).status_code
+            == 400
+        )
+        assert (
+            s.post(
+                "/v1/connectors",
+                json={"actor": "cfg_plat", "server_id": "room_files", "display_name": "Reserved", "url": f"http://127.0.0.1:{port}/mcp"},
+            ).status_code
+            == 400
+        )
+
+        # Register a read_write bearer_secret dynamic connector scoped to div_credit.
+        reg = s.post(
+            "/v1/connectors",
+            json={
+                "actor": "cfg_plat",
+                "server_id": "netsuite",
+                "display_name": "NetSuite ERP",
+                "url": f"http://127.0.0.1:{port}/mcp",
+                "description": "AP invoices, vendor bills, and PO lookup",
+                "instructions": "Always verify PO match before posting a bill.",
+                "access_mode": "read_write",
+                "auth_type": "bearer_secret",
+                "enabled": True,
+                "rollout_scope": "divisions",
+                "allowed_divisions": ["div_credit"],
+                "replay_safe_tools": ["list_invoices"],
+                "timeout_seconds": 20,
+            },
+        )
+        assert reg.status_code == 200, reg.text
+        assert reg.json()["has_secret"] is False and reg.json()["access_mode"] == "read_write"
+
+        # Store write-only secret; verify plaintext is never exposed on public connector/runtime endpoints.
+        sec = s.put(
+            "/v1/connectors/netsuite/secret",
+            json={"actor": "cfg_plat", "token": "ns-super-secret-token-9999"},
+        )
+        assert sec.status_code == 200 and sec.json()["has_secret"] is True and "9999" in sec.json()["secret_hint"]
+        assert "ns-super-secret-token-9999" not in json.dumps(s.get("/v1/connectors").json())
+        assert "ns-super-secret-token-9999" not in json.dumps(s.get("/v1/config/runtime").json())
+
+        # Refresh discovers live tools via MCP Streamable HTTP using the stored bearer secret.
+        ref = s.post("/v1/connectors/netsuite/refresh", json={"actor": "cfg_plat"})
+        assert ref.status_code == 200 and ref.json()["ok"] is True
+        assert {item["name"] for item in ref.json()["tools"]} == {"list_invoices", "post_bill"}
+        assert any(a == "Bearer ns-super-secret-token-9999" for a in seen_auth)
+
+        # Ensure a baseline lead agent definition exists (version 0 so later tests' lead@1+ win) and create a division space in div_credit.
+        s.post(
+            "/v1/agent-definitions",
+            json={"role": "lead", "version": 0, "tools": ["store1.search", "actions.email_send"], "description": "lead"},
+        ).raise_for_status()
+        sp = s.post(
+            "/v1/spaces",
+            json={"kind": "division", "name": "Credit AP Desk", "division_id": "div_credit", "admission": [["cfg-cr"]], "created_by": "cfg_user"},
+        )
+        assert sp.status_code in (200, 201), sp.text
+        space_id = sp.json()["space_id"]
+        # Create a lead task -> netsuite.* is dynamically included in task.scope!
+        task = s.post("/v1/tasks", json={"space_id": space_id, "requested_by": "cfg_user", "agent_role": "lead"})
+        assert task.status_code in (200, 201), task.text
+        tid = task.json()["task_id"]
+        assert "netsuite.*" in task.json()["scope"]
+
+        # Non-replay-safe call on read_write connector fails closed into requester approval automatically!
+        gate_write = s.post(
+            "/v1/tasks/check-tool-approval",
+            json={"task_id": tid, "tool": "netsuite.post_bill", "args": {"id": "INV-100"}, "call_id": "c1"},
+        )
+        assert gate_write.status_code == 200 and gate_write.json()["status"] == "approval_required"
+        # Replay-safe read tool on the same connector runs without approval.
+        gate_read = s.post(
+            "/v1/tasks/check-tool-approval",
+            json={"task_id": tid, "tool": "netsuite.list_invoices", "args": {}, "call_id": "c2"},
+        )
+        assert gate_read.status_code == 200 and gate_read.json()["status"] == "ok"
+
+        # Broker enforces Cedar can_act for read_write connector (cfg_user has can_act=True, while read-only user fails).
+        assert b.post("/v1/task-tokens", json={"task_id": tid, "tool": "netsuite.post_bill"}).status_code == 200
+        # Platform actions_frozen kill-switch also hard-blocks read_write dynamic connectors!
+        s.post("/v1/config/platform", json={"actor": "cfg_plat", "reason": "freeze check", "actions_frozen": True}).raise_for_status()
+        try:
+            assert b.post("/v1/task-tokens", json={"task_id": tid, "tool": "netsuite.post_bill"}).status_code == 403
+        finally:
+            s.post("/v1/config/platform", json={"actor": "cfg_plat", "reason": "unfreeze check", "actions_frozen": False}).raise_for_status()
+
+        # Clean up task and connector.
+        s.post(f"/v1/tasks/{tid}/status", json={"status": "done"}).raise_for_status()
+        assert s.delete("/v1/connectors/netsuite", params={"actor": "cfg_plat"}).status_code == 200
+    finally:
+        srv.shutdown()
+
+
 def test_broker_kill_switches_connector_rollout_and_division_tool_ceiling(apps, cfg_world):
     s, b = apps["session"], apps["broker"]
     sp = s.post(

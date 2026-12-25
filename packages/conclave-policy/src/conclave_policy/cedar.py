@@ -97,10 +97,11 @@ def authorize_join(
     return AdmissionDecision(False, "an information barrier prevents this")
 
 
-def authorize_tool(principal: dict, tool: str) -> bool:
+def authorize_tool(principal: dict, tool: str, *, writes: bool | None = None) -> bool:
+    is_write = tool_writes(tool) if writes is None else bool(writes)
     entities = [
         _principal_entity(principal),
-        {"uid": _uid("Tool", tool), "attrs": {"writes": tool_writes(tool)}, "parents": []},
+        {"uid": _uid("Tool", tool), "attrs": {"writes": is_write}, "parents": []},
     ]
     request = {
         "principal": f'User::"{principal["principal_id"]}"',

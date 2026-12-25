@@ -127,6 +127,20 @@ class ProviderSecretDeleteIn(BaseModel):
     reason: str = Field(default="Cleared provider API key", min_length=3, max_length=500)
 
 
+class ConnectorSecretIn(BaseModel):
+    actor: str
+    token: str = Field(min_length=4, max_length=2048)
+    reason: str = Field(default="Updated connector bearer secret", min_length=3, max_length=500)
+
+
+def encrypt_connector_secret(server_id: str, secret: str) -> tuple[bytes, bytes]:
+    return _encrypt_provider_secret(f"connector:{server_id}", secret)
+
+
+def decrypt_connector_secret(server_id: str, ciphertext: bytes, nonce: bytes) -> str:
+    return _decrypt_provider_secret(f"connector:{server_id}", ciphertext, nonce)
+
+
 def build_secrets_router(db: Database) -> APIRouter:
     router = APIRouter()
 
@@ -236,5 +250,85 @@ def build_secrets_router(db: Database) -> APIRouter:
         except Exception as exc:
             raise HTTPException(500, "stored provider secret could not be decrypted") from exc
         return {"configured": True, "api_key": key}
+
+    @router.put("/v1/connectors/{server_id}/secret")
+    def put_connector_secret(server_id: str, body: ConnectorSecretIn, _=EdgeOrCoreCaller) -> dict:
+        """Store an AES-256-GCM encrypted bearer token for an external MCP connector (write-only)."""
+        cleaned = body.token.strip()
+        if len(cleaned) < 4 or any(ord(c) < 32 or c in "\r\n" for c in cleaned):
+            raise HTTPException(400, "connector token must be at least 4 printable characters without line breaks")
+        ct, nonce = encrypt_connector_secret(server_id, cleaned)
+        hint = _mask_secret_hint(cleaned)
+        with db.tx() as conn:
+            _require_platform_admin(conn, body.actor)
+            if not conn.execute("select 1 from connector_config where server_id = %s", (server_id,)).fetchone():
+                raise HTTPException(404, f"unknown connector {server_id!r}")
+            row = conn.execute(
+                """
+                insert into connector_secret (server_id, ciphertext, nonce, key_hint, updated_by, updated_at)
+                values (%s, %s, %s, %s, %s, now())
+                on conflict (server_id) do update
+                  set ciphertext = excluded.ciphertext, nonce = excluded.nonce,
+                      key_hint = excluded.key_hint, updated_by = excluded.updated_by, updated_at = now()
+                returning server_id, key_hint, updated_by, updated_at
+                """,
+                (server_id, ct, nonce, hint, body.actor),
+            ).fetchone()
+            conn.execute(
+                "update connector_config set catalog_version = catalog_version + 1, updated_at = now() where server_id = %s",
+                (server_id,),
+            )
+            conn.execute(
+                """
+                insert into audit_event (stream, record_id, op, record)
+                values ('connector_secret', %s, 'upsert', %s)
+                """,
+                (
+                    server_id,
+                    json.dumps({"server_id": server_id, "key_hint": hint, "actor": body.actor, "reason": body.reason}),
+                ),
+            )
+        return {
+            "server_id": row["server_id"],
+            "has_secret": True,
+            "secret_hint": row["key_hint"],
+            "updated_by": row["updated_by"],
+            "updated_at": row["updated_at"],
+        }
+
+    @router.delete("/v1/connectors/{server_id}/secret")
+    def delete_connector_secret(server_id: str, actor: str, _=EdgeOrCoreCaller) -> dict:
+        with db.tx() as conn:
+            _require_platform_admin(conn, actor)
+            conn.execute("delete from connector_secret where server_id = %s", (server_id,))
+            conn.execute(
+                "update connector_config set catalog_version = catalog_version + 1, updated_at = now() where server_id = %s",
+                (server_id,),
+            )
+            conn.execute(
+                """
+                insert into audit_event (stream, record_id, op, record)
+                values ('connector_secret', %s, 'delete', %s)
+                """,
+                (server_id, json.dumps({"server_id": server_id, "actor": actor})),
+            )
+        return {"server_id": server_id, "has_secret": False, "secret_hint": ""}
+
+    @router.get("/v1/internal/connector-secrets/{server_id}")
+    def get_internal_connector_secret(server_id: str, caller: ServiceIdentity = _AGENTS_WORKER_OR_CORE) -> dict:
+        """Strictly internal secret fetch for conclave-agents-worker ONLY (never exposed to edge/data/sandbox)."""
+        if caller.name in ("edge", "conclave-edge-api", "data", "sandbox", "conclave-sandbox-mcp"):
+            raise HTTPException(403, f"service {caller.name!r} is not authorized to read connector secrets")
+        with db.tx() as conn:
+            row = conn.execute(
+                "select ciphertext, nonce from connector_secret where server_id = %s", (server_id,)
+            ).fetchone()
+        if not row:
+            return {"configured": False, "token": ""}
+        try:
+            token = decrypt_connector_secret(server_id, row["ciphertext"], row["nonce"])
+        except Exception as exc:
+            raise HTTPException(500, "stored connector secret could not be decrypted") from exc
+        return {"configured": True, "token": token}
 
     return router

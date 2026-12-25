@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
-from typing import Literal
+from typing import Any, Literal
 
+import httpx
 from conclave_db import Database
 from conclave_service import EdgeOrCoreCaller, ServiceCaller, ServiceIdentity
 from fastapi import APIRouter, HTTPException
@@ -15,6 +17,8 @@ from .config_common import (
     _NEVER_REPLAY_SAFE,
     _OPENROUTER_MODEL_ID_RE,
     _PROMPT_ROLES,
+    _RESERVED_CONNECTOR_IDS,
+    _SERVER_ID_RE,
     _is_internal_system_caller,
     _require_active,
     _require_platform_admin,
@@ -23,8 +27,10 @@ from .config_common import (
     has_role,
     latest_platform_config,
     principal_roles,
+    validate_connector_url,
 )
 from .epochs import start_new_epoch
+from .secrets_crypto import decrypt_connector_secret
 
 
 class RoleGrantIn(BaseModel):
@@ -64,12 +70,119 @@ class ConnectorIn(BaseModel):
     server_id: str
     display_name: str
     url: str = ""
+    description: str = Field(default="", max_length=500)
+    instructions: str = Field(default="", max_length=4000)
+    access_mode: Literal["read_only", "read_write"] = "read_only"
+    auth_type: Literal["broker_jwt", "bearer_secret", "none"] = "broker_jwt"
     enabled: bool = True
     rollout_scope: Literal["global", "divisions", "spaces"] = "global"
     allowed_divisions: list[str] = Field(default_factory=list)
     allowed_spaces: list[str] = Field(default_factory=list)
     replay_safe_tools: list[str] = Field(default_factory=list)
     timeout_seconds: int = Field(default=30, ge=1, le=900)
+
+
+class ConnectorRefreshIn(BaseModel):
+    actor: str
+
+
+def _parse_mcp_http_response(resp: httpx.Response) -> dict[str, Any]:
+    """Parse an MCP Streamable HTTP response (either plain JSON or text/event-stream SSE)."""
+    ctype = (resp.headers.get("content-type") or "").lower()
+    if "text/event-stream" in ctype:
+        last_payload: dict[str, Any] | None = None
+        for line in resp.text.splitlines():
+            if not line.startswith("data:"):
+                continue
+            chunk = line[5:].strip()
+            if not chunk or chunk == "[DONE]":
+                continue
+            try:
+                parsed = json.loads(chunk)
+                if isinstance(parsed, dict) and ("result" in parsed or "error" in parsed):
+                    last_payload = parsed
+            except json.JSONDecodeError:
+                continue
+        if last_payload is not None:
+            return last_payload
+        raise ValueError("MCP server returned an SSE stream with no JSON-RPC payload")
+    data = resp.json()
+    if not isinstance(data, dict):
+        raise TypeError("MCP server returned non-object JSON")
+    return data
+
+
+def _probe_mcp_tools(url: str, *, auth_header: str | None = None, timeout_seconds: int = 15) -> list[dict[str, Any]]:
+    """Connect to an MCP Streamable HTTP endpoint (initialize + tools/list) and return discovered tools."""
+    headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    if auth_header:
+        headers["Authorization"] = auth_header
+    timeout = httpx.Timeout(max(3.0, min(float(timeout_seconds), 30.0)))
+    with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+        init_resp = client.post(
+            url,
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "conclave-core", "version": "0.1.0"},
+                },
+            },
+        )
+        if init_resp.status_code >= 400:
+            raise ValueError(f"MCP initialize failed ({init_resp.status_code}): {init_resp.text[:240]}")
+        init_data = _parse_mcp_http_response(init_resp)
+        if init_data.get("error"):
+            raise ValueError(f"MCP initialize error: {init_data['error']}")
+        session_id = init_resp.headers.get("mcp-session-id")
+        if session_id:
+            headers["Mcp-Session-Id"] = session_id
+        # Best-effort initialized notification (some stateless servers ignore/202 it).
+        with contextlib.suppress(httpx.HTTPError):
+            client.post(url, headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+        list_resp = client.post(
+            url,
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        )
+        if list_resp.status_code >= 400:
+            raise ValueError(f"MCP tools/list failed ({list_resp.status_code}): {list_resp.text[:240]}")
+        list_data = _parse_mcp_http_response(list_resp)
+        if list_data.get("error"):
+            raise ValueError(f"MCP tools/list error: {list_data['error']}")
+        raw_tools = (list_data.get("result") or {}).get("tools") or []
+        out: list[dict[str, Any]] = []
+        for item in raw_tools[:250]:
+            if not isinstance(item, dict) or not item.get("name"):
+                continue
+            out.append(
+                {
+                    "name": str(item["name"])[:120],
+                    "description": str(item.get("description") or "")[:600],
+                    "inputSchema": item.get("inputSchema") if isinstance(item.get("inputSchema"), dict) else {},
+                }
+            )
+        return out
+
+
+def _select_connectors_with_secret_meta(conn) -> list[dict]:
+    return conn.execute(
+        """
+        select c.*,
+               (s.server_id is not null) as has_secret,
+               coalesce(s.key_hint, '') as secret_hint
+        from connector_config c
+        left join connector_secret s using (server_id)
+        order by c.server_id
+        """
+    ).fetchall()
 
 
 def build_platform_config_router(db: Database) -> APIRouter:
@@ -312,10 +425,10 @@ def build_platform_config_router(db: Database) -> APIRouter:
         """Read-only runtime config snapshot consumed by conclave-agents, conclave-data, and conclave-sandbox (no secrets)."""
         with db.tx() as conn:
             pc = latest_platform_config(conn)
-            connectors = conn.execute("select * from connector_config order by server_id").fetchall()
+            connectors = _select_connectors_with_secret_meta(conn)
             replay_safe = sorted(
                 {
-                    t
+                    (t if "." in t else f"{c['server_id']}.{t}")
                     for c in connectors
                     for t in (c["replay_safe_tools"] or [])
                     if not t.startswith("actions.") and t not in _NEVER_REPLAY_SAFE
@@ -354,44 +467,165 @@ def build_platform_config_router(db: Database) -> APIRouter:
 
     @router.get("/v1/connectors")
     def list_connectors(_=ServiceCaller) -> list[dict]:
-        return db.all("select * from connector_config order by server_id")
+        with db.tx() as conn:
+            return _select_connectors_with_secret_meta(conn)
 
     @router.post("/v1/connectors")
     def upsert_connector(body: ConnectorIn, caller: ServiceIdentity = EdgeOrCoreCaller) -> dict:
+        sid = body.server_id.strip().lower()
+        if not _SERVER_ID_RE.fullmatch(sid) or sid in _RESERVED_CONNECTOR_IDS:
+            raise HTTPException(
+                400,
+                f"invalid server_id {body.server_id!r}: use lowercase letters, digits, '-' or '_', and avoid built-in namespaces",
+            )
+        clean_url = validate_connector_url(body.url)
         # Never allow external action or mutating sandbox tools to be marked replay-safe.
-        for t in body.replay_safe_tools:
-            if t.startswith("actions.") or t in _NEVER_REPLAY_SAFE or body.server_id == "actions":
+        clean_replay: list[str] = []
+        for raw_t in body.replay_safe_tools:
+            t = raw_t.strip()
+            if not t:
+                continue
+            full_t = t if "." in t else f"{sid}.{t}"
+            if full_t.startswith("actions.") or full_t in _NEVER_REPLAY_SAFE or sid == "actions":
                 raise HTTPException(400, f"tool {t!r} cannot be marked replay_safe")
+            if full_t not in clean_replay:
+                clean_replay.append(full_t)
         with db.tx() as conn:
             if not _is_internal_system_caller(caller, body.actor):
                 _require_platform_admin(conn, body.actor)
-            row = conn.execute(
+            conn.execute(
                 """
                 insert into connector_config (
-                  server_id, display_name, url, enabled, rollout_scope, allowed_divisions,
-                  allowed_spaces, replay_safe_tools, timeout_seconds, updated_by
+                  server_id, display_name, url, description, instructions, access_mode, auth_type,
+                  enabled, rollout_scope, allowed_divisions, allowed_spaces, replay_safe_tools,
+                  timeout_seconds, catalog_version, updated_by
                 )
-                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, %s)
                 on conflict (server_id) do update
-                  set display_name = excluded.display_name, url = excluded.url, enabled = excluded.enabled,
-                      rollout_scope = excluded.rollout_scope, allowed_divisions = excluded.allowed_divisions,
-                      allowed_spaces = excluded.allowed_spaces, replay_safe_tools = excluded.replay_safe_tools,
-                      timeout_seconds = excluded.timeout_seconds, updated_by = excluded.updated_by, updated_at = now()
-                returning *
+                  set display_name = excluded.display_name,
+                      url = excluded.url,
+                      description = excluded.description,
+                      instructions = excluded.instructions,
+                      access_mode = excluded.access_mode,
+                      auth_type = excluded.auth_type,
+                      enabled = excluded.enabled,
+                      rollout_scope = excluded.rollout_scope,
+                      allowed_divisions = excluded.allowed_divisions,
+                      allowed_spaces = excluded.allowed_spaces,
+                      replay_safe_tools = excluded.replay_safe_tools,
+                      timeout_seconds = excluded.timeout_seconds,
+                      catalog_version = connector_config.catalog_version + 1,
+                      updated_by = excluded.updated_by,
+                      updated_at = now()
                 """,
                 (
-                    body.server_id,
-                    body.display_name,
-                    body.url,
+                    sid,
+                    body.display_name.strip() or sid,
+                    clean_url,
+                    body.description.strip(),
+                    body.instructions.strip(),
+                    body.access_mode,
+                    body.auth_type,
                     body.enabled,
                     body.rollout_scope,
                     body.allowed_divisions,
                     body.allowed_spaces,
-                    body.replay_safe_tools,
+                    clean_replay,
                     body.timeout_seconds,
                     body.actor,
                 ),
+            )
+            row = conn.execute(
+                """
+                select c.*, (s.server_id is not null) as has_secret, coalesce(s.key_hint, '') as secret_hint
+                from connector_config c left join connector_secret s using (server_id)
+                where c.server_id = %s
+                """,
+                (sid,),
             ).fetchone()
         return row
+
+    @router.delete("/v1/connectors/{server_id}")
+    def delete_connector(server_id: str, actor: str, _=EdgeOrCoreCaller) -> dict:
+        with db.tx() as conn:
+            _require_platform_admin(conn, actor)
+            cur = conn.execute("delete from connector_config where server_id = %s returning server_id", (server_id,)).fetchone()
+            if not cur:
+                raise HTTPException(404, f"unknown connector {server_id!r}")
+        return {"deleted": True, "server_id": server_id}
+
+    @router.post("/v1/connectors/{server_id}/refresh")
+    def refresh_connector_catalog(server_id: str, body: ConnectorRefreshIn, _=EdgeOrCoreCaller) -> dict:
+        """Probe the connector's MCP endpoint, refresh its cached tool catalog, and bump catalog_version."""
+        with db.tx() as conn:
+            _require_platform_admin(conn, body.actor)
+            cc = conn.execute("select * from connector_config where server_id = %s", (server_id,)).fetchone()
+            if not cc:
+                raise HTTPException(404, f"unknown connector {server_id!r}")
+            url = (cc.get("url") or "").strip()
+            if not url:
+                raise HTTPException(400, f"connector {server_id!r} has no endpoint URL configured")
+            url = validate_connector_url(url, resolve_dns=True)
+            auth_header: str | None = None
+            if cc.get("auth_type") == "bearer_secret":
+                sec = conn.execute(
+                    "select ciphertext, nonce from connector_secret where server_id = %s", (server_id,)
+                ).fetchone()
+                if not sec:
+                    raise HTTPException(
+                        400,
+                        f"connector {server_id!r} uses bearer_secret authentication but no secret is stored",
+                    )
+                auth_header = f"Bearer {decrypt_connector_secret(server_id, sec['ciphertext'], sec['nonce'])}"
+            timeout_seconds = int(cc.get("timeout_seconds") or 30)
+
+        try:
+            tools = _probe_mcp_tools(url, auth_header=auth_header, timeout_seconds=timeout_seconds)
+            error_text = ""
+        except (httpx.HTTPError, ValueError, TypeError, OSError) as exc:
+            tools = None
+            error_text = str(exc)[:500]
+
+        with db.tx() as conn:
+            if tools is not None:
+                row = conn.execute(
+                    """
+                    update connector_config
+                    set catalog_tools = %s::jsonb,
+                        catalog_version = catalog_version + 1,
+                        catalog_synced_at = now(),
+                        catalog_error = '',
+                        updated_at = now()
+                    where server_id = %s
+                    returning server_id, catalog_version, catalog_tools, catalog_synced_at, catalog_error
+                    """,
+                    (json.dumps(tools), server_id),
+                ).fetchone()
+                return {
+                    "ok": True,
+                    "server_id": row["server_id"],
+                    "catalog_version": row["catalog_version"],
+                    "tools": row["catalog_tools"],
+                    "catalog_synced_at": row["catalog_synced_at"],
+                    "error": "",
+                }
+            row = conn.execute(
+                """
+                update connector_config
+                set catalog_error = %s,
+                    updated_at = now()
+                where server_id = %s
+                returning server_id, catalog_version, catalog_tools, catalog_synced_at, catalog_error
+                """,
+                (error_text, server_id),
+            ).fetchone()
+            return {
+                "ok": False,
+                "server_id": row["server_id"],
+                "catalog_version": row["catalog_version"],
+                "tools": row["catalog_tools"] or [],
+                "catalog_synced_at": row["catalog_synced_at"],
+                "error": error_text,
+            }
 
     return router

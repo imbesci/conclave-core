@@ -180,6 +180,8 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
                     "select * from epoch where space_id = %s and epoch = %s",
                     (task["space_id"], task["epoch"]),
                 ).fetchone()
+        cc = conn.execute("select * from connector_config where server_id = %s", (server,)).fetchone()
+        is_write_connector = bool(cc and cc.get("access_mode") == "read_write") or server == "actions"
         if task["status"] != "running":
             denial = f"task is {task['status']}"
         elif not requester.get("active", True):
@@ -188,7 +190,7 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
             denial = "epoch ended by an entitlement change"
         elif not any(tool_matches(p, req.tool) for p in task["scope"]):
             denial = f"{req.tool} is outside this agent's scope"
-        elif not authorize_tool(requester, req.tool):
+        elif not authorize_tool(requester, req.tool, writes=is_write_connector):
             denial = f"{task['requested_by']} may not use {req.tool}"
         eff_tools = [req.tool]
         if req.tool == "sandbox.snapshot":
@@ -197,7 +199,7 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
             # Enforce live platform kill-switches, connector rollout scopes, and division tool ceilings.
             pc = conn.execute("select * from platform_config order by version desc limit 1").fetchone()
             if pc:
-                if pc.get("actions_frozen") and server == "actions":
+                if pc.get("actions_frozen") and is_write_connector:
                     denial = "outbound actions are frozen by platform policy"
                 elif server in (pc.get("disabled_servers") or []):
                     denial = f"server {server} is disabled by platform policy"
@@ -210,7 +212,6 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
         if not denial:
             space_row = conn.execute("select space_id, division_id from space where space_id = %s", (task["space_id"],)).fetchone()
             div_id = space_row.get("division_id") if space_row else None
-            cc = conn.execute("select * from connector_config where server_id = %s", (server,)).fetchone()
             if cc:
                 if not cc["enabled"]:
                     denial = f"connector {server} is disabled"
@@ -218,7 +219,8 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
                     denial = f"connector {server} is not enabled for this division"
                 elif cc["rollout_scope"] == "spaces" and task["space_id"] not in (cc["allowed_spaces"] or []):
                     denial = f"connector {server} is not enabled for this space"
-            if not denial and div_id:
+            is_custom_connector = bool(cc and server not in {"store1", "docs", "crm", "actions", "sandbox"})
+            if not denial and div_id and not is_custom_connector:
                 div = conn.execute("select enabled_tools from division where division_id = %s", (div_id,)).fetchone()
                 if div and div["enabled_tools"] and not all(
                     any(tool_matches(p, t_name) for p in div["enabled_tools"]) for t_name in eff_tools

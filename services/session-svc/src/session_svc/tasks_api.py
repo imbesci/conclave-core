@@ -24,6 +24,7 @@ from .bridge import publish_space_answer_to_bridges
 from .citations_api import _task_sources
 from .compliance import expire_wall_crossings
 from .config_api import latest_platform_config
+from .config_common import _BUILTIN_MCP_SERVERS, connector_permits_space
 from .epochs import epoch_info, members
 from .helpers import (
     _context_label_set,
@@ -133,7 +134,21 @@ def _create_task_in_tx(
         if thread_root_id:
             require_thread(conn, space, thread_root_id, None if requester.get("is_service") else requested_by)
         epoch = space["current_epoch"]
-        scope = sorted(definition["tools"])
+        scope_set = set(definition["tools"])
+        # Dynamically include enabled custom MCP connectors permitted for this space/division on lead runs
+        # so admins can register new remote MCP servers without code edits or restarts.
+        if agent_role == "lead":
+            disabled_servers = set(pc.get("disabled_servers") or [])
+            div_id = space.get("division_id")
+            for cc in conn.execute(
+                "select * from connector_config where enabled = true and url <> ''"
+            ).fetchall():
+                sid = cc["server_id"]
+                if sid in _BUILTIN_MCP_SERVERS or sid in disabled_servers:
+                    continue
+                if connector_permits_space(cc, space_id, div_id):
+                    scope_set.add(f"{sid}.*")
+        scope = sorted(scope_set)
         if allowed_tools:
             scope = intersect_scope(allowed_tools, scope)
         root = None

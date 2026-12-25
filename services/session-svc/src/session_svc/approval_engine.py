@@ -139,6 +139,24 @@ def evaluate_approval_policies(
                     {"role": role, **({"division_id": div} if role == "division_admin" else {})}
                 )
 
+    # Fail-closed default: write-capable dynamic MCP connectors require requester approval unless the tool
+    # is explicitly marked replay-safe (read-only) or an explicit policy already requires stricter stages.
+    server = server_of_tool(tool)
+    if not combined_stages and server != "actions":
+        cc = conn.execute("select * from connector_config where server_id = %s", (server,)).fetchone()
+        if cc and cc.get("access_mode") == "read_write":
+            leaf = tool.split(".", 1)[-1]
+            safe_list = set(cc.get("replay_safe_tools") or [])
+            if tool not in safe_list and leaf not in safe_list:
+                matched.append(
+                    {
+                        "policy_id": None,
+                        "name": f"{cc.get('display_name') or server} write approval",
+                        "owner_tier": "platform",
+                    }
+                )
+                combined_stages.append({"role": "requester"})
+
     return {
         "required": len(combined_stages) > 0,
         "matched_policies": matched,
