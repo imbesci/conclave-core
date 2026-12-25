@@ -134,6 +134,76 @@ def test_scoped_admin_rbac_and_ceiling_enforcement(apps, cfg_world):
     )
 
 
+def test_platform_system_prompts_rbac_validation_merge_and_runtime(apps, cfg_world):
+    s = apps["session"]
+    # Compliance admin cannot update system prompts.
+    assert (
+        s.post(
+            "/v1/config/platform",
+            json={"actor": "cfg_comp", "reason": "nope", "system_prompts": {"lead": "Custom"}},
+        ).status_code
+        == 403
+    )
+    # Unknown role or oversized prompt is rejected.
+    assert (
+        s.post(
+            "/v1/config/platform",
+            json={"actor": "cfg_plat", "reason": "bad role", "system_prompts": {"bogus": "hi"}},
+        ).status_code
+        == 400
+    )
+    assert (
+        s.post(
+            "/v1/config/platform",
+            json={"actor": "cfg_plat", "reason": "too long", "system_prompts": {"lead": "x" * 32_001}},
+        ).status_code
+        == 400
+    )
+    # Platform admin sets lead and reviewer prompts; runtime config serves them.
+    r1 = s.post(
+        "/v1/config/platform",
+        json={
+            "actor": "cfg_plat",
+            "reason": "Set lead prompt",
+            "system_prompts": {"lead": "Answer concisely in bullet points."},
+        },
+    )
+    assert r1.status_code == 200 and r1.json()["system_prompts"] == {
+        "lead": "Answer concisely in bullet points."
+    }
+    r2 = s.post(
+        "/v1/config/platform",
+        json={
+            "actor": "cfg_plat",
+            "reason": "Add reviewer prompt",
+            "system_prompts": {"reviewer": "Check every figure."},
+        },
+    )
+    assert r2.status_code == 200 and r2.json()["system_prompts"] == {
+        "lead": "Answer concisely in bullet points.",
+        "reviewer": "Check every figure.",
+    }
+    rt = s.get("/v1/config/runtime").json()
+    assert rt["system_prompts"] == {
+        "lead": "Answer concisely in bullet points.",
+        "reviewer": "Check every figure.",
+    }
+    # Unrelated update preserves system_prompts; blank value clears only that role.
+    r3 = s.post(
+        "/v1/config/platform",
+        json={"actor": "cfg_plat", "reason": "Touch runtime", "max_task_runtime_seconds": 600},
+    )
+    assert r3.status_code == 200 and r3.json()["system_prompts"] == {
+        "lead": "Answer concisely in bullet points.",
+        "reviewer": "Check every figure.",
+    }
+    r4 = s.post(
+        "/v1/config/platform",
+        json={"actor": "cfg_plat", "reason": "Clear prompts", "system_prompts": {"lead": "   ", "reviewer": ""}},
+    )
+    assert r4.status_code == 200 and r4.json()["system_prompts"] == {}
+
+
 def test_broker_kill_switches_connector_rollout_and_division_tool_ceiling(apps, cfg_world):
     s, b = apps["session"], apps["broker"]
     sp = s.post(

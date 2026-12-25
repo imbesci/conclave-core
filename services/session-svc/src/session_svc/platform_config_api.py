@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Literal
 
 from conclave_db import Database
@@ -10,8 +11,10 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .config_common import (
+    _MAX_SYSTEM_PROMPT_CHARS,
     _NEVER_REPLAY_SAFE,
     _OPENROUTER_MODEL_ID_RE,
+    _PROMPT_ROLES,
     _is_internal_system_caller,
     _require_active,
     _require_platform_admin,
@@ -52,6 +55,7 @@ class PlatformConfigIn(BaseModel):
     disabled_tools: list[str] | None = None
     export_deny_regex: str | None = None
     verification_floor: Literal["off", "on", "required"] | None = None
+    system_prompts: dict[str, str] | None = None
     base_version: int | None = None  # the version the form was filled from
 
 
@@ -184,6 +188,18 @@ def build_platform_config_router(db: Database) -> APIRouter:
     def update_platform_config(body: PlatformConfigIn, _=EdgeOrCoreCaller) -> dict:
         if body.export_deny_regex:
             _validate_regex(body.export_deny_regex, "export_deny_regex", max_len=500)
+        if body.system_prompts is not None:
+            for role_key, text_val in body.system_prompts.items():
+                if role_key not in _PROMPT_ROLES:
+                    raise HTTPException(
+                        400,
+                        f"unknown agent role {role_key!r} in system_prompts (allowed: {', '.join(sorted(_PROMPT_ROLES))})",
+                    )
+                if len(text_val) > _MAX_SYSTEM_PROMPT_CHARS:
+                    raise HTTPException(
+                        400,
+                        f"system_prompts[{role_key!r}] exceeds maximum length ({_MAX_SYSTEM_PROMPT_CHARS} characters)",
+                    )
         with db.tx() as conn:
             _require_active(conn, body.actor)
             # Emergency kill-switches (`actions_frozen`, `disabled_servers`, `disabled_tools`, `export_deny_regex`)
@@ -206,9 +222,12 @@ def build_platform_config_router(db: Database) -> APIRouter:
                     body.max_task_runtime_seconds,
                     body.max_concurrent_tasks_per_room,
                     body.verification_floor,
+                    body.system_prompts,
                 )
             ):
-                raise HTTPException(403, "platform_admin role required for model, runtime and answer-checking settings")
+                raise HTTPException(
+                    403, "platform_admin role required for model, runtime, system-prompt and answer-checking settings"
+                )
             if (
                 body.default_label_mode == "per_person"
                 and cur["default_label_mode"] == "strict"
@@ -240,14 +259,23 @@ def build_platform_config_router(db: Database) -> APIRouter:
                         400,
                         f"invalid OpenRouter specialist_model {eff_spec!r}: use 'provider/model' format",
                     )
+            eff_prompts: dict[str, str] = {
+                k: v for k, v in dict(cur.get("system_prompts") or {}).items() if isinstance(v, str) and v.strip()
+            }
+            if body.system_prompts is not None:
+                for role_key, text_val in body.system_prompts.items():
+                    if text_val.strip():
+                        eff_prompts[role_key] = text_val
+                    else:
+                        eff_prompts.pop(role_key, None)
             row = conn.execute(
                 """
                 insert into platform_config (
                   model_provider, lead_model, specialist_model, default_label_mode, max_task_runtime_seconds,
                   max_concurrent_tasks_per_room, actions_frozen, disabled_servers, disabled_tools,
-                  export_deny_regex, verification_floor, changed_by, reason
+                  export_deny_regex, verification_floor, system_prompts, changed_by, reason
                 )
-                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)
                 returning *
                 """,
                 (
@@ -268,6 +296,7 @@ def build_platform_config_router(db: Database) -> APIRouter:
                     if body.export_deny_regex is not None
                     else cur["export_deny_regex"],
                     body.verification_floor if body.verification_floor is not None else cur["verification_floor"],
+                    json.dumps(eff_prompts),
                     body.actor,
                     body.reason,
                 ),
@@ -315,6 +344,7 @@ def build_platform_config_router(db: Database) -> APIRouter:
             "disabled_servers": pc["disabled_servers"],
             "disabled_tools": pc["disabled_tools"],
             "export_deny_regex": pc["export_deny_regex"],
+            "system_prompts": pc.get("system_prompts") or {},
             "connectors": connectors,
             "replay_safe_tools": replay_safe,
             "division_budgets": division_budgets,
