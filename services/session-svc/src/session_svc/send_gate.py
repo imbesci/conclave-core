@@ -20,10 +20,11 @@ from fastapi import HTTPException
 
 from .claims import split_claims
 from .compliance import expire_wall_crossings
-from .config_common import canonical_tool_args, has_role
+from .config_common import canonical_tool_args
 from .epochs import epoch_info
 from .helpers import _context_label_set, _task
 from .jobs import periodic
+from .permissions import can
 from .verification import (
     _CONTENT,
     PASSING,
@@ -609,7 +610,7 @@ def _load(conn, kind: str, subject_id: str, viewer: str, *, lock: bool = True) -
         decides = row["status"] == "pending" and can_decide_approval_stage(conn, row, viewer)[0]
         return row, task, row["args_digest"], task["space_id"], decides
     row = conn.execute("select * from release_request where release_id = %s" + held, (subject_id,)).fetchone()
-    officer = has_role(conn, viewer, "compliance_admin") or bool(person.get("is_compliance"))
+    officer = can(conn, viewer, "approvals.compliance")
     if not row or not (officer or row["requested_by"] == viewer):
         raise HTTPException(404, "unknown release request")
     decides = row["status"] == "pending" and officer and row["requested_by"] != viewer

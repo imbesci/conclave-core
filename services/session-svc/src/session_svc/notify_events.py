@@ -239,15 +239,15 @@ def deciders(conn, a: dict) -> list[str]:
             ).fetchall()
         ]
     else:
-        want = "compliance_admin" if role == "compliance" else "division_admin"
         ids = [
             r["principal_id"]
             for r in conn.execute(
-                """select principal_id from principal_role
-                   where role = %s and (%s = 'compliance_admin' or scope_id in ('*', %s))
-                   union select principal_id from principal where is_compliance and %s = 'compliance_admin'
-                   order by 1""",
-                (want, want, str(stage.get("division_id") or "*"), want),
+                """select distinct principal_id from principal_permission
+                   where permission = %s and scope_id in ('*', %s) order by 1""",
+                (
+                    "approvals.compliance" if role == "compliance" else "approvals.division",
+                    str(stage.get("division_id") or "*"),
+                ),
             ).fetchall()
         ]
     return [p for p in ids if can_decide_approval_stage(conn, a, p)[0]][:MAX_DECIDERS]

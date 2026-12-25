@@ -24,8 +24,9 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .compliance import expire_wall_crossings, has_active_wall_crossing
-from .config_api import check_tool_policy_allowed, has_role
+from .config_api import check_tool_policy_allowed
 from .config_common import barrier_conflicts
+from .permissions import can, permission_scopes, require_permission
 from .room_files import active_task
 
 AgentsOrCoreCaller = require_caller_roles(
@@ -72,10 +73,11 @@ def _viewer_divisions(conn, viewer: str, person: dict | None = None) -> set[str]
         person = conn.execute("select * from principal where principal_id = %s", (viewer,)).fetchone()
     if not person or not person.get("active", True):
         return set()
-    if has_role(conn, viewer, "platform_admin"):
+    managed = permission_scopes(conn, viewer, "skills.manage")
+    if "*" in managed:
         rows = conn.execute("select division_id from division").fetchall()
         return {r["division_id"] for r in rows}
-    divs: set[str] = set()
+    divs: set[str] = set(managed)
     for r in conn.execute(
         """
         select distinct s.division_id
@@ -86,15 +88,6 @@ def _viewer_divisions(conn, viewer: str, person: dict | None = None) -> set[str]
         (viewer,),
     ).fetchall():
         divs.add(r["division_id"])
-    for r in conn.execute(
-        "select scope_id from principal_role where principal_id = %s and role = 'division_admin'",
-        (viewer,),
-    ).fetchall():
-        if r["scope_id"] == "*":
-            for d in conn.execute("select division_id from division").fetchall():
-                divs.add(d["division_id"])
-        else:
-            divs.add(r["scope_id"])
     g = groups_of(conn, viewer)
     for sp in conn.execute(
         "select * from space where kind = 'division' and division_id is not null"
@@ -142,7 +135,7 @@ def _can_manage_skill(
     viewer_divs: set[str] | None = None,
 ) -> bool:
     scope = sk["scope"]
-    is_plat = has_role(conn, actor, "platform_admin") if is_platform_admin is None else is_platform_admin
+    is_plat = can(conn, actor, "skills.manage") if is_platform_admin is None else is_platform_admin
     if scope == "global":
         return is_plat
     if scope == "personal":
@@ -154,7 +147,7 @@ def _can_manage_skill(
         if div_admin_scopes is not None:
             if "*" in div_admin_scopes or (div_id and div_id in div_admin_scopes):
                 return True
-        elif has_role(conn, actor, "division_admin", div_id):
+        elif can(conn, actor, "skills.manage", div_id):
             return True
         divs = viewer_divs if viewer_divs is not None else _viewer_divisions(conn, actor)
         return sk["created_by"] == actor and div_id in divs
@@ -322,14 +315,8 @@ def build_skills_router(db, _space_fn) -> APIRouter:
         with db.tx() as conn:
             person = _require_active(conn, viewer)
             viewer_divs = _viewer_divisions(conn, viewer, person)
-            is_plat = has_role(conn, viewer, "platform_admin")
-            div_admin_scopes = {
-                r["scope_id"]
-                for r in conn.execute(
-                    "select scope_id from principal_role where principal_id = %s and role = 'division_admin'",
-                    (viewer,),
-                ).fetchall()
-            }
+            is_plat = can(conn, viewer, "skills.manage")
+            div_admin_scopes = permission_scopes(conn, viewer, "skills.manage")
 
             if space_id:
                 from .viewer_access import room_scope
@@ -433,8 +420,7 @@ def build_skills_router(db, _space_fn) -> APIRouter:
             owner_id: str | None = None
             div_id: str | None = None
             if body.scope == "global":
-                if not has_role(conn, body.actor, "platform_admin"):
-                    raise HTTPException(403, "platform_admin role required to create global skills")
+                require_permission(conn, body.actor, "skills.manage")
             elif body.scope == "division":
                 if not body.division_id:
                     raise HTTPException(400, "division_id is required for division skills")
@@ -449,10 +435,7 @@ def build_skills_router(db, _space_fn) -> APIRouter:
                 global_exists = conn.execute(
                     "select 1 from skill where scope = 'global' and slug = %s", (slug,)
                 ).fetchone()
-                if global_exists and not (
-                    has_role(conn, body.actor, "division_admin", body.division_id)
-                    or has_role(conn, body.actor, "platform_admin")
-                ):
+                if global_exists and not can(conn, body.actor, "skills.manage", body.division_id):
                     raise HTTPException(
                         403,
                         f"slug '/{slug}' is reserved by a global skill; division_admin or platform_admin approval is required to override it",

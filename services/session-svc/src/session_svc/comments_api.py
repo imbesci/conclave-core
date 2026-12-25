@@ -15,10 +15,10 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .anchors import anchor_json, normalize_anchor
-from .config_api import has_role
 from .live import hub
 from .mentions import parse_mentions, room_people, who_can_see
 from .notify import notify
+from .permissions import can
 from .stored_files import version_epoch
 
 MAX_COMMENTS = 200
@@ -274,8 +274,7 @@ def build_comments_router(db: Database) -> APIRouter:
                 can_settle = (
                     c["author"] == body.actor
                     or space["kind"] == "private"
-                    or has_role(conn, body.actor, "platform_admin")
-                    or (space.get("division_id") and has_role(conn, body.actor, "division_admin", space["division_id"]))
+                    or can(conn, body.actor, "content.moderate", space.get("division_id"))
                 )
                 if not can_settle:
                     raise HTTPException(403, "only the comment author or an admin can update this comment")

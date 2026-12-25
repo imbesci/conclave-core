@@ -20,13 +20,13 @@ from .config_common import (
     _SLUG_RE,
     _validate_cron,
     _validate_timezone,
-    has_role,
     workflow_for_task,
 )
 from .epochs import epoch_info
 from .event_bus import MAX_CHAIN_DEPTH, next_cron_time
 from .helpers import _context_label_set, _ensure_personal_space, _task
 from .launches import cancel_runs, enqueue_workflow_run
+from .permissions import can, can_any, require_permission
 from .scheduler import ensure_scheduler_principal
 from .uploads import _room_file_min_epoch
 from .viewer_access import require_active_principal, room_scope
@@ -187,9 +187,7 @@ def _can_view_workflow(conn, wf: dict, viewer: str) -> bool:
     if wf["scope"] == "template":
         if not wf.get("division_id"):
             return True
-        if has_role(conn, viewer, "platform_admin") or has_role(conn, viewer, "compliance_admin"):
-            return True
-        if has_role(conn, viewer, "division_admin", wf["division_id"]):
+        if can_any(conn, viewer, "automations.manage", "audit.view", division_id=wf["division_id"]):
             return True
         div = conn.execute("select group_ids from division where division_id = %s", (wf["division_id"],)).fetchone()
         if not div:
@@ -212,9 +210,7 @@ def _can_view_workflow(conn, wf: dict, viewer: str) -> bool:
             ).fetchone()
         )
     if wf["scope"] == "division":
-        if has_role(conn, viewer, "platform_admin") or has_role(conn, viewer, "compliance_admin"):
-            return True
-        if wf.get("division_id") and has_role(conn, viewer, "division_admin", wf["division_id"]):
+        if can_any(conn, viewer, "automations.manage", "audit.view", division_id=wf.get("division_id")):
             return True
         return bool(
             wf.get("space_id")
@@ -237,9 +233,7 @@ def _can_manage_workflow(conn, wf: dict, actor: str) -> bool:
                 (wf["space_id"], actor),
             ).fetchone()
         )
-    if has_role(conn, actor, "platform_admin"):
-        return True
-    return bool(wf.get("division_id") and has_role(conn, actor, "division_admin", wf["division_id"]))
+    return can(conn, actor, "automations.manage", wf.get("division_id"))
 
 
 def _viewer_space_floor(conn, space_id: str | None, viewer: str) -> tuple[bool, str, int]:
@@ -581,11 +575,7 @@ def build_workflows_router(db: Database) -> APIRouter:
             approver_mode = body.approver_mode or "owner"
 
             if body.scope == "template":
-                if div_id:
-                    if not (has_role(conn, body.actor, "platform_admin") or has_role(conn, body.actor, "division_admin", div_id)):
-                        raise HTTPException(403, "platform_admin or division_admin required to create division templates")
-                elif not has_role(conn, body.actor, "platform_admin"):
-                    raise HTTPException(403, "platform_admin required to create firmwide templates")
+                require_permission(conn, body.actor, "automations.manage", division_id=div_id)
                 space_id = None
                 run_as = "owner"
             elif body.scope == "user":
@@ -616,8 +606,7 @@ def build_workflows_router(db: Database) -> APIRouter:
                 div_id = div_id or sp.get("division_id")
                 if not div_id or sp.get("division_id") != div_id:
                     raise HTTPException(400, "space does not belong to specified division")
-                if not (has_role(conn, body.actor, "platform_admin") or has_role(conn, body.actor, "division_admin", div_id)):
-                    raise HTTPException(403, "platform_admin or division_admin required to create division workflows")
+                require_permission(conn, body.actor, "automations.manage", division_id=div_id)
                 run_as = "space_service"
                 approver_mode = body.approver_mode if body.approver_mode in ("division_admin", "space_member") else "division_admin"
 
@@ -776,8 +765,7 @@ def build_workflows_router(db: Database) -> APIRouter:
                 div_id = div_id or sp.get("division_id")
                 if not div_id or sp.get("division_id") != div_id:
                     raise HTTPException(400, "space does not belong to specified division")
-                if not (has_role(conn, body.actor, "platform_admin") or has_role(conn, body.actor, "division_admin", div_id)):
-                    raise HTTPException(403, "platform_admin or division_admin required")
+                require_permission(conn, body.actor, "automations.manage", division_id=div_id)
                 run_as = "space_service"
                 approver_mode = body.approver_mode if body.approver_mode in ("division_admin", "space_member") else "division_admin"
 

@@ -44,9 +44,10 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .compliance import expire_wall_crossings
-from .config_api import _require_active, has_role, latest_platform_config
+from .config_api import _require_active, latest_platform_config
 from .live import hub
 from .notify_prefs import firm_channels, public_url
+from .permissions import can, can_any
 from .send_gate import message_egress_block
 
 _INT_OR_HEX_HOST = re.compile(r"^(0x[0-9a-f]+|[0-9]+|0[0-7]+)$", re.IGNORECASE)
@@ -566,9 +567,8 @@ def _check_bridge_egress(
             active_comp = {
                 r["principal_id"]
                 for r in conn.execute(
-                    """select p.principal_id from principal p
-                       join principal_role pr on pr.principal_id = p.principal_id
-                       where p.principal_id = any(%s) and p.active = true and pr.role = 'compliance_admin'""",
+                    """select distinct principal_id from principal_permission
+                       where principal_id = any(%s) and permission = 'approvals.compliance'""",
                     (mapped,),
                 ).fetchall()
             }
@@ -579,7 +579,7 @@ def _check_bridge_egress(
     # For approval cards (metadata only, zero draft body per C1), compliance_admin principals are authorized to
     # receive approval metadata for governance sign-off; for agent answers, EVERY mapped principal must pass flow_allowed!
     flow_targets = (
-        [p for p in mapped if not has_role(conn, p, "compliance_admin")] if is_approval else mapped
+        [p for p in mapped if not can(conn, p, "approvals.compliance")] if is_approval else mapped
     )
     if flow_targets and label_ids and not flow_allowed(conn, label_ids, flow_targets):
         return "flow check refused external channel delivery for mapped channel principals"
@@ -801,9 +801,7 @@ def _can_manage_space_bridge(conn, space: dict, actor: str) -> bool:
         return False
     if space["kind"] == "division":
         div_id = space.get("division_id")
-        if has_role(conn, actor, "platform_admin") or has_role(conn, actor, "compliance_admin"):
-            return True
-        return bool(div_id and has_role(conn, actor, "division_admin", div_id))
+        return can(conn, actor, "channels.manage", div_id)
     # Private room: explicit member ONLY (zero god-mode for platform_admin or compliance_admin!).
     return (
         conn.execute(
@@ -816,7 +814,7 @@ def _can_manage_space_bridge(conn, space: dict, actor: str) -> bool:
 
 def _runs_relay(conn, space: dict, holder: str | None) -> bool:
     """A platform admin may run one relay for everybody in a division room. Nobody may in a private room."""
-    return bool(holder) and space["kind"] == "division" and has_role(conn, holder, "platform_admin")
+    return bool(holder) and space["kind"] == "division" and can(conn, holder, "connectors.manage")
 
 
 def sign_bridge_payload(secret: str, timestamp: str, raw_body: bytes) -> str:
@@ -880,7 +878,7 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
         - Non-`compliance_admin` / non-`platform_admin` callers CANNOT map `compliance_admin` or other
           `division_admin` principals (prevents a room member or division admin from forging privileged approvers).
         """
-        actor_is_comp_or_plat = has_role(conn, actor, "compliance_admin") or has_role(conn, actor, "platform_admin")
+        for_the_firm = can(conn, actor, "channels.manage")
         cleaned: dict[str, str] = {}
         for ext_id, pid in user_map.items():
             ext_k = str(ext_id).strip()
@@ -896,11 +894,11 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                 raise HTTPException(400, f"cannot map external user to service principal {p_val!r}")
             if not row.get("active", True):
                 raise HTTPException(400, f"cannot map external user to inactive principal {p_val!r}")
-            target_is_comp = has_role(conn, p_val, "compliance_admin")
-            target_is_div_admin = (
-                bool(space.get("division_id")) and has_role(conn, p_val, "division_admin", space["division_id"])
+            target_is_comp = can(conn, p_val, "approvals.compliance")
+            target_is_div_admin = bool(space.get("division_id")) and can(
+                conn, p_val, "approvals.division", space["division_id"]
             )
-            if p_val != actor and not actor_is_comp_or_plat and (target_is_comp or target_is_div_admin):
+            if p_val != actor and not for_the_firm and (target_is_comp or target_is_div_admin):
                 raise HTTPException(
                     403, f"not authorized to map privileged principal {p_val!r} onto this channel bridge"
                 )
@@ -911,7 +909,7 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                 ).fetchone()
                 is not None
             )
-            if not is_member and not (space["kind"] == "division" and target_is_comp and actor_is_comp_or_plat):
+            if not is_member and not (space["kind"] == "division" and target_is_comp and for_the_firm):
                 raise HTTPException(
                     403, f"mapped principal {p_val!r} must be a current member of {space['space_id']}"
                 )
@@ -1018,7 +1016,7 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                 ).fetchone()
                 is not None
             )
-            if not is_member and not (space["kind"] == "division" and has_role(conn, body.actor, "compliance_admin")):
+            if not is_member and not (space["kind"] == "division" and can(conn, body.actor, "approvals.compliance")):
                 raise HTTPException(403, "you must be a member of this space to confirm a channel link")
             conn.execute(
                 """insert into channel_user_link (binding_id, external_user_id, principal_id, confirmed_by)
@@ -1058,7 +1056,6 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
         """Return division space metadata manageable by `viewer` (never private rooms or personal spaces)."""
         with db.tx() as conn:
             _require_active(conn, viewer)
-            is_global = has_role(conn, viewer, "platform_admin") or has_role(conn, viewer, "compliance_admin")
             rows = conn.execute(
                 """
                 select s.space_id, s.kind, s.name, s.current_epoch, s.division_id,
@@ -1073,7 +1070,7 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
             out: list[dict] = []
             for r in rows:
                 div_id = r.get("division_id")
-                if is_global or (div_id and has_role(conn, viewer, "division_admin", div_id)):
+                if can_any(conn, viewer, "channels.manage", "spaces.manage", division_id=div_id):
                     out.append(dict(r))
             return out
 

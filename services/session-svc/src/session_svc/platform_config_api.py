@@ -21,35 +21,33 @@ from .config_common import (
     _OPENROUTER_MODEL_ID_RE,
     _PROMPT_ROLES,
     _is_internal_system_caller,
-    _require_active,
-    _require_platform_admin,
-    _require_platform_or_compliance,
     _validate_regex,
     connector_url_origin,
-    has_role,
     is_cluster_internal_host,
     is_valid_server_id,
     latest_platform_config,
-    principal_roles,
     resolve_connector_ips,
     validate_connector_url,
 )
 from .epochs import start_new_epoch
+from .permissions import require_permission
 from .secrets_crypto import decrypt_connector_secret
 
-
-class RoleGrantIn(BaseModel):
-    principal_id: str
-    role: Literal["platform_admin", "division_admin", "compliance_admin"]
-    scope_id: str = "*"
-    granted_by: str = "system"
-
-
-class RoleRevokeIn(BaseModel):
-    principal_id: str
-    role: Literal["platform_admin", "division_admin", "compliance_admin"]
-    scope_id: str = "*"
-    revoked_by: str = "system"
+# Who may change what in the platform settings: `models.manage` and `safety.pause`.
+_MODEL_SETTINGS = frozenset(
+    {
+        "model_provider",
+        "lead_model",
+        "specialist_model",
+        "max_task_runtime_seconds",
+        "max_concurrent_tasks_per_room",
+        "verification_floor",
+        "system_prompts",
+    }
+)
+_SAFETY_SETTINGS = frozenset(
+    {"actions_frozen", "disabled_servers", "disabled_tools", "export_deny_regex", "default_label_mode"}
+)
 
 
 class PlatformConfigIn(BaseModel):
@@ -248,106 +246,6 @@ def _select_connectors_with_secret_meta(conn) -> list[dict]:
 def build_platform_config_router(db: Database) -> APIRouter:
     router = APIRouter()
 
-    @router.post("/v1/roles")
-    def grant_role(body: RoleGrantIn, caller: ServiceIdentity = EdgeOrCoreCaller) -> dict:
-        with db.tx() as conn:
-            if not _is_internal_system_caller(caller, body.granted_by):
-                _require_platform_or_compliance(conn, body.granted_by)
-                if body.principal_id == body.granted_by:
-                    raise HTTPException(403, "cannot grant admin roles to yourself")
-                if body.role == "compliance_admin" and not has_role(
-                    conn, body.granted_by, "compliance_admin"
-                ):
-                    raise HTTPException(403, "only compliance_admin may grant compliance_admin")
-                if body.role == "platform_admin" and not has_role(
-                    conn, body.granted_by, "platform_admin"
-                ):
-                    raise HTTPException(403, "only platform_admin may grant platform_admin")
-            if body.role in ("platform_admin", "compliance_admin") and body.scope_id != "*":
-                raise HTTPException(400, f"{body.role} scope_id must be '*'")
-            if body.role == "division_admin":
-                if body.scope_id == "*":
-                    raise HTTPException(400, "division_admin requires an explicit division_id scope")
-                if not conn.execute(
-                    "select 1 from division where division_id = %s", (body.scope_id,)
-                ).fetchone():
-                    raise HTTPException(404, f"unknown division {body.scope_id!r}")
-            # Global lock order (M3): lock spaces in ascending space_id order FIRST, then principal FOR NO KEY UPDATE!
-            conn.execute(
-                """select s.space_id from space s join space_member m using (space_id)
-                   where m.principal_id = %s order by s.space_id for update of s""",
-                (body.principal_id,),
-            ).fetchall()
-            target_p = conn.execute(
-                "select principal_id, is_service, active from principal where principal_id = %s for no key update",
-                (body.principal_id,),
-            ).fetchone()
-            if not target_p:
-                raise HTTPException(404, "unknown principal")
-            if target_p.get("is_service"):
-                raise HTTPException(400, "service principals cannot hold admin roles")
-            if not target_p.get("active", True):
-                raise HTTPException(403, "cannot grant admin roles to an inactive principal")
-            conn.execute(
-                """insert into principal_role (principal_id, role, scope_id, granted_by) values (%s, %s, %s, %s)
-                   on conflict (principal_id, role, scope_id) do nothing""",
-                (body.principal_id, body.role, body.scope_id, body.granted_by),
-            )
-            if body.role == "compliance_admin":
-                conn.execute(
-                    "update principal set is_compliance = true where principal_id = %s", (body.principal_id,)
-                )
-        return {"ok": True}
-
-    @router.delete("/v1/roles")
-    def revoke_role(body: RoleRevokeIn, caller: ServiceIdentity = EdgeOrCoreCaller) -> dict:
-        with db.tx() as conn:
-            if not _is_internal_system_caller(caller, body.revoked_by):
-                _require_platform_or_compliance(conn, body.revoked_by)
-                if body.role == "compliance_admin" and not has_role(
-                    conn, body.revoked_by, "compliance_admin"
-                ):
-                    raise HTTPException(403, "only compliance_admin may revoke compliance_admin")
-                if body.role == "platform_admin" and not has_role(
-                    conn, body.revoked_by, "platform_admin"
-                ):
-                    raise HTTPException(403, "only platform_admin may revoke platform_admin")
-            # Global lock order (M3): lock spaces in ascending space_id order FIRST, then principal FOR NO KEY UPDATE!
-            conn.execute(
-                """select s.space_id from space s join space_member m using (space_id)
-                   where m.principal_id = %s order by s.space_id for update of s""",
-                (body.principal_id,),
-            ).fetchall()
-            conn.execute(
-                "select 1 from principal where principal_id = %s for no key update",
-                (body.principal_id,),
-            ).fetchone()
-            conn.execute(
-                "delete from principal_role where principal_id = %s and role = %s and scope_id = %s",
-                (body.principal_id, body.role, body.scope_id),
-            )
-            # MEDIUM-4: Stamp entitlements_updated_at so replaying an older Entra JWT cannot re-grant the revoked role!
-            conn.execute(
-                "update principal set entitlements_updated_at = now() where principal_id = %s",
-                (body.principal_id,),
-            )
-            if body.role == "compliance_admin":
-                still = conn.execute(
-                    "select 1 from principal_role where principal_id = %s and role = 'compliance_admin' limit 1",
-                    (body.principal_id,),
-                ).fetchone()
-                if not still:
-                    conn.execute(
-                        "update principal set is_compliance = false where principal_id = %s",
-                        (body.principal_id,),
-                    )
-        return {"ok": True}
-
-    @router.get("/v1/roles/{principal_id}")
-    def get_roles(principal_id: str, _=EdgeOrCoreCaller) -> list[dict]:
-        with db.tx() as conn:
-            return principal_roles(conn, principal_id)
-
     @router.get("/v1/config/platform")
     def get_platform_config(_=ServiceCaller) -> dict:
         with db.tx() as conn:
@@ -374,39 +272,24 @@ def build_platform_config_router(db: Database) -> APIRouter:
                         f"system_prompts[{role_key!r}] exceeds maximum length ({_MAX_SYSTEM_PROMPT_CHARS} characters)",
                     )
         with db.tx() as conn:
-            _require_active(conn, body.actor)
-            # Emergency kill-switches (`actions_frozen`, `disabled_servers`, `disabled_tools`, `export_deny_regex`)
-            # may be tripped by platform_admin OR compliance_admin; model/runtime settings require platform_admin.
-            is_plat = has_role(conn, body.actor, "platform_admin")
-            is_comp = has_role(conn, body.actor, "compliance_admin")
-            if not (is_plat or is_comp):
-                raise HTTPException(403, "platform_admin or compliance_admin required")
+            require_permission(conn, body.actor, "models.manage", "safety.pause")
             # One change at a time: each version starts from the one before, so two at once would undo each other.
             conn.execute("select pg_advisory_xact_lock(hashtext('conclave.platform_config'))")
             cur = latest_platform_config(conn)
             if body.base_version is not None and body.base_version != cur["version"]:
                 raise HTTPException(409, "Someone else changed the platform settings. Reload to see them, then save again.")
-            if not is_plat and any(
-                x is not None
-                for x in (
-                    body.model_provider,
-                    body.lead_model,
-                    body.specialist_model,
-                    body.max_task_runtime_seconds,
-                    body.max_concurrent_tasks_per_room,
-                    body.verification_floor,
-                    body.system_prompts,
-                )
-            ):
-                raise HTTPException(
-                    403, "platform_admin role required for model, runtime, system-prompt and answer-checking settings"
-                )
-            if (
-                body.default_label_mode == "per_person"
-                and cur["default_label_mode"] == "strict"
-                and not is_comp
-            ):
-                raise HTTPException(403, "only compliance_admin may relax platform default_label_mode")
+            changed = {
+                name
+                for name in (*_MODEL_SETTINGS, *_SAFETY_SETTINGS)
+                if (new := getattr(body, name)) is not None and new != cur.get(name)
+            }
+            if changed & _MODEL_SETTINGS:
+                require_permission(conn, body.actor, "models.manage")
+            relaxes = body.default_label_mode == "per_person" and cur["default_label_mode"] == "strict"
+            if relaxes:
+                require_permission(conn, body.actor, "sharing.relax")
+            if changed & _SAFETY_SETTINGS - ({"default_label_mode"} if relaxes else set()):
+                require_permission(conn, body.actor, "safety.pause")
             new_mode = (
                 body.default_label_mode if body.default_label_mode is not None else cur["default_label_mode"]
             )
@@ -563,7 +446,7 @@ def build_platform_config_router(db: Database) -> APIRouter:
                 clean_replay.append(full_t)
         with db.tx() as conn:
             if not _is_internal_system_caller(caller, body.actor):
-                _require_platform_admin(conn, body.actor)
+                require_permission(conn, body.actor, "connectors.manage")
             prev = conn.execute(
                 "select url, auth_type from connector_config where server_id = %s for update",
                 (sid,),
@@ -692,7 +575,7 @@ def build_platform_config_router(db: Database) -> APIRouter:
                 f"built-in connector {server_id!r} cannot be deleted; disable it instead",
             )
         with db.tx() as conn:
-            _require_platform_admin(conn, actor)
+            require_permission(conn, actor, "connectors.manage")
             cur = conn.execute("delete from connector_config where server_id = %s returning server_id", (server_id,)).fetchone()
             if not cur:
                 raise HTTPException(404, f"unknown connector {server_id!r}")
@@ -702,7 +585,7 @@ def build_platform_config_router(db: Database) -> APIRouter:
     def refresh_connector_catalog(server_id: str, body: ConnectorRefreshIn, _=EdgeOrCoreCaller) -> dict:
         """Probe the connector's MCP endpoint via a pinned IP, refresh its cached tool catalog, and bump catalog_version."""
         with db.tx() as conn:
-            _require_platform_admin(conn, body.actor)
+            require_permission(conn, body.actor, "connectors.manage")
             cc = conn.execute("select * from connector_config where server_id = %s", (server_id,)).fetchone()
             if not cc:
                 raise HTTPException(404, f"unknown connector {server_id!r}")

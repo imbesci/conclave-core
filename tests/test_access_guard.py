@@ -41,20 +41,11 @@ VIEWER_ACCESS_FUNCTIONS = frozenset(
 
 # Direct Compliance/admin role checks outside viewer_access. A room/content route that calls viewer_access
 # (e.g., require_active_principal) and then branches on one of these roles can silently skip room/item visibility.
-ROLE_CHECK_STRINGS = frozenset({"is_compliance", "compliance_admin", "platform_admin", "division_admin"})
-ROLE_CHECK_CALLS = frozenset(
-    {
-        "has_role",
-        "_require_compliance",
-        "_require_platform_admin",
-        "_require_division_admin",
-        "_require_platform_or_compliance",
-    }
-)
+ROLE_CHECK_STRINGS = frozenset({"is_compliance", "super_admin", "compliance_admin", "platform_admin", "division_admin"})
+ROLE_CHECK_CALLS = frozenset({"can", "can_any", "require_permission", "permission_scopes", "permissions_of"})
 # Centralized helpers that implement stage/visibility rules rather than caller-side bypasses.
 CENTRAL_ROLE_HELPERS = frozenset(
     {
-        ("viewer_access", "is_active_compliance"),
         ("viewer_access", "compliance_may_see_space_item"),
         ("viewer_access", "viewer_may_read_approval"),
         ("viewer_access", "approval_still_authorized_to_send"),
@@ -155,6 +146,12 @@ ROLE_CHECK_ALLOWLIST: dict[tuple[str, str], str] = {
     ("GET", "/v1/model-quality"): "verification quality metrics (platform_admin only)",
     ("GET", "/v1/notification-channels"): "notification channel admin status",
     ("PATCH", "/v1/notification-channels/{channel}"): "notification channel config (platform_admin only)",
+    ("GET", "/v1/access/roles"): "roles, their permissions and who holds them (roles.manage)",
+    ("POST", "/v1/access/roles"): "make a role from permissions the maker holds",
+    ("PUT", "/v1/access/roles/{role_id}"): "change a role whose permissions the editor holds",
+    ("DELETE", "/v1/access/roles/{role_id}"): "delete a role whose permissions the editor holds",
+    ("POST", "/v1/access/roles/{role_id}/members"): "give a role whose permissions the giver holds",
+    ("DELETE", "/v1/access/roles/{role_id}/members"): "take back a role whose permissions the remover holds",
     ("POST", "/v1/roles"): "RBAC role grant (platform/compliance admin)",
     ("DELETE", "/v1/roles"): "RBAC role revoke (platform/compliance admin)",
     ("POST", "/v1/entitlements/reconcile"): "compliance entitlement reconciliation",

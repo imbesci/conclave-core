@@ -22,18 +22,16 @@ from .config_common import (
     _is_internal_system_caller,
     _pattern_covered,
     _require_active,
-    _require_platform_admin,
-    _require_platform_or_compliance,
     _validate_cron,
     _validate_timezone,
     barrier_conflicts,
     can_view_playbook,
-    has_role,
     is_valid_barrier,
     latest_platform_config,
 )
 from .epochs import start_new_epoch
 from .live import hub
+from .permissions import BY_ID, can, can_any, permissions_of, require_permission
 
 DEFAULT_TOKEN_BUDGET_PER_TASK = 1_000_000
 
@@ -110,7 +108,7 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             )
         with db.tx() as conn:
             if not _is_internal_system_caller(caller, body.actor):
-                _require_platform_or_compliance(conn, body.actor)
+                require_permission(conn, body.actor, "divisions.manage")
             row = conn.execute(
                 """
                 insert into division (
@@ -153,14 +151,13 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             p = conn.execute("select active from principal where principal_id = %s", (viewer,)).fetchone()
             if not p or not p.get("active", True):
                 return []
-            if has_role(conn, viewer, "platform_admin") or has_role(conn, viewer, "compliance_admin"):
+            if can_any(conn, viewer, "divisions.manage", "roles.manage"):
                 return all_divs
             allowed = {
-                r["scope_id"]
-                for r in conn.execute(
-                    "select scope_id from principal_role where principal_id = %s and role = 'division_admin'",
-                    (viewer,),
-                ).fetchall()
+                scope
+                for perm in permissions_of(conn, viewer)
+                for scope in perm["scopes"]
+                if BY_ID[perm["permission"]].per_division
             }
             return [d for d in all_divs if d["division_id"] in allowed or "*" in allowed]
 
@@ -168,13 +165,11 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
     def patch_division(division_id: str, body: DivisionPatchIn, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             _require_active(conn, body.actor)
-            is_plat = has_role(conn, body.actor, "platform_admin")
-            is_comp = has_role(conn, body.actor, "compliance_admin")
-            is_div = has_role(conn, body.actor, "division_admin", division_id)
-            if not (is_plat or is_comp or is_div):
-                raise HTTPException(403, f"admin authority for division {division_id!r} required")
+            widens = can(conn, body.actor, "divisions.manage")
+            if not widens:
+                require_permission(conn, body.actor, "divisions.settings", division_id=division_id)
             # Only platform/compliance admins may change which IdP groups a division owns.
-            if body.group_ids is not None and not (is_plat or is_comp):
+            if body.group_ids is not None and not widens:
                 raise HTTPException(
                     403, "only platform or compliance admins may change a division's group list"
                 )
@@ -185,7 +180,7 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "unknown division")
             pc = latest_platform_config(conn)
             # Monotonic security ceilings for division_admin: can narrow, never widen above platform/current ceiling.
-            if not (is_plat or is_comp):
+            if not widens:
                 if body.enabled_tools is not None:
                     cur_tools = list(cur["enabled_tools"] or [])
                     if cur_tools and not body.enabled_tools:
@@ -208,8 +203,7 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                         403, "only platform or compliance admins may enable allow_cross_division_rooms"
                     )
             if body.label_mode == "per_person" and cur["label_mode"] == "strict":
-                if not is_comp:
-                    raise HTTPException(403, "only compliance_admin may relax label_mode from strict")
+                require_permission(conn, body.actor, "sharing.relax")
                 if pc["default_label_mode"] == "strict":
                     raise HTTPException(
                         403, "cannot relax division label_mode while platform default_label_mode is strict"
@@ -281,10 +275,7 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
     def create_division_space(division_id: str, body: DivisionSpaceIn, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             actor = _require_active(conn, body.actor)
-            is_comp = has_role(conn, body.actor, "compliance_admin")
-            is_div = has_role(conn, body.actor, "division_admin", division_id)
-            if not (is_div or is_comp):
-                raise HTTPException(403, f"division_admin for {division_id!r} or compliance_admin required")
+            require_permission(conn, body.actor, "spaces.manage", division_id=division_id)
             _validate_division_admission(conn, division_id, body.admission)
             # Prevent personal-space ID squatting and cross-space existence oracles:
             # caller-supplied space_id must belong to this division's namespace.
@@ -315,8 +306,8 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                 if any(not is_valid_barrier(b) for b in body.barriers):
                     raise HTTPException(400, "invalid barrier value")
                 norm_barriers = sorted({b.strip().lower() for b in body.barriers if b})
-                if not is_comp and norm_barriers != sorted(set(default_barriers)):
-                    raise HTTPException(403, "only compliance_admin may customize space barriers")
+                if not can(conn, body.actor, "sharing.relax") and norm_barriers != sorted(set(default_barriers)):
+                    raise HTTPException(403, "you need the 'loosen data sharing' permission to customize barriers")
                 barriers = norm_barriers
             # Prevent division_admin from creating a space that relaxes division/platform strict mode.
             div_row = conn.execute(
@@ -362,14 +353,10 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                 raise HTTPException(400, "admission alternatives cannot be empty")
             div_id = space.get("division_id")
             if div_id:
-                if not (
-                    has_role(conn, body.actor, "division_admin", div_id)
-                    or has_role(conn, body.actor, "compliance_admin")
-                ):
-                    raise HTTPException(403, "division_admin or compliance_admin required")
+                require_permission(conn, body.actor, "spaces.manage", division_id=div_id)
                 _validate_division_admission(conn, div_id, body.admission)
-            elif not has_role(conn, body.actor, "compliance_admin"):
-                raise HTTPException(403, "compliance_admin required")
+            else:
+                require_permission(conn, body.actor, "spaces.manage")
 
             current_members = [
                 r["principal_id"]
@@ -418,19 +405,14 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "unknown division space")
             if not body.admission or any(not alt for alt in body.admission):
                 raise HTTPException(400, "admission alternatives cannot be empty")
-            is_comp = has_role(conn, body.actor, "compliance_admin")
             div_id = space.get("division_id")
+            require_permission(conn, body.actor, "spaces.manage", division_id=div_id)
             if div_id:
-                if not (has_role(conn, body.actor, "division_admin", div_id) or is_comp):
-                    raise HTTPException(403, "division_admin or compliance_admin required")
                 _validate_division_admission(conn, div_id, body.admission)
-            elif not is_comp:
-                raise HTTPException(403, "compliance_admin required")
 
             old_mode = effective_label_mode(conn, space)
             if body.label_mode == "per_person" and old_mode.value == "strict":
-                if not is_comp:
-                    raise HTTPException(403, "only compliance_admin may relax label_mode from strict")
+                require_permission(conn, body.actor, "sharing.relax")
                 div_row = (
                     conn.execute("select label_mode from division where division_id = %s", (div_id,)).fetchone()
                     if div_id
@@ -537,14 +519,7 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             internal = _is_internal_system_caller(caller, body.actor)
             if not internal:
                 _require_active(conn, body.actor)
-                if body.division_id:
-                    if not (
-                        has_role(conn, body.actor, "division_admin", body.division_id)
-                        or has_role(conn, body.actor, "platform_admin")
-                    ):
-                        raise HTTPException(403, f"division_admin for {body.division_id!r} required")
-                else:
-                    _require_platform_admin(conn, body.actor)
+                require_permission(conn, body.actor, "automations.manage", division_id=body.division_id)
             if body.space_id:
                 sp = conn.execute(
                     "select space_id, kind, division_id from space where space_id = %s", (body.space_id,)
@@ -624,14 +599,7 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                 raise HTTPException(400, "playbook has no schedule_cron configured")
             if body.schedule_enabled and not pb.get("space_id"):
                 raise HTTPException(400, "playbook has no target space_id")
-            if pb["division_id"]:
-                if not (
-                    has_role(conn, body.actor, "division_admin", pb["division_id"])
-                    or has_role(conn, body.actor, "platform_admin")
-                ):
-                    raise HTTPException(403, "division_admin or platform_admin required")
-            else:
-                _require_platform_admin(conn, body.actor)
+            require_permission(conn, body.actor, "automations.manage", division_id=pb["division_id"])
             return conn.execute(
                 "update playbook set schedule_enabled = %s, updated_at = now() where playbook_id = %s returning *",
                 (body.schedule_enabled, playbook_id),

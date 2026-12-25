@@ -14,10 +14,11 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .compliance import expire_wall_crossings
-from .config_api import check_tool_policy_allowed, has_role
+from .config_api import check_tool_policy_allowed
 from .epochs import epoch_info
 from .helpers import _AgentsOrCoreCaller, _context_label_set, _principal, _space, _task
 from .live import hub
+from .permissions import can
 from .uploads import _division_upload_labels, _room_file_min_epoch
 from .viewer_access import message_visible_in_scope, room_scope, thread_root_visible
 
@@ -349,8 +350,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
                 div_id = space.get("division_id")
                 can_unpin = (
                     row["created_by"] == actor
-                    or has_role(conn, actor, "platform_admin")
-                    or (div_id is not None and has_role(conn, actor, "division_admin", div_id))
+                    or can(conn, actor, "content.moderate", div_id)
                 )
                 if not can_unpin:
                     raise HTTPException(403, "only the author or a division admin can unpin this item")

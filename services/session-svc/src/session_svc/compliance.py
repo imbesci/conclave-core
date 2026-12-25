@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 from .epochs import epoch_info, members, start_new_epoch
 from .jobs import periodic
 from .live import hub
+from .permissions import can, can_any, require_permission
 
 log = logging.getLogger("conclave.compliance")
 
@@ -35,15 +36,6 @@ def _event(conn, space_id: str, epoch: int, text: str, **extra: Any) -> None:
         (new_id("msg"), space_id, epoch, json.dumps({"text": text, **extra})),
     )
     hub.publish_space_event(space_id, "message", epoch=epoch, conn=conn)
-
-
-def _require_compliance(conn, principal_id: str) -> dict:
-    from .viewer_access import is_active_compliance, require_active_principal
-
-    row = require_active_principal(conn, principal_id)
-    if not is_active_compliance(conn, principal_id, person=row):
-        raise HTTPException(403, "compliance officer authority required")
-    return row
 
 
 def has_active_wall_crossing(conn, principal_id: str, space_id: str) -> bool:
@@ -310,11 +302,11 @@ def build_compliance_router(db: Database) -> APIRouter:
     @router.get("/v1/wall-crossings")
     def list_wall_crossings(viewer: str, status: str | None = None, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
-            from .viewer_access import is_active_compliance, require_active_principal
+            from .viewer_access import require_active_principal
 
             expire_wall_crossings(conn)
-            person = require_active_principal(conn, viewer)
-            if is_active_compliance(conn, viewer, person=person):
+            require_active_principal(conn, viewer)
+            if can(conn, viewer, "barriers.manage"):
                 rows = conn.execute(
                     """
                     select wc.*, s.name as space_name, p.display_name as principal_name, r.display_name as requester_name
@@ -346,7 +338,7 @@ def build_compliance_router(db: Database) -> APIRouter:
     @router.post("/v1/wall-crossings/{crossing_id}/decide")
     def decide_wall_crossing(crossing_id: str, body: WallCrossingDecision, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
-            _require_compliance(conn, body.approver)
+            require_permission(conn, body.approver, "barriers.manage")
             wc = conn.execute(
                 "select * from wall_crossing where crossing_id = %s for update", (crossing_id,)
             ).fetchone()
@@ -434,7 +426,7 @@ def build_compliance_router(db: Database) -> APIRouter:
     @router.post("/v1/wall-crossings/{crossing_id}/revoke")
     def revoke_wall_crossing(crossing_id: str, body: RevokeIn, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
-            _require_compliance(conn, body.revoked_by)
+            require_permission(conn, body.revoked_by, "barriers.manage")
             wc = conn.execute(
                 "select * from wall_crossing where crossing_id = %s for update", (crossing_id,)
             ).fetchone()
@@ -537,10 +529,10 @@ def build_compliance_router(db: Database) -> APIRouter:
     @router.get("/v1/releases")
     def list_releases(viewer: str, status: str | None = None, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
-            from .viewer_access import is_active_compliance, require_active_principal
+            from .viewer_access import require_active_principal
 
-            person = require_active_principal(conn, viewer)
-            if is_active_compliance(conn, viewer, person=person):
+            require_active_principal(conn, viewer)
+            if can(conn, viewer, "approvals.compliance"):
                 rows = conn.execute(
                     """
                     select rr.*, m.body->>'text' as original_text, m.body->'sources' as original_sources,
@@ -583,7 +575,7 @@ def build_compliance_router(db: Database) -> APIRouter:
     @router.post("/v1/releases/{release_id}/decide")
     def decide_release(release_id: str, body: ReleaseDecision, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
-            approver = _require_compliance(conn, body.approver)
+            approver = require_permission(conn, body.approver, "approvals.compliance")
             rr = conn.execute(
                 "select * from release_request where release_id = %s for update", (release_id,)
             ).fetchone()
@@ -1019,12 +1011,11 @@ def build_compliance_router(db: Database) -> APIRouter:
     def list_barrier_conflicts(viewer: str | None = None, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
             if viewer:
-                from .config_common import has_role
                 from .viewer_access import require_active_principal
 
                 require_active_principal(conn, viewer)
-                if not (has_role(conn, viewer, "compliance_admin") or has_role(conn, viewer, "platform_admin")):
-                    raise HTTPException(403, "compliance_admin or platform_admin role required")
+                if not can_any(conn, viewer, "barriers.manage", "divisions.manage"):
+                    raise HTTPException(403, "you can't see information barriers")
             return conn.execute(
                 "select barrier_a, barrier_b, description, created_by, created_at from barrier_conflict order by barrier_a, barrier_b"
             ).fetchall()
@@ -1039,7 +1030,7 @@ def build_compliance_router(db: Database) -> APIRouter:
         if a == b:
             raise HTTPException(400, "a barrier compartment cannot conflict with itself")
         with db.tx() as conn:
-            _require_compliance(conn, body.actor)
+            require_permission(conn, body.actor, "barriers.manage")
             conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))
             row = conn.execute(
                 """
@@ -1060,7 +1051,7 @@ def build_compliance_router(db: Database) -> APIRouter:
         if (a, b) == ("private", "public"):
             raise HTTPException(403, "cannot remove the default private/public ethical wall")
         with db.tx() as conn:
-            _require_compliance(conn, actor)
+            require_permission(conn, actor, "barriers.manage")
             conn.execute("select set_config('conclave.actor', %s, true)", (actor,))
             deleted = conn.execute(
                 "delete from barrier_conflict where barrier_a = %s and barrier_b = %s returning barrier_a",

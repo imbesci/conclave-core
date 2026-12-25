@@ -270,6 +270,7 @@ def _deactivate_user(conn, pid: str) -> list[dict]:
             (pid, r["group_id"]),
         )
     conn.execute("delete from principal_role where principal_id = %s", (pid,))
+    conn.execute("delete from access_role_member where principal_id = %s", (pid,))
     conn.execute(
         "update principal set active = false, can_act = false, is_compliance = false, entitlements_updated_at = now() where principal_id = %s",
         (pid,),

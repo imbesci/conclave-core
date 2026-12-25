@@ -40,10 +40,11 @@ from pydantic import BaseModel, Field
 
 from . import events
 from .compliance import expire_wall_crossings
-from .config_common import has_role, workflow_for_task
+from .config_common import workflow_for_task
 from .epochs import epoch_info
 from .helpers import _context_label_set, _task
 from .jobs import periodic
+from .permissions import can_any, permission_scopes, require_permission
 from .secrets_crypto import (
     _mask_secret_hint,
     decrypt_event_source_secret,
@@ -736,12 +737,7 @@ class BusEventEmitIn(BaseModel):
 
 
 def _require_event_source_admin(conn, actor: str, division_id: str | None) -> None:
-    require_active_principal(conn, actor)
-    if has_role(conn, actor, "platform_admin"):
-        return
-    if division_id and has_role(conn, actor, "division_admin", division_id):
-        return
-    raise HTTPException(403, "platform_admin (or division_admin for this division) required")
+    require_permission(conn, actor, "automations.manage", division_id=division_id)
 
 
 def build_event_bus_router(db: Database) -> APIRouter:
@@ -759,15 +755,9 @@ def build_event_bus_router(db: Database) -> APIRouter:
                 order by e.display_name, e.source_id
                 """
             ).fetchall()
-            if has_role(conn, viewer, "platform_admin") or has_role(conn, viewer, "compliance_admin"):
+            if can_any(conn, viewer, "automations.manage", "audit.view"):
                 return rows
-            my_admin_divs = {
-                r["scope_id"]
-                for r in conn.execute(
-                    "select scope_id from principal_role where principal_id = %s and role = 'division_admin'",
-                    (viewer,),
-                ).fetchall()
-            }
+            my_admin_divs = permission_scopes(conn, viewer, "automations.manage")
             out: list[dict] = []
             for r in rows:
                 if r["division_id"] and r["division_id"] in my_admin_divs:
@@ -1155,14 +1145,8 @@ def build_event_bus_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             require_active_principal(conn, viewer)
             expire_wall_crossings(conn, principal_id=viewer)
-            is_plat_or_comp = has_role(conn, viewer, "platform_admin") or has_role(conn, viewer, "compliance_admin")
-            my_admin_divs = {
-                r["scope_id"]
-                for r in conn.execute(
-                    "select scope_id from principal_role where principal_id = %s and role = 'division_admin'",
-                    (viewer,),
-                ).fetchall()
-            }
+            is_plat_or_comp = can_any(conn, viewer, "automations.manage", "audit.view")
+            my_admin_divs = permission_scopes(conn, viewer, "automations.manage")
             mine = viewer_permitted(conn, viewer)
             my_memberships = {
                 r["space_id"]: (r["kind"], int(r["joined_epoch"]))

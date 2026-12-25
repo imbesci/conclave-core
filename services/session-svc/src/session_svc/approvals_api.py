@@ -24,6 +24,7 @@ from .config_api import (
 from .config_common import workflow_for_task
 from .helpers import _context_label_set, _space, _task
 from .live import hub
+from .permissions import can, permission_scopes
 from .send_gate import approval_requested, may_send, require_passed_approval
 
 
@@ -455,20 +456,14 @@ def build_approvals_router(db: Database) -> APIRouter:
     def inbox(principal_id: str, _=EdgeOrCoreCaller) -> dict:
         """Cross-space inbox: pending approvals (including multi-stage & peer 4-eyes), recently finished tasks, and mentions."""
         with db.tx() as conn:
-            from .viewer_access import is_active_compliance, require_active_principal
+            from .viewer_access import require_active_principal
 
             person = require_active_principal(conn, principal_id)
             expire_wall_crossings(conn, principal_id=principal_id)
             expire_pending_approvals(conn)
             mine = viewer_permitted(conn, principal_id)
             # Only approvals this person can decide now, so a limit never hides theirs behind other people's.
-            div_admin_scopes = [
-                r["scope_id"]
-                for r in conn.execute(
-                    "select scope_id from principal_role where principal_id = %s and role = 'division_admin'",
-                    (principal_id,),
-                ).fetchall()
-            ]
+            div_admin_scopes = sorted(permission_scopes(conn, principal_id, "approvals.division"))
             pending = conn.execute(
                 """
                 select a.approval_id, a.task_id, a.approver, a.tool, a.summary, a.status, a.stages, a.current_stage,
@@ -492,7 +487,7 @@ def build_approvals_router(db: Database) -> APIRouter:
                 """,
                 {
                     "me": principal_id,
-                    "compliance": is_active_compliance(conn, principal_id, person=person),
+                    "compliance": can(conn, principal_id, "approvals.compliance"),
                     "divisions": div_admin_scopes,
                 },
             ).fetchall()

@@ -21,6 +21,7 @@ from conclave_policy import viewer_permitted
 from fastapi import HTTPException
 
 from .compliance import expire_wall_crossings
+from .permissions import can
 
 
 def require_active_principal(conn, principal_id: str, *, allow_service: bool = False) -> dict:
@@ -331,20 +332,6 @@ def visible_artifact(
     return art, space, mine
 
 
-def is_active_compliance(conn, principal_id: str, *, person: dict | None = None) -> bool:
-    """True only when ``principal_id`` is an active Compliance officer (``is_compliance`` or ``compliance_admin``)."""
-    from .config_common import has_role
-
-    if person is None:
-        person = conn.execute(
-            "select active, is_compliance from principal where principal_id = %s",
-            (principal_id,),
-        ).fetchone()
-    if not person or not person.get("active", True) or person.get("is_service"):
-        return False
-    return bool(person.get("is_compliance")) or has_role(conn, principal_id, "compliance_admin")
-
-
 def approval_has_compliance_stage(approval: dict) -> bool:
     """True when ``approval`` has a Compliance review stage (``role == 'compliance'``)."""
     return any(
@@ -371,10 +358,10 @@ def compliance_may_see_space_item(
       asked to decide on (an approval with a ``compliance`` stage) or items submitted/released to them
       (a ``release_request`` referencing the message).
     """
-    if not is_active_compliance(conn, viewer, person=person):
-        return False
-    if space["kind"] == "division":
+    if space["kind"] == "division" and can(conn, viewer, "oversight.read"):
         return True
+    if not can(conn, viewer, "approvals.compliance"):
+        return False
     if approval is not None and approval_has_compliance_stage(approval):
         return True
     if message_id and conn.execute(
@@ -414,7 +401,6 @@ def viewer_may_read_approval(
     - Division-admin access requires a ``division_admin`` stage matching the viewer's division scope.
     """
     from .approval_engine import can_decide_approval_stage
-    from .config_common import has_role
 
     if person is None:
         try:
@@ -459,7 +445,7 @@ def viewer_may_read_approval(
     if allow_division_compliance:
         if compliance_may_see_space_item(conn, space, viewer, person=person, approval=approval):
             return True
-    elif is_active_compliance(conn, viewer, person=person) and approval_has_compliance_stage(approval):
+    elif can(conn, viewer, "approvals.compliance") and approval_has_compliance_stage(approval):
         return True
 
     for st in stages:
@@ -471,9 +457,9 @@ def viewer_may_read_approval(
             continue
         if role in ("requester", "peer", "space_member") and member_visible:
             return True
-        if role == "compliance" and is_active_compliance(conn, viewer, person=person):
+        if role == "compliance" and can(conn, viewer, "approvals.compliance"):
             return True
-        if role == "division_admin" and has_role(conn, viewer, "division_admin", str(st.get("division_id") or "*")):
+        if role == "division_admin" and can(conn, viewer, "approvals.division", str(st.get("division_id") or "*")):
             return True
     return False
 
@@ -528,7 +514,6 @@ def cancel_member_work_in_space(conn, space_id: str, principal_id: str) -> list[
 
 def approval_still_authorized_to_send(conn, approval: dict) -> tuple[bool, str]:
     """Re-verify live room membership, epoch validity, and approver authority right before sending."""
-    from .config_common import has_role
     from .epochs import epoch_info
 
     task = conn.execute("select * from task where task_id = %s", (approval["task_id"],)).fetchone()
@@ -577,13 +562,13 @@ def approval_still_authorized_to_send(conn, approval: dict) -> tuple[bool, str]:
             except HTTPException:
                 return False, "blocked: an approver no longer has access to this room"
         elif role == "compliance":
-            if not is_active_compliance(conn, str(decider)):
+            if not can(conn, str(decider), "approvals.compliance"):
                 return False, "blocked: compliance approver is no longer active"
         elif role == "division_admin":
             try:
                 require_active_principal(conn, str(decider))
             except HTTPException:
                 return False, "blocked: approver account is inactive"
-            if not has_role(conn, str(decider), "division_admin", str(st.get("division_id") or "*")):
+            if not can(conn, str(decider), "approvals.division", str(st.get("division_id") or "*")):
                 return False, "blocked: approver no longer holds division_admin authority"
     return True, ""

@@ -28,6 +28,8 @@ from conclave_db import Database
 from conclave_service import EdgeOrCoreCaller, new_id
 from fastapi import APIRouter, HTTPException
 
+from .permissions import can
+
 log = logging.getLogger("conclave.audit")
 GENESIS_HASH = "sha256:" + ("0" * 64)
 AUDIT_LOCK_KEY = 88421077
@@ -390,19 +392,13 @@ def _require_compliance_actor(conn, actor: str | None) -> None:
     from .viewer_access import require_active_principal
 
     try:
-        row = require_active_principal(conn, actor)
+        require_active_principal(conn, actor)
     except HTTPException as exc:
         if exc.status_code == 404:
             raise HTTPException(403, "account is inactive") from exc
         raise
-    if row.get("is_compliance"):
-        return
-    has_comp = conn.execute(
-        "select 1 from principal_role where principal_id = %s and role = 'compliance_admin' limit 1",
-        (actor,),
-    ).fetchone()
-    if not has_comp:
-        raise HTTPException(403, "compliance_admin role required")
+    if not can(conn, actor, "audit.view"):
+        raise HTTPException(403, "you need the 'see the audit log' permission")
 
 
 # Firm-wide governance streams that never carry personal or private workspace content.
@@ -412,6 +408,8 @@ _GLOBAL_GOVERNANCE_STREAMS: frozenset[str] = frozenset({
     "connector_config",
     "principal",
     "principal_role",
+    "access_role",
+    "access_role_member",
     "entitlement_event",
     "barrier_conflict",
     "notification_channel",

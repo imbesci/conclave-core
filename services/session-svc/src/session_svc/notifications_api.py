@@ -29,7 +29,7 @@ from . import (
 from .bridge import approval_outcome
 from .brief import build_brief
 from .chat_api import build_chat_router, connection_summary
-from .config_common import _require_active, _require_platform_admin, _require_platform_or_compliance, has_role
+from .config_common import _require_active
 from .live import hub
 from .notify import user_channel
 from .notify_delivery import approval_notification_visible, use_database
@@ -44,6 +44,7 @@ from .notify_prefs import (
     reachable,
     wants,
 )
+from .permissions import can, can_any, require_permission
 from .read_state import CAP, VISIBLE_SQL, mark_room, summary
 
 _TIME = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
@@ -479,20 +480,20 @@ def build_notifications_router(db: Database) -> APIRouter:
     @router.get("/v1/notification-channels")
     def list_channels(viewer: str, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
-            _require_platform_or_compliance(conn, viewer)
+            require_permission(conn, viewer, "notifications.manage", "policies.compliance")
             policies = conn.execute(
                 "select policy_id, name, owner_tier, division_id, tool_pattern, decide_outside_app from approval_policy where enabled order by name limit 200"
             ).fetchall()
             return {
                 "channels": connection_summary(conn),
-                "can_edit": has_role(conn, viewer, "platform_admin"),
+                "can_edit": can(conn, viewer, "notifications.manage"),
                 "policies": [{**p, "can_edit": _owns_policy(conn, viewer, p)} for p in policies],
             }
 
     @router.patch("/v1/notification-channels/{channel}")
     def patch_channel(channel: Literal["push", "email", "slack", "teams"], body: ChannelIn, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
-            _require_platform_admin(conn, body.actor)
+            require_permission(conn, body.actor, "notifications.manage")
             conn.execute(
                 """update notification_channel set enabled = coalesce(%s, enabled), allow_body = coalesce(%s, allow_body),
                           allow_decisions = coalesce(%s, allow_decisions) and channel in ('slack', 'teams'),
@@ -521,11 +522,9 @@ def build_notifications_router(db: Database) -> APIRouter:
 
 
 def _owns_policy(conn, actor: str, p: dict) -> bool:
-    if p["owner_tier"] == "compliance":
-        return has_role(conn, actor, "compliance_admin")
-    if p["owner_tier"] == "platform":
-        return has_role(conn, actor, "platform_admin")
-    return has_role(conn, actor, "division_admin", p["division_id"] or "*") or has_role(conn, actor, "compliance_admin")
+    if p["owner_tier"] == "division":
+        return can_any(conn, actor, "policies.division", "policies.compliance", division_id=p["division_id"])
+    return can(conn, actor, f"policies.{p['owner_tier']}")
 
 
 def _zone_ok(tz: str) -> bool:

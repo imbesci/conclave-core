@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from .config_api import principal_roles
 from .config_common import is_valid_barrier
 from .helpers import _advisory_lock_key, _ensure_personal_space, _rescope_principal_spaces
+from .permissions import permissions_of
 
 
 class GroupIn(BaseModel):
@@ -30,7 +31,7 @@ class PrincipalIn(BaseModel):
 
 
 class EntraRoleSpec(BaseModel):
-    role: Literal["platform_admin", "compliance_admin", "division_admin"]
+    role: Literal["super_admin", "platform_admin", "compliance_admin", "division_admin"]
     scope_id: str = "*"
 
 
@@ -189,6 +190,7 @@ def build_principals_router(db: Database) -> APIRouter:
             row["roles"] = principal_roles(conn, principal_id)
             if row.get("is_compliance") and not any(r["role"] == "compliance_admin" for r in row["roles"]):
                 row["roles"].append({"role": "compliance_admin", "scope_id": "*"})
+            row["permissions"] = permissions_of(conn, principal_id)
             return row
 
     @router.post("/v1/auth/entra-sync")
@@ -327,7 +329,7 @@ def build_principals_router(db: Database) -> APIRouter:
             desired_roles: set[tuple[str, str]] = set()
             if body.sync_roles:
                 for rs in body.roles:
-                    scope = "*" if rs.role in ("platform_admin", "compliance_admin") else rs.scope_id
+                    scope = "*" if rs.role != "division_admin" else rs.scope_id
                     if rs.role == "division_admin" and not conn.execute(
                         "select 1 from division where division_id = %s", (scope,)
                     ).fetchone():

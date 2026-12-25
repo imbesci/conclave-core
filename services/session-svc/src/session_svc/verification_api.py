@@ -13,8 +13,8 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .claims import PASSING, split_claims
-from .config_common import _require_platform_admin, has_role
 from .model_quality import PERIODS, model_quality
+from .permissions import can, require_permission
 from .send_gate import accept_claim, check_again, gate_view
 from .signoff_api import approvals_of, build_signoff_router, clean, reports_of, why_not_approve
 from .verification import (
@@ -65,7 +65,9 @@ class WorkbookCheckIn(PersonIn):
 def may_change_setting(conn, space: dict, viewer: str) -> bool:
     """The person who made the room, or an admin of the division it belongs to."""
     if space["kind"] == "division":
-        return bool(space["division_id"]) and has_role(conn, viewer, "division_admin", space["division_id"])
+        return bool(space["division_id"]) and can(
+            conn, viewer, "policies.division", space["division_id"]
+        )
     return space["created_by"] == viewer
 
 
@@ -248,7 +250,7 @@ def build_verification_router(db: Database) -> APIRouter:
         if days not in PERIODS:
             raise HTTPException(400, f"choose one of {', '.join(map(str, PERIODS))} days")
         with db.tx() as conn:
-            _require_platform_admin(conn, viewer)
+            require_permission(conn, viewer, "models.manage")
             return model_quality(conn, days)
 
     return router

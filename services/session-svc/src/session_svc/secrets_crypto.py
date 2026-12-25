@@ -16,7 +16,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from .config_common import _require_platform_admin, connector_permits_space, latest_platform_config
+from .config_common import connector_permits_space, latest_platform_config
+from .permissions import require_permission
 from .viewer_access import require_active_principal
 
 _EPHEMERAL_DEV_SECRET_KEY: bytes | None = None
@@ -170,7 +171,7 @@ def build_secrets_router(db: Database) -> APIRouter:
     def list_provider_secrets(actor: str, _=EdgeOrCoreCaller) -> dict:
         """Return masked status of configured LLM provider secrets (NEVER returns plaintext keys)."""
         with db.tx() as conn:
-            _require_platform_admin(conn, actor)
+            require_permission(conn, actor, "keys.manage")
             rows = {r["provider"]: r for r in conn.execute("select provider, key_hint, updated_by, updated_at from provider_secret").fetchall()}
         out: dict[str, Any] = {}
         for prov in sorted(_SUPPORTED_SECRET_PROVIDERS):
@@ -207,7 +208,7 @@ def build_secrets_router(db: Database) -> APIRouter:
         ct, nonce = _encrypt_provider_secret(provider, cleaned)
         hint = _mask_secret_hint(cleaned)
         with db.tx() as conn:
-            _require_platform_admin(conn, body.actor)
+            require_permission(conn, body.actor, "keys.manage")
             row = conn.execute(
                 """
                 insert into provider_secret (provider, ciphertext, nonce, key_hint, updated_by, updated_at)
@@ -243,7 +244,7 @@ def build_secrets_router(db: Database) -> APIRouter:
         if provider not in _SUPPORTED_SECRET_PROVIDERS:
             raise HTTPException(400, f"unsupported provider {provider!r}")
         with db.tx() as conn:
-            _require_platform_admin(conn, actor)
+            require_permission(conn, actor, "keys.manage")
             conn.execute("delete from provider_secret where provider = %s", (provider,))
             conn.execute(
                 """
@@ -282,7 +283,7 @@ def build_secrets_router(db: Database) -> APIRouter:
         ct, nonce = encrypt_connector_secret(server_id, cleaned)
         hint = _mask_secret_hint(cleaned)
         with db.tx() as conn:
-            _require_platform_admin(conn, body.actor)
+            require_permission(conn, body.actor, "connectors.manage")
             if not conn.execute("select 1 from connector_config where server_id = %s", (server_id,)).fetchone():
                 raise HTTPException(404, f"unknown connector {server_id!r}")
             row = conn.execute(
@@ -321,7 +322,7 @@ def build_secrets_router(db: Database) -> APIRouter:
     @router.delete("/v1/connectors/{server_id}/secret")
     def delete_connector_secret(server_id: str, actor: str, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
-            _require_platform_admin(conn, actor)
+            require_permission(conn, actor, "connectors.manage")
             conn.execute("delete from connector_secret where server_id = %s", (server_id,))
             conn.execute(
                 "update connector_config set catalog_version = catalog_version + 1, updated_at = now() where server_id = %s",

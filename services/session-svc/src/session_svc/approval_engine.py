@@ -21,16 +21,14 @@ from .config_common import (
     _effective_policy_tools,
     _is_internal_system_caller,
     _require_active,
-    _require_division_admin,
-    _require_platform_admin,
     _validate_arg_rules,
     canonical_tool_args,
     check_tool_policy_allowed,
-    has_role,
     is_connector_write_tool,
     workflow_for_task,
 )
 from .live import hub
+from .permissions import can, permission_scopes, require_permission
 
 
 def _groups_touched_by_labels(conn, label_ids: list[int]) -> set[str]:
@@ -379,7 +377,7 @@ def can_decide_approval_stage(conn, approval: dict, principal_id: str) -> tuple[
     """Check whether ``principal_id`` may decide the current stage of ``approval`` (enforcing separation of duties)."""
     from conclave_policy import barrier_conflicts
 
-    from .viewer_access import is_active_compliance, visible_task
+    from .viewer_access import visible_task
 
     p = conn.execute(
         "select active, is_compliance, is_service, can_act, barrier from principal where principal_id = %s",
@@ -443,12 +441,12 @@ def can_decide_approval_stage(conn, approval: dict, principal_id: str) -> tuple[
             return False, "stage requires 4-eyes approval from another member of this space"
         return True, None
     if role == "compliance":
-        if not is_active_compliance(conn, principal_id, person=p):
+        if not can(conn, principal_id, "approvals.compliance"):
             return False, "stage requires Compliance officer authority"
         return True, None
     if role == "division_admin":
         div = str(stage.get("division_id") or "*")
-        if not has_role(conn, principal_id, "division_admin", div):
+        if not can(conn, principal_id, "approvals.division", div):
             return False, f"stage requires division_admin authority for {div}"
         if is_service_task:
             if not approval.get("authorized_by") and not p.get("can_act", False):
@@ -521,8 +519,8 @@ def build_approval_policy_router(db: Database) -> APIRouter:
             p = conn.execute("select active from principal where principal_id = %s", (viewer,)).fetchone()
             if not p or not p.get("active", True):
                 return []
-            is_comp = has_role(conn, viewer, "compliance_admin")
-            is_plat = has_role(conn, viewer, "platform_admin")
+            is_comp = can(conn, viewer, "policies.compliance")
+            is_plat = can(conn, viewer, "policies.platform")
             if is_comp:
                 return rows
             if is_plat:
@@ -530,13 +528,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                     {**r, "label_groups": []} if r["owner_tier"] == "compliance" else r
                     for r in rows
                 ]
-            my_divs = {
-                r["scope_id"]
-                for r in conn.execute(
-                    "select scope_id from principal_role where principal_id = %s and role = 'division_admin'",
-                    (viewer,),
-                ).fetchall()
-            }
+            my_divs = permission_scopes(conn, viewer, "policies.division")
             if not my_divs:
                 return []
             my_div_spaces = {
@@ -568,14 +560,13 @@ def build_approval_policy_router(db: Database) -> APIRouter:
             if not internal:
                 _require_active(conn, body.actor)
                 if body.owner_tier == "compliance":
-                    if not has_role(conn, body.actor, "compliance_admin"):
-                        raise HTTPException(403, "compliance_admin role required")
+                    require_permission(conn, body.actor, "policies.compliance")
                 elif body.owner_tier == "platform":
-                    _require_platform_admin(conn, body.actor)
+                    require_permission(conn, body.actor, "policies.platform")
                 else:
                     if not body.division_id:
                         raise HTTPException(400, "division-tier approval policy requires division_id")
-                    _require_division_admin(conn, body.actor, body.division_id)
+                    require_permission(conn, body.actor, "policies.division", division_id=body.division_id)
 
             # Scope integrity checks: validate division_id, space_id, and stage division_ids.
             if body.division_id and not conn.execute(
@@ -622,14 +613,9 @@ def build_approval_policy_router(db: Database) -> APIRouter:
             if existing and not internal:
                 if existing["owner_tier"] != body.owner_tier or existing["division_id"] != body.division_id:
                     raise HTTPException(403, "cannot overwrite an approval policy owned by another tier or division")
-                if existing["owner_tier"] == "compliance" and not has_role(conn, body.actor, "compliance_admin"):
-                    raise HTTPException(403, "compliance_admin role required")
-                if existing["owner_tier"] == "platform" and not has_role(conn, body.actor, "platform_admin"):
-                    raise HTTPException(403, "platform_admin role required")
-                if existing["owner_tier"] == "division" and not has_role(
-                    conn, body.actor, "division_admin", existing["division_id"] or "*"
-                ):
-                    raise HTTPException(403, "division_admin role for policy's division required")
+                require_permission(
+                    conn, body.actor, f"policies.{existing['owner_tier']}", division_id=existing["division_id"]
+                )
 
             stages_json = json.dumps([s.model_dump(exclude_none=True) for s in body.stages])
             row = conn.execute(
@@ -678,16 +664,13 @@ def build_approval_policy_router(db: Database) -> APIRouter:
             if not pol:
                 raise HTTPException(404, "unknown approval policy")
             if pol["owner_tier"] == "compliance":
-                if not has_role(conn, body.actor, "compliance_admin"):
-                    raise HTTPException(403, "only compliance_admin may toggle a compliance policy")
+                require_permission(conn, body.actor, "policies.compliance")
             elif pol["owner_tier"] == "platform":
-                _require_platform_admin(conn, body.actor)
+                require_permission(conn, body.actor, "policies.platform")
             else:
-                if not (
-                    has_role(conn, body.actor, "division_admin", pol["division_id"] or "*")
-                    or has_role(conn, body.actor, "compliance_admin")
-                ):
-                    raise HTTPException(403, "division_admin or compliance_admin required")
+                require_permission(
+                    conn, body.actor, "policies.division", "policies.compliance", division_id=pol["division_id"]
+                )
             return conn.execute(
                 "update approval_policy set enabled = %s, version = version + 1, updated_at = now() where policy_id = %s returning *",
                 (body.enabled, policy_id),
@@ -703,16 +686,13 @@ def build_approval_policy_router(db: Database) -> APIRouter:
             if not pol:
                 raise HTTPException(404, "unknown approval policy")
             if pol["owner_tier"] == "compliance":
-                if not has_role(conn, actor, "compliance_admin"):
-                    raise HTTPException(403, "only compliance_admin may delete a compliance policy")
+                require_permission(conn, actor, "policies.compliance")
             elif pol["owner_tier"] == "platform":
-                _require_platform_admin(conn, actor)
+                require_permission(conn, actor, "policies.platform")
             else:
-                if not (
-                    has_role(conn, actor, "division_admin", pol["division_id"] or "*")
-                    or has_role(conn, actor, "compliance_admin")
-                ):
-                    raise HTTPException(403, "division_admin or compliance_admin required")
+                require_permission(
+                    conn, actor, "policies.division", "policies.compliance", division_id=pol["division_id"]
+                )
             conn.execute("delete from approval_policy where policy_id = %s", (policy_id,))
         return {"deleted": True, "policy_id": policy_id}
 
@@ -721,8 +701,8 @@ def build_approval_policy_router(db: Database) -> APIRouter:
         """Dry-run simulator: test which declarative approval policies & stages fire for a given call."""
         with db.tx() as conn:
             _require_active(conn, body.actor)
-            is_comp = has_role(conn, body.actor, "compliance_admin")
-            is_plat = has_role(conn, body.actor, "platform_admin")
+            is_comp = can(conn, body.actor, "policies.compliance")
+            is_plat = can(conn, body.actor, "policies.platform")
             space = conn.execute("select * from space where space_id = %s", (body.space_id,)).fetchone()
             if not space:
                 raise HTTPException(404, "unknown space")
@@ -735,7 +715,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                         raise HTTPException(404, "unknown space")
                 else:
                     div_id = space.get("division_id")
-                    if not div_id or not has_role(conn, body.actor, "division_admin", div_id):
+                    if not div_id or not can(conn, body.actor, "policies.division", div_id):
                         raise HTTPException(404, "unknown space")
                 # Restrict simulated label_ids to this space's current epoch so non-compliance cannot probe arbitrary labels.
                 ep = conn.execute(

@@ -19,11 +19,12 @@ from conclave_service import new_id
 
 from .approval_engine import can_decide_approval_stage, expire_pending_approvals
 from .compliance import expire_wall_crossings
-from .config_common import can_view_playbook, has_role
+from .config_common import can_view_playbook
 from .jobs import periodic
 from .notify import notify
 from .notify_events import action_words
 from .notify_prefs import next_brief, preferences, public_url, zone
+from .permissions import can, permission_scopes
 
 log = logging.getLogger("conclave.brief")
 
@@ -74,10 +75,8 @@ _MEMBER = """join space s on s.space_id = x.space_id
 
 @brief_section("waiting", "Waiting for you", order=10)
 def _waiting(conn, r: Reader) -> list[Line]:
-    wide = has_role(conn, r.principal_id, "compliance_admin") or bool(
-        conn.execute(
-            "select 1 from principal_role where principal_id = %s and role = 'division_admin'", (r.principal_id,)
-        ).fetchone()
+    wide = can(conn, r.principal_id, "approvals.compliance") or bool(
+        permission_scopes(conn, r.principal_id, "approvals.division")
     )
     rows = conn.execute(
         """select a.*, t.space_id, t.epoch, s.name as space_name, s.kind as space_kind, sm.principal_id is not null as inside

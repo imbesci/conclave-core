@@ -17,6 +17,7 @@ from conclave_service import ServiceIdentity
 from fastapi import HTTPException
 
 from .compliance import expire_wall_crossings, has_active_wall_crossing
+from .permissions import can_any
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
 _SERVER_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,23}$")
@@ -306,9 +307,7 @@ def can_view_playbook(conn, pb: dict, viewer: str) -> bool:
     person = conn.execute("select * from principal where principal_id = %s", (viewer,)).fetchone()
     if not person or not person.get("active", True):
         return False
-    if has_role(conn, viewer, "platform_admin") or has_role(conn, viewer, "compliance_admin"):
-        return True
-    if pb["division_id"] and has_role(conn, viewer, "division_admin", pb["division_id"]):
+    if can_any(conn, viewer, "automations.manage", "audit.view", division_id=pb["division_id"]):
         return True
     if pb["space_id"]:
         expire_wall_crossings(conn, space_id=pb["space_id"], principal_id=viewer)
@@ -523,44 +522,6 @@ def _require_active(conn, principal_id: str) -> dict:
     from .viewer_access import require_active_principal
 
     return require_active_principal(conn, principal_id)
-
-
-def has_role(conn, principal_id: str, role: str, scope_id: str = "*") -> bool:
-    p = conn.execute(
-        "select active, is_compliance from principal where principal_id = %s", (principal_id,)
-    ).fetchone()
-    if not p or not p.get("active", True):
-        return False
-    if role == "compliance_admin" and p.get("is_compliance"):
-        return True
-    row = conn.execute(
-        "select 1 from principal_role where principal_id = %s and role = %s and (scope_id = %s or scope_id = '*') limit 1",
-        (principal_id, role, scope_id),
-    ).fetchone()
-    return row is not None
-
-
-def _require_platform_admin(conn, principal_id: str) -> dict:
-    p = _require_active(conn, principal_id)
-    if not has_role(conn, principal_id, "platform_admin"):
-        raise HTTPException(403, "platform_admin role required")
-    return p
-
-
-def _require_platform_or_compliance(conn, principal_id: str) -> dict:
-    p = _require_active(conn, principal_id)
-    if not (
-        has_role(conn, principal_id, "platform_admin") or has_role(conn, principal_id, "compliance_admin")
-    ):
-        raise HTTPException(403, "platform_admin or compliance_admin role required")
-    return p
-
-
-def _require_division_admin(conn, principal_id: str, division_id: str) -> dict:
-    p = _require_active(conn, principal_id)
-    if not has_role(conn, principal_id, "division_admin", division_id):
-        raise HTTPException(403, f"division_admin role for {division_id!r} required")
-    return p
 
 
 def latest_platform_config(conn) -> dict:
