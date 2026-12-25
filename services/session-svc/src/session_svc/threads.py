@@ -28,7 +28,7 @@ class AddressIn(BaseModel):
     to: Literal["people", "agent"] = "people"
     role: str | None = Field(default=None, max_length=40)
     thread_root_id: str | None = Field(default=None, max_length=120)
-    artifact_ids: list[str] = Field(default_factory=list, max_length=20)
+    artifact_ids: list[str] = Field(default_factory=list, max_length=50)
 
 
 def _format_people_names(names: list[str]) -> str:

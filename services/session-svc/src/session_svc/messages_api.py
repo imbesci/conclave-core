@@ -44,7 +44,7 @@ class MessageIn(BaseModel):
     body: dict
     task_id: str | None = None
     thread_root_id: str | None = None
-    artifact_ids: list[str] = Field(default_factory=list, max_length=20)
+    artifact_ids: list[str] = Field(default_factory=list, max_length=50)
 
 
 class ShareIn(BaseModel):

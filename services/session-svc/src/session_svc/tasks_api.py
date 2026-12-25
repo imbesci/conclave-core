@@ -52,6 +52,9 @@ from .viewer_access import (
 from .workflows_api import finalize_workflow_run
 
 
+MAX_ATTACHED_ARTIFACTS = 50
+
+
 class TaskIn(BaseModel):
     space_id: str | None = None
     requested_by: str | None = None
@@ -59,7 +62,7 @@ class TaskIn(BaseModel):
     parent_task_id: str | None = None
     thread_root_id: str | None = None
     allowed_tools: list[str] | None = None
-    source_artifact_ids: list[str] = Field(default_factory=list, max_length=10)
+    source_artifact_ids: list[str] = Field(default_factory=list, max_length=MAX_ATTACHED_ARTIFACTS)
     check_answer: bool = Field(default=False, description="Check the answer's figures against its sources when it lands")
 
 
@@ -210,7 +213,7 @@ def _create_task_in_tx(
         permitted = set(ep_row["permitted_label_ids"])
         min_ep = _room_file_min_epoch(conn, sp_row)
         seen_aids: set[str] = set()
-        for aid in source_artifact_ids[:10]:
+        for aid in source_artifact_ids[:MAX_ATTACHED_ARTIFACTS]:
             if not aid or aid in seen_aids:
                 continue
             seen_aids.add(aid)
