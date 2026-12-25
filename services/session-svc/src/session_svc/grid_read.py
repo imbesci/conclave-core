@@ -62,7 +62,10 @@ def open_grid(conn, grid_id: str, viewer: str, *, lock: bool = False) -> tuple[d
     grid = conn.execute(
         "select * from grid where grid_id = %s" + (" for update" if lock else ""), (grid_id,)
     ).fetchone()
-    space = grid and conn.execute("select * from space where space_id = %s", (grid["space_id"],)).fetchone()
+    # A change waits for a room that is being closed, and a closing waits for a change under way.
+    space = grid and conn.execute(
+        "select * from space where space_id = %s" + (" for key share" if lock else ""), (grid["space_id"],)
+    ).fetchone()
     reader = reader_in(conn, space, viewer) if space else None
     if not reader or not can_read(reader, grid):
         raise HTTPException(404, "This grid isn't available. It may have been deleted, or you may no longer have access.")

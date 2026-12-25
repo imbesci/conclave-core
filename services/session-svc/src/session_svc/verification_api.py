@@ -85,11 +85,11 @@ def answer_states(conn, space_id: str, message_ids: list[str], viewer: str) -> d
             label_set_readable(msg["label_ids"], mine)
             and (not msg.get("thread_root_id") or msg["thread_root_id"] not in hidden)
         ):
-            out[msg["message_id"]] = answer_state(conn, msg, viewer, mine)
+            out[msg["message_id"]] = answer_state(conn, space, msg, viewer, mine)
     return out
 
 
-def answer_state(conn, msg: dict, viewer: str, mine: set[int], *, full: bool = False) -> dict:
+def answer_state(conn, space: dict, msg: dict, viewer: str, mine: set[int], *, full: bool = False) -> dict:
     text = message_text(msg)
     sha = text_digest(text)
     check = current_check(conn, "message", msg["message_id"])
@@ -105,9 +105,7 @@ def answer_state(conn, msg: dict, viewer: str, mine: set[int], *, full: bool = F
         young = msg["created_at"] > datetime.now(UTC) - timedelta(minutes=2)
         if state["status"] == "none" and checkable and young and wants_check(conn, task):
             state["status"], checkable = "queued", False  # the job picks new answers up a moment later
-    state["can_check"] = checkable and not conn.execute(
-        "select 1 from space where space_id = %s and archived_at is not null", (msg["space_id"],)
-    ).fetchone()
+    state["can_check"] = checkable and space["archived_at"] is None
     claims = claims_of(conn, check["check_id"]) if check and state["status"] in ("done", "failed", "checking") else []
     if full:
         state["claims"] = claims
@@ -117,7 +115,7 @@ def answer_state(conn, msg: dict, viewer: str, mine: set[int], *, full: bool = F
         if state["status"] == "done" and c["verdict"] not in PASSING
     ]
     state["approvals"] = approvals_of(conn, "message", msg["message_id"], sha, viewer, mine)
-    state["can_approve"] = why_not_approve(conn, "message", msg, viewer, mine=mine) is None
+    state["can_approve"] = why_not_approve(conn, "message", msg, viewer, space=space, mine=mine) is None
     state["reports"] = reports_of(conn, msg["message_id"], mine)
     return state
 
@@ -139,8 +137,8 @@ def build_verification_router(db: Database) -> APIRouter:
     @router.get("/v1/messages/{message_id}/verification")
     def answer(message_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
-            msg, _space, mine = visible_message(conn, message_id, viewer)
-            return answer_state(conn, msg, viewer, mine, full=True)
+            msg, space, mine = visible_message(conn, message_id, viewer)
+            return answer_state(conn, space, msg, viewer, mine, full=True)
 
     @router.post("/v1/messages/{message_id}/verification", status_code=202)
     def check_answer(message_id: str, body: PersonIn, _=EdgeOrCoreCaller) -> dict:
@@ -156,7 +154,7 @@ def build_verification_router(db: Database) -> APIRouter:
             check_message(
                 conn, msg, task, requested_by=body.principal_id, again=bool(cur and cur["status"] == "failed")
             )
-            return answer_state(conn, msg, body.principal_id, mine, full=True)
+            return answer_state(conn, space, msg, body.principal_id, mine, full=True)
 
     # ------------------------------------------------------------ settings
 

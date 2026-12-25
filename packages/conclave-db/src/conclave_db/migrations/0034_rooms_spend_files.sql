@@ -42,7 +42,7 @@ declare t text;
 begin
   foreach t in array array['message', 'artifact', 'memory', 'artifact_comment', 'grid', 'grid_row', 'grid_column',
                            'monitor', 'workflow_agent', 'channel_binding', 'task', 'space_member', 'space_verification',
-                           'desk_approval']
+                           'desk_approval', 'citation_report']
   loop
     execute format('drop trigger if exists trg_closed_room_insert on %I', t);
     execute format('create trigger trg_closed_room_insert before insert on %I for each row execute function conclave_refuse_closed_room()', t);
@@ -52,7 +52,7 @@ begin
     execute format('drop trigger if exists trg_closed_room_delete on %I', t);
     execute format('create trigger trg_closed_room_delete before delete on %I for each row execute function conclave_refuse_closed_room()', t);
   end loop;
-  foreach t in array array['memory', 'artifact_comment', 'space_verification']
+  foreach t in array array['memory', 'artifact_comment', 'space_verification', 'desk_approval']
   loop
     execute format('drop trigger if exists trg_closed_room_update on %I', t);
     execute format('create trigger trg_closed_room_update before update on %I for each row execute function conclave_refuse_closed_room()', t);

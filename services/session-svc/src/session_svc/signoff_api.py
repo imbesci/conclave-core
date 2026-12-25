@@ -63,11 +63,11 @@ def _min_epoch(conn, space: dict, viewer: str) -> int:
 
 
 def why_not_approve(
-    conn, kind: Kind, row: dict, viewer: str, *, space: dict | None = None, mine: set[int] | None = None
+    conn, kind: Kind, row: dict, viewer: str, *, space: dict, mine: set[int] | None = None
 ) -> str | None:
     """Why ``viewer`` can't sign this off, or ``None``. Nobody signs off their own work; asking an agent for something
     doesn't make it yours."""
-    if conn.execute("select 1 from space where space_id = %s and closed_by is not null", (row["space_id"],)).fetchone():
+    if space.get("closed_by") is not None:
         return "This room is closed."
     if kind == "message":
         if row["kind"] != "agent":
@@ -76,9 +76,7 @@ def why_not_approve(
             return "You edited this answer, so someone else has to approve it."
         return None
     permitted = sorted(mine if mine is not None else viewer_permitted(conn, viewer))
-    if space is None:
-        space = conn.execute("select * from space where space_id = %s", (row["space_id"],)).fetchone()
-    min_ep = _min_epoch(conn, space, viewer) if space else 0
+    min_ep = _min_epoch(conn, space, viewer)
     # Only consider newer versions this viewer can actually see, so restricted/pre-join versions are never disclosed.
     newer = conn.execute(
         """select 1 from artifact

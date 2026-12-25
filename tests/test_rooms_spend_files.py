@@ -263,9 +263,12 @@ def test_what_is_in_a_closed_room_cannot_be_edited(core):
     question = {"title": "Law", "question": "Which law governs?", "answer_type": "text"}
     grid = core.post(f"/v1/spaces/{room}/grids", json={"created_by": P + "ana", "title": "Loans", "questions": [question], "artifact_ids": [art]})
     assert grid.status_code == 201, grid.text
+    signed = {"principal_id": P + "ben", "subject_kind": "artifact", "subject_id": art}
+    approval = core.post("/v1/desk-approvals", json=signed).json()["approvals"][0]["desk_approval_id"]
     core.post(f"/v1/spaces/{room}/close", json={"actor": P + "ana"}).raise_for_status()
 
     tries = [
+        core.post(f"/v1/desk-approvals/{approval}/withdraw", json={"principal_id": P + "ben"}),
         core.patch(f"{url}/{note}", json={"actor": P + "ben", "body": "Nothing to see."}),
         core.patch(f"{url}/{note}", json={"actor": P + "ben", "status": "resolved"}),
         core.delete(f"{url}/{note}", params={"actor": P + "ben"}),
@@ -328,6 +331,28 @@ def test_a_message_sent_while_the_room_closes_never_lands_after(core):
         closing.commit()
         t.join(10)
     assert out == ["CL001"]
+
+
+def test_closing_does_not_lock_up_with_a_run_that_is_reporting_back(core):
+    room = _room(core, "Busy")
+    task = _ask(core, room).json()["task_id"]
+    with psycopg.connect(os.environ["CONCLAVE_APP_DB_URL"]) as run:
+        run.execute("select 1 from task where task_id = %s for update", (task,))
+        out = []
+        t = threading.Thread(target=lambda: out.append(core.post(f"/v1/spaces/{room}/close", json={"actor": P + "ana"}).status_code))
+        t.start()
+        t.join(0.7)
+        assert t.is_alive(), "it waits to stop the run"
+        # The room is closed by now, and the run is told so at once instead of waiting for whoever waits for it.
+        with pytest.raises(psycopg.DatabaseError, match="closed"):
+            run.execute(
+                "insert into memory (memory_id, space_id, epoch, title, body, created_by) values ('rsf_run', %s, 1, 'a', 'b', %s)",
+                (room, P + "ana"),
+            )
+        run.rollback()
+        t.join(10)
+    assert out == [200]
+    assert _sql("select status from task where task_id = %s", task)[0]["status"] == "cancelled"
 
 
 def test_strange_costs_and_months_do_no_harm(core):

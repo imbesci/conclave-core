@@ -65,7 +65,15 @@ def closing_state(conn, space: dict, viewer: str | None) -> dict:
 
 
 def _stop_work(conn, space_id: str) -> None:
-    """End everything going on in the room, in the usual lock order: launch, task, approval."""
+    """End everything going on in a closed room, in the usual lock order: launch, task, approval.
+
+    In a transaction of its own, after the closing: a run that is just reporting back holds its task and waits to write
+    in the room, so holding the room while waiting for its task would lock both up.
+    """
+    if not conn.execute(
+        "select 1 from space where space_id = %s and closed_by is not null for key share", (space_id,)
+    ).fetchone():
+        return  # reopened in the meantime
     launches = conn.execute(
         """update agent_launch set status = 'cancelled' where space_id = %s and status in ('queued', 'claimed', 'started')
            returning purpose, purpose_ref""",
@@ -121,14 +129,16 @@ def build_room_closing_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             space = _mine(conn, space_id, body.actor)
             if space.get("closed_by") is None:
-                _stop_work(conn, space_id)
                 name = _principal(conn, body.actor)["display_name"]
                 _event(conn, space_id, space["current_epoch"], f"{name} closed this room. It can still be read.")
                 conn.execute(
                     "update space set archived_at = now(), closed_by = %s where space_id = %s", (body.actor, space_id)
                 )
                 hub.publish_space_event(space_id, "epoch", epoch=int(space["current_epoch"]), conn=conn)
-            return closing_state(conn, _space(conn, space_id, for_update=False), body.actor)
+            state = closing_state(conn, _space(conn, space_id, for_update=False), body.actor)
+        with db.tx() as conn:
+            _stop_work(conn, space_id)
+        return state
 
     @router.post("/v1/spaces/{space_id}/reopen")
     def reopen_room(space_id: str, body: ActorIn, _=EdgeOrCoreCaller) -> dict:

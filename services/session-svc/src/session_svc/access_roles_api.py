@@ -211,7 +211,7 @@ def give_first_super_admin(conn) -> str | None:
         return None
     person = conn.execute(
         """select principal_id from principal where (principal_id = %(n)s or lower(upn) = lower(%(n)s)) and active and not is_service
-           order by principal_id = %(n)s desc limit 1""",
+           order by principal_id = %(n)s desc limit 1 for no key update""",
         {"n": name},
     ).fetchone()
     if not person:
