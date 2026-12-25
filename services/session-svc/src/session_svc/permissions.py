@@ -36,6 +36,7 @@ CATALOG: tuple[Permission, ...] = (
     Permission("keys.manage", "Platform", "Manage model keys", "Add or remove API keys. Keys are never shown"),
     Permission("connectors.manage", "Platform", "Manage connectors", "Outside tools and file sources, and their sign-ins"),
     Permission("notifications.manage", "Platform", "Manage notifications", "Which channels may be used, and for what"),
+    Permission("features.govern", "Platform", "Manage feature flags", "Choose feature owners, approval rules, and toggle capabilities"),
     Permission("safety.pause", "Platform", "Pause agents and tools", "Emergency stops, blocked tools and export filters"),
     Permission("spend.view", "Spend", "See spend", "Cost by division, person, model and month", True),
     Permission("spend.manage", "Spend", "Set spending caps", "Monthly limits for the firm and each division"),

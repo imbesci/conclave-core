@@ -22,6 +22,7 @@ from .config_api import (
     evaluate_approval_policies,
 )
 from .config_common import workflow_for_task
+from .features import can_decide_feature_stage
 from .helpers import _context_label_set, _space, _task
 from .live import hub
 from .permissions import can, permission_scopes
@@ -602,6 +603,37 @@ def build_approvals_router(db: Database) -> APIRouter:
                 }
                 for r in alert_rows
             ]
-        return {"approvals": approvals, "alerts": alerts, "finished": finished, "mentions": mentions}
+            # Pending feature change requests this person can decide right now (fast-path when empty).
+            pending_freq_rows = conn.execute(
+                """
+                select r.*, p.display_name as requested_by_name
+                from feature_change_request r
+                left join principal p on p.principal_id = r.requested_by
+                where r.status = 'pending'
+                order by r.created_at desc
+                limit 100
+                """
+            ).fetchall()
+            feature_requests = []
+            if pending_freq_rows:
+                ff_map = {f["feature_key"]: f for f in conn.execute("select * from feature_flag").fetchall()}
+                for fr in pending_freq_rows:
+                    flag = ff_map.get(fr["feature_key"])
+                    if flag and can_decide_feature_stage(conn, fr, flag, principal_id)[0]:
+                        feature_requests.append(
+                            {
+                                **fr,
+                                "feature_name": flag["display_name"],
+                                "feature_category": flag["category"],
+                                "can_decide": True,
+                            }
+                        )
+        return {
+            "approvals": approvals,
+            "feature_requests": feature_requests[:20],
+            "alerts": alerts,
+            "finished": finished,
+            "mentions": mentions,
+        }
 
     return router

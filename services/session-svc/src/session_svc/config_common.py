@@ -428,6 +428,17 @@ def check_tool_policy_allowed(
         for t_name in eff_tools
     ):
         return f"{tool} is disabled by platform policy"
+    from .features import disabled_tools_for_task, is_feature_enabled
+
+    feature_blocked = disabled_tools_for_task(conn, task, space)
+    if any(tool_matches(p, t_name) for p in feature_blocked for t_name in eff_tools):
+        return f"{tool} is disabled by feature flag policy"
+    if (
+        server not in _BUILTIN_MCP_SERVERS
+        and server not in _RESERVED_CONNECTOR_IDS
+        and not is_feature_enabled(conn, "custom_connectors", task["requested_by"], space_id=task["space_id"])
+    ):
+        return f"custom connector {server} is disabled by feature flag policy"
 
     requester = conn.execute(
         "select * from principal where principal_id = %s", (task["requested_by"],)

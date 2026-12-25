@@ -677,6 +677,10 @@ def publish_approval_to_bridges(
     task_label_ids: list[int] | None = None,
 ) -> list[dict]:
     """Emit an interactive Adaptive Card / Slack Block Kit approval card to every enabled bridge on `space`."""
+    from .features import is_firm_feature_enabled
+
+    if not is_firm_feature_enabled(conn, "chat_bridges"):
+        return []
     bindings = conn.execute(
         """select * from channel_binding
            where space_id = %s and enabled = true and deleted_at is null and post_approvals = true

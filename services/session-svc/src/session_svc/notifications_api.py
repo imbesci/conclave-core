@@ -30,6 +30,7 @@ from .bridge import approval_outcome
 from .brief import build_brief
 from .chat_api import build_chat_router, connection_summary
 from .config_common import _require_active
+from .features import GLOBAL_FEATURES_CHANNEL
 from .live import hub
 from .notify import user_channel
 from .notify_delivery import approval_notification_visible, use_database
@@ -270,10 +271,13 @@ def build_notifications_router(db: Database) -> APIRouter:
                 ).fetchall()
                 floors = {r["space_id"]: (int(r["joined_epoch"]) if r["kind"] == "private" else 0) for r in rows}
                 floors[user_channel(viewer)] = 0
+                floors[GLOBAL_FEATURES_CHANNEL] = 0
                 return floors, viewer_permitted(conn, viewer)
 
         def _visible_what(ev: dict, floors: dict[str, int], permitted: frozenset[int]) -> str:
             sid = str(ev.get("space_id") or "")
+            if sid == GLOBAL_FEATURES_CHANNEL:
+                return "features"
             if sid and not sid.startswith("user:"):
                 floor = floors.get(sid)
                 if floor is None:
@@ -554,6 +558,9 @@ def _cursor(before: str) -> tuple[datetime | None, str]:
 def _what(ev: dict) -> str:
     """Which part of the page to refresh. '' for changes that touch no badge."""
     kind = str(ev.get("kind") or "")
-    if str(ev.get("space_id") or "").startswith("user:"):
+    sid = str(ev.get("space_id") or "")
+    if sid == GLOBAL_FEATURES_CHANNEL or kind == "features":
+        return "features"
+    if sid.startswith("user:"):
         return "notifications" if kind == "notification" else "read"
     return "rooms" if kind in ("message", "epoch") else ""

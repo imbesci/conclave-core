@@ -166,7 +166,11 @@ def build_signoff_router(db: Database) -> APIRouter:
     def desk_approve(body: DeskApprovalIn, _=EdgeOrCoreCaller) -> dict:
         note = clean(body.note)
         with db.tx() as conn:
+            from .features import is_feature_enabled
+
             row, space, mine, sha = _subject(conn, body.subject_kind, body.subject_id, body.principal_id)
+            if not is_feature_enabled(conn, "desk_signoff", body.principal_id, space_id=space["space_id"]):
+                raise HTTPException(403, "Feature 'desk_signoff' is disabled")
             if body.subject_kind == "artifact":
                 # Hold the series so a new version can't arrive between the check and the approval.
                 conn.execute("select 1 from artifact where series_id = %s for update", (row["series_id"],)).fetchall()

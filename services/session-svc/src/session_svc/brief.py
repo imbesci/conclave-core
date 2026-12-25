@@ -392,7 +392,11 @@ def outside_brief(conn, brief: dict, allow_body: bool) -> dict[str, Any]:
 @periodic("morning-brief", seconds=20)
 def send_briefs(conn) -> int:
     """Start the briefs that are due. The unique (person, local date) row is what makes each one happen once."""
+    from .features import is_firm_feature_enabled
     from .notify_delivery import queue_brief
+
+    if not is_firm_feature_enabled(conn, "digest"):
+        return 0
 
     now = datetime.now(UTC)
     due = conn.execute(

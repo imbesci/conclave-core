@@ -27,6 +27,7 @@ from .diffs import build_diffs_router
 from .digest_api import build_digest_router
 from .event_bus import build_event_bus_router
 from .events import build_events_router
+from .features_api import build_features_router
 from .file_sources_api import build_file_sources_router
 from .file_text import build_file_text_router
 from .grids_api import build_grids_router
@@ -113,6 +114,7 @@ app.include_router(build_sandbox_router(db))
 app.include_router(build_room_closing_router(db))
 app.include_router(build_spend_router(db))
 app.include_router(build_file_sources_router(db))
+app.include_router(build_features_router(db))
 
 
 @app.exception_handler(psycopg.DatabaseError)

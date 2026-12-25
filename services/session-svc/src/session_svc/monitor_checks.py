@@ -679,6 +679,10 @@ def _count_failure(
 # ------------------------------------------------------------------ jobs
 @periodic("monitor-tick", seconds=15)
 def _tick(conn) -> int:
+    from .features import is_firm_feature_enabled
+
+    if not is_firm_feature_enabled(conn, "automations.monitors"):
+        return 0
     _pause_orphans(conn)
     _recover_stuck(conn)
     started = 0

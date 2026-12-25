@@ -54,6 +54,10 @@ _NAMES = {c: name for c, name, _ in CATEGORIES}
 # ---------------------------------------------------------------------------------------------- who, where, when
 @periodic("notification-fanout", seconds=1)
 def fan_out(conn) -> int:
+    from .features import is_firm_feature_enabled
+
+    if not is_firm_feature_enabled(conn, "external_notifications"):
+        return 0
     rows = conn.execute(
         """select *, extract(epoch from now() - created_at) as age from notification
            where fanned_out_at is null order by created_at limit 200 for update skip locked"""

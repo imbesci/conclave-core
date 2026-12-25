@@ -152,6 +152,17 @@ ROLE_CHECK_ALLOWLIST: dict[tuple[str, str], str] = {
     ("DELETE", "/v1/access/roles/{role_id}"): "delete a role whose permissions the editor holds",
     ("POST", "/v1/access/roles/{role_id}/members"): "give a role whose permissions the giver holds",
     ("DELETE", "/v1/access/roles/{role_id}/members"): "take back a role whose permissions the remover holds",
+    # Feature-flag governance, emergency kill-switch, and Temporal approval queues (no room content)
+    ("GET", "/v1/features/catalog"): "feature governance catalog scoped to governors, safety admins, and feature owners",
+    ("PUT", "/v1/features/settings"): "firm-wide feature-flag settings update (features.govern)",
+    ("PUT", "/v1/features/{feature_key}/governance"): "feature ownership and approval-policy governance (features.govern / compliance)",
+    ("POST", "/v1/features/{feature_key}/kill"): "emergency feature kill-switch toggle (features.govern / safety.pause / owner)",
+    ("GET", "/v1/feature-requests"): "feature-flag change-request queue filtered by viewer authority",
+    ("GET", "/v1/feature-requests/count"): "actionable pending feature-request badge count for viewer",
+    ("POST", "/v1/feature-requests"): "feature-flag change request creation restricted to authorized governors/owners/division admins",
+    ("POST", "/v1/feature-requests/{request_id}/decide"): "feature-flag approval-stage decision with SoD check",
+    ("POST", "/v1/feature-requests/{request_id}/cancel"): "feature-flag change-request cancellation by requester or governor",
+    ("POST", "/v1/feature-requests/{request_id}/notify"): "Temporal worker approval reminder/escalation dispatch for eligible approvers",
     # Closing rooms, spend and file sources: names, dates and totals, never what was said in a room
     ("GET", "/v1/spaces/{space_id}"): "whether the person already in the room may close it",
     ("POST", "/v1/spaces/{space_id}/close"): "division rooms are closed by whoever manages them",

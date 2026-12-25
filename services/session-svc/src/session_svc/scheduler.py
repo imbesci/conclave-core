@@ -470,6 +470,10 @@ def build_scheduler_router(db: Database, create_task_fn, post_task_message_fn) -
         * Idempotent when `idempotency_key` is supplied so Temporal activity retries never spawn duplicate tasks.
         """
         with db.tx() as conn:
+            from .features import is_firm_feature_enabled
+
+            if not is_firm_feature_enabled(conn, "automations.playbooks"):
+                return {"skipped": True, "reason": "Scheduled playbooks feature is disabled"}
             if body.idempotency_key:
                 lock_key = int.from_bytes(
                     hashlib.sha256(f"pbr_idem:{body.idempotency_key}".encode()).digest()[:8],

@@ -30,6 +30,7 @@ from .config_common import (
     validate_connector_url,
 )
 from .epochs import start_new_epoch
+from .features import globally_disabled_feature_tools
 from .permissions import require_permission
 from .secrets_crypto import decrypt_connector_secret
 
@@ -394,6 +395,7 @@ def build_platform_config_router(db: Database) -> APIRouter:
                 for r in div_rows
                 if r.get("token_budget_per_task")
             }
+            disabled_feature_tools = globally_disabled_feature_tools(conn)
         return {
             "version": pc["version"],
             "model_provider": pc.get("model_provider", ""),
@@ -404,6 +406,7 @@ def build_platform_config_router(db: Database) -> APIRouter:
             "actions_frozen": pc["actions_frozen"],
             "disabled_servers": pc["disabled_servers"],
             "disabled_tools": pc["disabled_tools"],
+            "disabled_feature_tools": disabled_feature_tools,
             "export_deny_regex": pc["export_deny_regex"],
             "system_prompts": pc.get("system_prompts") or {},
             "connectors": connectors,

@@ -701,6 +701,10 @@ def dispatch_event_bus(conn) -> int:
 
 @periodic("event-bus-dispatch", seconds=2)
 def _periodic_dispatch_event_bus(conn) -> int:
+    from .features import is_firm_feature_enabled
+
+    if not is_firm_feature_enabled(conn, "automations.workflows"):
+        return 0
     return dispatch_event_bus(conn)
 
 
