@@ -93,6 +93,13 @@ def build_file_sources_router(db: Database) -> APIRouter:
             ).fetchall()
             return rows
 
+    @router.get("/v1/admin/file-sources/groups")
+    def groups(viewer: str, _=EdgeOrCoreCaller) -> list[dict]:
+        """The groups a source can be offered to."""
+        with db.tx() as conn:
+            require_permission(conn, viewer, "connectors.manage")
+            return conn.execute("select group_id, display_name from acg_group order by display_name, group_id").fetchall()
+
     def _checked(conn, body: SourceIn) -> tuple[dict, list[str]]:
         groups = sorted({g.strip() for g in body.allowed_groups if g.strip()})
         known = {r["group_id"] for r in conn.execute("select group_id from acg_group where group_id = any(%s)", (groups,)).fetchall()}

@@ -162,6 +162,7 @@ ROLE_CHECK_ALLOWLIST: dict[tuple[str, str], str] = {
     ("GET", "/v1/spend"): "cost totals in the divisions the viewer may see (spend.view)",
     ("PUT", "/v1/spend/caps"): "spending caps (spend.manage)",
     ("GET", "/v1/admin/file-sources"): "file source settings, never secrets (connectors.manage)",
+    ("GET", "/v1/admin/file-sources/groups"): "group names to offer a source to (connectors.manage)",
     ("POST", "/v1/admin/file-sources"): "add a file source (connectors.manage)",
     ("PUT", "/v1/admin/file-sources/{source_id}"): "change a file source (connectors.manage)",
     ("DELETE", "/v1/admin/file-sources/{source_id}"): "remove a file source (connectors.manage)",
