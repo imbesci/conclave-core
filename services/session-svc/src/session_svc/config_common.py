@@ -26,6 +26,7 @@ _RESERVED_CONNECTOR_IDS = frozenset(
         "room_files",
         "grids",
         "scenarios",
+        "diagrams",
         "monitors",
         "artifacts",
         "skills",
@@ -198,6 +199,8 @@ _NEVER_REPLAY_SAFE = {
     "artifacts.revise",
     "scenarios.create",
     "scenarios.update",
+    "diagrams.create",
+    "diagrams.update",
 }
 _OPENROUTER_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._:/+-]{1,180}$")
 

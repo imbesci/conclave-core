@@ -74,6 +74,8 @@ def infer_render_mode(kind: str, name: str) -> str:
     k = (kind or "").strip().lower()
     if k in VALID_INTERACTIVE_MODES:
         return k
+    if k == "diagram":
+        return "diagram"
     if (name or "").strip().lower().endswith(".chart.json"):
         return "chart"
     if k in ("docx", "xlsx", "pptx", "pdf", "image", "csv", "json", "text"):
@@ -137,6 +139,7 @@ def infer_mime_type(render_mode: str, name: str) -> str:
         return by_ext[ext]
     by_mode = {
         "chart": "application/vnd.conclave.chart+json",
+        "diagram": "application/vnd.conclave.diagram+json",
         "html": "text/html; charset=utf-8",
         "svg": "image/svg+xml",
         "mermaid": "text/vnd.mermaid",
@@ -675,6 +678,10 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
 
             art_epoch = int(task["epoch"])
             if parent is not None:
+                if parent["kind"] in ("diagram", "scenario"):
+                    raise HTTPException(
+                        400, f"cannot create a {body.render_mode} artifact version in a {parent['kind']} series"
+                    )
                 if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > task["epoch"]):
                     raise HTTPException(404, "unknown parent artifact")
                 if not label_set_readable(parent["label_ids"], permitted):
@@ -1051,6 +1058,10 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
         _reject_nul(body.uploaded_by, body.uri, body.name, body.kind, body.note, body.meta, body.chunks)
         with db.tx() as conn:
             space, mem, parent, mine = viewer_artifact(conn, space_id, artifact_id, body.uploaded_by)
+            if parent["kind"] in ("diagram", "scenario"):
+                raise HTTPException(
+                    400, f"cannot upload a file version onto a {parent['kind']} series; use the {parent['kind']} editor"
+                )
             if body.only_if_latest and (newer := newer_version(conn, space, mem, parent, mine)):
                 raise newer
             name = clean_name(body.name or parent["name"], parent["name"])

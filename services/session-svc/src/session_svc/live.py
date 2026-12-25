@@ -110,22 +110,46 @@ class LiveHub:
         # space_id -> set of (loop, asyncio.Queue)
         self._subs: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]]] = defaultdict(set)
         self._pg_stop = threading.Event()
+        self._pg_lock = threading.Lock()
         self._pg_thread: threading.Thread | None = None
+        self._pg_conn_factory: Callable[[], Any] | None = None
+
+    def ensure_pg_listener(self) -> None:
+        """Restart the cross-replica PG LISTEN thread if it ever exited unexpectedly (fixes C3)."""
+        with self._pg_lock:
+            if self._pg_conn_factory is not None and not self._pg_stop.is_set() and (
+                self._pg_thread is None or not self._pg_thread.is_alive()
+            ):
+                self._start_pg_listener_locked(self._pg_conn_factory)
 
     def start_pg_listener(self, conn_factory) -> None:
         """Start a persistent background PG LISTEN thread for cross-replica fan-out on EKS."""
-        if self._pg_thread and self._pg_thread.is_alive():
-            return
+        with self._pg_lock:
+            self._pg_conn_factory = conn_factory
+            if self._pg_thread and self._pg_thread.is_alive():
+                return
+            self._start_pg_listener_locked(conn_factory)
+
+    def _start_pg_listener_locked(self, conn_factory) -> None:
         self._pg_stop.clear()
 
         def _run() -> None:
             backoff = 0.5
+            connected_once = False
             while not self._pg_stop.is_set():
                 try:
                     with conn_factory() as conn:
                         conn.autocommit = True
                         conn.execute(f"listen {NOTIFY_CHANNEL}")
                         backoff = 0.5
+                        if connected_once:
+                            try:
+                                from .diagram_live import diagram_hub
+
+                                diagram_hub.trigger_resync_all()
+                            except Exception:
+                                log.debug("diagram hub resync trigger failed", exc_info=True)
+                        connected_once = True
                         # Keep ONE connection open across notifies(timeout=2.0) windows (H3).
                         while not self._pg_stop.is_set():
                             for note in conn.notifies(timeout=2.0):
@@ -135,6 +159,8 @@ class LiveHub:
                                     payload = json.loads(note.payload)
                                 except (json.JSONDecodeError, TypeError) as exc:
                                     log.debug("ignoring malformed pg notify payload: %s", exc)
+                                    continue
+                                if not isinstance(payload, dict):
                                     continue
                                 # Skip notifications emitted by this same pod to prevent double delivery (H2).
                                 if payload.get("origin") == self.origin_id:
@@ -170,27 +196,41 @@ class LiveHub:
                                     payload.pop("origin", None)
                                     sid = payload.get("space_id") or sid
                                     ptype = payload.get("type")
-                                if ptype == "presence_op":
-                                    self._apply_presence_local(
-                                        sid,
-                                        str(payload.get("principal_id") or ""),
-                                        str(payload.get("display_name") or ""),
-                                        online=bool(payload.get("online")),
-                                        client_id=str(payload.get("client_id") or "default"),
-                                    )
-                                elif ptype == "typing_op":
-                                    self._apply_typing_local(
-                                        sid,
-                                        str(payload.get("principal_id") or ""),
-                                        str(payload.get("display_name") or ""),
-                                        typing=bool(payload.get("typing")),
-                                        thread_root_id=payload.get("thread_root_id") or None,
-                                        vis_epoch=payload.get("_vis_epoch"),
-                                        vis_labels=payload.get("_vis_labels"),
-                                    )
-                                else:
-                                    self._dispatch_local(sid, payload, from_pg=True)
+                                try:
+                                    if ptype == "presence_op":
+                                        self._apply_presence_local(
+                                            sid,
+                                            str(payload.get("principal_id") or ""),
+                                            str(payload.get("display_name") or ""),
+                                            online=bool(payload.get("online")),
+                                            client_id=str(payload.get("client_id") or "default"),
+                                        )
+                                    elif ptype == "typing_op":
+                                        self._apply_typing_local(
+                                            sid,
+                                            str(payload.get("principal_id") or ""),
+                                            str(payload.get("display_name") or ""),
+                                            typing=bool(payload.get("typing")),
+                                            thread_root_id=payload.get("thread_root_id") or None,
+                                            vis_epoch=payload.get("_vis_epoch"),
+                                            vis_labels=payload.get("_vis_labels"),
+                                        )
+                                    elif ptype == "diagram_op":
+                                        from .diagram_live import diagram_hub
+
+                                        diagram_hub.apply_pg_event(payload)
+                                    else:
+                                        self._dispatch_local(sid, payload, from_pg=True)
+                                except Exception:
+                                    # Isolate bad payload so LISTEN loop never dies (C3).
+                                    log.exception("live pg listener failed to dispatch %s event", ptype)
                             self._sweep_stale()
+                            try:
+                                from .diagram_live import diagram_hub
+
+                                diagram_hub.sweep_stale()
+                            except Exception:
+                                log.debug("diagram hub sweep failed", exc_info=True)
                 except (psycopg.Error, OSError) as exc:
                     if not self._pg_stop.is_set():
                         log.debug("live pg listener reconnecting in %.1fs: %s", backoff, exc)

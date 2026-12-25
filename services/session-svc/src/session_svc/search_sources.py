@@ -408,7 +408,7 @@ def _load_sections(conn, ask: Ask, rows: list[dict]) -> list[Hit]:
                        case when coalesce(x.inline_content, '') <> '' and x.artifact_id = any(%(refs)s)
                          then left(conclave_artifact_text(x.render_mode, x.inline_content), 60000) end as inline_text
                 from artifact x {_IS_MEMBER} left join principal p on p.principal_id = x.uploaded_by
-                where x.artifact_id = any(%(ids)s) and x.kind <> 'scenario'""",
+                where x.artifact_id = any(%(ids)s) and x.kind not in ('scenario', 'diagram')""",
             {
                 "viewer": ask.viewer.principal_id,
                 "ids": list({r["parent_id"] for r in rows}),
@@ -442,7 +442,7 @@ def _load_sections(conn, ask: Ask, rows: list[dict]) -> list[Hit]:
 
 def _named_files(conn, ask: Ask, want: int, key: Key | None) -> list[Hit]:
     p: dict[str, Any] = {**ask.params(), "limit": want}
-    where = _MAY_SEE + " and x.kind <> 'scenario'" + _limits(ask, "coalesce(x.uploaded_by, 'agent')")
+    where = _MAY_SEE + " and x.kind not in ('scenario', 'diagram')" + _limits(ask, "coalesce(x.uploaded_by, 'agent')")
     for i, patterns in enumerate(ask.query.name_patterns()):
         where += f" and conclave_search_name(x.title || ' ' || x.name) like any(%(n{i})s)"
         p[f"n{i}"] = patterns
@@ -501,7 +501,7 @@ def _say_if_older(conn, ask: Ask, hits: list[Hit]) -> None:
         r["series_id"]: r["version"]
         for r in conn.execute(
             f"""select x.series_id, max(x.version) as version from artifact x
-                where x.series_id = any(%(series)s) and x.kind <> 'scenario' and {_MAY_SEE} group by x.series_id""",
+                where x.series_id = any(%(series)s) and x.kind not in ('scenario', 'diagram') and {_MAY_SEE} group by x.series_id""",
             {**ask.params(), "series": [h.extra["series_id"] for h in hits]},
         ).fetchall()
     }
@@ -983,12 +983,96 @@ def _find_monitors(conn, ask: Ask) -> Found:
     return _page(ask, hits, more)
 
 
+def _find_diagrams(conn, ask: Ask) -> Found:
+    """Versioned collaborative diagrams (``artifact.kind = 'diagram'``), one hit per readable series."""
+    by_time = ask.newest or not ask.query
+    want = _want(ask)
+    batch_size = max(want * 2, BATCH)
+    base_params: dict[str, Any] = {**ask.params(), "limit": batch_size}
+    base_where = _MAY_SEE + " and x.kind = 'diagram'" + _limits(ask, "coalesce(x.uploaded_by, 'agent')")
+    for i, patterns in enumerate(ask.query.name_patterns()):
+        base_where += f""" and (
+            conclave_search_name(
+              x.title || ' ' || x.name || ' ' || coalesce(x.meta->>'description', '')
+            ) like any(%(n{i})s)
+            or exists (
+              select 1 from space_file_chunk sc
+              where sc.artifact_id = x.artifact_id
+                and conclave_search_name(sc.heading || ' ' || sc.text) like any(%(n{i})s)
+            )
+        )"""
+        base_params[f"n{i}"] = patterns
+    cursor = ask.key if by_time else None
+    best: dict[str, Hit] = {}
+    more: Key | None = None
+    for _ in range(MAX_BATCHES):
+        where = base_where
+        p = dict(base_params)
+        if cursor:
+            where += " and (x.created_at, x.artifact_id) < (%(k0)s, %(k1)s)"
+            p |= {"k0": cursor[0], "k1": cursor[2]}
+        rows = conn.execute(
+            f"""select {_FILE_COLUMNS}, x.meta
+                from artifact x {_IS_MEMBER}
+                left join principal p on p.principal_id = x.uploaded_by
+                where {where}
+                order by x.created_at desc, x.artifact_id desc limit %(limit)s""",
+            p,
+        ).fetchall()
+        if not rows:
+            more = None
+            break
+        readable = [a for a in rows if ask.viewer.can_read(a["space_id"], a["epoch"], a["label_ids"])]
+        chunks_by_art: dict[str, list[str]] = {}
+        if readable:
+            for c in conn.execute(
+                "select artifact_id, heading, text from space_file_chunk where artifact_id = any(%s) order by ord",
+                ([a["artifact_id"] for a in readable],),
+            ).fetchall():
+                chunks_by_art.setdefault(c["artifact_id"], []).append(f"{c['heading']} {c['text']}".strip())
+        for a in readable:
+            title = a["title"] or a["name"]
+            meta = a.get("meta") if isinstance(a.get("meta"), dict) else {}
+            parts = [str(meta.get("description") or ""), *chunks_by_art.get(a["artifact_id"], [])]
+            text = plain_text("\n".join(x for x in parts if x))
+            haystack = f"{title} {a['name']} {text}"
+            if ask.query and not ask.query.in_name(haystack):
+                continue
+            agent = not a["uploaded_by"]
+            hit = Hit(
+                kind="diagram",
+                id=a["artifact_id"],
+                title=title,
+                text=text,
+                link=f"/diagrams/{a['artifact_id']}",
+                space_id=a["space_id"],
+                author_id=AGENT if agent else a["uploaded_by"],
+                author_name=None if agent else a["author_name"],
+                created_at=a["created_at"],
+                rank=ask.query.rank(title, text) if ask.query else 0.0,
+                key=(a["created_at"], "", a["artifact_id"]),
+                extra={"series_id": a["series_id"], "version": a["version"]},
+            )
+            old = best.get(a["series_id"])
+            if old is None or a["version"] > old.extra["version"]:
+                best[a["series_id"]] = hit
+        if len(rows) < batch_size:
+            more = None
+            break
+        cursor = (rows[-1]["created_at"], "", rows[-1]["artifact_id"])
+        more = cursor
+        if len(best) >= want:
+            break
+    return _page(ask, list(best.values()), more)
+
+
 register(Source("room", "Rooms", _find_rooms, by_room=False))
 register(Source("person", "People", _find_people, by_room=False))
 register(Source("file", "Files", _find_files))
 register(Source("grid", "Data rooms", _find_grids))
 register(Source("monitor", "Monitors", _find_monitors))
 register(Source("scenario", "Calculators", _find_scenarios))
+register(Source("diagram", "Diagrams", _find_diagrams))
 register(Source("answer", "Agent answers", _text_source("answer", _load_messages)))
 register(Source("message", "Messages", _text_source("message", _load_messages)))
 register(Source("note", "Pinned notes", _text_source("note", _load_notes)))

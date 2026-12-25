@@ -21,6 +21,7 @@ from .bridge import build_bridge_router
 from .citations_api import build_citations_router
 from .compliance import build_compliance_router
 from .config_api import build_config_router
+from .diagrams_api import build_diagrams_router
 from .diffs import build_diffs_router
 from .digest_api import build_digest_router
 from .event_bus import build_event_bus_router
@@ -103,4 +104,5 @@ app.include_router(build_monitors_router(db))
 app.include_router(build_notifications_router(db))
 app.include_router(build_reviews_router(db))
 app.include_router(build_scenarios_router(db))
+app.include_router(build_diagrams_router(db))
 app.include_router(build_sandbox_router(db))

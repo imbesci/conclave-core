@@ -47,6 +47,7 @@ KIND_NAMES = {
     "grid": "grid", "grids": "grid", "dataroom": "grid", "datarooms": "grid",
     "monitor": "monitor", "monitors": "monitor", "watchlist": "monitor", "watchlists": "monitor",
     "scenario": "scenario", "scenarios": "scenario", "calculator": "scenario", "calculators": "scenario",
+    "diagram": "diagram", "diagrams": "diagram", "whiteboard": "diagram", "whiteboards": "diagram", "canvas": "diagram",
     "note": "note", "notes": "note", "pin": "note", "pins": "note",
     "skill": "skill", "skills": "skill",
     "room": "room", "rooms": "room", "space": "room", "spaces": "room",
