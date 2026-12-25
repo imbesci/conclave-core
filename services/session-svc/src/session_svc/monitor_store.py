@@ -195,7 +195,7 @@ def summaries(conn, monitors: list[dict], scopes: dict[str, Viewer]) -> list[dic
     spaces = {
         r["space_id"]: r
         for r in conn.execute(
-            "select space_id, name, kind, created_by, current_epoch from space where space_id = any(%s)",
+            "select space_id, name, kind, created_by, current_epoch, archived_at from space where space_id = any(%s)",
             ([m["space_id"] for m in monitors],),
         ).fetchall()
     }
@@ -286,7 +286,7 @@ def summaries(conn, monitors: list[dict], scopes: dict[str, Viewer]) -> list[dic
                 "next_check_at": _next(m), "checking": any(c["status"] == "running" for c in checks),
                 "last_check": next((_check_out(c) for c in checks if c["status"] != "running"), None),
                 "latest": cells, "breaches": sum(1 for c in cells if c["breached"]), "last_alert": last_alert,
-                "can_edit": may_edit(m, space, scope.principal_id),
+                "can_edit": space["archived_at"] is None and may_edit(m, space, scope.principal_id),
                 "seen_by_everyone": m["epoch"] >= newest[m["space_id"]],
             }
         )  # fmt: skip

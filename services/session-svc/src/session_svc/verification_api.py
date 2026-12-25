@@ -105,7 +105,9 @@ def answer_state(conn, msg: dict, viewer: str, mine: set[int], *, full: bool = F
         young = msg["created_at"] > datetime.now(UTC) - timedelta(minutes=2)
         if state["status"] == "none" and checkable and young and wants_check(conn, task):
             state["status"], checkable = "queued", False  # the job picks new answers up a moment later
-    state["can_check"] = checkable
+    state["can_check"] = checkable and not conn.execute(
+        "select 1 from space where space_id = %s and archived_at is not null", (msg["space_id"],)
+    ).fetchone()
     claims = claims_of(conn, check["check_id"]) if check and state["status"] in ("done", "failed", "checking") else []
     if full:
         state["claims"] = claims

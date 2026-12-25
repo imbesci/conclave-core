@@ -311,7 +311,7 @@ def build_grids_router(db: Database) -> APIRouter:
                 "columns": [public_column(c) for c in cols],
                 "progress": progress(conn, grid_id, reader),
                 "archived": archived,
-                "can_delete": grid["created_by"] == viewer,
+                "can_delete": grid["created_by"] == viewer and not archived,
                 "can_edit": not archived,
                 "can_ask": working and not archived,
                 "can_save_export": not export_save_reason,

@@ -88,7 +88,7 @@ def build_spend_router(db: Database) -> APIRouter:
     def spend(viewer: str, month: str | None = None, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             require_active_principal(conn, viewer)
-            scopes = permission_scopes(conn, viewer, "spend.view")
+            scopes = permission_scopes(conn, viewer, "spend.view") | permission_scopes(conn, viewer, "spend.manage")
             if not scopes:
                 raise HTTPException(403, "you need the 'see spend' permission")
             firm = "*" in scopes

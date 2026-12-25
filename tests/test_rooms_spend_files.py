@@ -163,6 +163,16 @@ def test_spend_is_shown_by_division_and_caps_stop_new_runs(core):
     assert _ask(core, desk).status_code in (200, 201)
 
 
+def test_whoever_sets_the_caps_sees_what_they_cap(core):
+    role = core.post("/v1/access/roles", json={"actor": P + "super", "name": "Cap keeper", "permissions": ["spend.manage"]}).json()["role_id"]
+    core.post(f"/v1/access/roles/{role}/members", json={"actor": P + "super", "principal_id": P + "ben"}).raise_for_status()
+    try:
+        seen = core.get("/v1/spend", params={"viewer": P + "ben"})
+        assert seen.status_code == 200 and seen.json()["can_set_caps"], seen.text
+    finally:
+        core.delete(f"/v1/access/roles/{role}", params={"actor": P + "super"}).raise_for_status()
+
+
 def test_file_sources_are_set_by_admins_and_sign_ins_stay_personal(core):
     ms = {
         "actor": P + "super", "kind": "microsoft", "name": "Microsoft 365", "tenant_id": "firm.example",
@@ -267,6 +277,19 @@ def test_what_is_in_a_closed_room_cannot_be_edited(core):
     for change in ("name = 'x'", "archived_at = null"):
         with pytest.raises(psycopg.DatabaseError, match="closed"):
             _sql(f"update space set {change} where space_id = %s", room)
+
+    shown = core.get(f"/v1/grids/{grid.json()['grid_id']}", params={"viewer": P + "ana"}).json()
+    assert not shown["can_delete"] and not shown["can_edit"]
+    sign = {"principal_id": P + "ben", "subject_kind": "artifact", "subject_id": art}
+    can = core.get("/v1/desk-approvals", params={"viewer": P + "ben", "subject_kind": "artifact", "subject_id": art}).json()
+    assert not can["can_approve"] and can["why_not"] == "This room is closed."
+    assert core.post("/v1/desk-approvals", json=sign).status_code in (403, 409)
+    with pytest.raises(psycopg.DatabaseError, match="closed"):
+        _sql(
+            """insert into desk_approval (desk_approval_id, subject_kind, subject_id, space_id, epoch, approved_by)
+               values ('rsf_da', 'artifact', %s, %s, 1, %s)""",
+            art, room, P + "ben",
+        )  # fmt: skip
 
     listed = core.get("/v1/grids", params={"viewer": P + "ana", "space_id": room}).json()
     assert [g["title"] for g in listed] == ["Loans"], "the record needs a closed room's data rooms"

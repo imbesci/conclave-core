@@ -67,6 +67,8 @@ def why_not_approve(
 ) -> str | None:
     """Why ``viewer`` can't sign this off, or ``None``. Nobody signs off their own work; asking an agent for something
     doesn't make it yours."""
+    if conn.execute("select 1 from space where space_id = %s and closed_by is not null", (row["space_id"],)).fetchone():
+        return "This room is closed."
     if kind == "message":
         if row["kind"] != "agent":
             return "Only an agent's answer can be marked as desk-approved."

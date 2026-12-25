@@ -41,7 +41,8 @@ do $$
 declare t text;
 begin
   foreach t in array array['message', 'artifact', 'memory', 'artifact_comment', 'grid', 'grid_row', 'grid_column',
-                           'monitor', 'workflow_agent', 'channel_binding', 'task', 'space_member', 'space_verification']
+                           'monitor', 'workflow_agent', 'channel_binding', 'task', 'space_member', 'space_verification',
+                           'desk_approval']
   loop
     execute format('drop trigger if exists trg_closed_room_insert on %I', t);
     execute format('create trigger trg_closed_room_insert before insert on %I for each row execute function conclave_refuse_closed_room()', t);
