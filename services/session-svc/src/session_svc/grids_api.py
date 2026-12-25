@@ -101,6 +101,13 @@ class StopIn(BaseModel):
     row_ids: list[str] | None = Field(default=None, max_length=MAX_ROWS)
 
 
+class SourceIn(BaseModel):
+    """The words in the file a person took their correction from."""
+
+    quote: str = Field(min_length=1, max_length=1000)
+    page: int | None = Field(default=None, ge=1, le=100_000)
+
+
 class CorrectIn(BaseModel):
     actor: str = Field(min_length=1, max_length=120)
     action: Literal["correct", "confirm", "withdraw"] = "correct"
@@ -110,6 +117,7 @@ class CorrectIn(BaseModel):
     # The answers on the person's screen, so that what they confirm is what they saw.
     answer_id: str | None = Field(default=None, max_length=120)
     agent_answer_id: str | None = Field(default=None, max_length=120)
+    source: SourceIn | None = None
 
 
 def _no_nul(*values: str) -> None:
@@ -569,7 +577,7 @@ def build_grids_router(db: Database) -> APIRouter:
     @router.post("/v1/grids/{grid_id}/cells/{row_id}/{column_id}")
     def change_cell(grid_id: str, row_id: str, column_id: str, body: CorrectIn, _=EdgeOrCoreCaller) -> dict:
         """Correct an answer, confirm the agent's, or go back to the agent's. Each is recorded; nothing is overwritten."""
-        _no_nul(body.reason, *([body.value] if isinstance(body.value, str) else body.value))
+        _no_nul(body.reason, body.source.quote if body.source else "", *([body.value] if isinstance(body.value, str) else body.value))
         with db.tx() as conn:
             grid, space, reader = open_grid(conn, grid_id, body.actor, lock=True)
             row, column, cell = _one_cell(conn, grid_id, row_id, column_id, reader)
@@ -588,6 +596,10 @@ def build_grids_router(db: Database) -> APIRouter:
                 except ValueError as exc:
                     raise HTTPException(422, f"To correct this answer, {exc}.") from exc
                 said = Checked(body.stated, value, display_value(value, kind, unit))
+                if body.source and body.stated and body.source.quote.strip():
+                    file_id = row["artifact_id"]
+                    said.evidence = [{"server": "room_files", "object_ref": file_id, "artifact_id": file_id,
+                                      "page": body.source.page, "quote": body.source.quote.strip()}]  # fmt: skip
             else:
                 said = Checked(theirs["stated"], theirs["value"], theirs["display"], evidence=theirs["evidence"],
                                agent_flag=theirs["agent_flag"], check_flag=theirs["check_flag"])  # fmt: skip

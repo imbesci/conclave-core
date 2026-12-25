@@ -324,9 +324,18 @@ def test_corrections_keep_the_original_and_survive_asking_again(apps, world, roo
     assert (detail["answer"]["display"], detail["agent_answer"]["display"]) == ("5.75x", "4.5x")
     assert (detail["answer"]["created_by_name"], detail["answer"]["reason"]) == ("Ben", "Amended in 2025")
 
+    # A correction can say where in the file the right answer is.
+    source = {"quote": " Amendment No. 2: not to exceed 5.75 to 1.00 ", "page": 2}
+    s.post(url, json={"actor": ben, "value": "5.75x", "reason": "Amended in 2025", "source": source}).raise_for_status()
+    detail = s.get(url, params={"viewer": ann}).json()
+    assert [(e["quote"], e["page"], e["artifact_id"]) for e in detail["answer"]["evidence"]] == [
+        ("Amendment No. 2: not to exceed 5.75 to 1.00", 2, detail["row"]["artifact_id"])
+    ]
+    assert s.post(url, json={"actor": ben, "value": "5", "source": {"quote": ""}}).status_code == 422
+
     s.post(url, json={"actor": ann, "action": "withdraw"}).raise_for_status()
     detail = s.get(url, params={"viewer": ann}).json()
-    assert detail["answer"]["display"] == "4.5x" and [h["kind"] for h in detail["history"]] == ["withdrawal", "correction", "agent"]
+    assert detail["answer"]["display"] == "4.5x" and [h["kind"] for h in detail["history"]] == ["withdrawal", "correction", "correction", "agent"]
     s.post(url, json={"actor": ann, "value": "5"}).raise_for_status()
     replaced = s.post(f"/v1/grids/{grid}/ask-again", json={"actor": ann, "column_ids": [col], "replace_corrections": True}).json()
     assert replaced["asked"] == 1

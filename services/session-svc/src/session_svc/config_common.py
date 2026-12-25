@@ -164,7 +164,8 @@ _SPACE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,60}$")
 _TOOL_PATTERN_RE = re.compile(r"^[a-z0-9_-]+\.(\*|[a-z0-9_-]+)$")
 _CRON_BOUNDS = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
 _VALID_AGENT_ROLES = {"lead", "analyst", "researcher", "reviewer"}
-_PROMPT_ROLES = {"lead", "researcher", "reviewer", "analyst", "extractor", "checker", "watcher"}
+_PROMPT_ROLES = {"lead", "researcher", "reviewer", "analyst", "extractor", "checker", "watcher",
+                 "mode_sandbox", "mode_research", "mode_audit"}  # fmt: skip
 _MAX_SYSTEM_PROMPT_CHARS = 32_000
 _VALID_BARRIERS = {"public", "private"}
 _BARRIER_RE = re.compile(r"^[a-z0-9][a-z0-9:_-]{0,63}$")
