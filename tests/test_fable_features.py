@@ -184,6 +184,9 @@ def test_a_quote_that_turns_the_sentence_round_is_not_in_the_source():
         ("Northwind Logistics", "Northwind Logistics quarterly update. Net leverage rose to 6.8x.", "Net leverage rose to 6.8x", "6.8x", "value"),
         ("Northwind", "| Name | Leverage (x) |\n|---|---|\n| Harbor | 6.8 |\n| Northwind | 4.1 |", "| Harbor | 6.8 |", "6.8x", "unverified"),
         ("Northwind", "| Name | Leverage (x) |\n|---|---|\n| Harbor | 6.8 |\n| Northwind | 4.1 |", "| Northwind | 4.1 |", "4.1x", "value"),
+        ("Harbour Holdings", "Harbour Holdings Credit Agreement\nSection 6.1 Leverage. The Borrower shall not permit the Total Net Leverage Ratio to exceed 4.50 to 1.00 as of the last day of any fiscal quarter.", "Section 6.1 Leverage. The Borrower shall not permit the Total Net Leverage Ratio to exceed 4.50 to 1.00 as of the last day of any fiscal quarter.", "4.50 to 1.00", "value"),
+        ("Harbour Holdings", "Meridian Foods net leverage is 5.25x. Harbour Holdings net leverage is 4.50x.", "Meridian Foods net leverage is 5.25x. Harbour Holdings net leverage is 4.50x.", "5.25x", "unverified"),
+        ("Harbour Holdings", "Meridian Foods net leverage is 5.25x. Harbour Holdings net leverage is 4.50x.", "Meridian Foods net leverage is 5.25x. Harbour Holdings net leverage is 4.50x.", "4.50x", "value"),
     ],
 )  # fmt: skip
 def test_a_reading_must_be_about_the_watched_name(apps, world, room, tx, subject, text, quote, value, status):  # noqa: F811

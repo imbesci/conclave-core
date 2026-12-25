@@ -231,7 +231,12 @@ def _as_of(raw: str, source: str) -> tuple[date | None, str]:
     return d, raw.strip()
 
 
-_CLAUSE_RE = re.compile(r"[,;|](?!\d)|\b(?:and|but|while|whereas|versus|vs\.?|against|compared (?:to|with)|than)\b", re.IGNORECASE)
+_CLAUSE_RE = re.compile(
+    r"(?<!\bCorp\.)(?<!\bInc\.)(?<!\bLtd\.)(?<!\bCo\.)(?<=[.!?])\s+"
+    r"|[,;|](?!\d)"
+    r"|\b(?:and|but|while|whereas|versus|vs\.?|against|compared (?:to|with)|than)\b",
+    re.IGNORECASE,
+)
 
 
 def _about_another(subject: str, value: Typed, quote: str, text: str, row: TableRowContext) -> bool:
@@ -257,8 +262,12 @@ def _about_another(subject: str, value: Typed, quote: str, text: str, row: Table
             return all(here)
         said = source_words(quote, text)
         at = text.find(said)
-        if at >= 0 and (got := verdict(snippet(text, at, at + len(said)))) is not None:
-            return got
+        if at >= 0:
+            near = snippet(text, at, at + len(said))
+            near_parts = [p for p in _CLAUSE_RE.split(near) if _in_quote(value, p, context=row.header or None)] or [near]
+            got = [v for v in map(verdict, near_parts) if v is not None]
+            if got:
+                return all(got)
     return False
 
 

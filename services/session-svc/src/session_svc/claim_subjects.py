@@ -20,20 +20,27 @@ _NOT_NAMES = frozenset(
     ebitda ebitdar ebit eps roe roa roic roce sofr libor euribor sonia usd eur gbp jpy chf cad aud cny inr sek nok dkk us uk eu
     fy ytd ltm ntm ttm yoy qoq mom cagr capex opex fcf ffo affo noi aum nav irr moic dscr ltv arr mrr gaap ifrs gdp cpi npl
     oid tlb tla rcf abl bps pp kpi p&l sg&a r&d cogs dso dpo dio wacc dcf ev
-    acquisition actual adj adjusted aggregate agreement amendment amortization amount analyst analysts annual approximately
-    assets asset audit autumn availability available average balance bank base board bond bonds borrower borrowing borrowings
-    business capital cash category certificate change closing coverage cold-chain committee commitment commitments company compared
-    compliance condensed consolidated core cost costs coupon covenant covenants credit current customer customers date
-    debt default deposit deposits depreciation dividend dividends during earnings employees enterprise equity equivalents
-    event excluding expenditures expense expenses exposure facility fee fees final financial first fiscal floor flow free
-    full-year goods gross group growth guidance headcount headroom historical income including interest inventory issuance
-    issuer item items key lease lender lenders leverage liabilities lien limit line liquidity loan loans loss losses lower
-    management margin market maturity maximum metric metrics minimum net net-debt non-cash non-current non-gaap
-    non-performing notes number occupancy operating operations original outstanding parent payable payables per period pre-tax
-    prepayment price pricing prior profit projected property quarter quarterly range rate ratio receivable receivables
-    recovery reported requirement results revenue revenues revolver revolving sales scheduled second secured segment senior
-    service sheet source spread springing statement statements stock sublimit subordinated summary target tax taxes term test
-    the third through total tranche unsecured upper utilization valuation value volume weighted working year yield
+    acquisition actual adj adjusted administrative affiliate after aggregate agreement amendment amortization amount
+    analyst analysts annex annual appendix applicable approximately article assets asset audit autumn availability
+    available average balance bank base basket before between board bond bonds borrower borrowing borrowings business
+    capital cash category certificate change chapter chart clause closing collateral coverage cold-chain committee
+    commitment commitments company compared compliance condensed consolidated core cost costs coupon covenant covenants
+    credit current customer customers date debt default definition deposit deposits depreciation disposition
+    distribution dividend dividends during earnings effective employees enterprise equity equivalents event except
+    excess excluding exhibit expenditures expense expenses exposure facility fee fees figure filing final financial
+    first fiscal fixed floating floor flow footnote free full-year further goods gross group growth guarantor guidance
+    headcount headroom highlights historical income including incurrence indebtedness indenture interest inventory
+    issuance issuer item items key lease lender lenders leverage liabilities lien limit line liquidity loan loans loss
+    losses lower maintenance mandatory management margin market maturity maximum memorandum metric metrics minimum net
+    net-debt non-cash non-current non-gaap non-performing note notes notwithstanding number occupancy operating
+    operations optional original outstanding overview page paragraph parent part payable payables payment peer peers per
+    period permitted pre-tax prepayment presentation price pricing prior profit projected property prospectus provided
+    pursuant quarter quarterly range rate ratio receivable receivables recital recovery redemption repayment report
+    reported requirement results restricted revenue revenues revolver revolving sales schedule scheduled second section
+    secured segment senior service sheet source sponsor spread springing statement statements stock subject sublimit
+    subordinated subsidiaries subsidiary summary table target tax taxes term test the third through total tranche
+    trustee unless unrestricted unsecured until upon upper utilization valuation value voluntary volume weighted within
+    working year yield
     """.split()  # noqa: SIM905
 )
 # Words that carry a sentence without saying what the figure measures.
