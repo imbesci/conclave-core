@@ -124,9 +124,9 @@ def test_answers_someone_cannot_read_do_not_crowd_out_the_ones_they_can(apps):
                     ),
                 )
     box = s.get("/v1/inbox", params={"principal_id": bo}).json()
-    assert [m["message_id"] for m in box["finished"]] == [f"m_agent_39_{room}"]
+    assert box["finished"] == []
     assert [m["message_id"] for m in box["mentions"]] == [f"m_chat_39_{room}"]
-    assert len(s.get("/v1/inbox", params={"principal_id": ann}).json()["finished"]) == 10
+    assert s.get("/v1/inbox", params={"principal_id": ann}).json()["finished"] == []
 
 
 def test_an_approval_waiting_for_someone_is_never_hidden_by_other_peoples(apps):

@@ -79,8 +79,11 @@ class World:
     def read(self, who: str, room: str | None = None, **kw) -> dict:
         return _ok(self.s.post(f"/v1/spaces/{room or self.room}/read-state", json={"principal_id": who, **kw}))
 
-    def task(self, who: str, room: str | None = None) -> str:
-        return _ok(self.s.post("/v1/tasks", json={"space_id": room or self.room, "requested_by": who, "agent_role": "lead"}))["task_id"]
+    def task(self, who: str, room: str | None = None, thread_root_id: str | None = None) -> str:
+        payload: dict = {"space_id": room or self.room, "requested_by": who, "agent_role": "lead"}
+        if thread_root_id:
+            payload["thread_root_id"] = thread_root_id
+        return _ok(self.s.post("/v1/tasks", json=payload))["task_id"]
 
 
 @pytest.fixture(scope="module")
@@ -209,25 +212,54 @@ def test_an_approval_tells_who_can_decide_it_and_settles_for_everyone_else(w):
         w.s.delete(f"/v1/approval-policies/{pol['policy_id']}", params={"actor": comp})
 
 
-def test_finished_work_is_news_only_when_you_were_not_watching(w):
+def test_chat_completions_use_room_unread_dots_and_only_unwatched_failures_notify(w):
     from session_svc.live import hub
 
-    def finish(answer: str = "Done", **kw) -> str:
-        t = w.task(w.ada)
-        _ok(w.s.post(f"/v1/spaces/{w.room}/messages", json={"author": w.ada, "kind": "task", "body": {"prompt": "What moved?"}, "task_id": t}))
+    def finish(answer: str = "Done", thread_root_id: str | None = None, **kw) -> str:
+        t = w.task(w.ada, thread_root_id=thread_root_id)
+        msg_body: dict = {"author": w.ada, "kind": "task", "body": {"prompt": "What moved?"}, "task_id": t}
+        if thread_root_id:
+            msg_body["thread_root_id"] = thread_root_id
+        _ok(w.s.post(f"/v1/spaces/{w.room}/messages", json=msg_body))
         _ok(w.s.post(f"/v1/tasks/{t}/deliver", json={"body": {"text": answer}, **kw}))
         return t
 
+    # Routine top-level same-room chat completions never create inbox notifications (whether watching or away);
+    # the room's unread count drives the per-chat indicator dot instead.
     hub.update_presence(w.room, w.ada, "Ada", online=True, client_id="c1")
     finish()
+    finish("Watched failure", failed=True)
     assert w.news(w.ada) == []
     hub.update_presence(w.room, w.ada, "Ada", online=False, client_id="c1")
     finish()
+    assert w.news(w.ada) == []
+    assert w.badge(w.ada)["unread"] >= 1
     finish("It broke", failed=True)
-    bad, ok = sorted(w.news(w.ada), key=lambda n: n["kind"])
-    assert (bad["kind"], ok["kind"]) == ("task.failed", "task.finished")
-    assert ok["title"] == "Your answer is ready in Q4 review" and ok["body"] == "You asked: What moved?"
+    [bad] = w.news(w.ada)
+    assert bad["kind"] == "task.failed"
+    assert bad["title"] == "Work you asked for didn’t finish in Q4 review" and bad["body"] == "You asked: What moved?"
     assert w.news(w.ben) == []
+
+    # Thread answers finished while away DO notify (top-level room unread counts skip thread replies).
+    root = w.say(w.ada, "Thread starter")
+    finish("Thread answer", thread_root_id=root)
+    thread_notifs = [n for n in w.news(w.ada) if n["kind"] == "task.finished"]
+    assert len(thread_notifs) == 1
+    assert thread_notifs[0]["space_id"] == w.room
+    assert thread_notifs[0]["title"] == "Your answer is ready in Q4 review"
+
+    # Redirected answers (room changed mid-run -> delivered to personal workspace) DO notify even while watching origin.
+    hub.update_presence(w.room, w.ada, "Ada", online=True, client_id="c1")
+    t_redir = w.task(w.ada)
+    _ok(w.s.post(f"/v1/spaces/{w.room}/messages", json={"author": w.ada, "kind": "task", "body": {"prompt": "Redirected?"}, "task_id": t_redir}))
+    # Bump room epoch by adding a member mid-run so deliver redirects to Ada's personal workspace.
+    _ok(w.s.post(f"/v1/spaces/{w.room}/members", json={"principal_id": w.cy, "added_by": w.ada}))
+    _ok(w.s.post(f"/v1/tasks/{t_redir}/deliver", json={"body": {"text": "Moved to personal"}}))
+    redir_notifs = [n for n in w.news(w.ada) if n["kind"] == "task.finished" and n["space_id"] != w.room]
+    assert len(redir_notifs) == 1
+    assert "Your answer is ready" in redir_notifs[0]["title"]
+    assert redir_notifs[0]["body"] == "You asked: Redirected?"
+    hub.update_presence(w.room, w.ada, "Ada", online=False, client_id="c1")
 
 
 def test_one_bad_event_does_not_stop_the_rest(w, monkeypatch):

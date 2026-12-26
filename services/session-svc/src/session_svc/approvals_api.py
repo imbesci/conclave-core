@@ -455,7 +455,7 @@ def build_approvals_router(db: Database) -> APIRouter:
 
     @router.get("/v1/inbox")
     def inbox(principal_id: str, _=EdgeOrCoreCaller) -> dict:
-        """Cross-space inbox: pending approvals (including multi-stage & peer 4-eyes), recently finished tasks, and mentions."""
+        """Cross-space inbox: pending approvals (including multi-stage & peer 4-eyes), alerts, and mentions."""
         with db.tx() as conn:
             from .viewer_access import require_active_principal
 
@@ -494,39 +494,8 @@ def build_approvals_router(db: Database) -> APIRouter:
             ).fetchall()
             approvals = [a for a in pending if can_decide_approval_stage(conn, a, principal_id)[0]][:20]
             readable_lids = sorted(mine)
-            finished_rows = conn.execute(
-                """
-                select m.message_id, m.space_id, s.name as space_name, s.kind as space_kind,
-                       m.author, m.body, m.label_ids, m.task_id, m.created_at, m.epoch, sm.joined_epoch
-                from message m
-                join space s using (space_id)
-                join space_member sm on sm.space_id = m.space_id and sm.principal_id = %s
-                where m.kind = 'agent' and (s.kind <> 'private' or m.epoch >= sm.joined_epoch)
-                  and m.label_ids <@ %s::int[]
-                  and (m.thread_root_id is null or exists (
-                    select 1 from message r
-                    where r.message_id = m.thread_root_id and r.space_id = m.space_id and r.thread_root_id is null
-                      and (s.kind <> 'private' or r.epoch >= sm.joined_epoch)
-                      and r.label_ids <@ %s::int[]
-                  ))
-                order by m.created_at desc limit 10
-                """,
-                (principal_id, readable_lids, readable_lids),
-            ).fetchall()
-            finished = [
-                {
-                    "message_id": r["message_id"],
-                    "space_id": r["space_id"],
-                    "space_name": r["space_name"],
-                    "space_kind": r["space_kind"],
-                    "author": r["author"],
-                    "task_id": r["task_id"],
-                    "text": (r["body"].get("text") or "")[:180],
-                    "note": r["body"].get("note"),
-                    "created_at": r["created_at"],
-                }
-                for r in finished_rows
-            ]
+            # Routine chat turn completions surface via per-room unread indicator dots rather than filling the inbox.
+            finished: list[dict] = []
             mention_pattern = _mention_regex(principal_id, person.get("display_name"))
             mention_rows = conn.execute(
                 """

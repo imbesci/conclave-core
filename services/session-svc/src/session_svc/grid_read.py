@@ -159,7 +159,7 @@ def read_rows(
     for c in conn.execute(
         """
         select e.row_id, e.column_id, e.state, e.error, e.flag, e.flag_reason, n.stated, n.value, n.display, n.confidence,
-               n.kind, n.evidence, q.answer_type
+               n.kind, n.evidence, n.check_flag, q.answer_type
         from grid_cell e join grid_column q on q.column_id = e.column_id
         left join grid_answer n on n.answer_id = coalesce(e.correction_id, e.answer_id)
           and n.epoch between %(floor)s and %(ceiling)s and n.label_ids <@ %(labels)s::int[]
@@ -174,8 +174,12 @@ def read_rows(
                 cell["value"] = c["value"]
             if c["kind"] != "agent":
                 cell["checked_by_person"] = c["kind"]
-            elif c["confidence"]:
-                cell["confidence"] = c["confidence"]
+            else:
+                if c["confidence"]:
+                    cell["confidence"] = c["confidence"]
+                ev_list = c["evidence"] if isinstance(c["evidence"], list) else []
+                if c["check_flag"] or any(isinstance(ev, dict) and ev.get("missing") for ev in ev_list):
+                    cell["check_failed"] = True
             where = pages_of(c["evidence"])
             if where:
                 cell["where"] = where

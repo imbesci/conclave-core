@@ -23,7 +23,6 @@ from .notify import notify, user_channel
 
 log = logging.getLogger("conclave.notifications")
 
-LONG_WORK_SECONDS = 60
 MAX_DECIDERS = 200
 KINDS = {
     "message.posted", "comment.created", "approval.requested", "approval.advanced", "approval.decided", "task.finished",
@@ -333,16 +332,14 @@ def _on_task(conn, e: dict) -> None:
     if e["payload"].get("purpose") != "chat" or status not in ("done", "failed"):
         return
     t = conn.execute(
-        """select t.*, extract(epoch from t.ended_at - t.created_at) as took, s.name as space_name, s.kind as space_kind
+        """select t.*, s.name as space_name, s.kind as space_kind
            from task t join space s using (space_id) where t.task_id = %s""",
         (e["ref_id"],),
     ).fetchone()
     if not t:
         return
     chat = conn.execute("select * from chat_task where task_id = %s", (t["task_id"],)).fetchone()
-    looking = any(v["principal_id"] == t["requested_by"] for v in hub.active_presence(t["space_id"]))
-    if looking and float(t["took"] or 0) < LONG_WORK_SECONDS and not chat:
-        return
+    direct_chat_bridge = bool(chat and not chat["binding_id"])
     # If the room changed meanwhile, the answer went to the person's own workspace instead.
     m = conn.execute(
         """select m.message_id, m.space_id, m.epoch, m.label_ids, m.thread_root_id, s.name, s.kind
@@ -351,6 +348,17 @@ def _on_task(conn, e: dict) -> None:
         (t["task_id"],),
     ).fetchone()
     if status == "done" and not m:
+        return
+    redirected = bool(m and m["space_id"] != t["space_id"])
+    in_thread = bool(m and m["thread_root_id"])
+    # Routine top-level same-room chat completions rely on per-chat unread dots rather than filling the inbox.
+    # Still notify for Slack/Teams DM replies, redirected answers (room changed mid-run -> personal workspace),
+    # thread answers (top-level room_counts ignores thread replies), and unwatched failures.
+    if status == "done" and not direct_chat_bridge and not redirected and not in_thread:
+        return
+    watch_space = m["space_id"] if m else t["space_id"]
+    looking = any(v["principal_id"] == t["requested_by"] for v in hub.active_presence(watch_space))
+    if looking and not direct_chat_bridge:
         return
     asked = conn.execute(
         "select body ->> 'prompt' as prompt from message where task_id = %s and kind = 'task' order by created_at limit 1",

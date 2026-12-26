@@ -265,9 +265,11 @@ def test_prejoin_and_restricted_thread_replies_and_tasks_hidden_everywhere(apps)
     assert alice_room["activity_state"] == "needs_input"
 
     carol_inbox = s.get("/v1/inbox", params={"principal_id": carol}).json()
-    assert all(x["message_id"] != m3 for x in carol_inbox["finished"])
+    assert carol_inbox["finished"] == []
     assert all(x["message_id"] != m2 for x in carol_inbox["mentions"])
     assert all(x["approval_id"] != apr_id for x in carol_inbox["approvals"])
+    carol_notifs = s.get("/v1/notifications", params={"principal_id": carol}).json()["items"]
+    assert all(m3 not in (n.get("link") or "") for n in carol_notifs)
     assert all(
         x["approval_id"] != apr_id
         for x in s.get("/v1/approvals", params={"principal_id": carol}).json()

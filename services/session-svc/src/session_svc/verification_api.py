@@ -107,12 +107,35 @@ def answer_state(conn, space: dict, msg: dict, viewer: str, mine: set[int], *, f
             state["status"], checkable = "queued", False  # the job picks new answers up a moment later
     state["can_check"] = checkable and space["archived_at"] is None
     claims = claims_of(conn, check["check_id"]) if check and state["status"] in ("done", "failed", "checking") else []
+    if state["status"] == "checking":
+        # Expose Stage-1 deterministic rule progress immediately while the checker agent works on the rest.
+        state["total"] = len(claims)
+        state["passed"] = sum(1 for c in claims if c["passes"])
+        state["pending"] = sum(1 for c in claims if c["waiting"])
+    else:
+        state["pending"] = 0
     if full:
         state["claims"] = claims
     state["flagged"] = [
         {"n": c["n"], "start": c["start"], "end": c["end"], "verdict": c["verdict"], "text": c["text"]}
         for c in claims
         if state["status"] == "done" and c["verdict"] not in PASSING
+    ]
+    state["spans"] = [
+        {
+            "n": c["n"],
+            "start": c["start"],
+            "end": c["end"],
+            "verdict": c["verdict"],
+            "method": c["method"],
+            "passes": bool(c["passes"]),
+            "waiting": bool(c["waiting"]),
+            "has_calc": bool(c["calculations"]),
+            "source_count": len(c["evidence"] or []),
+            "text": c["text"],
+        }
+        for c in claims
+        if state["status"] in ("done", "checking") and c["end"] > c["start"]
     ]
     state["approvals"] = approvals_of(conn, "message", msg["message_id"], sha, viewer, mine)
     state["can_approve"] = why_not_approve(conn, "message", msg, viewer, space=space, mine=mine) is None

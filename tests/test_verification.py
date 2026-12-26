@@ -1023,3 +1023,91 @@ def test_provenance_follows_multi_hop_shares_forks_redirects_and_old_copies(v, w
         m for m in v.s.get(f"/v1/spaces/{bo_fork}/messages", params={"viewer": world["bo"]}).json() if m["kind"] == "agent"
     ]
     assert bo_fork_agents == []
+
+
+def test_progressive_stage1_counts_and_all_claim_spans(v, world):
+    """Space & message verification states expose all checked claim spans (passing + flagged)
+    and surface Stage-1 deterministic rule progress while the checker agent is still running."""
+    # Drain any leftover queued checks and launches from earlier tests in this module.
+    for _ in range(10):
+        v.run("verify-new-answers", "verify-run")
+        if not v.s.post("/v1/launches/claim", json={"limit": 20}).json():
+            break
+
+    room = v.room(world["ada"], mode="on")
+    mid = v.answer(room, world["ada"], MIXED)
+    v.run("verify-new-answers", "verify-run")
+
+    # While checker agent is still running on claim 2 ("14.6%"), claim 1 ("4.1x") is already settled by rules.
+    in_flight = v.s.get(
+        f"/v1/spaces/{room}/verification", params={"viewer": world["ada"], "message_ids": mid}
+    ).json()["messages"][mid]
+    assert in_flight["status"] == "checking"
+    assert in_flight["total"] == 2
+    assert in_flight["passed"] == 1
+    assert in_flight["pending"] == 1
+    assert len(in_flight["spans"]) == 2
+    assert in_flight["spans"][0]["passes"] is True
+    assert in_flight["spans"][0]["waiting"] is False
+    assert in_flight["spans"][0]["method"] == "rule"
+    assert in_flight["spans"][1]["waiting"] is True
+    assert in_flight["flagged"] == []
+
+    # Finish checker agent with a verified calculation for claim 2
+    v.agent([
+        {
+            "n": 2,
+            "verdict": "calculated",
+            "reason": "14.6% is (4.1 - 3.5) / 4.1.",
+            "calculations": [
+                {
+                    "expression": "(cur - tgt) / cur * 100",
+                    "inputs": [
+                        {"name": "cur", "value": "4.1x", "server": "docs", "object_ref": "doc-review#0", "quote": "taking net leverage to 4.1x"},
+                        {"name": "tgt", "value": "3.5x", "server": "docs", "object_ref": "doc-review#0", "quote": "Management targets 3.5x"},
+                    ],
+                }
+            ],
+        }
+    ])
+    v.run("launch-outcomes")
+
+    done = v.s.get(
+        f"/v1/spaces/{room}/verification", params={"viewer": world["ada"], "message_ids": mid}
+    ).json()["messages"][mid]
+    assert done["status"] == "done"
+    assert done["total"] == 2
+    assert done["passed"] == 2
+    assert done["pending"] == 0
+    assert len(done["spans"]) == 2
+    assert done["spans"][1]["verdict"] == "calculated"
+    assert done["spans"][1]["has_calc"] is True
+    assert done["spans"][1]["passes"] is True
+
+    # A viewer without access to the check's labels must not receive spans or pending counts.
+    restricted_room = v.room(world["ada"], world["bo"], mode="on")
+    sec_mid = v.answer(restricted_room, world["ada"], GOOD, label=world["free"])
+    v.run("verify-new-answers", "verify-run")
+    with v.db.tx() as conn:
+        conn.execute(
+            "update content_check set label_ids = %s where subject_kind = 'message' and subject_id = %s and current",
+            ([world["label"]], sec_mid),
+        )
+    bo_state = v.s.get(
+        f"/v1/spaces/{restricted_room}/verification", params={"viewer": world["bo"], "message_ids": sec_mid}
+    ).json()["messages"][sec_mid]
+    assert bo_state["spans"] == []
+    assert bo_state["pending"] == 0
+
+    # A stale check (after answer text changed) must also return empty spans.
+    with v.db.tx() as conn:
+        conn.execute(
+            "update message set body = %s where message_id = %s",
+            (json.dumps({"text": "Completely changed answer 9.9x."}), mid),
+        )
+    stale_state = v.s.get(
+        f"/v1/spaces/{room}/verification", params={"viewer": world["ada"], "message_ids": mid}
+    ).json()["messages"][mid]
+    assert stale_state["status"] == "stale"
+    assert stale_state["spans"] == []
+    assert stale_state["pending"] == 0
