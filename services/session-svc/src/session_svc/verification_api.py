@@ -22,13 +22,20 @@ from .verification import (
     check_summary,
     claims_of,
     current_check,
+    has_failed_batches,
     message_run,
     message_text,
     room_modes,
     text_digest,
     wants_check,
 )
-from .viewer_access import hidden_thread_roots, room_scope, visible_artifact, visible_message
+from .viewer_access import (
+    check_calculators_readable,
+    hidden_thread_roots,
+    room_scope,
+    visible_artifact,
+    visible_message,
+)
 
 Gated = Literal["approval", "release"]
 
@@ -93,14 +100,18 @@ def answer_state(conn, space: dict, msg: dict, viewer: str, mine: set[int], *, f
     text = message_text(msg)
     sha = text_digest(text)
     check = current_check(conn, "message", msg["message_id"])
-    if check and not label_set_readable(check["label_ids"], mine):
+    if check and (
+        not label_set_readable(check["label_ids"], mine)
+        or not check_calculators_readable(conn, check["check_id"], viewer)
+    ):
         check, hidden = None, True  # looks exactly like an answer nobody has checked
     else:
         hidden = False
     state = check_summary(check, sha)
     task = message_run(conn, msg)
     checkable = False
-    if state["status"] in ("none", "stale", "failed") and task and not hidden:
+    can_retry_partial = bool(check and state["status"] == "done" and has_failed_batches(conn, check["check_id"]))
+    if (state["status"] in ("none", "stale", "failed") or can_retry_partial) and task and not hidden:
         checkable = bool(split_claims(text))
         young = msg["created_at"] > datetime.now(UTC) - timedelta(minutes=2)
         if state["status"] == "none" and checkable and young and wants_check(conn, task):
@@ -139,7 +150,7 @@ def answer_state(conn, space: dict, msg: dict, viewer: str, mine: set[int], *, f
     ]
     state["approvals"] = approvals_of(conn, "message", msg["message_id"], sha, viewer, mine)
     state["can_approve"] = why_not_approve(conn, "message", msg, viewer, space=space, mine=mine) is None
-    state["reports"] = reports_of(conn, msg["message_id"], mine)
+    state["reports"] = reports_of(conn, msg["message_id"], mine, viewer=viewer)
     return state
 
 
@@ -174,10 +185,19 @@ def build_verification_router(db: Database) -> APIRouter:
             if not task:
                 raise HTTPException(409, "this answer's sources aren't in this room, so it can't be checked here")
             cur = current_check(conn, "message", message_id)
-            check_message(
-                conn, msg, task, requested_by=body.principal_id, again=bool(cur and cur["status"] == "failed")
+            can_retry = bool(
+                cur
+                and (
+                    cur["status"] == "failed"
+                    or (cur["status"] == "done" and has_failed_batches(conn, cur["check_id"]))
+                )
             )
-            return answer_state(conn, space, msg, body.principal_id, mine, full=True)
+            check_message(conn, msg, task, requested_by=body.principal_id, again=can_retry)
+            out_state = answer_state(conn, space, msg, body.principal_id, mine, full=True)
+        from .jobs import wake_job
+
+        wake_job("verify-run")
+        return out_state
 
     # ------------------------------------------------------------ settings
 

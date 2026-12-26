@@ -543,3 +543,115 @@ def test_agent_tools_shared_pg_live_merge_m1_list_taint_and_m6_series_resolution
     pre_id = ok(s.post(f"/v1/spaces/{world['room']}/diagrams", json={"created_by": world["ana"], "title": "Pre-Join Room Board"}), 201)["diagram_id"]
     ok(s.post(f"/v1/spaces/{world['room']}/members", json={"added_by": world["ana"], "principal_id": world["late"]}))
     assert s.get(f"/v1/diagrams/{pre_id}", params={"viewer": world["late"]}).status_code == 404
+
+
+def test_audit_c4_revise_check_preflight_taint_survives_live_reset_and_rejects_epoch_shrink(apps, world):
+    """C4 regression: source_taint_label_ids from revise-check is stamped atomically on create_task even if
+    diagram_live_state is saved/reset between revise-check and create_task."""
+    s = apps["session"]
+    # Create a public v1 diagram in world['solo'] (Ana holds g_credit + g_secret).
+    cr = s.post(
+        f"/v1/spaces/{world['solo']}/diagrams",
+        json={"created_by": world["ana"], "title": "C4 TOCTOU Board"},
+    )
+    assert cr.status_code == 201, cr.text
+    d1_id = cr.json()["diagram_id"]
+
+    # Simulate dirty live state carrying lbl_secret on top of public v1.
+    from session_svc.app import db
+
+    with db.tx() as conn:
+        conn.execute(
+            """insert into diagram_live_state (
+                 series_id, space_id, base_artifact_id, base_version,
+                 vis_epoch, vis_labels, seq, elements, dirty, dirty_by, updated_at
+               ) values (%s, %s, %s, 1, 1, %s, 2, %s::jsonb, true, %s, now())
+               on conflict (series_id) do update set
+                 vis_labels = excluded.vis_labels, dirty = true, elements = excluded.elements, seq = diagram_live_state.seq + 1""",
+            (
+                d1_id,
+                world["solo"],
+                d1_id,
+                [world["lbl_secret"]],
+                '[{"id":"sec_box","type":"rectangle","x":10,"y":10,"width":80,"height":40}]',
+                world["ana"],
+            ),
+        )
+
+    # Preflight revise-check injects diagram_scene and reports lbl_secret in taint_label_ids.
+    pf = s.post(
+        f"/v1/spaces/{world['solo']}/artifacts/{d1_id}/revise-check",
+        json={"viewer": world["ana"], "include_open_comments": False},
+    )
+    assert pf.status_code == 200, pf.text
+    preflight = pf.json()
+    assert preflight["diagram_scene"]["has_unsaved_live_edits"] is True
+    assert world["lbl_secret"] in preflight["taint_label_ids"]
+
+    # Now simulate a concurrent reset/save clearing dirty live state BEFORE create_task runs!
+    with db.tx() as conn:
+        conn.execute(
+            "update diagram_live_state set dirty = false, vis_labels = '{}', elements = '[]'::jsonb where series_id = %s",
+            (d1_id,),
+        )
+
+    # create_task with source_taint_label_ids from preflight MUST still stamp lbl_secret onto the task,
+    # even when a blank artifact id precedes the real one (Low 7).
+    t = s.post(
+        "/v1/tasks",
+        json={
+            "space_id": world["solo"],
+            "requested_by": world["ana"],
+            "agent_role": world["role"],
+            "source_artifact_ids": ["", d1_id],
+            "source_taint_label_ids": preflight["taint_label_ids"],
+        },
+    )
+    assert t.status_code == 200, t.text
+    tid = t.json()["task_id"]
+    ls = s.get(f"/v1/tasks/{tid}/label-set").json()
+    assert world["lbl_secret"] in ls["label_ids"]
+
+    # source_taint_label_ids without any valid source_artifact_ids is refused with 422 (Low 7).
+    no_art = s.post(
+        "/v1/tasks",
+        json={
+            "space_id": world["solo"],
+            "requested_by": world["ana"],
+            "agent_role": world["role"],
+            "source_artifact_ids": [],
+            "source_taint_label_ids": preflight["taint_label_ids"],
+        },
+    )
+    assert no_art.status_code == 422, no_art.text
+
+    # source_taint_label_ids on a child task is rejected with 422 rather than silently dropped (L2).
+    child_taint = s.post(
+        "/v1/tasks",
+        json={
+            "space_id": world["solo"],
+            "requested_by": world["ana"],
+            "agent_role": world["role"],
+            "parent_task_id": tid,
+            "source_artifact_ids": [d1_id],
+            "source_taint_label_ids": preflight["taint_label_ids"],
+        },
+    )
+    assert child_taint.status_code == 422, child_taint.text
+
+    # Epoch shrink: in a room whose epoch does NOT permit lbl_secret, create_task refuses preflight taint with 403 (Low 8).
+    d_room_id = ok(
+        s.post(f"/v1/spaces/{world['room']}/diagrams", json={"created_by": world["ana"], "title": "Epoch Shrink Board"}),
+        201,
+    )["diagram_id"]
+    shrunk = s.post(
+        "/v1/tasks",
+        json={
+            "space_id": world["room"],
+            "requested_by": world["ana"],
+            "agent_role": world["role"],
+            "source_artifact_ids": [d_room_id],
+            "source_taint_label_ids": [world["lbl_secret"]],
+        },
+    )
+    assert shrunk.status_code == 403, shrunk.text

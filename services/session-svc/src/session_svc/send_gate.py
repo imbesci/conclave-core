@@ -565,7 +565,11 @@ def _can_open_sources(conn, check: dict, viewer: str) -> bool:
         return False
     if space["kind"] == "private" and check["epoch"] < mem["joined_epoch"]:
         return False
-    return label_set_readable(check["label_ids"], viewer_permitted(conn, viewer))
+    from .viewer_access import check_calculators_readable
+
+    return label_set_readable(check["label_ids"], viewer_permitted(conn, viewer)) and check_calculators_readable(
+        conn, check["check_id"], viewer
+    )
 
 
 def _load(conn, kind: str, subject_id: str, viewer: str, *, lock: bool = True) -> tuple[dict, dict | None, str, str, bool]:

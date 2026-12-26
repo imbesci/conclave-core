@@ -53,6 +53,7 @@ class Outcome:
     space_id: str
     requested_by: str
     task_id: str | None = None
+    launch_id: str | None = None
     epoch: int | None = None
     result: Any = None
     error: str | None = None
@@ -97,6 +98,8 @@ def enqueue_run(
     source_artifact_ids: list[str] | None = None,
     model_id: str | None = None,
     thinking_level: str | None = None,
+    budget_ms: int | None = None,
+    extra_spec: dict[str, Any] | None = None,
     delay_seconds: float = 0,
 ) -> str:
     """Queue one agent run that must answer with JSON matching ``result_schema`` (a JSON schema for an object).
@@ -110,10 +113,12 @@ def enqueue_run(
         raise ValueError("result_schema must describe an object and stay under 40 KB")
     jsonschema.Draft202012Validator.check_schema(result_schema)
     spec = {
+        **(extra_spec or {}),
         "allowed_tools": allowed_tools,
         "source_artifact_ids": source_artifact_ids or [],
         "model_id": model_id,
         "thinking_level": thinking_level,
+        **({"budget_ms": int(budget_ms)} if budget_ms is not None and budget_ms > 0 else {}),
     }
     launch_id = new_id("lnc")
     conn.execute(
@@ -227,7 +232,7 @@ def _fail_launch(conn, row: dict, error: str) -> None:
     )
     outcome = Outcome(
         purpose=row["purpose"], purpose_ref=row["purpose_ref"], status="failed", space_id=row["space_id"],
-        requested_by=row["requested_by"], task_id=row.get("task_id"), error=error,
+        requested_by=row["requested_by"], task_id=row.get("task_id"), launch_id=row["launch_id"], error=error,
     )
     try:
         with conn.transaction():
@@ -267,6 +272,7 @@ def _outcome_from_event(conn, e: dict) -> Outcome | None:
             space_id=e["space_id"] or "",
             requested_by=e["actor"] or "",
             task_id=p.get("task_id"),
+            launch_id=e["ref_id"],
             error=p.get("error") or "the run failed",
         )
     if p.get("purpose") in (None, "chat", "unstarted"):
@@ -532,13 +538,16 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
         return out
 
     def _run_spec(row: dict, task_id: str) -> dict:
-        return {
+        out: dict[str, Any] = {
             "launch_id": row["launch_id"],
             "task_id": task_id,
             "prompt": row["prompt"],
             "model_id": row["spec"].get("model_id"),
             "thinking_level": row["spec"].get("thinking_level"),
         }
+        if row["spec"].get("budget_ms") is not None:
+            out["budget_ms"] = int(row["spec"]["budget_ms"])
+        return out
 
     @router.post("/v1/launches/{launch_id}/started")
     def started(launch_id: str, _=AgentsCaller) -> dict:

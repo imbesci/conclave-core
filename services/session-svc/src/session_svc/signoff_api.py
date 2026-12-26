@@ -109,8 +109,10 @@ def approvals_of(conn, kind: Kind, subject_id: str, sha: str, viewer: str, mine:
     ]
 
 
-def reports_of(conn, message_id: str, mine: set[int] | None = None) -> list[dict]:
-    """Reports on an answer that ``mine`` may read. Any report tied to a check keeps the check's labels."""
+def reports_of(conn, message_id: str, mine: set[int] | None = None, *, viewer: str | None = None) -> list[dict]:
+    """Reports on an answer that ``mine`` (and ``viewer``'s calculator scopes) may read."""
+    from .viewer_access import check_calculators_readable
+
     rows = conn.execute(
         """select r.report_id, r.claim_n, r.server, r.object_ref, r.quote, r.reason, r.reported_by,
                   p.display_name as reported_by_name, r.created_at, r.label_ids
@@ -121,7 +123,10 @@ def reports_of(conn, message_id: str, mine: set[int] | None = None) -> list[dict
     if mine is None:
         return [{k: v for k, v in r.items() if k != "label_ids"} for r in rows]
     chk = current_check(conn, "message", message_id)
-    chk_readable = chk is None or label_set_readable(chk["label_ids"], mine)
+    chk_readable = chk is None or (
+        label_set_readable(chk["label_ids"], mine)
+        and (viewer is None or check_calculators_readable(conn, chk["check_id"], viewer))
+    )
     out = []
     for r in rows:
         if not label_set_readable(r["label_ids"], mine):
@@ -235,9 +240,16 @@ def build_signoff_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "unknown message")
             ev = body.evidence
             report_labels: set[int] = set(msg["label_ids"] or [])
+            from .viewer_access import check_calculators_readable
+
             check = current_check(conn, "message", msg["message_id"])
+            chk_ok = bool(
+                check
+                and label_set_readable(check["label_ids"], mine)
+                and check_calculators_readable(conn, check["check_id"], body.principal_id)
+            )
             if body.claim_n is not None:
-                claim = check and label_set_readable(check["label_ids"], mine) and conn.execute(
+                claim = chk_ok and conn.execute(
                     "select evidence from content_claim where check_id = %s and n = %s", (check["check_id"], body.claim_n)
                 ).fetchone()
                 if not claim:
@@ -247,8 +259,7 @@ def build_signoff_router(db: Database) -> APIRouter:
                     ev = EvidenceRef(**claim["evidence"][0])
             elif (
                 ev is not None
-                and check
-                and label_set_readable(check["label_ids"], mine)
+                and chk_ok
                 and _evidence_in_check(conn, check["check_id"], ev)
             ):
                 report_labels.update(check["label_ids"] or [])
@@ -272,6 +283,11 @@ def build_signoff_router(db: Database) -> APIRouter:
                 asked
                 and asked["requested_by"] != body.principal_id
                 and label_set_readable(sorted_labels, viewer_permitted(conn, asked["requested_by"]))
+                and (
+                    body.claim_n is None
+                    or check is None
+                    or check_calculators_readable(conn, check["check_id"], asked["requested_by"])
+                )
             ):
                 notify(
                     conn, [asked["requested_by"]], kind="citation.reported", title="A citation was reported as wrong",
@@ -282,6 +298,6 @@ def build_signoff_router(db: Database) -> APIRouter:
                     group_key=f"citation:{msg['message_id']}",
                     group_title="{n} citations reported as wrong",
                 )
-            return {"reports": reports_of(conn, msg["message_id"], mine)}
+            return {"reports": reports_of(conn, msg["message_id"], mine, viewer=body.principal_id)}
 
     return router

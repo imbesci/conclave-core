@@ -966,7 +966,48 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 open_comments = [for_agent(c) for c in found]
                 taint_lids |= comment_labels(found)
             rmode = effective_render_mode(art.get("render_mode"), art["kind"], art["name"])
-            return {
+            diagram_scene: dict[str, Any] | None = None
+            if rmode == "diagram" and art.get("inline_content"):
+                try:
+                    from . import diagram_model as dm
+
+                    doc = json.loads(art["inline_content"])
+                    has_live = False
+                    lr = conn.execute(
+                        """
+                        select base_artifact_id, base_version, vis_epoch, vis_labels, elements, dirty
+                        from diagram_live_state
+                        where series_id = %s
+                        """,
+                        (art["series_id"],),
+                    ).fetchone()
+                    if (
+                        lr
+                        and bool(lr["dirty"])
+                        and lr["base_artifact_id"] == art["artifact_id"]
+                        and int(lr["base_version"]) == int(art["version"])
+                        and label_set_readable(lr["vis_labels"], permitted)
+                        and label_set_readable(lr["vis_labels"], mine)
+                        and (space["kind"] != "private" or min_ep <= int(lr["vis_epoch"]) <= int(space["current_epoch"]))
+                        and isinstance(lr["elements"], list)
+                    ):
+                        doc = {**doc, "elements": lr["elements"]}
+                        has_live = True
+                        taint_lids |= set(lr["vis_labels"] or [])
+                    sem = dm.summarize_semantic(doc)
+                    candidate = {
+                        "diagram_id": art["artifact_id"],
+                        "version": int(art["version"]),
+                        "has_unsaved_live_edits": has_live,
+                        "nodes": sem.get("nodes") or [],
+                        "edges": sem.get("edges") or [],
+                        "frames": sem.get("frames") or [],
+                    }
+                    if len(json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))) <= 12_000:
+                        diagram_scene = candidate
+                except Exception:  # noqa: BLE001 - fall back cleanly to diagrams__read
+                    diagram_scene = None
+            out_preflight: dict[str, Any] = {
                 "artifact_id": art["artifact_id"],
                 "series_id": art["series_id"],
                 "version": art["version"],
@@ -976,6 +1017,9 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 "open_comments": open_comments,
                 "taint_label_ids": sorted(taint_lids),
             }
+            if diagram_scene is not None:
+                out_preflight["diagram_scene"] = diagram_scene
+            return out_preflight
 
     @router.get("/v1/spaces/{space_id}/artifacts/{artifact_id}/detail")
     def artifact_detail(

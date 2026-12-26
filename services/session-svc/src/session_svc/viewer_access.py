@@ -24,6 +24,41 @@ from .compliance import expire_wall_crossings
 from .permissions import can
 
 
+def check_calculators_readable(conn, check_id: str, viewer: str) -> bool:
+    """M-6 / High 4: Verify ``viewer`` still holds scope access (`group`, `division`, `space`, `personal`) to
+    every Library Calculator that certified a calculation in ``check_id``; centralized in `viewer_access`."""
+    import json
+
+    from .calculator_library import can_read_calculator
+
+    rows = conn.execute(
+        "select calculations from content_claim where check_id = %s and calculations <> '[]'::jsonb",
+        (check_id,),
+    ).fetchall()
+    calc_db_ids: set[str] = set()
+    for row in rows:
+        calcs = row.get("calculations")
+        if isinstance(calcs, str):
+            try:
+                calcs = json.loads(calcs)
+            except (ValueError, TypeError):
+                continue
+        if not isinstance(calcs, list):
+            continue
+        for item in calcs:
+            if isinstance(item, dict) and item.get("calculator_id"):
+                calc_db_ids.add(str(item["calculator_id"]))
+    if not calc_db_ids:
+        return True
+    calc_rows = conn.execute(
+        "select * from calculator_def where calc_id = any(%s)",
+        (sorted(calc_db_ids),),
+    ).fetchall()
+    if len(calc_rows) != len(calc_db_ids):
+        return False
+    return all(can_read_calculator(conn, dict(cr), viewer) for cr in calc_rows)
+
+
 def require_active_principal(conn, principal_id: str, *, allow_service: bool = False) -> dict:
     """Return the principal row if it exists and is active; otherwise 404 (missing) or 403 (inactive)."""
     person = conn.execute(

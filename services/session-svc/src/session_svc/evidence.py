@@ -46,15 +46,16 @@ _CURRENCY_MAP = {
     "S$": "SGD", "SG$": "SGD", "SGD$": "SGD", "SGD": "SGD",
     "SEK": "SEK", "NOK": "NOK", "DKK": "DKK",
 }
+_GAP1 = r"[ \t]*(?:\n[ \t]*)?"
 _NUMBER_RE = re.compile(
     rf"""(?<![\w.])
-    (?P<neg>\(|[-−–](?=(?:{_CURRENCY})?\s?\.?\d))?\s*
-    (?P<cur>{_CURRENCY})?\s*
+    (?:(?P<neg>\(|[-−–](?=(?:{_CURRENCY})?[ \t]?\.?\d)){_GAP1})?
+    (?:(?P<cur>{_CURRENCY}){_GAP1})?
     (?P<neg2>[-−](?=\.?\d))?
     (?P<num>\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)
-    (?:\s*(?P<unit>{_UNIT}))?
-    (?:(?P<close>\))(?:\s*(?P<unit2>{_UNIT}))?)?
-    (?:\s+(?P<cur2>{_CURRENCY_CODES})\b)?
+    (?:{_GAP1}(?P<unit>{_UNIT}))?
+    (?:(?P<close>\))(?:{_GAP1}(?P<unit2>{_UNIT}))?)?
+    (?:(?:[ \t]+|[ \t]*\n[ \t]*)(?P<cur2>{_CURRENCY_CODES})\b)?
     """,
     re.IGNORECASE | re.VERBOSE,
 )
@@ -108,7 +109,11 @@ _LOSS_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_TABLE_RULE_LINE_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$")
+_TABLE_RULE_LINE_RE = re.compile(r"^[ \t]*(?:\|[ \t]*)?:?-{2,}:?[ \t]*(?:\|[ \t]*:?-{2,}:?[ \t]*)*(?:\|[ \t]*)?$")
+
+
+def _is_table_rule_line(ln: str) -> bool:
+    return "--" in ln and bool(_TABLE_RULE_LINE_RE.match(ln))
 
 
 @dataclass(frozen=True)
@@ -306,6 +311,8 @@ class _ParsedRow:
     line_end: int
     spans: tuple[tuple[int, int, str], ...]
     ctx: TableRowContext
+    table_idx: int = 0
+    table_start: int = 0
 
 
 def _parse_tables(text: str, extra_header: str = "") -> tuple[HeaderContext, list[_ParsedRow]]:
@@ -316,7 +323,7 @@ def _parse_tables(text: str, extra_header: str = "") -> tuple[HeaderContext, lis
     if extra_header:
         base_header = header_context(extra_header)
         for ln in extra_header.split("\n"):
-            if _TABLE_RULE_LINE_RE.match(ln):
+            if _is_table_rule_line(ln):
                 continue
             cs = split_table_cells(ln)
             if cs and _looks_like_header_row(cs):
@@ -332,13 +339,14 @@ def _parse_tables(text: str, extra_header: str = "") -> tuple[HeaderContext, lis
 
     rows: list[_ParsedRow] = []
     banner = base_header
+    table_count = 0
     i = 0
     while i < len(lines):
         _, _, ln = lines[i]
-        if _TABLE_RULE_LINE_RE.match(ln):
+        if _is_table_rule_line(ln):
             i += 1
             continue
-        is_md = i + 1 < len(lines) and bool(_TABLE_RULE_LINE_RE.match(lines[i + 1][2]))
+        is_md = i + 1 < len(lines) and _is_table_rule_line(lines[i + 1][2])
         cells = split_table_cells(ln, markdown=is_md)
         if not cells:
             ln_hdr = header_context(ln)
@@ -352,7 +360,7 @@ def _parse_tables(text: str, extra_header: str = "") -> tuple[HeaderContext, lis
         has_md_rule = False
         while block_end < len(lines):
             _, _, bln = lines[block_end]
-            if _TABLE_RULE_LINE_RE.match(bln):
+            if _is_table_rule_line(bln):
                 has_md_rule = True
                 block_end += 1
                 continue
@@ -360,7 +368,7 @@ def _parse_tables(text: str, extra_header: str = "") -> tuple[HeaderContext, lis
                 break
             block_end += 1
 
-        data_lines = [k for k in range(i, block_end) if not _TABLE_RULE_LINE_RE.match(lines[k][2])]
+        data_lines = [k for k in range(i, block_end) if not _is_table_rule_line(lines[k][2])]
         if len(data_lines) == 1 and not has_md_rule and not inherited_cols:
             # Single-line inline pipe text like "Q4 results ($M) | Revenue | 344 | Margin (%) | 16.7".
             # Do not treat as a multi-row grid; figures_in's chunk-level header_context covers it.
@@ -373,7 +381,7 @@ def _parse_tables(text: str, extra_header: str = "") -> tuple[HeaderContext, lis
         cols: tuple[str, ...] = inherited_cols
         col_hdrs: tuple[HeaderContext, ...] = inherited_col_hdrs
         start_idx = 0
-        if has_md_rule and i + 1 < block_end and _TABLE_RULE_LINE_RE.match(lines[i + 1][2]):
+        if has_md_rule and i + 1 < block_end and _is_table_rule_line(lines[i + 1][2]):
             h_cells = split_table_cells(lines[i][2], markdown=True) or []
             cols = tuple(h_cells)
             col_hdrs = tuple(header_context(c) for c in h_cells)
@@ -387,6 +395,9 @@ def _parse_tables(text: str, extra_header: str = "") -> tuple[HeaderContext, lis
 
         # Also check if a preceding non-empty title line right above the table declared a header scale.
         table_banner = banner
+        t_idx = table_count
+        t_start = lines[i][0]
+        added_rows = False
         for k in data_lines[start_idx:]:
             r_start, r_end, r_ln = lines[k]
             spans = _cell_spans(r_ln, r_start, markdown=has_md_rule)
@@ -402,8 +413,13 @@ def _parse_tables(text: str, extra_header: str = "") -> tuple[HeaderContext, lis
                     r_end,
                     tuple(spans),
                     TableRowContext(eff_banner, cols, col_hdrs, row_label, c_texts),
+                    table_idx=t_idx,
+                    table_start=t_start,
                 )
             )
+            added_rows = True
+        if added_rows:
+            table_count += 1
         i = block_end
     return banner, rows
 
@@ -978,7 +994,9 @@ def _file_sources(conn, r: dict) -> list[Source]:
         Source(
             server="artifacts", object_ref=art["artifact_id"], task_id=r["task_id"], title=art["title"],
             text=c["text"], label_id=r["label_id"], kind="artifact", artifact_id=art["artifact_id"],
-            doc=f"room_files:{art['artifact_id']}", page=c["page"], written_by_agent=art["task_id"] is not None,
+            doc=f"room_files:{art['artifact_id']}", page=c["page"],
+            sheet=c["heading"].split(":", 1)[1].strip()[:200] if str(c["heading"] or "").lower().startswith("sheet:") else None,
+            written_by_agent=art["task_id"] is not None,
         )
         for c in chunks
         if c["text"]
@@ -1002,7 +1020,7 @@ def _covers_page(s: Source, page: int | None) -> bool:
 
 _NOT_CONTENT = {
     "kind", "doc_id", "artifact_id", "chunk_id", "uploaded_by", "page", "pages", "passage", "score", "code", "cell", "sql",
-    "exit_code", "inputs",
+    "exit_code", "inputs", "task_sources", "session_id",
 }  # fmt: skip
 
 _PROSE = {"text", "stdout", "stderr"}  # shown as they are, so a quote from one matches it word for word

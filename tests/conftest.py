@@ -16,6 +16,9 @@ from psycopg.rows import dict_row
 BASE = os.environ.get("CONCLAVE_TEST_PG", "postgresql://postgres@localhost:5432")
 DB = os.environ.get("CONCLAVE_TEST_DB", "conclave_core_test")
 assert re.fullmatch(r"conclave_core_test[a-z0-9_]*", DB), f"CONCLAVE_TEST_DB must start with conclave_core_test: {DB!r}"
+# Bind static test service auth before any unit test imports conclave_service (which reads these at import time).
+os.environ["CONCLAVE_SERVICE_AUTH"] = "static"
+os.environ["CONCLAVE_SERVICE_TOKEN"] = "test-token"
 
 
 def ok(resp, expected: int | tuple[int, ...] | None = None):
@@ -181,6 +184,11 @@ def apps():
     from conclave_db import apply_migrations
 
     apply_migrations(url)
+    # M-5: Disable autovacuum on the throwaway test DB so background `ANALYZE` workers never hold an old
+    # transaction open and pin `_horizon()` during integration test runs on a shared Postgres cluster.
+    with psycopg.connect(url, autocommit=True) as conn:
+        for (tbl,) in conn.execute("select tablename from pg_tables where schemaname = 'public'").fetchall():
+            conn.execute(f'alter table "{tbl}" set (autovacuum_enabled = false)')
 
     from broker_svc.app import app as broker
     from fastapi.testclient import TestClient

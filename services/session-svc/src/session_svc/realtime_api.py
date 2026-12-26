@@ -57,6 +57,8 @@ class StreamEventIn(BaseModel):
     mode: Literal["steer", "follow_up"] | None = None
     applied: bool | None = None
     lines: int | None = Field(default=None, ge=0, le=1_000_000)
+    chars: int | None = Field(default=None, ge=0, le=10_000_000)
+    preview: str | None = Field(default=None, max_length=600)
 
 
 def build_realtime_router(db: Database) -> APIRouter:
@@ -172,6 +174,8 @@ def build_realtime_router(db: Database) -> APIRouter:
                 mode=body.mode,
                 applied=body.applied,
                 lines=body.lines,
+                chars=body.chars,
+                preview=body.preview,
                 conn=conn,
             )
         return {"ok": True}

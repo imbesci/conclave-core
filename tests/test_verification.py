@@ -804,3 +804,539 @@ def test_progressive_stage1_counts_and_all_claim_spans(v, world):
     v.sql("update message set body = %s where message_id = %s", json.dumps({"text": "Completely changed answer 9.9x."}), mid)
     stale_state = v.space_state(room, mid).json()["messages"][mid]
     assert (stale_state["status"], stale_state["spans"], stale_state["pending"]) == ("stale", [], 0)
+
+
+def test_trivial_confirmation_skips_checker_and_large_unmatched_set_batches_parallel(v, world):
+    """Short confirmations with no figures/dates/quotes skip checker runs; >8 unmatched claims fan out into bounded parallel batches."""
+    for _ in range(10):
+        v.run("verify-new-answers", "verify-run")
+        if not v.s.post("/v1/launches/claim", json={"limit": 20}).json():
+            break
+
+    room = v.room(world["ada"], mode="on")
+
+    # 1. Trivial artifact/diagram confirmation with no verifiable claims skips checker cleanly.
+    t_diag = v.task(room, world["ada"])
+    # Record only a secondary (non-primary) read or empty read, and deliver a short confirmation with no numbers.
+    triv_mid = v.s.post(
+        f"/v1/tasks/{t_diag}/deliver",
+        json={"body": {"text": "Updated the System Architecture diagram with the new cache node."}},
+    ).json()["message_id"]
+    v.run("verify-new-answers", "verify-run")
+    triv_state = v.state(triv_mid, world["ada"]).json()
+    assert triv_state["status"] == "done"
+    assert triv_state["total"] == 0
+    assert v.s.post("/v1/launches/claim", json={"limit": 20}).json() == []
+
+    # 2. 10 unmatched claims (> AGENT_BATCH_SIZE=8) spawn 2 bounded parallel batches with thinking_level="low" and budget_ms.
+    unmatched_lines = "\n".join(f"- Derived scenario metric {i} reached {11.1 + i:.1f}%." for i in range(1, 11))
+    big_mid = v.answer(room, world["ada"], unmatched_lines)
+    v.run("verify-new-answers", "verify-run")
+
+    claimed = v.s.post("/v1/launches/claim", json={"limit": 20}).json()
+    assert len(claimed) == 2
+    for launch in claimed:
+        assert launch["thinking_level"] == "low"
+        assert launch["budget_ms"] == 90_000
+
+    # Identify which claimed launch owns claims 1..8 vs 9..10 (created in same tx -> tie-break order isn't guaranteed).
+    b1 = next(c for c in claimed if "metric 1 " in c["prompt"])
+    b2 = next(c for c in claimed if "metric 9 " in c["prompt"])
+    v.read(b1["task_id"], ref="doc-review#1")
+    v.s.post(
+        f"/v1/tasks/{b1['task_id']}/result",
+        json={"result": {"claims": [{"n": i, "verdict": "not_supported", "reason": "Not in doc."} for i in range(1, 9)]}},
+    ).raise_for_status()
+    v.run("launch-outcomes")
+    mid_state = v.state(big_mid, world["ada"]).json()
+    assert mid_state["status"] == "checking"
+    assert mid_state["pending"] == 2
+
+    # Complete batch 2 -> check settles to 'done'
+    v.read(b2["task_id"], ref="doc-review#1")
+    v.s.post(
+        f"/v1/tasks/{b2['task_id']}/result",
+        json={"result": {"claims": [{"n": i, "verdict": "not_supported", "reason": "Not in doc."} for i in range(9, 11)]}},
+    ).raise_for_status()
+    v.run("launch-outcomes")
+    final_state = v.state(big_mid, world["ada"]).json()
+    assert final_state["status"] == "done"
+    assert final_state["pending"] == 0
+    assert final_state["total"] == 10
+
+
+def test_audit_regressions_c5_batch_ownership_and_partial_batch_failure(v, world):
+    """Fable 5.2 audit regressions:
+    - C5: required-mode rooms never take the trivial-confirmation skip on cited statements.
+    - M-Core-2: a batch cannot overwrite claim numbers owned by a sibling batch.
+    - M-Core-1: one failed/timed-out batch marks only its own claims unchecked without killing healthy siblings."""
+    for _ in range(10):
+        v.run("verify-new-answers", "verify-run")
+        if not v.s.post("/v1/launches/claim", json={"limit": 20}).json():
+            break
+
+    # C5: Required room with a statement citing a primary source must NOT skip verification.
+    req_room = v.room(world["ada"], mode="required")
+    t_req = v.task(req_room, world["ada"])
+    v.read(t_req, ref="doc-review#0")
+    req_mid = v.s.post(
+        f"/v1/tasks/{t_req}/deliver",
+        json={"body": {"text": "Management confirmed everything is fine per `doc-review`."}},
+    ).json()["message_id"]
+    v.run("verify-new-answers", "verify-run")
+    req_state = v.state(req_mid, world["ada"]).json()
+    assert req_state["status"] == "checking" and req_state["total"] == 1
+    # Clean up the pending launch from C5 check
+    for c in v.s.post("/v1/launches/claim", json={"limit": 20}).json():
+        v.s.post(f"/v1/tasks/{c['task_id']}/result", json={"result": {"claims": [{"n": 1, "verdict": "not_supported", "reason": "No."}]}})
+    v.run("launch-outcomes")
+
+    # M-Core-1 & M-Core-2: 10 unmatched claims -> 2 batches (1..8 and 9..10).
+    # Batch 1 attempts to poison claim 9 (owned by Batch 2) as not_supported; Batch 2 fails/times out.
+    room = v.room(world["ada"], mode="on")
+    unmatched_lines = "\n".join(f"- Derived scenario metric {i} reached {21.1 + i:.1f}%." for i in range(1, 11))
+    mid = v.answer(room, world["ada"], unmatched_lines)
+    v.run("verify-new-answers", "verify-run")
+    claimed = v.s.post("/v1/launches/claim", json={"limit": 20}).json()
+    assert len(claimed) == 2
+    b1 = next(c for c in claimed if "metric 1 " in c["prompt"])
+    b2 = next(c for c in claimed if "metric 9 " in c["prompt"])
+
+    # Batch 1 succeeds and also tries to answer claim 9 (which belongs to Batch 2).
+    v.read(b1["task_id"], ref="doc-review#1")
+    v.s.post(
+        f"/v1/tasks/{b1['task_id']}/result",
+        json={
+            "result": {
+                "claims": [
+                    *[{"n": i, "verdict": "not_supported", "reason": "Not found."} for i in range(1, 9)],
+                    {"n": 9, "verdict": "not_supported", "reason": "Poisoned cross-batch verdict!"},
+                ]
+            }
+        },
+    ).raise_for_status()
+    v.run("launch-outcomes")
+
+    # Claim 9 MUST still be pending (Batch 1's cross-batch verdict ignored).
+    mid_state = v.state(mid, world["ada"]).json()
+    assert mid_state["status"] == "checking"
+    assert mid_state["pending"] == 2
+
+    # Now Batch 2 fails (e.g. hits budget_ms). Check must finish 'done' preserving Batch 1's answers,
+    # with Batch 2's claims (9 & 10) marked 'unchecked' (NOT poisoned by Batch 1 and NOT failing the whole check!).
+    v.s.post(
+        f"/v1/tasks/{b2['task_id']}/result",
+        json={"error": "batch budget exceeded"},
+    ).raise_for_status()
+    v.run("launch-outcomes")
+    done_state = v.state(mid, world["ada"]).json()
+    assert done_state["status"] == "done"
+    by_n = {c["n"]: c for c in done_state["claims"]}
+    assert by_n[1]["verdict"] == "unsupported"
+    assert by_n[9]["verdict"] == "unchecked"
+    assert "Poisoned" not in (by_n[9].get("note") or "")
+    assert by_n[10]["verdict"] == "unchecked"
+    # Medium 4: partly failed check advertises can_check=True and retrying starts a fresh check with launches.
+    assert done_state["can_check"] is True
+    retry_resp = v.s.post(f"/v1/messages/{mid}/verification", json={"principal_id": world["ada"]})
+    assert retry_resp.status_code == 202, retry_resp.text
+    v.run("verify-run")
+    retried_launches = v.s.post("/v1/launches/claim", json={"limit": 20}).json()
+    assert len(retried_launches) == 2
+
+    # Medium 6: an unclaimed check queued for 7 minutes (> AGENT_MINUTES=6, < QUEUED_MINUTES=20) is NOT failed by sweeper.
+    q_mid = v.answer(room, world["ada"], "- Queued metric 1 reached 33.3%.")
+    v.run("verify-new-answers", "verify-run")
+    v.sql(
+        "update content_check set created_at = now() - interval '7 minutes' where subject_kind = 'message' and subject_id = %s and current",
+        q_mid,
+    )
+    v.run("verify-run")
+    assert v.state(q_mid, world["ada"]).json()["status"] == "checking"
+    for c in v.s.post("/v1/launches/claim", json={"limit": 20}).json():
+        v.s.post(f"/v1/tasks/{c['task_id']}/result", json={"result": {"claims": []}})
+    v.run("launch-outcomes")
+
+    # M2 (per-launch sweeper): batch 1 claimed & answered, batch 2 unclaimed for 7 min -> batch 2 stays queued and
+    # batch 1's answers are preserved; once batch 2 hits 21 min unclaimed, ONLY batch 2 times out and check finishes 'done'.
+    p_lines = "\n".join(f"- Part-claimed metric {i} reached {41.1 + i:.1f}%." for i in range(1, 11))
+    p_mid = v.answer(room, world["ada"], p_lines)
+    v.run("verify-new-answers", "verify-run")
+    only_one = v.s.post("/v1/launches/claim", json={"limit": 1}).json()
+    assert len(only_one) == 1
+    b_first = only_one[0]
+    first_ns = list(range(1, 9)) if "metric 1 " in b_first["prompt"] else list(range(9, 11))
+    v.read(b_first["task_id"], ref="doc-review#1")
+    v.s.post(
+        f"/v1/tasks/{b_first['task_id']}/result",
+        json={"result": {"claims": [{"n": i, "verdict": "not_supported", "reason": "Checked."} for i in first_ns]}},
+    ).raise_for_status()
+    v.run("launch-outcomes")
+    # Age check and claimed batch by 7 minutes while batch 2 remains unclaimed (< QUEUED_MINUTES=20)
+    v.sql(
+        "update agent_launch set claimed_at = now() - interval '7 minutes' where task_id = %s",
+        b_first["task_id"],
+    )
+    v.sql(
+        "update agent_launch set created_at = now() - interval '7 minutes' where purpose_ref = (select check_id from content_check where subject_id = %s and current) and claimed_at is null",
+        p_mid,
+    )
+    v.run("verify-run")
+    still_checking = v.state(p_mid, world["ada"]).json()
+    assert still_checking["status"] == "checking"
+    # Now age the unclaimed sibling past QUEUED_MINUTES=20 -> only sibling times out, batch 1 answers survive!
+    v.sql(
+        "update agent_launch set created_at = now() - interval '25 minutes' where purpose_ref = (select check_id from content_check where subject_id = %s and current) and claimed_at is null",
+        p_mid,
+    )
+    v.run("verify-run")
+    partial_done = v.state(p_mid, world["ada"]).json()
+    assert partial_done["status"] == "done"
+    assert partial_done["can_check"] is True
+    p_by_n = {c["n"]: c for c in partial_done["claims"]}
+    assert p_by_n[first_ns[0]]["verdict"] == "unsupported"
+    other_n = 9 if first_ns[0] == 1 else 1
+    assert p_by_n[other_n]["verdict"] == "unchecked"
+
+    # L1 (absolute lifetime cap): check older than MAX_CHECK_MINUTES=30 stops even if its launch was freshly reclaimed.
+    old_mid = v.answer(room, world["ada"], "- Stale reclaimed metric 1 reached 55.5%.")
+    v.run("verify-new-answers", "verify-run")
+    old_claimed = v.s.post("/v1/launches/claim", json={"limit": 5}).json()
+    assert len(old_claimed) == 1
+    v.sql(
+        "update content_check set created_at = now() - interval '35 minutes' where subject_kind = 'message' and subject_id = %s and current",
+        old_mid,
+    )
+    v.run("verify-run")
+    assert v.state(old_mid, world["ada"]).json()["status"] == "failed"
+    for c in v.s.post("/v1/launches/claim", json={"limit": 20}).json():
+        v.s.post(f"/v1/tasks/{c['task_id']}/result", json={"result": {"claims": []}})
+    v.run("launch-outcomes")
+
+
+def test_stage1_uses_visible_library_calculators_for_arbitrary_domains(v, world):
+    """Stage-1 Strategy A identities come strictly from active, scope-visible Library Calculators — never a
+    hardcoded finance allowlist — and respect division/scope boundaries."""
+    room = v.room(world["ada"], mode="on")
+    claim_text = "Defects were 12 and units produced were 200, giving defect rate of 6% (12 / 200) (`ops-log#0`)."
+    src_text = "Defects were 12 and units produced were 200."
+
+    def _deliver():
+        t = v.task(room, world["ada"])
+        v.read(t, text=src_text, ref="ops-log#0")
+        return ok(v.s.post(f"/v1/tasks/{t}/deliver", json={"body": {"text": claim_text}}))["message_id"]
+
+    # 1. Before any matching calculator exists, Stage-1 defers to the Stage-2 checker.
+    mid_before = _deliver()
+    v.run("verify-new-answers", "verify-run")
+    st_before = v.state(mid_before, world["ada"]).json()
+    assert st_before["status"] == "checking"
+    for c in v.s.post("/v1/launches/claim", json={"limit": 20}).json():
+        v.s.post(f"/v1/tasks/{c['task_id']}/result", json={"result": {"claims": []}})
+    v.run("launch-outcomes")
+
+    # 2. A calculator in an unrelated division MUST NOT be visible in this private room!
+    calc_doc = {
+        "title": "Manufacturing Quality",
+        "inputs": [
+            {"name": "defects", "label": "Defects", "type": "number", "default": 10},
+            {"name": "units_produced", "label": "Units produced", "type": "number", "default": 100},
+        ],
+        "formulas": [
+            {"name": "defect_rate", "label": "Defect rate", "formula": "defects / units_produced", "format": "percent"},
+        ],
+    }
+    other_div = world["f"].uid("div_ops")
+    clc_div = world["f"].uid("clc_div")
+    clc_glb = world["f"].uid("clc_glb")
+    v.sql("insert into division (division_id, display_name, group_ids) values (%s, 'OpsOnly', '{}')", other_div)
+    v.sql(
+        """insert into calculator_def (calc_id, slug, scope, division_id, title, status, active_version, created_by, updated_by)
+           values (%s, %s, 'division', %s, 'Div Ops', 'active', 1, %s, %s)""",
+        clc_div,
+        f"ops-div-{clc_div}",
+        other_div,
+        world["ada"],
+        world["ada"],
+    )
+    v.sql(
+        """insert into calculator_def_version (calc_version_id, calc_id, version, document, document_sha256, created_by)
+           values (%s, %s, 1, %s::jsonb, 'sha-ops-div', %s)""",
+        world["f"].uid("clv_div"),
+        clc_div,
+        json.dumps(calc_doc),
+        world["ada"],
+    )
+    mid_div = _deliver()
+    v.run("verify-new-answers", "verify-run")
+    assert v.state(mid_div, world["ada"]).json()["status"] == "checking"
+    for c in v.s.post("/v1/launches/claim", json={"limit": 20}).json():
+        v.s.post(f"/v1/tasks/{c['task_id']}/result", json={"result": {"claims": []}})
+    v.run("launch-outcomes")
+
+    # 3. Once promoted to active global scope, Stage-1 settles the claim deterministically with 0 checker launches!
+    glb_slug = f"ops-quality-{clc_glb}"
+    v.sql(
+        """insert into calculator_def (calc_id, slug, scope, title, status, active_version, created_by, updated_by)
+           values (%s, %s, 'global', 'Manufacturing Quality', 'active', 1, %s, %s)""",
+        clc_glb,
+        glb_slug,
+        world["ada"],
+        world["ada"],
+    )
+    v.sql(
+        """insert into calculator_def_version (calc_version_id, calc_id, version, document, document_sha256, created_by)
+           values (%s, %s, 1, %s::jsonb, 'sha-ops-global', %s)""",
+        world["f"].uid("clv_glb"),
+        clc_glb,
+        json.dumps(calc_doc),
+        world["ada"],
+    )
+    mid_after = _deliver()
+    v.run("verify-new-answers", "verify-run")
+    st_after = v.state(mid_after, world["ada"]).json()
+    assert st_after["status"] == "done"
+    assert len(st_after["claims"]) == 1
+    assert st_after["claims"][0]["verdict"] == "calculated"
+    assert st_after["claims"][0]["method"] == "rule"
+    assert st_after["claims"][0]["calculations"][0]["calculator"] == glb_slug
+    assert v.s.post("/v1/launches/claim", json={"limit": 20}).json() == []
+
+
+def test_v7_outbound_calculator_isolation_and_label_propagation(v, world):
+    """Opus 5.6 v7 H6 & M1:
+    - Outbound approvals/releases NEVER use non-global (`group`/`space`/`division`/`personal`) calculators or
+      calculators whose `label_ids` the recipient / target room cannot read.
+    - When a labeled global calculator settles a Stage-1 check, its `label_ids` are propagated onto `content_check`
+      so subsequent label revocation hides the check and calculator slug."""
+    claim_text = "Yield loss was 15 and batch total was 300, giving scrap rate of 5% (15 / 300) (`mfg-log#0`)."
+    src_text = "Yield loss was 15 and batch total was 300."
+    calc_doc = {
+        "title": "Yield Quality",
+        "inputs": [
+            {"name": "yield_loss", "label": "Yield loss", "type": "number", "default": 10},
+            {"name": "batch_total", "label": "Batch total", "type": "number", "default": 100},
+        ],
+        "formulas": [
+            {"name": "scrap_rate", "label": "Scrap rate", "formula": "yield_loss / batch_total", "format": "percent"},
+        ],
+    }
+
+    # 1. Group-scoped calculator readable by Ada (not Bo / not external) -> MUST NOT certify outbound email or release!
+    grp_id = world["f"].group("grp_calc", "CalcOnly")
+    v.sql("insert into principal_group (principal_id, group_id) values (%s, %s)", world["ada"], grp_id)
+    clc_grp = world["f"].uid("clc_grp")
+    v.sql(
+        """insert into calculator_def (calc_id, slug, scope, group_id, title, status, active_version, created_by, updated_by)
+           values (%s, %s, 'group', %s, 'Group Yield', 'active', 1, %s, %s)""",
+        clc_grp,
+        f"grp-yield-{clc_grp}",
+        grp_id,
+        world["ada"],
+        world["ada"],
+    )
+    v.sql(
+        """insert into calculator_def_version (calc_version_id, calc_id, version, document, document_sha256, created_by)
+           values (%s, %s, 1, %s::jsonb, 'sha-grp', %s)""",
+        world["f"].uid("clv_grp"),
+        clc_grp,
+        json.dumps(calc_doc),
+        world["ada"],
+    )
+
+    room_req = v.room(world["ada"], mode="required")
+    wide = v.room(world["ada"], world["bo"])
+
+    # 1a. Outbound email to outsider Bo -> gate stays checking (NOT passed!)
+    t_out_bo = v.task(room_req, world["ada"])
+    v.read(t_out_bo, text=src_text, ref="mfg-log#0")
+    _, apr_bo = v.email(room_req, world["ada"], claim_text, task=t_out_bo, to=[world["bo"]])
+    v.run("verify-run")
+    g_bo = v.gate(apr_bo, world["ada"]).json()
+    assert g_bo["state"] != "passed" and g_bo["check"]["status"] == "checking"
+    v.drain_launches()
+
+    # 1b. Outbound email to external address -> gate stays checking (NOT passed!)
+    t_out_ext = v.task(room_req, world["ada"])
+    v.read(t_out_ext, text=src_text, ref="mfg-log#0")
+    _, apr_ext = v.email(room_req, world["ada"], claim_text, task=t_out_ext, to=["external@client.example"])
+    v.run("verify-run")
+    g_ext = v.gate(apr_ext, world["ada"]).json()
+    assert g_ext["state"] != "passed" and g_ext["check"]["status"] == "checking"
+    v.drain_launches()
+
+    # 1c. Release into room containing non-group member Bo -> stays checking (NOT done!)
+    t_rel = v.task(room_req, world["ada"])
+    v.read(t_rel, text=src_text, ref="mfg-log#0")
+    src_mid = ok(v.s.post(f"/v1/tasks/{t_rel}/deliver", json={"body": {"text": src_text}}))["message_id"]
+    v.run("verify-new-answers", "verify-run")
+    rel = v.release(src_mid, wide, claim_text, "Release to wider team")
+    v.run("verify-run")
+    g_rel = v.gate(rel, world["ada"], "release").json()
+    assert g_rel["state"] != "passed" and g_rel["check"]["status"] == "checking"
+    v.drain_launches()
+
+    # 2. M1: Labeled global calculator (restricted to label `sec_lbl`) propagates its label onto `content_check.label_ids`!
+    sec_grp = world["f"].group("grp_lbl", "SecretCalcReaders")
+    v.sql(
+        "insert into principal_group (principal_id, group_id) values (%s, %s), (%s, %s)",
+        world["ada"],
+        sec_grp,
+        world["bo"],
+        sec_grp,
+    )
+    sec_lbl = world["f"].label(all_of=[sec_grp])
+    clc_lbl = world["f"].uid("clc_lbl")
+    lbl_slug = f"secret-yield-{clc_lbl}"
+    v.sql(
+        """insert into calculator_def (calc_id, slug, scope, title, status, active_version, label_ids, created_by, updated_by)
+           values (%s, %s, 'global', 'Labeled Yield', 'active', 1, %s, %s, %s)""",
+        clc_lbl,
+        lbl_slug,
+        [sec_lbl],
+        world["ada"],
+        world["ada"],
+    )
+    v.sql(
+        """insert into calculator_def_version (calc_version_id, calc_id, version, document, document_sha256, created_by)
+           values (%s, %s, 1, %s::jsonb, 'sha-lbl', %s)""",
+        world["f"].uid("clv_lbl"),
+        clc_lbl,
+        json.dumps(calc_doc),
+        world["ada"],
+    )
+    room_ab = v.room(world["ada"], world["bo"], mode="on")
+    t_ab = v.task(room_ab, world["ada"])
+    v.read(t_ab, text=src_text, ref="mfg-log#0")
+    mid_ab = ok(v.s.post(f"/v1/tasks/{t_ab}/deliver", json={"body": {"text": claim_text}}))["message_id"]
+    v.run("verify-new-answers", "verify-run")
+    st_ab = v.state(mid_ab, world["bo"]).json()
+    assert st_ab["status"] == "done"
+    assert st_ab["claims"][0]["verdict"] == "calculated"
+    assert st_ab["claims"][0]["calculations"][0]["calculator"] == lbl_slug
+    chk_labels = v.sql(
+        "select label_ids from content_check where subject_id = %s and current", mid_ab
+    )[0]["label_ids"]
+    assert sec_lbl in chk_labels
+
+    # Revoke Bo's access to `sec_lbl` -> check is hidden (`status == "none"`, `claims == []`), zero slug leakage!
+    v.sql("delete from principal_group where principal_id = %s and group_id = %s", world["bo"], sec_grp)
+    st_revoked = v.state(mid_ab, world["bo"]).json()
+    assert st_revoked["status"] == "none" and st_revoked["claims"] == []
+    assert lbl_slug not in json.dumps(st_revoked)
+
+
+def test_v8_group_calculator_revocation_hides_check_and_cross_sheet_blocked(v, world):
+    """Opus 5.6 v8 M-6 & H-1 end-to-end DB tests:
+    - M-6: Revoking a viewer from the group owning a group-scoped calculator immediately hides the check & slug.
+    - H-1: Two sheets (`US` and `EU`) of one workbook MUST NOT combine in Stage-1 to certify growth."""
+    calc_doc = {
+        "title": "Yield Quality",
+        "inputs": [
+            {"name": "yield_loss", "label": "Yield loss", "type": "number", "default": 10},
+            {"name": "batch_total", "label": "Batch total", "type": "number", "default": 100},
+        ],
+        "formulas": [
+            {"name": "scrap_rate", "label": "Scrap rate", "formula": "yield_loss / batch_total", "format": "percent"},
+        ],
+    }
+    grp_id = world["f"].group("grp_v8_rev", "GroupV8Calc")
+    v.sql(
+        "insert into principal_group (principal_id, group_id) values (%s, %s), (%s, %s)",
+        world["ada"],
+        grp_id,
+        world["bo"],
+        grp_id,
+    )
+    clc_id = world["f"].uid("clc_v8_grp")
+    slug = f"grp-v8-yield-{clc_id}"
+    v.sql(
+        """insert into calculator_def (calc_id, slug, scope, group_id, title, status, active_version, created_by, updated_by)
+           values (%s, %s, 'group', %s, 'Group V8 Yield', 'active', 1, %s, %s)""",
+        clc_id,
+        slug,
+        grp_id,
+        world["ada"],
+        world["ada"],
+    )
+    v.sql(
+        """insert into calculator_def_version (calc_version_id, calc_id, version, document, document_sha256, created_by)
+           values (%s, %s, 1, %s::jsonb, 'sha-v8-grp', %s)""",
+        world["f"].uid("clv_v8_grp"),
+        clc_id,
+        json.dumps(calc_doc),
+        world["ada"],
+    )
+
+    room = v.room(world["ada"], world["bo"], mode="on")
+    t1 = v.task(room, world["ada"])
+    v.read(t1, text="Yield loss was 15 and batch total was 300.", ref="mfg-v8#0")
+    claim = "Yield loss was 15 and batch total was 300, giving scrap rate of 5% (15 / 300) (`mfg-v8#0`)."
+    mid = ok(v.s.post(f"/v1/tasks/{t1}/deliver", json={"body": {"text": claim}}))["message_id"]
+    v.run("verify-new-answers", "verify-run")
+    st_before = v.state(mid, world["bo"]).json()
+    assert st_before["status"] == "done"
+    assert st_before["claims"][0]["verdict"] == "calculated"
+    assert st_before["claims"][0]["calculations"][0]["calculator"] == slug
+
+    # Low 9: Before revocation, Ada reports claim 1; after Bo's group access is revoked, Bo can neither report
+    # claim 1 (404) nor see Ada's report on the hidden claim via verification/reports endpoints!
+    r_ada = v.s.post(
+        "/v1/citation-reports",
+        json={"message_id": mid, "principal_id": world["ada"], "claim_n": 1, "reason": "double check numerator"},
+    )
+    assert r_ada.status_code == 201 and len(r_ada.json()["reports"]) == 1
+
+    # M-6: Remove Bo from the group -> check, calculator slug, and claim-1 citation reports immediately hidden for Bo!
+    v.sql("delete from principal_group where principal_id = %s and group_id = %s", world["bo"], grp_id)
+    st_after = v.state(mid, world["bo"]).json()
+    assert st_after["status"] == "none" and st_after["claims"] == []
+    assert st_after.get("reports", []) == []
+    assert slug not in json.dumps(st_after)
+    r_bo_revoked = v.s.post(
+        "/v1/citation-reports",
+        json={"message_id": mid, "principal_id": world["bo"], "claim_n": 1, "reason": "trying to report hidden claim"},
+    )
+    assert r_bo_revoked.status_code == 404
+
+    # H-1 / H-2 DB checks: Cross-sheet (`US` vs `EU`), `**Fund 1**` vs `**Fund 2**`, and `Thirteen weeks ended June 29`
+    # MUST NOT settle in Stage-1!
+    t2 = v.task(room, world["ada"])
+    v.read(t2, text="| Metric | FY2023 |\n| --- | --- |\n| Revenue | $200M |", ref="wb-acme#sheet=US")
+    v.read(t2, text="| Metric | FY2024 |\n| --- | --- |\n| Revenue | $250M |", ref="wb-acme#sheet=EU")
+    mid2 = ok(
+        v.s.post(
+            f"/v1/tasks/{t2}/deliver",
+            json={"body": {"text": "Revenue was $200M in FY2023 and $250M in FY2024, up 25%."}},
+        )
+    )["message_id"]
+    t3 = v.task(room, world["ada"])
+    v.read(
+        t3,
+        text="**Fund 1**\nRevenue was $200M in FY2023.\n\n**Fund 2**\nRevenue was $250M in FY2024.",
+        ref="funds-v9#0",
+    )
+    mid3 = ok(
+        v.s.post(
+            f"/v1/tasks/{t3}/deliver",
+            json={"body": {"text": "Revenue was $200M in FY2023 and $250M in FY2024, up 25%."}},
+        )
+    )["message_id"]
+    t4 = v.task(room, world["ada"])
+    v.read(
+        t4,
+        text="Thirteen weeks ended June 29\n| Metric | FY2023 | FY2024 |\n| --- | --- | --- |\n| Revenue | $200M | $250M |",
+        ref="q-v9#0",
+    )
+    mid4 = ok(
+        v.s.post(
+            f"/v1/tasks/{t4}/deliver",
+            json={"body": {"text": "Revenue was $200M in FY2023 and $250M in FY2024, up 25%."}},
+        )
+    )["message_id"]
+    v.run("verify-new-answers", "verify-run")
+    for m_check in (mid2, mid3, mid4):
+        st_m = v.state(m_check, world["ada"]).json()
+        assert st_m["status"] == "checking"
+        assert all(c["verdict"] != "calculated" for c in st_m["claims"])
+    v.drain_launches()

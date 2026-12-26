@@ -62,6 +62,7 @@ class TaskIn(BaseModel):
     thread_root_id: str | None = None
     allowed_tools: list[str] | None = None
     source_artifact_ids: list[str] = Field(default_factory=list, max_length=MAX_ATTACHED_ARTIFACTS)
+    source_taint_label_ids: list[int] = Field(default_factory=list, max_length=200)
     check_answer: bool = Field(default=False, description="Check the answer's figures against its sources when it lands")
 
 
@@ -75,6 +76,7 @@ def _create_task_in_tx(
     thread_root_id: str | None = None,
     allowed_tools: list[str] | None = None,
     source_artifact_ids: list[str] | None = None,
+    source_taint_label_ids: list[int] | None = None,
     allow_service_requester: bool = False,
     purpose: str = "chat",
     purpose_ref: str | None = None,
@@ -202,7 +204,13 @@ def _create_task_in_tx(
     # C1 & C2: Atomically validate and record read_log taint for any attached/referenced source artifacts
     # (and their visible open comments) INSIDE the task-creation transaction so there is zero race window
     # and zero label laundering!
-    if source_artifact_ids and not parent_task_id:
+    extra_taint_lids = sorted({int(x) for x in (source_taint_label_ids or [])})
+    valid_source_aids = [aid for aid in (source_artifact_ids or [])[:MAX_ATTACHED_ARTIFACTS] if aid]
+    if extra_taint_lids and parent_task_id:
+        raise HTTPException(422, "source_taint_label_ids is only valid on root tasks")
+    if extra_taint_lids and not valid_source_aids:
+        raise HTTPException(422, "source_taint_label_ids requires at least one valid source_artifact_id")
+    if valid_source_aids and not parent_task_id:
         from .uploads import _room_file_min_epoch
 
         sp_row = _space(conn, space_id, for_update=False)
@@ -211,9 +219,14 @@ def _create_task_in_tx(
             raise HTTPException(409, "space epoch unavailable")
         permitted = set(ep_row["permitted_label_ids"])
         min_ep = _room_file_min_epoch(conn, sp_row)
+        # C4: If preflight (revise-check) injected dirty live diagram state into the prompt, stamp its
+        # taint_label_ids verbatim even if the canvas was saved/discarded between revise-check and create_task.
+        if extra_taint_lids and not label_set_readable(extra_taint_lids, permitted):
+            raise HTTPException(403, "preflight source labels exceed current room epoch")
         seen_aids: set[str] = set()
-        for aid in source_artifact_ids[:MAX_ATTACHED_ARTIFACTS]:
-            if not aid or aid in seen_aids:
+        stamped_extra = False
+        for aid in valid_source_aids:
+            if aid in seen_aids:
                 continue
             seen_aids.add(aid)
             art = conn.execute(
@@ -230,6 +243,29 @@ def _create_task_in_tx(
             if not label_set_readable(art["label_ids"], permitted):
                 raise HTTPException(403, "source artifact labels exceed current room epoch")
             taint_lids = set(art["label_ids"] or [])
+            if not stamped_extra and extra_taint_lids:
+                taint_lids |= set(extra_taint_lids)
+                stamped_extra = True
+            # If this is a collaborative diagram with readable unsaved live edits (injected on Turn 1 of revision),
+            # stamp live_state.vis_labels atomically on task creation so zero label-laundering window exists.
+            if art.get("kind") == "diagram" and art.get("series_id"):
+                lr = conn.execute(
+                    """
+                    select base_artifact_id, base_version, vis_epoch, vis_labels, dirty
+                    from diagram_live_state
+                    where series_id = %s
+                    """,
+                    (art["series_id"],),
+                ).fetchone()
+                if (
+                    lr
+                    and bool(lr["dirty"])
+                    and lr["base_artifact_id"] == art["artifact_id"]
+                    and int(lr["base_version"]) == int(art["version"])
+                    and label_set_readable(lr["vis_labels"], permitted)
+                    and (sp_row["kind"] != "private" or min_ep <= int(lr["vis_epoch"]) <= int(epoch))
+                ):
+                    taint_lids |= set(lr["vis_labels"] or [])
             # L20: Stamp ALL visible comments in the series (open or recently resolved) so a race between
             # revise-check and task creation can never leave a comment's labels unstamped!
             cmt_rows = conn.execute(
@@ -448,6 +484,7 @@ def build_tasks_router(db: Database) -> APIRouter:
                 thread_root_id=body.thread_root_id,
                 allowed_tools=body.allowed_tools,
                 source_artifact_ids=body.source_artifact_ids,
+                source_taint_label_ids=body.source_taint_label_ids,
                 check_answer=body.check_answer,
             )
 
@@ -1009,6 +1046,10 @@ def build_tasks_router(db: Database) -> APIRouter:
         if blocked_exc is not None:
             raise blocked_exc
         assert result is not None
+        if not payload.failed and result.get("delivered_to") == "space":
+            from .jobs import wake_job
+
+            wake_job("verify-new-answers")
         return result
 
     return router

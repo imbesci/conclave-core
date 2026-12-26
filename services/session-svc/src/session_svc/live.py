@@ -622,9 +622,15 @@ class LiveHub:
         reset = bool(event.get("reset"))
         if kind != "steer":
             draft.phase = str(kind)
-            draft.writing = (
-                {"tool": str(event.get("tool") or ""), "lines": int(event.get("lines") or 0)} if kind == "writing" else None
-            )
+            if kind == "writing":
+                w: dict[str, Any] = {"tool": str(event.get("tool") or ""), "lines": int(event.get("lines") or 0)}
+                if event.get("chars") is not None:
+                    w["chars"] = int(event["chars"])
+                if isinstance(event.get("preview"), str) and event["preview"]:
+                    w["preview"] = event["preview"][:600]
+                draft.writing = w
+            else:
+                draft.writing = None
         if kind == "token":
             if isinstance(event.get("text"), str):
                 draft.text = event["text"][:MAX_DRAFT_CHARS]
@@ -768,6 +774,8 @@ class LiveHub:
         mode: str | None = None,
         applied: bool | None = None,
         lines: int | None = None,
+        chars: int | None = None,
+        preview: str | None = None,
         vis_epoch: int | None = None,
         vis_labels: list[int] | None = None,
         conn=None,
@@ -821,6 +829,10 @@ class LiveHub:
             event["applied"] = bool(applied)
         if lines is not None:
             event["lines"] = int(lines)
+        if chars is not None:
+            event["chars"] = int(chars)
+        if preview is not None:
+            event["preview"] = preview[:600]
 
         pg_event = dict(event)
         if kind == "token" and "delta" in pg_event:

@@ -13,7 +13,7 @@ import logging
 import re
 import secrets
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any, Literal
 
 from conclave_contracts import EvidenceRef
@@ -24,9 +24,12 @@ from conclave_service import new_id
 from . import events
 from .claims import (
     PASSING,
+    CalculatorIdentity,
     Claim,
     Finding,
+    _base_sheet_name,
     check_by_rule,
+    identities_from_calculator,
     is_primary,
     ready,
     recheck,
@@ -46,7 +49,23 @@ Mode = Literal["off", "on", "required"]
 MODES: tuple[Mode, ...] = ("off", "on", "required")
 PURPOSE = "verify.message"
 MAX_FOR_AGENT = 60
-AGENT_MINUTES = 20
+AGENT_BATCH_SIZE = 8
+AGENT_BATCH_BUDGET_MS = 90_000
+AGENT_MINUTES = 6
+QUEUED_MINUTES = 20
+MAX_CHECK_MINUTES = 30
+MAX_INLINE_CHECKS_PER_TICK = 15
+_BATCH_FAILED_NOTE = "This verification batch stopped before finishing. Try again."
+
+
+def has_failed_batches(conn, check_id: str) -> bool:
+    """True when a settled check still has claims left unchecked by a failed/timed-out Stage-2 batch."""
+    return bool(
+        conn.execute(
+            "select 1 from content_claim where check_id = %s and method = 'agent' and note = %s limit 1",
+            (check_id, _BATCH_FAILED_NOTE),
+        ).fetchone()
+    )
 RULE_BUDGET_SECONDS = 5.0
 _STRUCTURED = {"sql_row", "sql_aggregate", "crm_note"}
 
@@ -74,7 +93,7 @@ RESULT_SCHEMA: dict[str, Any] = {
                     "reason": {"type": "string", "description": "One short plain sentence"},
                     "sources": {
                         "type": "array",
-                        "maxItems": 6,
+                        "maxItems": 8,
                         "items": {
                             "type": "object",
                             "required": ["server", "object_ref", "quote"],
@@ -84,7 +103,7 @@ RESULT_SCHEMA: dict[str, Any] = {
                     },
                     "calculations": {
                         "type": "array",
-                        "maxItems": 4,
+                        "maxItems": 12,
                         "items": {
                             "type": "object",
                             "required": ["expression", "inputs"],
@@ -94,7 +113,7 @@ RESULT_SCHEMA: dict[str, Any] = {
                                 "inputs": {
                                     "type": "array",
                                     "minItems": 1,
-                                    "maxItems": 8,
+                                    "maxItems": 20,
                                     "items": {
                                         "type": "object",
                                         "required": ["name", "value", "server", "object_ref", "quote"],
@@ -219,20 +238,30 @@ def check_message(conn, msg: dict, task: dict, *, requested_by: str, again: bool
     )  # fmt: skip
 
 
-@periodic("verify-new-answers", seconds=2)
+@periodic("verify-new-answers", seconds=1)
 def _check_new_answers(conn) -> int:
-    """Start a check for each new answer where the room, the firm or the person who asked wants one."""
+    """Start a check for each new answer where the room, the firm or the person who asked wants one,
+    and run fast deterministic Stage-1 immediately so verified answers settle in <1s without polling lag."""
     n = 0
+    inlined = 0
 
     def _one(c, e: dict) -> None:
-        nonlocal n
+        nonlocal n, inlined
         if e["payload"].get("kind") != "agent":
             return
         msg = c.execute("select * from message where message_id = %s", (e["ref_id"],)).fetchone()
         task = message_run(c, msg) if msg else None
         if not task or not wants_check(c, task):
             return
-        check_message(c, msg, task, requested_by=task["requested_by"])
+        chk = check_message(c, msg, task, requested_by=task["requested_by"])
+        if chk and chk["status"] == "queued" and inlined < MAX_INLINE_CHECKS_PER_TICK:
+            inlined += 1
+            try:
+                with c.transaction():
+                    _first_pass(c, chk)
+            except Exception:
+                log.exception("inline first pass for check %s failed", chk["check_id"])
+                _fail(c, chk["check_id"], "Something went wrong while checking. Try again.")
         n += 1
 
     events.consume(conn, "verification", _one, kinds={"message.posted"}, payload_eq={"kind": "agent"})
@@ -278,14 +307,107 @@ def _run_queued(conn) -> int:
         except Exception:
             log.exception("check %s failed", row["check_id"])
             _fail(conn, row["check_id"], "Something went wrong while checking. Try again.")
-    late = conn.execute(
-        """select check_id from content_check where status = 'checking' and current
-             and created_at < now() - make_interval(mins => %s) limit 20 for update skip locked""",
-        (AGENT_MINUTES,),
+    # 1. Per-launch timeouts (M2): time out each active batch launch independently using AGENT_MINUTES once claimed
+    # or QUEUED_MINUTES while still unclaimed, skipping launches whose task already finished (waiting on handler retry).
+    late_launches = conn.execute(
+        """select l.launch_id, l.purpose_ref as check_id, l.task_id, l.spec
+           from agent_launch l
+           join content_check c on c.check_id = l.purpose_ref
+           where l.purpose = %s
+             and l.status in ('queued', 'claimed', 'started')
+             and c.status = 'checking' and c.current
+             and (l.task_id is null or exists (select 1 from task t where t.task_id = l.task_id and t.status = 'running'))
+             and (
+               (l.claimed_at is not null and l.claimed_at < now() - make_interval(mins => %s))
+               or (l.claimed_at is null and l.created_at < now() - make_interval(mins => %s))
+             )
+           limit 40 for update of l skip locked""",
+        (PURPOSE, AGENT_MINUTES, QUEUED_MINUTES),
     ).fetchall()
-    for row in late:
+    for lrow in late_launches:
+        if lrow["task_id"]:
+            trow = conn.execute(
+                "select status from task where task_id = %s for update",
+                (lrow["task_id"],),
+            ).fetchone()
+            if trow and trow["status"] != "running":
+                continue
+        conn.execute(
+            "update agent_launch set status = 'cancelled', error = 'timed out' where launch_id = %s",
+            (lrow["launch_id"],),
+        )
+        if lrow["task_id"]:
+            conn.execute(
+                "update task set status = 'cancelled', ended_at = now() where status = 'running' and root_task_id = %s",
+                (lrow["task_id"],),
+            )
+        check = conn.execute(
+            "select * from content_check where check_id = %s for update",
+            (lrow["check_id"],),
+        ).fetchone()
+        if not check or not check["current"] or check["status"] != "checking":
+            continue
+        spec = lrow["spec"] if isinstance(lrow["spec"], dict) else {}
+        raw_owned = spec.get("claim_ns")
+        owned_ns = {int(x) for x in raw_owned if isinstance(x, int)} if isinstance(raw_owned, list) and raw_owned else None
+        batch_count = int(spec.get("batch_count") or 1)
+        if owned_ns and batch_count > 1:
+            failed_finding = Finding("unchecked", "agent", note=_BATCH_FAILED_NOTE)
+            for n in sorted(owned_ns):
+                conn.execute(
+                    """update content_claim set verdict = %s, method = %s, evidence = %s, calculations = %s, note = %s
+                       where check_id = %s and n = %s and method is null""",
+                    (*_columns(failed_finding), check["check_id"], n),
+                )
+            still_waiting = conn.execute(
+                "select 1 from content_claim where check_id = %s and method is null limit 1",
+                (check["check_id"],),
+            ).fetchone()
+            if not still_waiting:
+                any_agent_answered = conn.execute(
+                    "select 1 from content_claim where check_id = %s and method = 'agent' and note <> %s limit 1",
+                    (check["check_id"], _BATCH_FAILED_NOTE),
+                ).fetchone()
+                if any_agent_answered:
+                    _finish(conn, check["check_id"])
+                else:
+                    _fail(conn, check["check_id"], "The check took too long and was stopped. Try again.")
+        else:
+            cancel_runs(conn, purpose_ref=check["check_id"])
+            _fail(conn, check["check_id"], "The check took too long and was stopped. Try again.")
+
+    # 2. Absolute lifetime cap (L1) & orphan cleanup: no check can stay 'checking' indefinitely via reclaim loops.
+    expired_checks = conn.execute(
+        """select check_id from content_check c where status = 'checking' and current
+             and (
+               c.created_at < now() - make_interval(mins => %s)
+               or (
+                 c.created_at < now() - make_interval(mins => %s)
+                 and not exists (
+                   select 1 from agent_launch l
+                   where l.purpose = %s and l.purpose_ref = c.check_id and l.status in ('queued', 'claimed', 'started')
+                 )
+               )
+             )
+           limit 20 for update skip locked""",
+        (MAX_CHECK_MINUTES, QUEUED_MINUTES, PURPOSE),
+    ).fetchall()
+    for row in expired_checks:
         cancel_runs(conn, purpose_ref=row["check_id"])
-        _fail(conn, row["check_id"], "The check took too long and was stopped. Try again.")
+        any_agent_answered = conn.execute(
+            "select 1 from content_claim where check_id = %s and method = 'agent' and note <> %s limit 1",
+            (row["check_id"], _BATCH_FAILED_NOTE),
+        ).fetchone()
+        if any_agent_answered:
+            failed_finding = Finding("unchecked", "agent", note=_BATCH_FAILED_NOTE)
+            conn.execute(
+                """update content_claim set verdict = %s, method = %s, evidence = %s, calculations = %s, note = %s
+                   where check_id = %s and method is null""",
+                (*_columns(failed_finding), row["check_id"]),
+            )
+            _finish(conn, row["check_id"])
+        else:
+            _fail(conn, row["check_id"], "The check took too long and was stopped. Try again.")
     return len(rows)
 
 
@@ -326,8 +448,112 @@ def _recipient_permitted_labels(conn, check: dict) -> frozenset[int] | None:
     return permitted_label_ids(catalog, audience)
 
 
+def _is_trivial_confirmation(conn, check: dict, text: str, claims: Sequence[Claim]) -> bool:
+    """Skip LLM checking on short non-analytical status confirmations (e.g. 'Updated System Architecture to v2')
+    that contain zero figures, dates, quotes, or primary source citations — never in required-mode rooms."""
+    if check["subject_kind"] != "message" or check.get("required"):
+        return False
+    if room_modes(conn, check["space_id"])["effective"] == "required":
+        return False
+    if any(c.figures or c.dates or c.quotes or c.cited for c in claims):
+        return False
+    if len(text.strip()) <= 280 and check.get("root_task_id"):
+        wrote_artifact = conn.execute(
+            "select 1 from artifact where task_id = %s limit 1", (check["root_task_id"],)
+        ).fetchone()
+        if wrote_artifact:
+            return True
+    return False
+
+
+def _release_target_permitted_labels(conn, check: dict) -> frozenset[int]:
+    """Labels readable by the destination space of a release check (fails closed to empty set if unknown)."""
+    row = conn.execute(
+        "select target_space_id from release_request where release_id = %s", (check["subject_id"],)
+    ).fetchone()
+    if not row or not row.get("target_space_id"):
+        return frozenset()
+    tgt = conn.execute("select space_id, current_epoch from space where space_id = %s", (row["target_space_id"],)).fetchone()
+    if not tgt:
+        return frozenset()
+    tinfo = epoch_info(conn, tgt["space_id"], tgt["current_epoch"])
+    if not tinfo:
+        return frozenset()
+    return frozenset(tinfo["permitted_label_ids"] or [])
+
+
+def _visible_calculator_identities(
+    conn, check: dict, rec_perm: frozenset[int] | None
+) -> tuple[CalculatorIdentity, ...]:
+    """Compile Stage-1 Strategy A identities strictly from active, scope-visible Library Calculators.
+
+    H6: Outbound checks (`approval`, `release`) ONLY allow `global` calculators whose `label_ids` are readable by
+    every recipient / destination room (never `personal`, `space`, `group`, or `division` scopes).
+    """
+    from .calculator_library import visible_library_for_task
+    from .features import is_feature_enabled
+    from .uploads import _room_file_min_epoch
+
+    space = conn.execute("select * from space where space_id = %s", (check["space_id"],)).fetchone()
+    if not space:
+        return ()
+    task_row = (
+        conn.execute("select * from task where task_id = %s", (check["root_task_id"],)).fetchone()
+        if check.get("root_task_id")
+        else None
+    )
+    requester = task_row["requested_by"] if task_row else check.get("requested_by")
+    if not requester:
+        return ()
+    if not is_feature_enabled(conn, "calculators", requester, space_id=space["space_id"]):
+        return ()
+    eff_epoch = int(task_row["epoch"] if task_row else (check.get("epoch") or space["current_epoch"]))
+    info = epoch_info(conn, space["space_id"], eff_epoch)
+    if not info:
+        return ()
+    permitted = set(info["permitted_label_ids"] or [])
+    is_outbound = check["subject_kind"] in ("approval", "release")
+    if check["subject_kind"] == "release":
+        permitted &= set(_release_target_permitted_labels(conn, check))
+    elif check["subject_kind"] == "approval":
+        if rec_perm is not None:
+            permitted &= set(rec_perm)
+        else:
+            # Unknown/external approval audience: allow only unlabeled global calculators.
+            permitted = set()
+    elif rec_perm is not None:
+        permitted &= set(rec_perm)
+    min_ep = _room_file_min_epoch(conn, dict(space))
+    task_dict = dict(task_row) if task_row else {"requested_by": requester, "space_id": space["space_id"]}
+    calcs = visible_library_for_task(
+        conn, task_dict, dict(space), only_discoverable=False, min_ep=min_ep, permitted=permitted
+    )
+    out: list[CalculatorIdentity] = []
+    for c in calcs:
+        if is_outbound and c.get("scope") != "global":
+            continue
+        doc = c.get("document")
+        if isinstance(doc, str):
+            try:
+                doc = json.loads(doc)
+            except (ValueError, TypeError):
+                continue
+        if isinstance(doc, dict):
+            calc_labels = tuple(int(x) for x in (c.get("label_ids") or []))
+            out.extend(
+                identities_from_calculator(
+                    doc,
+                    calc_id=str(c.get("slug") or c.get("calc_id") or ""),
+                    calc_db_id=str(c.get("calc_id") or ""),
+                    label_ids=calc_labels,
+                )
+            )
+    return tuple(out)
+
+
 def _first_pass(conn, check: dict) -> None:
-    """Split the content into claims, settle what the rules can, and hand the rest to one agent run."""
+    """Split the content into claims, settle what the rules can, and hand only genuine exceptions to bounded
+    parallel checker batches."""
     content = _CONTENT[check["subject_kind"]](conn, check["subject_id"])
     if content is None or content[1] != check["content_sha256"]:
         _fail(conn, check["check_id"], "This was changed after the check started. Check it again.")
@@ -336,19 +562,33 @@ def _first_pass(conn, check: dict) -> None:
     sources = run_sources(conn, check["root_task_id"]) if check["root_task_id"] else []
     rec_perm = _recipient_permitted_labels(conn, check)
     usable_sources = [s for s in sources if rec_perm is None or s.label_id in rec_perm]
+    # Only primary sources count as citation IDs for statement-only claims; agent-written artifacts/diagrams
+    # (like a diagram v2 the agent just saved) must not manufacture bogus claims on trivial confirmations.
+    primary_ids = {
+        i
+        for s in usable_sources
+        if is_primary(s)
+        for i in (s.object_ref, s.artifact_id, s.doc.split(":", 1)[-1])
+        if i
+    }
     claims = split_claims(
         text,
-        {i for s in usable_sources for i in (s.object_ref, s.artifact_id, s.doc.split(":", 1)[-1]) if i},
+        primary_ids,
         include_fenced=_include_fenced(check),
     )
+    if claims and _is_trivial_confirmation(conn, check, text, claims):
+        claims = []
     for name in attached:
         claims.append(Claim(len(claims) + 1, len(text), len(text), f"Attached file: {name}", "file"))
     deadline = time.monotonic() + RULE_BUDGET_SECONDS
     timed_out = time.monotonic() >= deadline
     known = [] if timed_out else ready(usable_sources, deadline=deadline)
+    has_figure_claims = any(c.figures for c in claims)
+    calc_identities = () if (timed_out or not has_figure_claims) else _visible_calculator_identities(conn, check, rec_perm)
     if not timed_out and time.monotonic() >= deadline:
         timed_out = True
     found: dict[int, Finding] = {}
+    used_calc_labels: set[int] = set()
     for c in claims:
         if c.kind == "file":
             found[c.n] = Finding("unchecked", "rule", note="Attached files aren't checked. Open the file and look.")
@@ -360,11 +600,23 @@ def _first_pass(conn, check: dict) -> None:
             timed_out = True
         if timed_out:
             continue
-        done = check_by_rule(c, known, deadline=deadline)
+        try:
+            done = check_by_rule(c, known, identities=calc_identities, deadline=deadline)
+        except Exception:
+            log.warning("rule check raised on claim %d for %s; deferring to checker", c.n, check["check_id"], exc_info=True)
+            done = None
         if done:
             found[c.n] = done
+            if done.extra_label_ids:
+                used_calc_labels.update(done.extra_label_ids)
         elif time.monotonic() >= deadline:
             timed_out = True
+    # M1: Propagate any used calculator's `label_ids` onto `content_check.label_ids` so subsequent revocation hides it!
+    existing_labels = set(check.get("label_ids") or [])
+    if used_calc_labels - existing_labels:
+        merged_labels = sorted(existing_labels | used_calc_labels)
+        conn.execute("update content_check set label_ids = %s where check_id = %s", (merged_labels, check["check_id"]))
+        check = {**check, "label_ids": merged_labels}
     if timed_out:
         log.info(
             "rule check for %s hit %.1fs budget; %d/%d claims left for checker",
@@ -393,11 +645,26 @@ def _first_pass(conn, check: dict) -> None:
     if not left:
         _finish(conn, check["check_id"])
         return
-    enqueue_run(
-        conn, space_id=check["space_id"], requested_by=person, role="checker", prompt=_prompt(left, usable_sources),
-        purpose=PURPOSE, purpose_ref=check["check_id"], result_schema=RESULT_SCHEMA,
-        group_key=f"verify:{check['space_id']}", group_limit=4,
-    )  # fmt: skip
+    # Split unmatched exceptions into small parallel batches (<=8 claims each) with low reasoning & a hard budget
+    # so no single checker call can ever get trapped in a monolithic 30+ claim reasoning loop.
+    batches = [left[i : i + AGENT_BATCH_SIZE] for i in range(0, len(left), AGENT_BATCH_SIZE)]
+    total_batches = len(batches)
+    for batch in batches:
+        enqueue_run(
+            conn,
+            space_id=check["space_id"],
+            requested_by=person,
+            role="checker",
+            prompt=_prompt(batch, usable_sources),
+            purpose=PURPOSE,
+            purpose_ref=check["check_id"],
+            result_schema=RESULT_SCHEMA,
+            group_key=f"verify:{check['space_id']}",
+            group_limit=4,
+            thinking_level="low",
+            budget_ms=AGENT_BATCH_BUDGET_MS,
+            extra_spec={"claim_ns": [c.n for c in batch], "batch_count": total_batches},
+        )
     conn.execute("update content_check set status = 'checking' where check_id = %s", (check["check_id"],))
 
 
@@ -485,8 +752,9 @@ def _locator(sources: list[Source]) -> Callable[..., EvidenceRef | None]:
     usable = [s for s in sources if is_primary(s) and s.server != "sandbox" and s.text]
     top_by_sheet: dict[tuple[str, str], str] = {}
     for s in usable:
-        if s.sheet and (s.doc, s.sheet) not in top_by_sheet:
-            top_by_sheet[(s.doc, s.sheet)] = s.text
+        base_s = _base_sheet_name(s.sheet)
+        if base_s and (s.doc, base_s) not in top_by_sheet:
+            top_by_sheet[(s.doc, base_s)] = s.text
     contexts: dict[tuple[str, str, str], TableRowContext] = {}
 
     def has(s: Source, quote: str) -> str | None:
@@ -512,7 +780,8 @@ def _locator(sources: list[Source]) -> Callable[..., EvidenceRef | None]:
             shown = has(s, quote)
             if shown:
                 out = ref_for(s, shown)
-                top = top_by_sheet.get((s.doc, s.sheet), "") if s.sheet else ""
+                base_s = _base_sheet_name(s.sheet)
+                top = top_by_sheet.get((s.doc, base_s), "") if base_s else ""
                 extra = top if top and top != s.text else ""
                 contexts[(out.server, out.object_ref, out.quote)] = table_context_for(s.text, shown, extra_header=extra)
                 return out
@@ -527,16 +796,65 @@ def _agent_done(conn, o: Outcome) -> None:
     check = conn.execute("select * from content_check where check_id = %s for update", (o.purpose_ref,)).fetchone()
     if not check or not check["current"] or check["status"] != "checking":
         return  # replaced or stopped in the meantime, or this outcome was already handled
+
+    # Look up this launch's owned claim numbers so:
+    # 1) a prompt-injected batch can never overwrite another batch's claims,
+    # 2) a single timed-out batch marks only its own claims unchecked instead of killing healthy sibling batches, and
+    # 3) completion is determined cleanly by whether any claim rows still have `method is null` (covering unhandled retries).
+    launch_row = None
+    if o.launch_id:
+        launch_row = conn.execute(
+            "select launch_id, spec from agent_launch where launch_id = %s", (o.launch_id,)
+        ).fetchone()
+    elif o.task_id:
+        launch_row = conn.execute(
+            "select launch_id, spec from agent_launch where task_id = %s order by created_at desc limit 1",
+            (o.task_id,),
+        ).fetchone()
+    spec = launch_row["spec"] if launch_row and isinstance(launch_row["spec"], dict) else {}
+    raw_owned = spec.get("claim_ns")
+    owned_ns: set[int] | None = (
+        {int(x) for x in raw_owned if isinstance(x, int)} if isinstance(raw_owned, list) and raw_owned else None
+    )
+    batch_count = int(spec.get("batch_count") or 1)
+
     if o.status != "done":
         log.warning("checker run for %s ended %s: %s", check["check_id"], o.status, o.error)
+        if owned_ns and batch_count > 1:
+            failed_finding = Finding("unchecked", "agent", note=_BATCH_FAILED_NOTE)
+            for n in sorted(owned_ns):
+                conn.execute(
+                    """update content_claim set verdict = %s, method = %s, evidence = %s, calculations = %s, note = %s
+                       where check_id = %s and n = %s and method is null""",
+                    (*_columns(failed_finding), check["check_id"], n),
+                )
+            still_waiting = conn.execute(
+                "select 1 from content_claim where check_id = %s and method is null limit 1",
+                (check["check_id"],),
+            ).fetchone()
+            if still_waiting:
+                return
+            any_agent_answered = conn.execute(
+                "select 1 from content_claim where check_id = %s and method = 'agent' and note <> %s limit 1",
+                (check["check_id"], _BATCH_FAILED_NOTE),
+            ).fetchone()
+            if any_agent_answered:
+                _finish(conn, check["check_id"])
+            else:
+                _fail(conn, check["check_id"], "The check stopped before it finished. Try again.")
+            return
+        cancel_runs(conn, purpose_ref=check["check_id"])
         _fail(conn, check["check_id"], "The check stopped before it finished. Try again.")
         return
+
     content = _CONTENT[check["subject_kind"]](conn, check["subject_id"])
     if content is None or content[1] != check["content_sha256"]:
+        cancel_runs(conn, purpose_ref=check["check_id"])
         _fail(conn, check["check_id"], "This was changed while it was being checked. Check it again.")
         return
     seen = epoch_info(conn, check["space_id"], o.epoch) if o.epoch is not None else None
     if not seen or not label_set_readable(check["label_ids"], set(seen["permitted_label_ids"])):
+        cancel_runs(conn, purpose_ref=check["check_id"])
         _fail(conn, check["check_id"], "Access to this room changed during the check. Try again.")
         return
     mine = run_sources(conn, o.task_id) if o.task_id else []
@@ -546,28 +864,50 @@ def _agent_done(conn, o: Outcome) -> None:
     usable_mine = [s for s in mine if rec_perm is None or s.label_id in rec_perm]
     # Re-split the same text rather than trust stored fragments: the figures and dates of each claim come from here.
     text, _, _ = content
-    ids = {i for s in usable_earlier for i in (s.object_ref, s.artifact_id, s.doc.split(":", 1)[-1]) if i}
+    ids = {
+        i
+        for s in usable_earlier
+        if is_primary(s)
+        for i in (s.object_ref, s.artifact_id, s.doc.split(":", 1)[-1])
+        if i
+    }
     claims = {
         (_utf16(text, c.start), _utf16(text, c.end)): c
         for c in split_claims(text, ids, include_fenced=_include_fenced(check))
     }
     locate = _locator([*usable_mine, *usable_earlier])
-    answers = {a["n"]: a for a in reversed(o.result.get("claims") or [])}
+    answers = {a["n"]: a for a in reversed(o.result.get("claims") or []) if owned_ns is None or a["n"] in owned_ns}
     waiting = conn.execute(
         "select n, start_at, end_at from content_claim where check_id = %s and method is null order by n",
         (check["check_id"],),
     ).fetchall()
-    for row in waiting:
-        claim, said = claims.get((row["start_at"], row["end_at"])), answers.get(row["n"])
-        found = recheck(claim, said, locate) if claim and said else Finding(
-            "unchecked", "agent", note="The checker gave no answer for this."
-        )  # fmt: skip
+    merged_labels = sorted({*check["label_ids"], *o.label_ids})
+
+    target_rows = [row for row in waiting if owned_ns is None or row["n"] in owned_ns]
+    for row in target_rows:
+        said = answers.get(row["n"])
+        claim = claims.get((row["start_at"], row["end_at"]))
+        found = (
+            recheck(claim, said, locate)
+            if claim and said
+            else Finding("unchecked", "agent", note="The checker gave no answer for this.")
+        )
         conn.execute(
             """update content_claim set verdict = %s, method = %s, evidence = %s, calculations = %s, note = %s
                where check_id = %s and n = %s""",
             (*_columns(found), check["check_id"], row["n"]),
         )
-    _finish(conn, check["check_id"], labels={*check["label_ids"], *o.label_ids}, agent_task_id=o.task_id)
+    still_waiting = conn.execute(
+        "select 1 from content_claim where check_id = %s and method is null limit 1",
+        (check["check_id"],),
+    ).fetchone()
+    if still_waiting:
+        conn.execute(
+            "update content_check set label_ids = %s where check_id = %s",
+            (merged_labels, check["check_id"]),
+        )
+        return
+    _finish(conn, check["check_id"], labels=merged_labels, agent_task_id=o.task_id)
 
 
 def _finish(conn, check_id: str, *, labels: Iterable[int] | None = None, agent_task_id: str | None = None) -> None:

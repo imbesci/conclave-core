@@ -30,6 +30,15 @@ class Job:
 
 
 _JOBS: dict[str, Job] = {}
+_WAKE = threading.Event()
+
+
+def wake_job(name: str) -> None:
+    """Ask the background loop to run ``name`` immediately instead of waiting for its next tick."""
+    job = _JOBS.get(name)
+    if job is not None:
+        job.next_at = 0.0
+        _WAKE.set()
 
 
 def periodic(name: str, *, seconds: float) -> Callable:
@@ -66,12 +75,17 @@ class JobLoop:
 
     def stop(self) -> None:
         self._stop.set()
+        _WAKE.set()
         if self._thread:
             self._thread.join(timeout=5)
             self._thread = None
 
     def _run(self) -> None:
-        while not self._stop.wait(0.5):
+        while not self._stop.is_set():
+            _WAKE.wait(0.5)
+            _WAKE.clear()
+            if self._stop.is_set():
+                break
             now = time.monotonic()
             for job in list(_JOBS.values()):
                 if now < job.next_at or self._stop.is_set():
