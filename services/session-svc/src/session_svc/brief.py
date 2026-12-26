@@ -265,39 +265,7 @@ def _grids(conn, r: Reader) -> list[Line]:
     return out
 
 
-def _cron_field(field: str, lo: int, hi: int) -> set[int]:
-    out: set[int] = set()
-    for part in field.split(","):
-        base, _, step = part.partition("/")
-        if base == "*":
-            a, b = lo, hi
-        elif "-" in base:
-            a, b = (int(v) for v in base.split("-"))
-        else:
-            a = int(base)
-            b = hi if step else a
-        out.update(range(a, b + 1, int(step or 1)))
-    return out
-
-
-def cron_times(expr: str, tz: ZoneInfo, start: datetime, end: datetime, limit: int = 24) -> list[datetime]:
-    """When a five-field cron expression fires between two instants (at most two days apart)."""
-    minute, hour, dom, month, dow = expr.split()
-    minutes, hours, months = _cron_field(minute, 0, 59), _cron_field(hour, 0, 23), _cron_field(month, 1, 12)
-    days, weekdays = _cron_field(dom, 1, 31), {d % 7 for d in _cron_field(dow, 0, 7)}
-    out: list[datetime] = []
-    day = start.astimezone(tz).date()
-    while day <= end.astimezone(tz).date() and len(out) < limit:
-        in_dom, in_dow = day.day in days, day.isoweekday() % 7 in weekdays
-        fits = (in_dom or in_dow) if dom != "*" and dow != "*" else (in_dom and in_dow)
-        if fits and day.month in months:
-            for h in sorted(hours):
-                for m in sorted(minutes):
-                    at = datetime.combine(day, time(h, m), tzinfo=tz)
-                    if start <= at < end:
-                        out.append(at)
-        day += timedelta(days=1)
-    return out[:limit]
+from .cron import cron_times
 
 
 @brief_section("today", "Scheduled today", order=60)

@@ -132,81 +132,24 @@ def expire_wall_crossings(
     conn, *, space_id: str | None = None, principal_id: str | None = None
 ) -> list[dict]:
     """Expire overdue wall-crossings in deterministic space_id order, removing access & cancelling tasks."""
+    clauses = ["status = 'approved'", "expires_at <= now()"]
+    params: list[Any] = []
+    if space_id:
+        clauses.append("space_id = %s")
+        params.append(space_id)
+    if principal_id:
+        clauses.append("principal_id = %s")
+        params.append(principal_id)
+    where = " and ".join(clauses)
     # Fast read-only probe against wall_crossing_active_idx / wall_crossing_expiry_idx so normal page loads
     # never acquire write locks or allocate a transaction XID when nothing is overdue.
-    if space_id and principal_id:
-        due = conn.execute(
-            """
-            select 1 from wall_crossing
-            where status = 'approved' and expires_at <= now() and space_id = %s and principal_id = %s
-            limit 1
-            """,
-            (space_id, principal_id),
-        ).fetchone()
-    elif space_id:
-        due = conn.execute(
-            """
-            select 1 from wall_crossing
-            where status = 'approved' and expires_at <= now() and space_id = %s
-            limit 1
-            """,
-            (space_id,),
-        ).fetchone()
-    elif principal_id:
-        due = conn.execute(
-            """
-            select 1 from wall_crossing
-            where status = 'approved' and expires_at <= now() and principal_id = %s
-            limit 1
-            """,
-            (principal_id,),
-        ).fetchone()
-    else:
-        due = conn.execute(
-            "select 1 from wall_crossing where status = 'approved' and expires_at <= now() limit 1"
-        ).fetchone()
-    if not due:
+    if not conn.execute(f"select 1 from wall_crossing where {where} limit 1", params).fetchone():
         return []
-
-    if space_id and principal_id:
-        overdue = conn.execute(
-            """
-            update wall_crossing
-            set status = 'expired', revoked_at = now()
-            where status = 'approved' and expires_at <= now() and space_id = %s and principal_id = %s
-            returning crossing_id, principal_id, space_id
-            """,
-            (space_id, principal_id),
-        ).fetchall()
-    elif space_id:
-        overdue = conn.execute(
-            """
-            update wall_crossing
-            set status = 'expired', revoked_at = now()
-            where status = 'approved' and expires_at <= now() and space_id = %s
-            returning crossing_id, principal_id, space_id
-            """,
-            (space_id,),
-        ).fetchall()
-    elif principal_id:
-        overdue = conn.execute(
-            """
-            update wall_crossing
-            set status = 'expired', revoked_at = now()
-            where status = 'approved' and expires_at <= now() and principal_id = %s
-            returning crossing_id, principal_id, space_id
-            """,
-            (principal_id,),
-        ).fetchall()
-    else:
-        overdue = conn.execute(
-            """
-            update wall_crossing
-            set status = 'expired', revoked_at = now()
-            where status = 'approved' and expires_at <= now()
-            returning crossing_id, principal_id, space_id
-            """
-        ).fetchall()
+    overdue = conn.execute(
+        f"update wall_crossing set status = 'expired', revoked_at = now() where {where} "
+        "returning crossing_id, principal_id, space_id",
+        params,
+    ).fetchall()
     out: list[dict] = []
     for row in sorted(overdue, key=lambda r: (r["space_id"], r["principal_id"])):
         if has_active_wall_crossing(conn, row["principal_id"], row["space_id"]):

@@ -6,14 +6,15 @@ the agents service; monitors only need the next time, so it is worked out here.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, datetime
 from typing import Any, Literal
-from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
-from .config_common import _CRON_BOUNDS, _validate_cron, _validate_timezone
+from .cron import next_cron_time
+from .cron import validate_cron as _validate_cron
+from .cron import validate_timezone as _validate_timezone
 
 _DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 
@@ -61,45 +62,9 @@ def describe_schedule(schedule: dict[str, Any]) -> str:
     }[every]
 
 
-def _values(field: str, lo: int, hi: int) -> set[int]:
-    out: set[int] = set()
-    for part in field.split(","):
-        base, _, step = part.partition("/")
-        if base == "*":
-            a, b = lo, hi
-        elif "-" in base:
-            a, b = (int(x) for x in base.split("-"))
-        else:
-            a = int(base)
-            b = hi if step else a
-        out.update(range(a, b + 1, int(step or 1)))
-    return out
-
-
 def next_fire(cron: str, timezone: str, after: datetime) -> datetime | None:
-    """The first time after ``after`` that the expression is due, in that time zone, as UTC.
-
-    A time that a clock change skips is due an hour later that day; one that happens twice is due the first time only.
-    """
-    fields = cron.split()
-    minutes, hours, days, months, weekdays = (_values(f, *b) for f, b in zip(fields, _CRON_BOUNDS, strict=True))
-    weekdays = {d % 7 for d in weekdays}
-    either = fields[2] != "*" and fields[4] != "*"  # cron: with both given, either one matching is enough
-    tz = ZoneInfo(timezone)
-    start = after.astimezone(tz).date()
-    for n in range(366 * 4 + 2):
-        day = start + timedelta(days=n)
-        if day.month not in months:
-            continue
-        by_date, by_week = day.day in days, (day.isoweekday() % 7) in weekdays
-        if not ((by_date or by_week) if either else (by_date and by_week)):
-            continue
-        for h in sorted(hours):
-            for m in sorted(minutes):
-                at = datetime.combine(day, time(h, m), tzinfo=tz).astimezone(UTC)
-                if at > after:
-                    return at
-    return None
+    """The first time after ``after`` that the expression is due, in that time zone, as UTC."""
+    return next_cron_time(cron, timezone, after=after, raise_if_none=False)
 
 
 def next_check(schedule: dict[str, Any], after: datetime | None = None) -> datetime | None:

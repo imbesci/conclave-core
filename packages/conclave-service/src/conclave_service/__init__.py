@@ -168,8 +168,12 @@ class _JsonSafetyMiddleware:
         if scope.get("path", "").startswith("/v1/events/ingest/"):
             await self.app(scope, receive, send)
             return
-        headers = {k.lower(): v for k, v in scope.get("headers", [])}
-        ct = headers.get(b"content-type", b"").decode("latin-1").split(";", 1)[0].strip().lower()
+        ct_headers = [v for k, v in scope.get("headers", []) if k.lower() == b"content-type"]
+        if len(ct_headers) > 1:
+            resp = JSONResponse({"detail": "duplicate Content-Type header is not permitted"}, status_code=400)
+            await resp(scope, receive, send)
+            return
+        ct = (ct_headers[0] if ct_headers else b"").decode("latin-1").split(";", 1)[0].strip().lower()
         if ct != "application/json" and not ct.endswith("+json"):
             await self.app(scope, receive, send)
             return
@@ -304,11 +308,14 @@ def create_app(name: str, *, ready: Callable[[], object] | None = None, **kwargs
 __all__ = [
     "AppCaller",
     "EdgeOrCoreCaller",
+    "PrincipalHeader",
     "ServiceCaller",
     "ServiceIdentity",
     "create_app",
     "new_id",
+    "optional_principal",
     "require_app_caller",
     "require_caller_roles",
     "require_service",
+    "resolve_principal",
 ]

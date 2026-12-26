@@ -15,6 +15,7 @@ from conclave_db.db import IamConnection
 from conclave_service import create_app
 from fastapi.responses import JSONResponse
 
+from .agent_tools_api import build_agent_tools_router
 from .approvals_api import _decide_approval_in_tx, build_approvals_router
 from .artifacts_api import build_artifacts_router
 from .audit import build_audit_router
@@ -117,6 +118,7 @@ app.include_router(build_room_closing_router(db))
 app.include_router(build_spend_router(db))
 app.include_router(build_file_sources_router(db))
 app.include_router(build_features_router(db))
+app.include_router(build_agent_tools_router())
 
 
 @app.exception_handler(psycopg.DatabaseError)

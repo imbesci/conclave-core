@@ -12,14 +12,17 @@ Revocation is a refusal to mint: an ended epoch or a cancelled task gets nothing
 
 from __future__ import annotations
 
-import json
 import os
 import time
 import uuid
 
 from conclave_contracts import TaskTokenRequest, TaskTokenResponse, server_of_tool, tool_matches
 from conclave_db import Database
-from conclave_policy import authorize_tool, compute_scope, may_stay
+from conclave_policy import (
+    authorize_tool,
+    check_platform_connector_policy,
+    expire_space_wall_crossings,
+)
 from conclave_service import AppCaller, create_app
 from fastapi import HTTPException
 
@@ -69,117 +72,12 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
         requester = conn.execute(
             "select * from principal where principal_id = %s", (task["requested_by"],)
         ).fetchone()
-        if task["status"] == "running":
-            # Enforce real-time wall-crossing expiry for ANY member of this space (not only requested_by — M9/N7).
-            expired_wcs = conn.execute(
-                """update wall_crossing set status = 'expired', revoked_at = now()
-                   where space_id = %s and status = 'approved' and expires_at <= now()
-                   returning crossing_id, principal_id""",
-                (task["space_id"],),
-            ).fetchall()
-            if expired_wcs:
-                space = conn.execute(
-                    "select * from space where space_id = %s for update", (task["space_id"],)
-                ).fetchone()
-                removed_any = False
-                for wc in expired_wcs:
-                    still_active = conn.execute(
-                        """select 1 from wall_crossing
-                           where principal_id = %s and space_id = %s and status = 'approved' and expires_at > now()
-                           limit 1""",
-                        (wc["principal_id"], task["space_id"]),
-                    ).fetchone()
-                    if still_active or (space and may_stay(conn, wc["principal_id"], space)):
-                        continue  # another crossing, or they belong here without one
-                    del_row = conn.execute(
-                        "delete from space_member where space_id = %s and principal_id = %s returning principal_id",
-                        (task["space_id"], wc["principal_id"]),
-                    ).fetchone()
-                    conn.execute(
-                        "update task set status = 'cancelled', ended_at = now() where space_id = %s and requested_by = %s and status = 'running'",
-                        (task["space_id"], wc["principal_id"]),
-                    )
-                    if del_row:
-                        removed_any = True
-                        conn.execute(
-                            "update channel_binding set enabled = false, updated_at = now() where space_id = %s and created_by = %s and deleted_at is null",
-                            (task["space_id"], wc["principal_id"]),
-                        )
-                if removed_any and space and space["kind"] == "private":
-                    # Rotate epoch cleanly with end_reason='revocation' and post notice (N7).
-                    cur_ep = space["current_epoch"]
-                    conn.execute(
-                        "update epoch set ended_at = now(), end_reason = 'revocation' where space_id = %s and epoch = %s and ended_at is null",
-                        (space["space_id"], cur_ep),
-                    )
-                    conn.execute(
-                        """update epoch set end_reason = 'revocation' where space_id = %s and epoch in (
-                             select epoch from task where space_id = %s and status = 'running') and ended_at is not null""",
-                        (space["space_id"], space["space_id"]),
-                    )
-                    conn.execute(
-                        "update task set status = 'cancelled', ended_at = now() where space_id = %s and status = 'running'",
-                        (space["space_id"],),
-                    )
-                    mems = [
-                        r["principal_id"]
-                        for r in conn.execute(
-                            "select principal_id from space_member where space_id = %s order by principal_id",
-                            (space["space_id"],),
-                        ).fetchall()
-                    ]
-                    scope = compute_scope(conn, space, mems)
-                    nxt = cur_ep + 1
-                    conn.execute(
-                        """insert into epoch (space_id, epoch, participants, audience, permitted_label_ids, plabels_hash)
-                           values (%s, %s, %s, %s, %s, %s)""",
-                        (
-                            space["space_id"],
-                            nxt,
-                            scope.participants,
-                            json.dumps(scope.audience),
-                            scope.permitted_label_ids,
-                            scope.plabels_hash,
-                        ),
-                    )
-                    conn.execute(
-                        "update space set current_epoch = %s where space_id = %s", (nxt, space["space_id"])
-                    )
-                    conn.execute(
-                        """insert into message (message_id, space_id, epoch, author, kind, body)
-                           values (%s, %s, %s, 'system', 'event', %s)""",
-                        (
-                            f"msg_{uuid.uuid4().hex[:20]}",
-                            space["space_id"],
-                            nxt,
-                            json.dumps(
-                                {
-                                    "text": "A wall-crossing window expired · running tasks stopped and agents restarted",
-                                    "kind_detail": "wall_crossing_ended",
-                                }
-                            ),
-                        ),
-                    )
-                    conn.execute(
-                        "select pg_notify('conclave_live', %s)",
-                        (
-                            json.dumps(
-                                {
-                                    "type": "space_event",
-                                    "kind": "epoch_rotated",
-                                    "space_id": space["space_id"],
-                                    "epoch": nxt,
-                                    "origin": "broker-svc",
-                                },
-                                separators=(",", ":"),
-                            ),
-                        ),
-                    )
-                task = conn.execute("select * from task where task_id = %s", (req.task_id,)).fetchone()
-                epoch = conn.execute(
-                    "select * from epoch where space_id = %s and epoch = %s",
-                    (task["space_id"], task["epoch"]),
-                ).fetchone()
+        if task["status"] == "running" and expire_space_wall_crossings(conn, task["space_id"], origin="broker-svc"):
+            task = conn.execute("select * from task where task_id = %s", (req.task_id,)).fetchone()
+            epoch = conn.execute(
+                "select * from epoch where space_id = %s and epoch = %s",
+                (task["space_id"], task["epoch"]),
+            ).fetchone()
         cc = conn.execute("select * from connector_config where server_id = %s", (server,)).fetchone()
         safe_tools = set((cc.get("replay_safe_tools") or []) if cc else [])
         leaf = req.tool.split(".", 1)[-1]
@@ -335,39 +233,21 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
                         service_write_ok = not policy_blocks
             if not service_write_ok:
                 denial = f"{task['requested_by']} may not use {req.tool}"
-        eff_tools = [req.tool]
-        if req.tool == "sandbox.snapshot":
-            eff_tools.append("sandbox.export")
+        eff_tools = [req.tool, "sandbox.export"] if req.tool == "sandbox.snapshot" else [req.tool]
         if not denial:
-            # Enforce live platform kill-switches, connector rollout scopes, and division tool ceilings.
             pc = conn.execute("select * from platform_config order by version desc limit 1").fetchone()
-            if pc:
-                if pc.get("actions_frozen") and is_write_connector:
-                    denial = "outbound actions are frozen by platform policy"
-                elif server in (pc.get("disabled_servers") or []):
-                    denial = f"server {server} is disabled by platform policy"
-                elif any(
-                    tool_matches(p, t_name)
-                    for p in (pc.get("disabled_tools") or [])
-                    for t_name in eff_tools
-                ):
-                    denial = f"{req.tool} is disabled by platform policy"
-        if not denial:
-            space_row = conn.execute("select space_id, division_id from space where space_id = %s", (task["space_id"],)).fetchone()
-            div_id = space_row.get("division_id") if space_row else None
-            if cc:
-                if not cc["enabled"]:
-                    denial = f"connector {server} is disabled"
-                elif cc["rollout_scope"] == "divisions" and div_id not in (cc["allowed_divisions"] or []):
-                    denial = f"connector {server} is not enabled for this division"
-                elif cc["rollout_scope"] == "spaces" and task["space_id"] not in (cc["allowed_spaces"] or []):
-                    denial = f"connector {server} is not enabled for this space"
-            if not denial and div_id and server not in ("workflow_state", "digest", "events"):
-                div = conn.execute("select enabled_tools from division where division_id = %s", (div_id,)).fetchone()
-                if div and div["enabled_tools"] and not all(
-                    any(tool_matches(p, t_name) for p in div["enabled_tools"]) for t_name in eff_tools
-                ):
-                    denial = f"{req.tool} is disabled for division {div_id}"
+            space_row = conn.execute("select division_id from space where space_id = %s", (task["space_id"],)).fetchone()
+            denial = check_platform_connector_policy(
+                conn,
+                space_id=task["space_id"],
+                division_id=space_row.get("division_id") if space_row else None,
+                server=server,
+                tool=req.tool,
+                eff_tools=eff_tools,
+                is_write_connector=is_write_connector,
+                pc=pc,
+                cc=cc,
+            )
         if denial:
             _deny(conn, jti, req, audience, denial)
         else:

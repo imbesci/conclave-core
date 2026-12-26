@@ -19,7 +19,7 @@ from .scope import (
     viewer_permitted,
     who_cannot_read,
 )
-from .walls import barrier_conflicts, may_stay
+from .walls import barrier_conflicts, check_platform_connector_policy, expire_space_wall_crossings, may_stay
 
 __all__ = [
     "AdmissionDecision",
@@ -28,9 +28,11 @@ __all__ = [
     "authorize_tool",
     "barrier_conflicts",
     "canonical_barrier_pair",
+    "check_platform_connector_policy",
     "compute_scope",
     "effective_label_mode",
     "effective_platform_label_mode",
+    "expire_space_wall_crossings",
     "flow_allowed",
     "groups_of",
     "has_barrier_conflict",

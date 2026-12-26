@@ -8,7 +8,6 @@ monotonic taint on revisions, DLP scanning, and WORM audit logging) apply on eve
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from copy import deepcopy
@@ -35,7 +34,6 @@ from .helpers import _principal
 from .live import hub
 from .room_files import active_task, log_reads
 from .stored_files import (
-    MAX_CHUNK_CHARS,
     StoredFile,
     clean_name,
     require_room_save,
@@ -44,6 +42,15 @@ from .stored_files import (
     version_epoch,
 )
 from .uploads import _division_upload_labels, _room_file_min_epoch
+from .versioned_artifacts import (
+    build_version_meta,
+    conflict_409,
+    insert_inline_artifact_row,
+    post_artifact_card_message,
+    prepare_inline_json,
+    safe_artifact_filename,
+    visible_series_rows,
+)
 from .viewer_access import effective_thread_visibility, room_scope, visible_artifact_scope
 
 AgentsOrCoreCaller = require_caller_roles(
@@ -54,21 +61,6 @@ SCENARIO_KIND = "scenario"
 SCENARIO_MIME = "application/vnd.conclave.scenario+json"
 MAX_SCENARIO_BYTES = 200_000
 _FIX_SOURCE = "quote the words that give this figure, or omit `source` to show it as an assumption"
-
-
-def _reject_nul(*values: Any, depth: int = 0) -> None:
-    if depth > 40:
-        raise HTTPException(400, "request is nested too deeply")
-    for value in values:
-        if isinstance(value, str):
-            if "\x00" in value:
-                raise HTTPException(400, "input contains disallowed NUL bytes")
-        elif isinstance(value, dict):
-            for k, v in value.items():
-                _reject_nul(k, v, depth=depth + 1)
-        elif isinstance(value, (list, tuple)):
-            for item in value:
-                _reject_nul(item, depth=depth + 1)
 
 
 def _collect_strings(value: Any, out: list[str], *, depth: int = 0) -> None:
@@ -94,10 +86,7 @@ def _scan_doc_dlp(conn, doc: dict[str, Any], *extra: str) -> None:
 
 
 def _filename(title: str) -> str:
-    stem = clean_name(title, "calculator")
-    if stem.lower().endswith(".scenario.json"):
-        return stem
-    return f"{stem[:150]}.scenario.json"
+    return safe_artifact_filename(title, "calculator", ".scenario.json")
 
 
 def _excel_filename(title: str) -> str:
@@ -106,30 +95,6 @@ def _excel_filename(title: str) -> str:
         if stem.lower().endswith(suffix):
             stem = stem[: -len(suffix)]
     return f"{(stem or 'calculator')[:150]}.xlsx"
-
-
-def _chunks_from_description(text: str) -> list[tuple[str, str]]:
-    """Split the plain-word description into searchable sections for `space_file_chunk`."""
-    sections = [s.strip() for s in text.split("\n\n") if s.strip()]
-    out: list[tuple[str, str]] = []
-    for sec in sections:
-        lines = sec.splitlines()
-        heading = lines[0][:180] if len(lines) > 1 and not lines[0].startswith("- ") else ""
-        body = sec[:MAX_CHUNK_CHARS]
-        out.append((heading, body))
-    return out[:60]
-
-
-def _write_chunks(conn, artifact_id: str, space_id: str, epoch: int, model: sm.Model) -> None:
-    desc = words.describe(model)
-    for ord_, (heading, text) in enumerate(_chunks_from_description(desc)):
-        conn.execute(
-            """
-            insert into space_file_chunk (chunk_id, artifact_id, space_id, epoch, page, ord, heading, text)
-            values (%s, %s, %s, %s, null, %s, %s, %s)
-            """,
-            (f"{artifact_id}#{ord_}", artifact_id, space_id, epoch, ord_, heading, text),
-        )
 
 
 def _build_meta(
@@ -144,28 +109,25 @@ def _build_meta(
     extra_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     doc = model.doc
-    meta: dict[str, Any] = {
-        "raw_sha256": sha,
-        "interactive": True,
+    extra: dict[str, Any] = {
         "headline": words.headline(model),
-        "description": doc.get("description", ""),
         "inputs_count": len(doc["inputs"]),
         "outputs_count": len(doc["outputs"]),
         "cases_count": len(doc.get("cases", [])),
         "has_sensitivity": bool(doc.get("sensitivity")),
         "has_periods": bool(doc.get("periods")),
-        "saved_by": saved_by,
-        "saved_by_name": saved_by_name,
+        **(extra_meta or {}),
     }
-    if save_note.strip():
-        meta["save_note"] = save_note.strip()[:500]
-    if author_role:
-        meta["author_role"] = author_role
-    if template_id:
-        meta["template_id"] = template_id
-    if extra_meta:
-        meta.update(extra_meta)
-    return meta
+    return build_version_meta(
+        sha=sha,
+        description=doc.get("description", ""),
+        saved_by=saved_by,
+        saved_by_name=saved_by_name,
+        save_note=save_note,
+        author_role=author_role,
+        template_id=template_id,
+        extra=extra,
+    )
 
 
 def _insert_scenario_version(
@@ -193,11 +155,7 @@ def _insert_scenario_version(
     viewer_min_epoch: int | None = None,
     viewer_labels: set[int] | None = None,
 ) -> dict[str, Any]:
-    raw_json = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
-    raw_bytes = raw_json.encode("utf-8")
-    if len(raw_bytes) > MAX_SCENARIO_BYTES:
-        raise HTTPException(400, f"calculator exceeds {MAX_SCENARIO_BYTES // 1000} KB size limit")
-    sha = hashlib.sha256(raw_bytes).hexdigest()
+    raw_json, size_bytes, sha = prepare_inline_json(doc, max_bytes=MAX_SCENARIO_BYTES, label="calculator")
 
     artifact_id = new_id("art")
     series_id = artifact_id
@@ -222,38 +180,13 @@ def _insert_scenario_version(
                 None,
             )
             if latest is not None and int(latest["version"]) > base_version:
-                meta = latest["meta"] if isinstance(latest["meta"], dict) else {}
-                saved_by_name = str(meta.get("saved_by_name") or "").strip()
-                if not saved_by_name:
-                    who_id = meta.get("saved_by") or latest["uploaded_by"]
-                    if who_id:
-                        p_row = conn.execute(
-                            "select display_name from principal where principal_id = %s", (who_id,)
-                        ).fetchone()
-                        saved_by_name = (p_row["display_name"] if p_row else None) or str(who_id)
-                    else:
-                        saved_by_name = str(meta.get("author_role") or "Someone")
-                latest_ver = int(latest["version"])
-                created = latest["created_at"]
-                saved_at = created.isoformat() if hasattr(created, "isoformat") else str(created)
-                raise HTTPException(
-                    409,
-                    {
-                        "code": "newer_version",
-                        "message": f"{saved_by_name} saved version {latest_ver} while you were editing.",
-                        "version": latest_ver,
-                        "saved_by": saved_by_name,
-                        "saved_at": saved_at,
-                        "scenario_id": latest["artifact_id"],
-                    },
-                )
+                raise conflict_409(conn, latest, id_field="scenario_id", lookup_principal=True)
         top = conn.execute("select max(version) as v from artifact where series_id = %s", (series_id,)).fetchone()
         version = int(top["v"] or 1) + 1
         parent_id = parent["artifact_id"]
 
     title = doc["title"]
     name = _filename(title)
-    uri = f"inline://{space['space_id']}/e{epoch}/{artifact_id}"
     meta = _build_meta(
         model,
         sha=sha,
@@ -264,40 +197,28 @@ def _insert_scenario_version(
         template_id=template_id,
         extra_meta=extra_meta,
     )
-    conn.execute("select set_config('conclave.actor', %s, true)", (actor_id,))
-    row = conn.execute(
-        """
-        insert into artifact (
-            artifact_id, space_id, epoch, task_id, label_ids, uri, kind, name, size_bytes, uploaded_by,
-            series_id, version, parent_artifact_id, title, mime_type, content_sha256,
-            render_mode, inline_content, meta
-        )
-        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        returning *
-        """,
-        (
-            artifact_id,
-            space["space_id"],
-            epoch,
-            task_id,
-            label_ids,
-            uri,
-            SCENARIO_KIND,
-            name,
-            len(raw_bytes),
-            uploaded_by,
-            series_id,
-            version,
-            parent_id,
-            title,
-            SCENARIO_MIME,
-            sha,
-            SCENARIO_KIND,
-            raw_json,
-            json.dumps(meta),
-        ),
-    ).fetchone()
-    _write_chunks(conn, artifact_id, space["space_id"], epoch, model)
+    row = insert_inline_artifact_row(
+        conn,
+        artifact_id=artifact_id,
+        space_id=space["space_id"],
+        epoch=epoch,
+        task_id=task_id,
+        uploaded_by=uploaded_by,
+        series_id=series_id,
+        version=version,
+        parent_id=parent_id,
+        kind=SCENARIO_KIND,
+        mime_type=SCENARIO_MIME,
+        title=title,
+        name=name,
+        size_bytes=size_bytes,
+        sha=sha,
+        raw_json=raw_json,
+        label_ids=label_ids,
+        meta=meta,
+        actor_id=actor_id,
+        chunks_text=words.describe(model),
+    )
 
     message_id: str | None = None
     if post_message:
@@ -310,29 +231,18 @@ def _insert_scenario_version(
             "kind": SCENARIO_KIND,
             "render_mode": SCENARIO_KIND,
             "mime_type": SCENARIO_MIME,
-            "size_bytes": len(raw_bytes),
+            "size_bytes": size_bytes,
             "meta": {"headline": meta["headline"], "description": meta["description"]},
         }
-        msg_body = {
-            "text": message_text or (f"Created calculator: {title}" if version == 1 else f"Saved v{version} of {title}"),
-            "attachments": [card_ref],
-        }
-        message_id = new_id("msg")
-        conn.execute(
-            """
-            insert into message (message_id, space_id, epoch, author, kind, body, label_ids, thread_root_id)
-            values (%s, %s, %s, %s, 'chat', %s, %s, %s)
-            """,
-            (message_id, space["space_id"], epoch, actor_id, json.dumps(msg_body), label_ids, thread_root_id),
-        )
-        hub.publish_space_event(
-            space["space_id"],
-            "message",
+        message_id = post_artifact_card_message(
+            conn,
+            space_id=space["space_id"],
             epoch=epoch,
+            actor_id=actor_id,
+            text=message_text or (f"Created calculator: {title}" if version == 1 else f"Saved v{version} of {title}"),
+            card_ref=card_ref,
+            label_ids=label_ids,
             thread_root_id=thread_root_id,
-            vis_epoch=epoch,
-            vis_labels=label_ids,
-            conn=conn,
         )
     hub.publish_space_event(
         space["space_id"],
@@ -343,7 +253,7 @@ def _insert_scenario_version(
         vis_labels=label_ids,
         conn=conn,
     )
-    return {**dict(row), "_message_id": message_id}
+    return {**row, "_message_id": message_id}
 
 
 def _require_viewer_space(conn, space_id: str, viewer: str) -> tuple[dict, dict, set[int]]:
@@ -362,38 +272,25 @@ def _require_viewer_scenario(conn, scenario_id: str, viewer: str) -> tuple[dict,
 
 
 def _visible_versions(conn, space: dict, mem: dict, series_id: str, mine: set[int]) -> list[dict[str, Any]]:
-    min_ep = mem["joined_epoch"] if space["kind"] == "private" else 0
-    rows = conn.execute(
-        """
-        select artifact_id, series_id, version, parent_artifact_id, title, epoch, task_id, uploaded_by,
-               meta, label_ids, created_at
-        from artifact
-        where space_id = %s and series_id = %s and kind = %s and epoch >= %s
-        order by version desc, created_at desc
-        """,
-        (space["space_id"], series_id, SCENARIO_KIND, min_ep),
-    ).fetchall()
-    visible = [r for r in rows if label_set_readable(r["label_ids"], mine)]
-    visible_ids = {r["artifact_id"] for r in visible}
-    out: list[dict[str, Any]] = []
-    for r in visible:
-        meta = r["meta"] if isinstance(r["meta"], dict) else {}
-        out.append(
-            {
-                "scenario_id": r["artifact_id"],
-                "series_id": r["series_id"],
-                "version": int(r["version"]),
-                "parent_scenario_id": r["parent_artifact_id"] if r["parent_artifact_id"] in visible_ids else None,
-                "title": r["title"],
-                "saved_by": meta.get("saved_by") or r["uploaded_by"],
-                "saved_by_name": meta.get("saved_by_name") or meta.get("author_role") or "",
-                "save_note": meta.get("save_note") or "",
-                "author_role": meta.get("author_role"),
-                "headline": meta.get("headline") or [],
-                "created_at": r["created_at"],
-            }
-        )
-    return out
+    visible, visible_ids = visible_series_rows(
+        conn, space=space, min_ep=mem["joined_epoch"], series_id=series_id, kind=SCENARIO_KIND, mine=mine
+    )
+    return [
+        {
+            "scenario_id": r["artifact_id"],
+            "series_id": r["series_id"],
+            "version": int(r["version"]),
+            "parent_scenario_id": r["parent_artifact_id"] if r["parent_artifact_id"] in visible_ids else None,
+            "title": r["title"],
+            "saved_by": (r["meta"] or {}).get("saved_by") or r["uploaded_by"],
+            "saved_by_name": (r["meta"] or {}).get("saved_by_name") or (r["meta"] or {}).get("author_role") or "",
+            "save_note": (r["meta"] or {}).get("save_note") or "",
+            "author_role": (r["meta"] or {}).get("author_role"),
+            "headline": (r["meta"] or {}).get("headline") or [],
+            "created_at": r["created_at"],
+        }
+        for r in visible
+    ]
 
 
 def _serialize_results(model: sm.Model, run: lang.Run) -> list[dict[str, Any]]:
@@ -867,7 +764,6 @@ def build_scenarios_router(db: Database) -> APIRouter:
         _=EdgeOrCoreCaller,
     ) -> list[dict[str, Any]]:
         """List the latest visible version of every calculator in ``space_id``."""
-        _reject_nul(viewer, q)
         bounded_limit = max(1, min(limit, 100))
         needle = (q or "").strip().casefold()
         with db.tx() as conn:
@@ -933,7 +829,6 @@ def build_scenarios_router(db: Database) -> APIRouter:
         space_id: str, body: HumanScenarioCreateIn, _=EdgeOrCoreCaller
     ) -> dict[str, Any]:
         """Start a calculator in a room from a built-in template or a provided document."""
-        _reject_nul(body.created_by, body.template_id, body.title, body.document)
         if bool(body.template_id) == (body.document is not None):
             raise HTTPException(400, "provide either template_id or document")
 
@@ -995,7 +890,6 @@ def build_scenarios_router(db: Database) -> APIRouter:
 
     @router.get("/v1/scenarios/{scenario_id}")
     def get_scenario(scenario_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict[str, Any]:
-        _reject_nul(scenario_id, viewer)
         with db.tx() as conn:
             space, mem, art, mine = _require_viewer_scenario(conn, scenario_id, viewer)
             from .calculator_library import require_calculators_enabled
@@ -1009,16 +903,6 @@ def build_scenarios_router(db: Database) -> APIRouter:
         scenario_id: str, body: HumanScenarioVersionIn, _=EdgeOrCoreCaller
     ) -> dict[str, Any]:
         """Save a person's edited assumptions or named cases as a new version, recording who saved it."""
-        _reject_nul(
-            scenario_id,
-            body.saved_by,
-            body.document,
-            body.title,
-            body.description,
-            body.defaults,
-            body.cases,
-            body.note,
-        )
         with db.tx() as conn:
             space, mem, parent, mine = _require_viewer_scenario(conn, scenario_id, body.saved_by)
             from .calculator_library import require_calculators_enabled, require_user_authoring_enabled
@@ -1072,7 +956,6 @@ def build_scenarios_router(db: Database) -> APIRouter:
         scenario_id: str, body: WorkbookPlanIn, _=EdgeOrCoreCaller
     ) -> dict[str, Any]:
         """Lay out the calculator as Excel cells with live formulas for Edge to render to .xlsx."""
-        _reject_nul(scenario_id, body.viewer, body.values)
         with db.tx() as conn:
             space, _mem, art, _mine = _require_viewer_scenario(conn, scenario_id, body.viewer)
             from .calculator_library import require_calculators_enabled
@@ -1123,7 +1006,6 @@ def build_scenarios_router(db: Database) -> APIRouter:
         scenario_id: str, body: ExportExcelIn, _=EdgeOrCoreCaller
     ) -> dict[str, Any]:
         """Register the Edge-generated .xlsx workbook as a room artifact inheriting the calculator's labels."""
-        _reject_nul(scenario_id, body.saved_by, body.note, body.export_id, body.file.model_dump())
         with db.tx() as conn:
             space, _mem, art, _mine = _require_viewer_scenario(conn, scenario_id, body.saved_by)
             from .calculator_library import require_calculators_enabled
@@ -1173,17 +1055,6 @@ def build_scenarios_router(db: Database) -> APIRouter:
         task_id: str, body: AgentScenarioCreateIn, _=AgentsOrCoreCaller
     ) -> dict[str, Any]:
         """Agent tool `scenarios.create`: validate, verify cited sources, evaluate base case, and store v1."""
-        _reject_nul(
-            task_id,
-            body.document,
-            body.from_slug,
-            body.from_calc_id,
-            body.title,
-            body.description,
-            body.defaults,
-            body.cases,
-            body.note,
-        )
         with db.tx() as conn:
             task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.create")
             template_ref: str | None = None
@@ -1314,7 +1185,6 @@ def build_scenarios_router(db: Database) -> APIRouter:
         task_id: str, scenario_id: str, _=AgentsOrCoreCaller
     ) -> dict[str, Any]:
         """Agent tool `scenarios.read`: read a visible calculator in the task's room and record taint."""
-        _reject_nul(task_id, scenario_id)
         with db.tx() as conn:
             task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.read")
             art = conn.execute(
@@ -1372,7 +1242,6 @@ def build_scenarios_router(db: Database) -> APIRouter:
         task_id: str, scenario_id: str, body: AgentScenarioUpdateIn, _=AgentsOrCoreCaller
     ) -> dict[str, Any]:
         """Agent tool `scenarios.update`: save a new version of an existing calculator, inheriting parent labels."""
-        _reject_nul(task_id, scenario_id, body.model_dump())
         # Phase 1: check visibility and commit parent taint before validating edits (so failed probes cannot read without taint).
         with db.tx() as conn:
             task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.update")

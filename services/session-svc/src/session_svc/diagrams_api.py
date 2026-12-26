@@ -15,7 +15,6 @@ All Conclave governance invariants apply on every read, live op, and write:
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import math
 import time
@@ -38,8 +37,16 @@ from .diagram_live import MAX_POINTER_COORD, diagram_hub
 from .helpers import _principal
 from .live import hub, strip_internal
 from .room_files import active_task, log_reads
-from .stored_files import MAX_CHUNK_CHARS, clean_name, version_epoch
+from .stored_files import version_epoch
 from .uploads import _division_upload_labels
+from .versioned_artifacts import (
+    build_version_meta,
+    conflict_409,
+    insert_inline_artifact_row,
+    prepare_inline_json,
+    safe_artifact_filename,
+    visible_series_rows,
+)
 from .viewer_access import effective_thread_visibility, room_scope, visible_artifact_scope
 
 AgentsOrCoreCaller = require_caller_roles(
@@ -79,25 +86,7 @@ def _scan_diagram_dlp(
 
 
 def _filename(title: str) -> str:
-    stem = clean_name(title, "diagram")
-    if stem.lower().endswith(".excalidraw"):
-        return stem
-    return f"{stem[:150]}.excalidraw"
-
-
-def _write_chunks(conn, artifact_id: str, space_id: str, epoch: int, doc: dict[str, Any]) -> None:
-    desc = dm.describe_plain_text(doc)
-    sections = [s.strip() for s in desc.split("\n\n") if s.strip()]
-    for ord_, sec in enumerate(sections[:60]):
-        lines = sec.splitlines()
-        heading = lines[0][:180] if len(lines) > 1 and not lines[0].startswith("- ") else ""
-        conn.execute(
-            """
-            insert into space_file_chunk (chunk_id, artifact_id, space_id, epoch, page, ord, heading, text)
-            values (%s, %s, %s, %s, null, %s, %s, %s)
-            """,
-            (f"{artifact_id}#{ord_}", artifact_id, space_id, epoch, ord_, heading, sec[:MAX_CHUNK_CHARS]),
-        )
+    return safe_artifact_filename(title, "diagram", ".excalidraw")
 
 
 def _build_meta(
@@ -111,26 +100,23 @@ def _build_meta(
     template_id: str | None = None,
 ) -> dict[str, Any]:
     sem = dm.summarize_semantic(doc)
-    meta: dict[str, Any] = {
-        "raw_sha256": sha,
-        "interactive": True,
-        "engine": "excalidraw",
-        "description": doc.get("description", ""),
-        "node_count": sem["node_count"],
-        "edge_count": sem["edge_count"],
-        "frame_count": sem["frame_count"],
-        "element_count": sem["element_count"],
-        "preview": dm.build_preview(doc),
-        "saved_by": saved_by,
-        "saved_by_name": saved_by_name,
-    }
-    if save_note.strip():
-        meta["save_note"] = save_note.strip()[:500]
-    if author_role:
-        meta["author_role"] = author_role
-    if template_id:
-        meta["template_id"] = template_id
-    return meta
+    return build_version_meta(
+        sha=sha,
+        description=doc.get("description", ""),
+        saved_by=saved_by,
+        saved_by_name=saved_by_name,
+        save_note=save_note,
+        author_role=author_role,
+        template_id=template_id,
+        extra={
+            "engine": "excalidraw",
+            "node_count": sem["node_count"],
+            "edge_count": sem["edge_count"],
+            "frame_count": sem["frame_count"],
+            "element_count": sem["element_count"],
+            "preview": dm.build_preview(doc),
+        },
+    )
 
 
 def _require_viewer_space(conn, space_id: str, viewer: str):
@@ -356,57 +342,31 @@ def _lock_or_init_live_state(conn, true_latest_meta: dict[str, Any]) -> dict[str
 def _visible_versions(
     conn, space: dict[str, Any], mem: dict[str, Any], series_id: str, mine: set[int]
 ) -> list[dict[str, Any]]:
-    min_ep = mem["joined_epoch"] if space["kind"] == "private" else 0
-    rows = conn.execute(
-        """
-        select artifact_id, series_id, version, parent_artifact_id, title, epoch, uploaded_by, meta, label_ids, created_at
-        from artifact
-        where space_id = %s and series_id = %s and kind = %s and epoch >= %s
-        order by version desc, created_at desc
-        """,
-        (space["space_id"], series_id, DIAGRAM_KIND, min_ep),
-    ).fetchall()
-    visible = [r for r in rows if label_set_readable(r["label_ids"], mine)]
-    visible_ids = {r["artifact_id"] for r in visible}
-    out: list[dict[str, Any]] = []
-    for r in visible:
-        meta = r["meta"] if isinstance(r["meta"], dict) else {}
-        out.append(
-            {
-                "diagram_id": r["artifact_id"],
-                "series_id": r["series_id"],
-                "version": int(r["version"]),
-                "parent_diagram_id": r["parent_artifact_id"] if r["parent_artifact_id"] in visible_ids else None,
-                "title": r["title"] or "",
-                "saved_by": meta.get("saved_by") or r["uploaded_by"],
-                "saved_by_name": meta.get("saved_by_name") or "",
-                "save_note": str(meta.get("save_note") or ""),
-                "author_role": meta.get("author_role"),
-                "node_count": int(meta.get("node_count") or 0),
-                "edge_count": int(meta.get("edge_count") or 0),
-                "element_count": int(meta.get("element_count") or 0),
-                "created_at": r["created_at"],
-            }
-        )
-    return out
+    visible, visible_ids = visible_series_rows(
+        conn, space=space, min_ep=mem["joined_epoch"], series_id=series_id, kind=DIAGRAM_KIND, mine=mine
+    )
+    return [
+        {
+            "diagram_id": r["artifact_id"],
+            "series_id": r["series_id"],
+            "version": int(r["version"]),
+            "parent_diagram_id": r["parent_artifact_id"] if r["parent_artifact_id"] in visible_ids else None,
+            "title": r["title"] or "",
+            "saved_by": (r["meta"] or {}).get("saved_by") or r["uploaded_by"],
+            "saved_by_name": (r["meta"] or {}).get("saved_by_name") or "",
+            "save_note": str((r["meta"] or {}).get("save_note") or ""),
+            "author_role": (r["meta"] or {}).get("author_role"),
+            "node_count": int((r["meta"] or {}).get("node_count") or 0),
+            "edge_count": int((r["meta"] or {}).get("edge_count") or 0),
+            "element_count": int((r["meta"] or {}).get("element_count") or 0),
+            "created_at": r["created_at"],
+        }
+        for r in visible
+    ]
 
 
 def _conflict_409_for_visible(latest: dict[str, Any]) -> HTTPException:
-    meta = latest["meta"] if isinstance(latest["meta"], dict) else {}
-    saved_by_name = str(meta.get("saved_by_name") or latest["uploaded_by"] or "Someone")
-    saved_at = latest["created_at"].isoformat() if hasattr(latest["created_at"], "isoformat") else ""
-    latest_ver = int(latest["version"])
-    return HTTPException(
-        409,
-        {
-            "code": "newer_version",
-            "message": f"{saved_by_name} saved version {latest_ver} while you were editing.",
-            "version": latest_ver,
-            "saved_by": saved_by_name,
-            "saved_at": saved_at,
-            "diagram_id": latest["artifact_id"],
-        },
-    )
+    return conflict_409(None, latest, id_field="diagram_id", lookup_principal=False)
 
 
 def _conflict_409_opaque() -> HTTPException:
@@ -441,11 +401,7 @@ def _insert_diagram_version(
     replace_scene: bool = False,
     series_locked: bool = False,
 ) -> dict[str, Any]:
-    raw_json = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
-    raw_bytes = raw_json.encode("utf-8")
-    if len(raw_bytes) > MAX_DIAGRAM_BYTES:
-        raise HTTPException(400, f"diagram exceeds {MAX_DIAGRAM_BYTES // 1000} KB size limit")
-    sha = hashlib.sha256(raw_bytes).hexdigest()
+    raw_json, size_bytes, sha = prepare_inline_json(doc, max_bytes=MAX_DIAGRAM_BYTES, label="diagram")
 
     artifact_id = new_id("art")
     series_id = artifact_id
@@ -464,7 +420,6 @@ def _insert_diagram_version(
 
     title = doc["title"]
     name = _filename(title)
-    uri = f"inline://{space['space_id']}/e{epoch}/{artifact_id}"
     meta = _build_meta(
         doc,
         sha=sha,
@@ -474,44 +429,28 @@ def _insert_diagram_version(
         author_role=author_role,
         template_id=template_id,
     )
-
-    conn.execute("select set_config('conclave.actor', %s, true)", (actor_id,))
-    row = conn.execute(
-        """
-        insert into artifact (
-            artifact_id, space_id, epoch, task_id, uploaded_by, series_id, version, parent_artifact_id,
-            kind, render_mode, title, name, mime_type, size_bytes, content_sha256, inline_content,
-            uri, label_ids, meta
-        ) values (
-            %s, %s, %s, %s, %s, %s, %s, %s,
-            %s, %s, %s, %s, %s, %s, %s, %s,
-            %s, %s, %s::jsonb
-        )
-        returning *
-        """,
-        (
-            artifact_id,
-            space["space_id"],
-            epoch,
-            task_id,
-            uploaded_by,
-            series_id,
-            version,
-            parent_id,
-            DIAGRAM_KIND,
-            DIAGRAM_KIND,
-            title,
-            name,
-            DIAGRAM_MIME,
-            len(raw_bytes),
-            sha,
-            raw_json,
-            uri,
-            label_ids,
-            json.dumps(meta, separators=(",", ":")),
-        ),
-    ).fetchone()
-    _write_chunks(conn, artifact_id, space["space_id"], epoch, doc)
+    row = insert_inline_artifact_row(
+        conn,
+        artifact_id=artifact_id,
+        space_id=space["space_id"],
+        epoch=epoch,
+        task_id=task_id,
+        uploaded_by=uploaded_by,
+        series_id=series_id,
+        version=version,
+        parent_id=parent_id,
+        kind=DIAGRAM_KIND,
+        mime_type=DIAGRAM_MIME,
+        title=title,
+        name=name,
+        size_bytes=size_bytes,
+        sha=sha,
+        raw_json=raw_json,
+        label_ids=label_ids,
+        meta=meta,
+        actor_id=actor_id,
+        chunks_text=dm.describe_plain_text(doc),
+    )
 
     # Atomically advance shared PostgreSQL live state to the newly committed version (H3, C1, C2).
     els_json = json.dumps(doc.get("elements") or [], ensure_ascii=False, separators=(",", ":"))

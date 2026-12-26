@@ -9,7 +9,7 @@ import httpx
 from conclave_contracts import EpochInfo
 
 
-def _service_headers(service: str) -> dict[str, str]:
+def service_headers(service: str) -> dict[str, str]:
     if os.environ.get("CONCLAVE_SERVICE_AUTH", "static") == "k8s":
         token = Path(os.environ.get("CONCLAVE_PROJECTED_TOKEN", "/var/run/secrets/conclave/token")).read_text().strip()
     else:
@@ -30,7 +30,7 @@ class CoreClient:
         self._runtime_cfg: tuple[float, dict[str, Any]] | None = None
 
     def _client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(headers=_service_headers(self.service), timeout=10, transport=self._transport)
+        return httpx.AsyncClient(headers=service_headers(self.service), timeout=10, transport=self._transport)
 
     async def _get(self, url: str, **params: Any) -> Any:
         async with self._client() as c:

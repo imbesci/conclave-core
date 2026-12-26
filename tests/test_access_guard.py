@@ -163,6 +163,19 @@ ROLE_CHECK_ALLOWLIST: dict[tuple[str, str], str] = {
     ("POST", "/v1/feature-requests/{request_id}/decide"): "feature-flag approval-stage decision with SoD check",
     ("POST", "/v1/feature-requests/{request_id}/cancel"): "feature-flag change-request cancellation by requester or governor",
     ("POST", "/v1/feature-requests/{request_id}/notify"): "Temporal worker approval reminder/escalation dispatch for eligible approvers",
+    # Governed Calculator Library & promotion approval queues (zero-god-mode personal privacy + scoped promotion governance)
+    ("GET", "/v1/calculators"): "calculator library listing enforces personal owner-only privacy and scoped division/global management",
+    ("POST", "/v1/calculators"): "create personal calculator (returns own promotion metadata)",
+    ("GET", "/v1/calculators/{calc_id}"): "calculator library detail enforces personal owner-only privacy and scoped visibility",
+    ("PATCH", "/v1/calculators/{calc_id}"): "calculator library metadata edit restricted to owner or scoped manager",
+    ("POST", "/v1/calculators/{calc_id}/versions"): "calculator library new version restricted to owner or scoped manager",
+    ("POST", "/v1/calculators/{calc_id}/promotions"): "calculator promotion request creation with scope eligibility check",
+    ("GET", "/v1/calculators/approval-policies"): "calculator promotion approval-policy catalog (scoped to calculators.manage / compliance)",
+    ("PUT", "/v1/calculators/approval-policies/{target_scope}"): "calculator promotion approval-policy update (calculators.manage / compliance)",
+    ("GET", "/v1/calculator-promotions"): "calculator promotion approval queue filtered by viewer authority & SoD",
+    ("GET", "/v1/calculator-promotions/{request_id}"): "calculator promotion detail enforces requester/approver/scoped-governance visibility",
+    ("POST", "/v1/calculator-promotions/{request_id}/cancel"): "calculator promotion cancellation by requester or scoped manager",
+    ("POST", "/v1/tasks/{task_id}/scenarios"): "agent scenario creation checks library calculator division/scope eligibility via viewer_divisions",
     # Closing rooms, spend and file sources: names, dates and totals, never what was said in a room
     ("GET", "/v1/spaces/{space_id}"): "whether the person already in the room may close it",
     ("POST", "/v1/spaces/{space_id}/close"): "division rooms are closed by whoever manages them",
@@ -316,6 +329,7 @@ EXEMPT_ROUTES: dict[tuple[str, str], str] = {
     ("GET", "/v1/tasks/{task_id}/digest/feedback"): "agent task daily digest feedback read (epoch-checked)",
     ("GET", "/v1/internal/connector-user-secrets/{server_id}"): "agents-worker-only per-user OAuth token fetch (task-owner + shared-room guarded)",
     ("POST", "/v1/wall-crossings/expire"): "manual/cron trigger for wall-crossing expiry job",
+    ("GET", "/v1/agent-tools/manifest"): "internal agent tool schema manifest (no human viewer or room content)",
 }
 
 
@@ -603,3 +617,16 @@ def test_guard_catches_role_bypass_after_calling_viewer_access():
         }
     }
     assert not _direct_role_checks("safe_api", "read_private_draft", safe_calls, safe_imports, {})
+
+
+def test_agent_tools_manifest_pinned_hash_and_routes():
+    """Guard against accidental drift between core's agent_tools_manifest.json and conclave-agents."""
+    import hashlib
+    import json
+
+    manifest_path = SESSION_SVC_DIR / "agent_tools_manifest.json"
+    raw = manifest_path.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == "1bcd95376e9e2842b422eaebc7163d1fcdd6639448dc91c2a47a0637c962f317"
+    tools = json.loads(raw.decode("utf-8"))
+    assert len(tools) == 21
+    assert any(t["name"] == "events.emit" and t["path"] == "/v1/bus-events/emit" for t in tools)

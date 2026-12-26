@@ -24,8 +24,16 @@ from conclave_service import new_id
 from .jobs import periodic
 from .live import hub
 from .notify import notify
-from .permissions import BY_ID as PERMISSION_BY_ID
-from .permissions import can
+from .stage_approval import (
+    can_decide_staged_request,
+    validate_target_list,
+)
+from .stage_approval import (
+    principal_matches_target as _stage_matches_target,
+)
+from .stage_approval import (
+    resolve_target_principals as _stage_resolve_principals,
+)
 
 log = logging.getLogger("conclave.features")
 
@@ -597,72 +605,26 @@ def disabled_tools_for_task(conn, task: dict[str, Any], space: dict[str, Any] | 
 # ---------------------------------------------------------------- ownership & stage authz
 
 
-def _normalize_target(raw: dict[str, Any], *, allow_owner: bool = False) -> dict[str, str]:
-    kind = str(raw.get("kind") or "").strip().lower()
-    allowed = VALID_STAGE_KINDS if allow_owner else VALID_OWNER_KINDS
-    if kind not in allowed:
-        raise ValueError(f"invalid target kind {kind!r} (expected one of {', '.join(allowed)})")
-    tid = str(raw.get("id") or "").strip()
-    label = str(raw.get("label") or "").strip()[:80]
-    if kind != "owner" and not tid:
-        raise ValueError(f"target of kind {kind!r} requires a non-empty id")
-    if kind == "permission" and tid not in PERMISSION_BY_ID:
-        raise ValueError(f"unknown permission {tid!r}")
-    out: dict[str, str] = {"kind": kind}
-    if tid:
-        out["id"] = tid
-    if label:
-        out["label"] = label
-    return out
-
-
 def validate_owners(conn, owners: list[dict[str, Any]]) -> list[dict[str, str]]:
-    if not owners or len(owners) > 20:
-        raise ValueError("owners must contain between 1 and 20 entries")
-    out: list[dict[str, str]] = []
-    seen: set[tuple[str, str]] = set()
-    for item in owners:
-        norm = _normalize_target(item, allow_owner=False)
-        k, tid = norm["kind"], norm["id"]
-        if k == "role":
-            if not conn.execute("select 1 from access_role where role_id = %s", (tid,)).fetchone():
-                raise ValueError(f"unknown role {tid!r}")
-        elif k == "group":
-            if not conn.execute("select 1 from acg_group where group_id = %s", (tid,)).fetchone():
-                raise ValueError(f"unknown group {tid!r}")
-        elif k == "user" and not conn.execute(
-            "select 1 from principal where principal_id = %s and not is_service", (tid,)
-        ).fetchone():
-            raise ValueError(f"unknown user {tid!r}")
-        key = (k, tid)
-        if key not in seen:
-            seen.add(key)
-            out.append(norm)
-    return out
+    return validate_target_list(
+        conn, owners, allowed_kinds=VALID_OWNER_KINDS, min_items=1, max_items=20, dedupe=True, list_name="owners"
+    )
 
 
 def validate_approval_policy(conn, policy: dict[str, Any]) -> dict[str, Any]:
     raw_stages = policy.get("enable_stages")
     if raw_stages is None:
         raw_stages = DEFAULT_APPROVAL_POLICY["enable_stages"]
-    if not isinstance(raw_stages, list) or len(raw_stages) > 4:
-        raise ValueError("enable_stages must be a list of 0 to 4 stages")
-    stages: list[dict[str, str]] = []
-    for item in raw_stages:
-        if not isinstance(item, dict):
-            raise TypeError("each stage must be an object")
-        norm = _normalize_target(item, allow_owner=True)
-        if norm["kind"] == "role":
-            if not conn.execute("select 1 from access_role where role_id = %s", (norm["id"],)).fetchone():
-                raise ValueError(f"unknown stage role {norm['id']!r}")
-        elif norm["kind"] == "group":
-            if not conn.execute("select 1 from acg_group where group_id = %s", (norm["id"],)).fetchone():
-                raise ValueError(f"unknown stage group {norm['id']!r}")
-        elif norm["kind"] == "user" and not conn.execute(
-            "select 1 from principal where principal_id = %s and not is_service", (norm["id"],)
-        ).fetchone():
-            raise ValueError(f"unknown stage user {norm['id']!r}")
-        stages.append(norm)
+    stages = validate_target_list(
+        conn,
+        raw_stages,
+        allowed_kinds=VALID_STAGE_KINDS,
+        min_items=0,
+        max_items=4,
+        id_optional_kinds=("owner",),
+        entity_prefix="stage",
+        list_name="enable_stages",
+    )
     reminder_hours = int(policy.get("reminder_hours", 24))
     ttl_hours = int(policy.get("ttl_hours", 168))
     if not (1 <= reminder_hours <= 720):
@@ -679,33 +641,7 @@ def validate_approval_policy(conn, policy: dict[str, Any]) -> dict[str, Any]:
 
 
 def principal_matches_target(conn, principal_id: str, target: dict[str, Any], owners: list[dict[str, Any]]) -> bool:
-    kind = target.get("kind")
-    tid = str(target.get("id") or "")
-    if kind == "owner":
-        return any(principal_matches_target(conn, principal_id, o, owners) for o in owners)
-    if kind == "user":
-        return principal_id == tid
-    if kind == "group":
-        return (
-            conn.execute(
-                "select 1 from principal_group where principal_id = %s and group_id = %s",
-                (principal_id, tid),
-            ).fetchone()
-            is not None
-        )
-    if kind == "permission":
-        if tid not in PERMISSION_BY_ID:
-            return False
-        return can(conn, principal_id, tid)
-    if kind == "role":
-        return (
-            conn.execute(
-                "select 1 from principal_permission where principal_id = %s and role_id = %s limit 1",
-                (principal_id, tid),
-            ).fetchone()
-            is not None
-        )
-    return False
+    return _stage_matches_target(conn, principal_id, target, owners=owners)
 
 
 def is_feature_owner(conn, principal_id: str, flag: dict[str, Any]) -> bool:
@@ -714,43 +650,7 @@ def is_feature_owner(conn, principal_id: str, flag: dict[str, Any]) -> bool:
 
 
 def resolve_target_principals(conn, target: dict[str, Any], owners: list[dict[str, Any]]) -> list[str]:
-    """Return active non-service principal_ids matching a stage target (for notifications)."""
-    kind = target.get("kind")
-    tid = str(target.get("id") or "")
-    if kind == "owner":
-        found: set[str] = set()
-        for o in owners:
-            found.update(resolve_target_principals(conn, o, owners))
-        return sorted(found)
-    if kind == "user":
-        row = conn.execute(
-            "select principal_id from principal where principal_id = %s and active and not is_service",
-            (tid,),
-        ).fetchone()
-        return [row["principal_id"]] if row else []
-    if kind == "group":
-        rows = conn.execute(
-            """
-            select pg.principal_id from principal_group pg
-            join principal p on p.principal_id = pg.principal_id
-            where pg.group_id = %s and p.active and not p.is_service
-            """,
-            (tid,),
-        ).fetchall()
-        return sorted({r["principal_id"] for r in rows})
-    if kind == "permission":
-        rows = conn.execute(
-            "select distinct principal_id from principal_permission where permission = %s and scope_id = '*'",
-            (tid,),
-        ).fetchall()
-        return sorted({r["principal_id"] for r in rows})
-    if kind == "role":
-        rows = conn.execute(
-            "select distinct principal_id from principal_permission where role_id = %s",
-            (tid,),
-        ).fetchall()
-        return sorted({r["principal_id"] for r in rows})
-    return []
+    return _stage_resolve_principals(conn, target, owners=owners)
 
 
 def can_decide_feature_stage(
@@ -759,36 +659,16 @@ def can_decide_feature_stage(
     flag: dict[str, Any],
     principal_id: str,
 ) -> tuple[bool, str | None]:
-    person = conn.execute(
-        "select active, is_service from principal where principal_id = %s",
-        (principal_id,),
-    ).fetchone()
-    if not person or not person.get("active", True) or person.get("is_service"):
-        return False, "account is inactive"
-    if req_row.get("status") != "pending":
-        return False, f"request is already {req_row.get('status')}"
-    stages = req_row.get("stages") or []
-    idx = int(req_row.get("current_stage") or 0)
-    if idx >= len(stages):
-        return False, "request has no pending stage"
-
-    stage = stages[idx]
     policy = flag.get("approval_policy") or DEFAULT_APPROVAL_POLICY
-    allow_self = bool(policy.get("allow_owner_self_approve", True))
-
-    prior_deciders = {s.get("decided_by") for s in stages[:idx] if s.get("decided_by")}
-    if principal_id in prior_deciders:
-        return False, "separation of duties: you already decided an earlier stage"
-    if principal_id == req_row.get("requested_by") and not (
-        allow_self and idx == 0 and len(stages) == 1 and stage.get("kind") == "owner"
-    ):
-        return False, "separation of duties: requester cannot approve their own feature change"
-
-    owners = flag.get("owners") or []
-    if not principal_matches_target(conn, principal_id, stage, owners):
-        label = stage.get("label") or stage.get("id") or stage.get("kind") or "approver"
-        return False, f"stage requires {label} authority"
-    return True, None
+    return can_decide_staged_request(
+        conn,
+        req_row,
+        principal_id,
+        allow_self_approve=bool(policy.get("allow_owner_self_approve", True)),
+        self_approve_owner_only=True,
+        owners=flag.get("owners") or [],
+        self_deny_msg="separation of duties: requester cannot approve their own feature change",
+    )
 
 
 def publish_features_changed(conn) -> None:

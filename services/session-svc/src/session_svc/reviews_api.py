@@ -535,7 +535,6 @@ def build_reviews_router(db: Database) -> APIRouter:
         """Ask an agent for the edits that settle these comments."""
         from psycopg.errors import UniqueViolation
 
-        _reject_nul(space_id, artifact_id, body.model_dump())
         wanted = list(dict.fromkeys(body.comment_ids))
         with db.tx() as conn:
             space, _mem, art, mine = viewer_artifact(conn, space_id, artifact_id, body.actor)
@@ -641,7 +640,6 @@ def build_reviews_router(db: Database) -> APIRouter:
     @router.get("/v1/spaces/{space_id}/artifacts/{artifact_id}/reviews")
     def list_reviews(space_id: str, artifact_id: str, viewer: str, _=EdgeOrCoreCaller) -> list[dict]:
         """The latest requests to apply comments to this document, newest first."""
-        _reject_nul(space_id, artifact_id, viewer)
         with db.tx() as conn:
             space, mem, art, mine = viewer_artifact(conn, space_id, artifact_id, viewer)
             since = mem["joined_epoch"] if space["kind"] == "private" else 0
@@ -655,13 +653,11 @@ def build_reviews_router(db: Database) -> APIRouter:
 
     @router.get("/v1/spaces/{space_id}/reviews/{review_id}")
     def get_review(space_id: str, review_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict:
-        _reject_nul(space_id, review_id, viewer)
         with db.tx() as conn:
             return _shown(conn, _visible(conn, space_id, review_id, viewer)[0])
 
     @router.post("/v1/spaces/{space_id}/reviews/{review_id}/cancel")
     def cancel_review(space_id: str, review_id: str, body: ActorIn, _=EdgeOrCoreCaller) -> dict:
-        _reject_nul(space_id, review_id, body.actor)
         with db.tx() as conn:
             preview, *_ = _visible(conn, space_id, review_id, body.actor, lock=False)
             if preview["requested_by"] != body.actor:
@@ -704,7 +700,6 @@ def build_reviews_router(db: Database) -> APIRouter:
         """Put the same edits into the newest version, after somebody else saved one first. Edits that no longer fit are refused."""
         from psycopg.errors import UniqueViolation
 
-        _reject_nul(space_id, review_id, body.actor)
         with db.tx() as conn:
             preview, *_ = _visible(conn, space_id, review_id, body.actor, lock=False)
             # Lock the document series before locking artifact_review to match apply_comments and prevent deadlocks.
@@ -843,7 +838,6 @@ def build_reviews_router(db: Database) -> APIRouter:
     @router.post("/v1/reviews/{review_id}/apply-text")
     def apply_stored_text(review_id: str, body: TextIn, _=EdgeOrCoreCaller) -> dict:
         """Make the edits in a text file whose bytes the edge holds, and give back the new text to store."""
-        _reject_nul(review_id, body.content)
         with db.tx() as conn:
             r = _claimed(conn, review_id, body.attempt)
             art = conn.execute("select * from artifact where artifact_id = %s", (r["artifact_id"],)).fetchone()
@@ -874,7 +868,6 @@ def build_reviews_router(db: Database) -> APIRouter:
     @router.post("/v1/reviews/{review_id}/applied")
     def review_applied(review_id: str, body: AppliedIn, _=EdgeOrCoreCaller) -> dict:
         """The edge wrote the edits into a file (``file``), or found that none fit, or couldn't open it (``error``)."""
-        _reject_nul(review_id, body.model_dump())
         with db.tx() as conn:
             r = _claimed(conn, review_id, body.attempt)
             changes = [c.model_dump() for c in body.changes if c.comment_id in r["comment_ids"]]
@@ -893,7 +886,6 @@ def build_reviews_router(db: Database) -> APIRouter:
         ``file`` is set when the document is a stored file; its bytes are ``content``. Refused with ``newer_version`` when
         somebody saved one first, unless the person has seen that and chosen to ``overwrite``.
         """
-        _reject_nul(space_id, artifact_id, body.model_dump())
         with db.tx() as conn:
             space, mem, art, mine = viewer_artifact(conn, space_id, artifact_id, body.actor)
             if space.get("archived_at") is not None:
@@ -926,7 +918,6 @@ def build_reviews_router(db: Database) -> APIRouter:
     @router.post("/v1/spaces/{space_id}/artifacts/{artifact_id}/compare")
     def compare_draft(space_id: str, artifact_id: str, body: CompareIn, _=EdgeOrCoreCaller) -> dict:
         """The difference between a saved version (left) and text somebody hasn't saved yet (right)."""
-        _reject_nul(space_id, artifact_id, body.model_dump())
         with db.tx() as conn:
             _s, _m, art, _mine = viewer_artifact(conn, space_id, artifact_id, body.viewer)
             saved = art["inline_content"]
@@ -960,7 +951,6 @@ def build_reviews_router(db: Database) -> APIRouter:
     @router.get("/v1/spaces/{space_id}/artifacts/{artifact_id}/source-documents")
     def source_documents(space_id: str, artifact_id: str, viewer: str, _=EdgeOrCoreCaller) -> list[dict]:
         """Documents in the room that a PDF was probably made from: same name, a type whose text can be changed."""
-        _reject_nul(space_id, artifact_id, viewer)
         with db.tx() as conn:
             space, mem, art, mine = viewer_artifact(conn, space_id, artifact_id, viewer)
             since = mem["joined_epoch"] if space["kind"] == "private" else 0

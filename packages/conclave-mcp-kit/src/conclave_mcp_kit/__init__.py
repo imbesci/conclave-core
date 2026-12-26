@@ -11,7 +11,8 @@
 
 from .artifacts import ArtifactStore
 from .auth import TaskTokenVerifier, current_claims
-from .core_client import CoreClient
+from .changes import ChangeLogSpec, poll_change_log, prune_change_log, start_poll_loop
+from .core_client import CoreClient, service_headers
 from .guard import Guard
 from .results import labeled_result, refused, text_result
 from .server import build_server, serve
@@ -19,6 +20,7 @@ from .stores import labeled_tx
 
 __all__ = [
     "ArtifactStore",
+    "ChangeLogSpec",
     "CoreClient",
     "Guard",
     "TaskTokenVerifier",
@@ -26,7 +28,11 @@ __all__ = [
     "current_claims",
     "labeled_result",
     "labeled_tx",
+    "poll_change_log",
+    "prune_change_log",
     "refused",
     "serve",
+    "service_headers",
+    "start_poll_loop",
     "text_result",
 ]

@@ -27,9 +27,8 @@ import json
 import logging
 import re
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any, Literal
-from zoneinfo import ZoneInfo
 
 from conclave_db import Database
 from conclave_labels import label_set_readable
@@ -74,70 +73,7 @@ _BRIDGED_DOMAIN_KINDS = {
 }
 
 
-# ---------------------------------------------------------------- cron helper
-
-
-def _expand_cron_field(field: str, lo: int, hi: int, *, is_dow: bool = False) -> set[int]:
-    vals: set[int] = set()
-    for part in field.split(","):
-        step = 1
-        base = part
-        if "/" in part:
-            base, s_str = part.split("/", 1)
-            step = int(s_str)
-        if base == "*":
-            a, b = lo, hi
-        elif "-" in base:
-            a_s, b_s = base.split("-", 1)
-            a, b = int(a_s), int(b_s)
-        else:
-            v = int(base)
-            a, b = v, v
-        for v in range(a, b + 1, step):
-            vals.add(0 if (is_dow and v == 7) else v)
-    return vals
-
-
-def next_cron_time(expr: str, tz_name: str = "America/New_York", *, after: datetime | None = None) -> datetime:
-    """Compute the next UTC datetime strictly after ``after`` matching a 5-field cron expression."""
-    parts = expr.strip().split()
-    if len(parts) != 5:
-        raise ValueError(f"invalid cron expression: {expr!r}")
-    minutes = _expand_cron_field(parts[0], 0, 59)
-    hours = _expand_cron_field(parts[1], 0, 23)
-    doms = _expand_cron_field(parts[2], 1, 31)
-    months = _expand_cron_field(parts[3], 1, 12)
-    dows = _expand_cron_field(parts[4], 0, 7, is_dow=True)
-    dom_any = parts[2] == "*"
-    dow_any = parts[4] == "*"
-
-    tz = ZoneInfo(tz_name or "America/New_York")
-    base = (after or datetime.now(UTC)).astimezone(tz).replace(second=0, microsecond=0) + timedelta(minutes=1)
-    limit = base + timedelta(days=366)
-    cur = base
-    while cur < limit:
-        if cur.month not in months:
-            if cur.month == 12:
-                cur = cur.replace(year=cur.year + 1, month=1, day=1, hour=0, minute=0)
-            else:
-                cur = cur.replace(month=cur.month + 1, day=1, hour=0, minute=0)
-            continue
-        cron_dow = (cur.weekday() + 1) % 7
-        dom_match = cur.day in doms
-        dow_match = cron_dow in dows
-        day_ok = (dom_match and dow_match) if (dom_any or dow_any) else (dom_match or dow_match)
-        if not day_ok:
-            cur = (cur + timedelta(days=1)).replace(hour=0, minute=0)
-            continue
-        if cur.hour not in hours:
-            cur = (cur + timedelta(hours=1)).replace(minute=0)
-            continue
-        if cur.minute not in minutes:
-            cur = cur + timedelta(minutes=1)
-            continue
-        return cur.astimezone(UTC)
-    raise ValueError(f"cron expression {expr!r} has no firing time within 366 days")
-
+from .cron import next_cron_time
 
 # ---------------------------------------------------------------- JSON path & matching helpers
 

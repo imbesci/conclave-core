@@ -499,6 +499,7 @@ version = "0.1.0"
 source = { editable = "packages/conclave-policy" }
 dependencies = [
     { name = "cedarpy" },
+    { name = "conclave-contracts" },
     { name = "conclave-db" },
     { name = "conclave-labels" },
 ]
@@ -506,6 +507,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "cedarpy", specifier = ">=4.1" },
+    { name = "conclave-contracts", editable = "packages/conclave-contracts" },
     { name = "conclave-db", editable = "packages/conclave-db" },
     { name = "conclave-labels", editable = "packages/conclave-labels" },
 ]

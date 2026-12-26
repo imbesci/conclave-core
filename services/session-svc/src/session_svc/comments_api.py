@@ -120,7 +120,6 @@ def for_agent(comment: dict) -> dict:
 def build_comments_router(db: Database) -> APIRouter:
     from .artifacts_api import (
         _has_visible_text,
-        _reject_nul,
         _validate_flat_anchor,
         effective_render_mode,
         viewer_artifact,
@@ -178,7 +177,6 @@ def build_comments_router(db: Database) -> APIRouter:
 
     @router.get("/v1/spaces/{space_id}/artifacts/{artifact_id}/comments")
     def list_comments(space_id: str, artifact_id: str, viewer: str, _=EdgeOrCoreCaller) -> list[dict]:
-        _reject_nul(space_id, artifact_id, viewer)
         with db.tx() as conn:
             space, mem, art, mine = viewer_artifact(conn, space_id, artifact_id, viewer)
             min_epoch = mem["joined_epoch"] if space["kind"] == "private" else 0
@@ -189,7 +187,6 @@ def build_comments_router(db: Database) -> APIRouter:
 
     @router.post("/v1/spaces/{space_id}/artifacts/{artifact_id}/comments", status_code=201)
     def add_comment(space_id: str, artifact_id: str, body: ArtifactCommentIn, _=EdgeOrCoreCaller) -> dict:
-        _reject_nul(space_id, artifact_id, body.author, body.body, body.anchor, body.reply_to)
         if not _has_visible_text(body.body):
             raise HTTPException(400, "comment body cannot be empty")
         with db.tx() as conn:
@@ -251,7 +248,6 @@ def build_comments_router(db: Database) -> APIRouter:
         """Resolve or reopen a comment, or change the words of your own."""
         if (body.status is None) == (body.body is None):
             raise HTTPException(400, "send either a status or new text")
-        _reject_nul(space_id, artifact_id, comment_id, body.actor, body.body)
         if body.body is not None and not _has_visible_text(body.body):
             raise HTTPException(400, "comment body cannot be empty")
         with db.tx() as conn:
@@ -302,7 +298,6 @@ def build_comments_router(db: Database) -> APIRouter:
     @router.delete("/v1/spaces/{space_id}/artifacts/{artifact_id}/comments/{comment_id}")
     def delete_comment(space_id: str, artifact_id: str, comment_id: str, actor: str, _=EdgeOrCoreCaller) -> dict:
         """Take back your own comment. Its replies stay, under a note that the comment was deleted."""
-        _reject_nul(space_id, artifact_id, comment_id, actor)
         with db.tx() as conn:
             space, mem, art, mine = viewer_artifact(conn, space_id, artifact_id, actor)
             c = _one(conn, space, art, mem, mine, comment_id)

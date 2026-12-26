@@ -35,8 +35,14 @@ from .compliance import expire_wall_crossings, has_active_wall_crossing
 from .features import is_feature_enabled
 from .jobs import periodic
 from .notify import notify
-from .permissions import BY_ID as PERMISSION_BY_ID
 from .permissions import can, permission_scopes
+from .stage_approval import (
+    can_decide_staged_request,
+    principal_matches_target,
+    resolve_target_principals,
+    validate_target_list,
+)
+from .viewer_access import require_active_principal
 
 log = logging.getLogger(__name__)
 
@@ -184,8 +190,6 @@ def ensure_builtin_library_calculators(conn) -> None:
 
 
 def require_active_human(conn, principal_id: str) -> dict[str, Any]:
-    from .viewer_access import require_active_principal
-
     try:
         person = require_active_principal(conn, principal_id)
     except HTTPException as exc:
@@ -757,36 +761,16 @@ def summarize_calculator_diff(
 
 
 def validate_promotion_stages(conn, stages: list[dict[str, Any]]) -> list[dict[str, str]]:
-    if not isinstance(stages, list) or len(stages) < 1 or len(stages) > 4:
-        raise ValueError("stages must be a list of 1 to 4 approval stages")
-    out: list[dict[str, str]] = []
-    for raw in stages:
-        if not isinstance(raw, dict):
-            raise TypeError("each stage must be an object")
-        kind = str(raw.get("kind") or "").strip().lower()
-        if kind not in VALID_STAGE_KINDS:
-            raise ValueError(f"invalid stage kind {kind!r} (expected one of {', '.join(VALID_STAGE_KINDS)})")
-        tid = str(raw.get("id") or "").strip()
-        label = clean_single_line(str(raw.get("label") or ""), 80)
-        if kind != "room_peer" and not tid:
-            raise ValueError(f"stage kind {kind!r} requires a non-empty id")
-        if kind == "permission" and tid not in PERMISSION_BY_ID:
-            raise ValueError(f"unknown permission {tid!r}")
-        if kind == "role" and not conn.execute("select 1 from access_role where role_id = %s", (tid,)).fetchone():
-            raise ValueError(f"unknown role {tid!r}")
-        if kind == "group" and not conn.execute("select 1 from acg_group where group_id = %s", (tid,)).fetchone():
-            raise ValueError(f"unknown group {tid!r}")
-        if kind == "user" and not conn.execute(
-            "select 1 from principal where principal_id = %s and not is_service", (tid,)
-        ).fetchone():
-            raise ValueError(f"unknown user {tid!r}")
-        item: dict[str, str] = {"kind": kind}
-        if tid:
-            item["id"] = tid
-        if label:
-            item["label"] = label
-        out.append(item)
-    return out
+    return validate_target_list(
+        conn,
+        stages,
+        allowed_kinds=VALID_STAGE_KINDS,
+        min_items=1,
+        max_items=4,
+        id_optional_kinds=("room_peer",),
+        label_clean=lambda s: clean_single_line(s, 80),
+        list_name="stages",
+    )
 
 
 def resolve_approval_policy(conn, target_scope: str, target_division_id: str | None = None) -> dict[str, Any]:
@@ -840,48 +824,14 @@ def principal_matches_promotion_stage(
     stage: dict[str, Any],
     req_row: dict[str, Any],
 ) -> bool:
-    kind = stage.get("kind")
-    tid = str(stage.get("id") or "")
-    div_ctx = _stage_division_context(conn, req_row)
-    if kind == "user":
-        return principal_id == tid
-    if kind == "group":
-        return (
-            conn.execute(
-                "select 1 from principal_group where principal_id = %s and group_id = %s",
-                (principal_id, tid),
-            ).fetchone()
-            is not None
-        )
-    if kind == "permission":
-        if tid not in PERMISSION_BY_ID:
-            return False
-        return bool(can(conn, principal_id, tid, division_id=div_ctx))
-    if kind == "role":
-        scope_ids = ["*"] + ([div_ctx] if div_ctx else [])
-        return (
-            conn.execute(
-                """
-                select 1 from principal_permission
-                where principal_id = %s and role_id = %s and scope_id = any(%s::text[])
-                limit 1
-                """,
-                (principal_id, tid, scope_ids),
-            ).fetchone()
-            is not None
-        )
-    if kind == "room_peer":
-        sp_id = req_row.get("target_space_id")
-        if not sp_id:
-            return False
-        return (
-            conn.execute(
-                "select 1 from space_member where space_id = %s and principal_id = %s",
-                (sp_id, principal_id),
-            ).fetchone()
-            is not None
-        )
-    return False
+    return principal_matches_target(
+        conn,
+        principal_id,
+        stage,
+        division_id=_stage_division_context(conn, req_row),
+        space_id=req_row.get("target_space_id"),
+        scoped_roles=True,
+    )
 
 
 def resolve_promotion_stage_principals(
@@ -889,63 +839,13 @@ def resolve_promotion_stage_principals(
     stage: dict[str, Any],
     req_row: dict[str, Any],
 ) -> list[str]:
-    kind = stage.get("kind")
-    tid = str(stage.get("id") or "")
-    div_ctx = _stage_division_context(conn, req_row)
-    scope_ids = ["*"] + ([div_ctx] if div_ctx else [])
-    if kind == "user":
-        row = conn.execute(
-            "select principal_id from principal where principal_id = %s and active and not is_service", (tid,)
-        ).fetchone()
-        return [row["principal_id"]] if row else []
-    if kind == "group":
-        rows = conn.execute(
-            """
-            select pg.principal_id from principal_group pg
-            join principal p on p.principal_id = pg.principal_id
-            where pg.group_id = %s and p.active and not p.is_service
-            """,
-            (tid,),
-        ).fetchall()
-        return sorted({r["principal_id"] for r in rows})
-    if kind == "permission":
-        rows = conn.execute(
-            """
-            select distinct pp.principal_id
-            from principal_permission pp
-            join principal p on p.principal_id = pp.principal_id
-            where pp.permission = %s and pp.scope_id = any(%s::text[])
-              and p.active and not p.is_service
-            """,
-            (tid, scope_ids),
-        ).fetchall()
-        return sorted({r["principal_id"] for r in rows})
-    if kind == "role":
-        rows = conn.execute(
-            """
-            select distinct pp.principal_id
-            from principal_permission pp
-            join principal p on p.principal_id = pp.principal_id
-            where pp.role_id = %s and pp.scope_id = any(%s::text[])
-              and p.active and not p.is_service
-            """,
-            (tid, scope_ids),
-        ).fetchall()
-        return sorted({r["principal_id"] for r in rows})
-    if kind == "room_peer":
-        sp_id = req_row.get("target_space_id")
-        if not sp_id:
-            return []
-        rows = conn.execute(
-            """
-            select sm.principal_id from space_member sm
-            join principal p on p.principal_id = sm.principal_id
-            where sm.space_id = %s and p.active and not p.is_service
-            """,
-            (sp_id,),
-        ).fetchall()
-        return sorted({r["principal_id"] for r in rows})
-    return []
+    return resolve_target_principals(
+        conn,
+        stage,
+        division_id=_stage_division_context(conn, req_row),
+        space_id=req_row.get("target_space_id"),
+        scoped_roles=True,
+    )
 
 
 def can_decide_promotion_stage(
@@ -953,33 +853,18 @@ def can_decide_promotion_stage(
     req_row: dict[str, Any],
     principal_id: str,
 ) -> tuple[bool, str | None]:
-    person = conn.execute(
-        "select active, is_service from principal where principal_id = %s",
-        (principal_id,),
-    ).fetchone()
-    if not person or not person.get("active", True) or person.get("is_service"):
-        return False, "account is inactive"
-    if req_row.get("status") != "pending":
-        return False, f"request is already {req_row.get('status')}"
-    stages = req_row.get("stages") or []
-    idx = int(req_row.get("current_stage") or 0)
-    if idx >= len(stages):
-        return False, "request has no pending stage"
-
-    stage = stages[idx]
-    prior_deciders = {s.get("decided_by") for s in stages[:idx] if s.get("decided_by")}
-    if principal_id in prior_deciders:
-        return False, "separation of duties: you already decided an earlier stage"
-
-    # M6: Read snapshotted allow_self_approve from the request row itself (never mutable live policy).
-    allow_self = bool(req_row.get("allow_self_approve", False))
-    if principal_id == req_row.get("requested_by") and not (allow_self and idx == 0 and len(stages) == 1):
-        return False, "separation of duties: requester cannot approve their own calculator promotion"
-
-    if not principal_matches_promotion_stage(conn, principal_id, stage, req_row):
-        label = stage.get("label") or stage.get("id") or stage.get("kind") or "approver"
-        return False, f"stage requires {label} authority"
-    return True, None
+    # Separation of duties: always read allow_self_approve from the request snapshot, never the live policy,
+    # so changing the policy later cannot retroactively let a requester self-approve an in-flight promotion.
+    return can_decide_staged_request(
+        conn,
+        req_row,
+        principal_id,
+        allow_self_approve=bool(req_row.get("allow_self_approve", False)),
+        division_id=_stage_division_context(conn, req_row),
+        space_id=req_row.get("target_space_id"),
+        scoped_roles=True,
+        self_deny_msg="separation of duties: requester cannot approve their own calculator promotion",
+    )
 
 
 def notify_promotion_stage_in_tx(

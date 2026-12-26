@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from . import calculator_library as lib
 from . import scenario_model as sm
 from . import scenario_words as words
+from .calculator_library import require_active_human
 from .config_api import check_tool_policy_allowed
 from .features import is_feature_enabled
 from .helpers import _principal
@@ -28,7 +29,6 @@ from .scenarios_api import (
     SCENARIO_KIND,
     _check_and_enrich_agent_sources,
     _insert_scenario_version,
-    _reject_nul,
     _require_active_task,
     _require_viewer_scenario,
     _require_viewer_space,
@@ -37,6 +37,7 @@ from .scenarios_api import (
     _serialize_scenario,
     _visible_versions,
 )
+from .stage_approval import CancelRequestIn, NotifyReminderIn, WorkflowBindIn, advance_stage_decision
 from .uploads import _division_upload_labels
 from .viewer_access import room_scope
 
@@ -124,17 +125,9 @@ class PromotionDecisionIn(BaseModel):
     reviewed_sha256: str | None = Field(default=None, max_length=128)
 
 
-class PromotionCancelIn(BaseModel):
-    actor: str = Field(min_length=1, max_length=120)
-    reason: str = Field(default="", max_length=500)
-
-
-class PromotionBindWorkflowIn(BaseModel):
-    workflow_id: str = Field(min_length=1, max_length=200)
-
-
-class PromotionNotifyIn(BaseModel):
-    reminder: bool = False
+PromotionCancelIn = CancelRequestIn
+PromotionBindWorkflowIn = WorkflowBindIn
+PromotionNotifyIn = NotifyReminderIn
 
 
 class ApprovalPolicyStageIn(BaseModel):
@@ -599,9 +592,8 @@ def build_calculator_library_router(db: Database) -> APIRouter:
         include_archived: bool = False,
         _=EdgeOrCoreCaller,
     ) -> dict[str, Any]:
-        _reject_nul(viewer, scope, q)
         with db.tx() as conn:
-            person = lib.require_active_human(conn, viewer)
+            person = require_active_human(conn, viewer)
             lib.require_calculators_enabled(conn, viewer)
             lib.ensure_builtin_library_calculators(conn)
             v_divs = lib.viewer_divisions(conn, viewer, person)
@@ -713,9 +705,8 @@ def build_calculator_library_router(db: Database) -> APIRouter:
     @router.get("/v1/calculators/targets")
     def list_calculator_targets(viewer: str, _=EdgeOrCoreCaller) -> dict[str, Any]:
         """M10: Lightweight endpoint returning eligible promotion targets and feature flags without loading library docs."""
-        _reject_nul(viewer)
         with db.tx() as conn:
-            person = lib.require_active_human(conn, viewer)
+            person = require_active_human(conn, viewer)
             lib.require_calculators_enabled(conn, viewer)
             v_divs = lib.viewer_divisions(conn, viewer, person)
             v_groups = set(groups_of(conn, viewer))
@@ -737,9 +728,8 @@ def build_calculator_library_router(db: Database) -> APIRouter:
     @router.post("/v1/calculators/validate")
     def validate_calculator_draft(body: CalculatorValidateIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
         """Dry-run validation + plain-English workings + test-case evaluation for the visual builder."""
-        _reject_nul(body.actor, body.document, body.test_cases)
         with db.tx() as conn:
-            lib.require_active_human(conn, body.actor)
+            require_active_human(conn, body.actor)
             lib.require_calculators_enabled(conn, body.actor)
             raw_doc = lib.strip_room_provenance(body.document)
             try:
@@ -780,26 +770,12 @@ def build_calculator_library_router(db: Database) -> APIRouter:
     @router.post("/v1/calculators", status_code=201)
     def create_personal_calculator(body: LibraryCalculatorCreateIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
         """Create a new personal-only calculator (Layer 1: scope='personal', agent_discoverable=false)."""
-        _reject_nul(
-            body.actor,
-            body.slug,
-            body.title,
-            body.description,
-            body.when_to_use,
-            body.category,
-            body.tags,
-            body.document,
-            body.from_calc_id,
-            body.from_scenario_id,
-            body.test_cases,
-            body.change_note,
-        )
         sources_given = sum(x is not None for x in (body.document, body.from_calc_id, body.from_scenario_id))
         if sources_given != 1:
             raise HTTPException(400, "provide exactly one of document, from_calc_id, or from_scenario_id")
 
         with db.tx() as conn:
-            person = lib.require_active_human(conn, body.actor)
+            person = require_active_human(conn, body.actor)
             lib.require_calculators_enabled(conn, body.actor)
             lib.require_user_authoring_enabled(conn, body.actor)
             lib.ensure_builtin_library_calculators(conn)
@@ -941,9 +917,8 @@ def build_calculator_library_router(db: Database) -> APIRouter:
 
     @router.get("/v1/calculators/approval-policies")
     def list_approval_policies(viewer: str, _=EdgeOrCoreCaller) -> list[dict[str, Any]]:
-        _reject_nul(viewer)
         with db.tx() as conn:
-            lib.require_active_human(conn, viewer)
+            require_active_human(conn, viewer)
             lib.require_calculators_enabled(conn, viewer)
             # Low: Restrict approval policy listing to principals with calculator/policy governance permissions.
             scopes = (
@@ -970,9 +945,8 @@ def build_calculator_library_router(db: Database) -> APIRouter:
         body: ApprovalPolicyPutIn,
         _=EdgeOrCoreCaller,
     ) -> dict[str, Any]:
-        _reject_nul(body.actor, body.division_id, body.model_dump())
         with db.tx() as conn:
-            lib.require_active_human(conn, body.actor)
+            require_active_human(conn, body.actor)
             lib.require_calculators_enabled(conn, body.actor)
             if body.division_id and target_scope != "division":
                 raise HTTPException(400, "division_id override is only valid for target_scope='division'")
@@ -1041,9 +1015,8 @@ def build_calculator_library_router(db: Database) -> APIRouter:
 
     @router.get("/v1/calculators/{calc_id}")
     def get_library_calculator(calc_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict[str, Any]:
-        _reject_nul(calc_id, viewer)
         with db.tx() as conn:
-            person = lib.require_active_human(conn, viewer)
+            person = require_active_human(conn, viewer)
             lib.require_calculators_enabled(conn, viewer)
             lib.ensure_builtin_library_calculators(conn)
             calc = conn.execute("select * from calculator_def where calc_id = %s", (calc_id,)).fetchone()
@@ -1063,18 +1036,8 @@ def build_calculator_library_router(db: Database) -> APIRouter:
     def patch_library_calculator(
         calc_id: str, body: LibraryCalculatorPatchIn, _=EdgeOrCoreCaller
     ) -> dict[str, Any]:
-        _reject_nul(
-            calc_id,
-            body.actor,
-            body.slug,
-            body.title,
-            body.description,
-            body.when_to_use,
-            body.category,
-            body.tags,
-        )
         with db.tx() as conn:
-            person = lib.require_active_human(conn, body.actor)
+            person = require_active_human(conn, body.actor)
             lib.require_calculators_enabled(conn, body.actor)
             calc = conn.execute("select * from calculator_def where calc_id = %s for update", (calc_id,)).fetchone()
             if not calc or not lib.can_read_calculator(
@@ -1183,19 +1146,8 @@ def build_calculator_library_router(db: Database) -> APIRouter:
         calc_id: str, body: LibraryCalculatorVersionIn, _=EdgeOrCoreCaller
     ) -> dict[str, Any]:
         """Save a new version on a personal calculator (atomically with optional metadata; shared calcs update via approval)."""
-        _reject_nul(
-            calc_id,
-            body.actor,
-            body.document,
-            body.test_cases,
-            body.change_note,
-            body.slug,
-            body.when_to_use,
-            body.category,
-            body.tags,
-        )
         with db.tx() as conn:
-            person = lib.require_active_human(conn, body.actor)
+            person = require_active_human(conn, body.actor)
             lib.require_calculators_enabled(conn, body.actor)
             lib.require_user_authoring_enabled(conn, body.actor)
             calc = conn.execute("select * from calculator_def where calc_id = %s for update", (calc_id,)).fetchone()
@@ -1314,9 +1266,8 @@ def build_calculator_library_router(db: Database) -> APIRouter:
 
     @router.delete("/v1/calculators/{calc_id}")
     def archive_library_calculator(calc_id: str, actor: str, _=EdgeOrCoreCaller) -> dict[str, Any]:
-        _reject_nul(calc_id, actor)
         with db.tx() as conn:
-            person = lib.require_active_human(conn, actor)
+            person = require_active_human(conn, actor)
             lib.require_calculators_enabled(conn, actor)
             calc = conn.execute("select * from calculator_def where calc_id = %s for update", (calc_id,)).fetchone()
             if not calc or not lib.can_read_calculator(
@@ -1347,9 +1298,8 @@ def build_calculator_library_router(db: Database) -> APIRouter:
         calc_id: str, body: CalculatorInstantiateIn, _=EdgeOrCoreCaller
     ) -> dict[str, Any]:
         """Instantiate any visible library calculator into a room (allowed whenever `calculators` is ON; personal requires authoring ON)."""
-        _reject_nul(calc_id, body.actor, body.space_id, body.title)
         with db.tx() as conn:
-            person = lib.require_active_human(conn, body.actor)
+            person = require_active_human(conn, body.actor)
             lib.require_calculators_enabled(conn, body.actor, space_id=body.space_id)
             lib.ensure_builtin_library_calculators(conn)
             calc = conn.execute(
@@ -1427,21 +1377,8 @@ def build_calculator_library_router(db: Database) -> APIRouter:
         calc_id: str, body: PromotionCreateIn, _=EdgeOrCoreCaller
     ) -> dict[str, Any]:
         """Submit a frozen calculator snapshot for Temporal multi-stage approval to a broader scope."""
-        _reject_nul(
-            calc_id,
-            body.actor,
-            body.target_space_id,
-            body.target_group_id,
-            body.target_division_id,
-            body.target_slug,
-            body.target_calc_id,
-            body.when_to_use,
-            body.category,
-            body.tags,
-            body.rationale,
-        )
         with db.tx() as conn:
-            person = lib.require_active_human(conn, body.actor)
+            person = require_active_human(conn, body.actor)
             lib.require_calculators_enabled(conn, body.actor, space_id=body.target_space_id)
             # M2: Gate ALL promotion requests (including enable_discovery) behind calculators.user_authoring.
             lib.require_user_authoring_enabled(conn, body.actor, space_id=body.target_space_id)
@@ -1752,9 +1689,8 @@ def build_calculator_library_router(db: Database) -> APIRouter:
 
     @router.get("/v1/calculator-promotions/pending-count")
     def pending_promotion_count(viewer: str, _=EdgeOrCoreCaller) -> dict[str, int]:
-        _reject_nul(viewer)
         with db.tx() as conn:
-            lib.require_active_human(conn, viewer)
+            require_active_human(conn, viewer)
             if not is_feature_enabled(conn, "calculators", viewer):
                 return {"count": 0}
             # M10: Load only lightweight metadata columns (no document_snapshot).
@@ -1777,9 +1713,8 @@ def build_calculator_library_router(db: Database) -> APIRouter:
         status: str | None = None,
         _=EdgeOrCoreCaller,
     ) -> list[dict[str, Any]]:
-        _reject_nul(viewer, status)
         with db.tx() as conn:
-            lib.require_active_human(conn, viewer)
+            require_active_human(conn, viewer)
             lib.require_calculators_enabled(conn, viewer)
             params: list[Any] = []
             where = ""
@@ -1812,9 +1747,8 @@ def build_calculator_library_router(db: Database) -> APIRouter:
 
     @router.get("/v1/calculator-promotions/{request_id}")
     def get_promotion(request_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict[str, Any]:
-        _reject_nul(request_id, viewer)
         with db.tx() as conn:
-            lib.require_active_human(conn, viewer)
+            require_active_human(conn, viewer)
             lib.require_calculators_enabled(conn, viewer)
             row = conn.execute(
                 """
@@ -1837,9 +1771,8 @@ def build_calculator_library_router(db: Database) -> APIRouter:
     def decide_promotion(
         request_id: str, body: PromotionDecisionIn, _=EdgeOrCoreCaller
     ) -> dict[str, Any]:
-        _reject_nul(request_id, body.principal_id, body.reason, body.reviewed_sha256)
         with db.tx() as conn:
-            lib.require_active_human(conn, body.principal_id)
+            require_active_human(conn, body.principal_id)
             lib.require_calculators_enabled(conn, body.principal_id)
             row = conn.execute(
                 "select * from calculator_promotion_request where request_id = %s for update",
@@ -1858,19 +1791,18 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     "reviewed_sha256 does not match the promotion snapshot; reload and review the current snapshot before approving.",
                 )
 
-            stages = deepcopy(list(row["stages"] or []))
-            idx = int(row["current_stage"] or 0)
             clean_reason = lib.clean_single_line(body.reason, 1000) or None
-            now_iso = datetime.now(UTC).isoformat()
-            stages[idx]["status"] = "approved" if body.allow else "declined"
-            stages[idx]["decided_by"] = body.principal_id
-            stages[idx]["decided_at"] = now_iso
-            if clean_reason:
-                stages[idx]["reason"] = clean_reason
+            stages, outcome, next_idx = advance_stage_decision(
+                row["stages"] or [],
+                int(row["current_stage"] or 0),
+                principal_id=body.principal_id,
+                allow=body.allow,
+                reason=clean_reason,
+            )
 
             conn.execute("select set_config('conclave.actor', %s, true)", (body.principal_id,))
 
-            if not body.allow:
+            if outcome == "declined":
                 # H2: Redact personal calculator snapshot on decline while keeping SHA & audit metadata.
                 updated = conn.execute(
                     """
@@ -1902,7 +1834,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     "request": _enrich_promotion(conn, dict(updated), viewer=body.principal_id, include_preview=False),
                 }
 
-            if idx + 1 < len(stages):
+            if outcome == "next_stage":
                 updated = conn.execute(
                     """
                     update calculator_promotion_request
@@ -1911,7 +1843,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     where request_id = %s
                     returning *
                     """,
-                    (json.dumps(stages), idx + 1, clean_reason, request_id),
+                    (json.dumps(stages), next_idx, clean_reason, request_id),
                 ).fetchone()
                 lib.notify_promotion_stage_in_tx(conn, dict(updated), reminder=False)
                 return {
@@ -1957,9 +1889,8 @@ def build_calculator_library_router(db: Database) -> APIRouter:
     def cancel_promotion(
         request_id: str, body: PromotionCancelIn, _=EdgeOrCoreCaller
     ) -> dict[str, Any]:
-        _reject_nul(request_id, body.actor, body.reason)
         with db.tx() as conn:
-            lib.require_active_human(conn, body.actor)
+            require_active_human(conn, body.actor)
             lib.require_calculators_enabled(conn, body.actor)
             row = conn.execute(
                 "select * from calculator_promotion_request where request_id = %s for update",
@@ -1992,7 +1923,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
 
     @router.get("/v1/internal/calculator-promotions/{request_id}")
     def internal_get_promotion(request_id: str, _=AgentsOrCoreCaller) -> dict[str, Any]:
-        _reject_nul(request_id)
         with db.tx() as conn:
             row = conn.execute(
                 "select * from calculator_promotion_request where request_id = %s", (request_id,)
@@ -2008,7 +1938,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
     def internal_bind_workflow(
         request_id: str, body: PromotionBindWorkflowIn, _=AgentsOrCoreCaller
     ) -> dict[str, Any]:
-        _reject_nul(request_id, body.workflow_id)
         with db.tx() as conn:
             row = conn.execute(
                 """
@@ -2027,7 +1956,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
     def internal_notify_stage(
         request_id: str, body: PromotionNotifyIn, _=AgentsOrCoreCaller
     ) -> dict[str, Any]:
-        _reject_nul(request_id)
         with db.tx() as conn:
             row = conn.execute(
                 "select * from calculator_promotion_request where request_id = %s", (request_id,)
@@ -2039,7 +1967,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
 
     @router.post("/v1/internal/calculator-promotions/{request_id}/apply")
     def internal_apply_promotion(request_id: str, _=AgentsOrCoreCaller) -> dict[str, Any]:
-        _reject_nul(request_id)
         with db.tx() as conn:
             row = conn.execute(
                 "select * from calculator_promotion_request where request_id = %s for update", (request_id,)
@@ -2059,7 +1986,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
 
     @router.post("/v1/internal/calculator-promotions/{request_id}/expire")
     def internal_expire_promotion(request_id: str, _=AgentsOrCoreCaller) -> dict[str, Any]:
-        _reject_nul(request_id)
         with db.tx() as conn:
             row = conn.execute(
                 "select * from calculator_promotion_request where request_id = %s for update", (request_id,)
@@ -2106,7 +2032,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
     @router.get("/v1/tasks/{task_id}/calculators")
     def list_task_calculators(task_id: str, _=AgentsOrCoreCaller) -> list[dict[str, Any]]:
         """Compact catalog of agent-discoverable calculators for prompt context (<available_calculators>)."""
-        _reject_nul(task_id)
         with db.tx() as conn:
             task, space, min_ep, permitted = active_task(conn, task_id)
             if check_tool_policy_allowed(conn, task, space, "scenarios.list") is not None:
@@ -2168,7 +2093,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
         task_id: str, body: AgentScenarioListIn, _=AgentsOrCoreCaller
     ) -> dict[str, Any]:
         """Agent tool `scenarios.list`: list opt-in library calculators and room calculators with input/output schemas."""
-        _reject_nul(task_id, body.query)
         with db.tx() as conn:
             task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.list")
             needle = body.query.strip().casefold()
@@ -2259,7 +2183,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
         task_id: str, body: AgentScenarioRunIn, _=AgentsOrCoreCaller
     ) -> dict[str, Any]:
         """Agent tool `scenarios.run`: pure, deterministic single or batch evaluation of a discoverable calculator."""
-        _reject_nul(task_id, body.model_dump())
         if not any((body.slug, body.calc_id, body.scenario_id)):
             raise HTTPException(400, "provide one of slug, calc_id, or scenario_id")
 

@@ -10,15 +10,16 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from conftest import CoreFactory, ok
 
 START = datetime(2026, 1, 5, 9, 0, tzinfo=UTC)
 
 
 class World:
     def __init__(self, apps) -> None:
-        self.s, self.p, self.tag = apps["session"], apps["policy"], "t" + uuid.uuid4().hex[:5]  # a tag like 5e26aa would read as a number
-        self.group = f"sg_{self.tag}"
-        self.s.post("/v1/groups", json={"group_id": self.group, "display_name": "Search desk"}).raise_for_status()
+        self.f = CoreFactory(apps, prefix="t" + uuid.uuid4().hex[:5])  # a tag like 5e26aa would read as a number
+        self.s, self.tag, self.id, self.tx = self.f.s, self.f.tag, self.f.uid, self.f.tx
+        self.group = self.f.group("sg", "Search desk")
         for n, name, groups, barrier in (
             ("ivy", "Ivy Marsh", [self.group], "public"),
             ("joe", "Joe Quill", [], "public"),
@@ -27,30 +28,24 @@ class World:
             ("dan", "Dan Frost", [self.group], "private"),
             ("eve", "Eve Novak", [], "public"),
         ):
-            self.s.post(
-                "/v1/principals",
-                json={"principal_id": self.id(n), "display_name": f"{name} {self.tag}", "groups": groups,
-                      "barrier": barrier, "is_compliance": n == "eve"},
-            ).raise_for_status()
-        self.label = self.p.post("/v1/labels:intern", json={"all_of": [self.group]}).json()["label_id"]
+            self.f.principal(n, f"{name} {self.tag}", groups=groups, barrier=barrier, is_compliance=n == "eve")
+        self.label = self.f.label([self.group])
         self.room = self.make_room("Harbor Deal", "ivy", "joe")
 
-    def id(self, name: str) -> str:
-        return f"{name}_{self.tag}"
-
     def make_room(self, name: str, owner: str, *others: str) -> str:
-        r = self.s.post(
-            "/v1/spaces",
-            json={"kind": "private", "name": f"{name} {self.tag}", "created_by": self.id(owner),
-                  "members": [self.id(o) for o in others]},
-        )
-        assert r.status_code == 200, r.text
-        return r.json()["space_id"]
+        return self.f.space(self.id(owner), [self.id(o) for o in others], name=f"{name} {self.tag}")
 
-    def tx(self):
-        from session_svc.app import db
+    def add_member(self, room: str, who: str, by: str = "ivy") -> None:
+        ok(self.s.post(f"/v1/spaces/{room}/members", json={"principal_id": self.id(who), "added_by": self.id(by)}))
 
-        return db.tx()
+    def remove_member(self, room: str, who: str, by: str = "ivy") -> None:
+        ok(self.s.delete(f"/v1/spaces/{room}/members/{self.id(who)}", params={"removed_by": self.id(by)}))
+
+    def note(self, title: str, body: str, who: str = "ivy", room: str | None = None) -> str:
+        return ok(self.s.post(f"/v1/spaces/{room or self.room}/memories", json={"created_by": self.id(who), "title": title, "body": body}))["memory_id"]
+
+    def skill(self, slug: str, name: str, instructions: str, who: str = "ivy") -> str:
+        return ok(self.s.post("/v1/skills", json={"actor": self.id(who), "slug": slug, "name": name, "instructions": instructions}))["skill_id"]
 
     def say(self, text: str, who: str = "ivy", room: str | None = None, *, kind: str = "chat", labels=(), root=None,
             at: datetime | None = None, body: dict | None = None) -> str:
@@ -67,31 +62,27 @@ class World:
         return mid
 
     def upload(self, name: str, pages: list[str], who: str = "ivy", room: str | None = None, caption=None) -> str:
-        r = self.s.post(
-            f"/v1/spaces/{room or self.room}/uploads",
-            json={"uploaded_by": self.id(who), "uri": f"s3://t/{name}", "name": name, "kind": "pdf", "size_bytes": 10,
-                  "page_count": len(pages), "caption": caption,
-                  "chunks": [{"page": i + 1, "ord": i, "heading": "", "text": t} for i, t in enumerate(pages)]},
-        )
-        assert r.status_code == 201, r.text
-        return r.json()["artifact_id"]
+        return ok(
+            self.s.post(
+                f"/v1/spaces/{room or self.room}/uploads",
+                json={"uploaded_by": self.id(who), "uri": f"s3://t/{name}", "name": name, "kind": "pdf", "size_bytes": 10,
+                      "page_count": len(pages), "caption": caption,
+                      "chunks": [{"page": i + 1, "ord": i, "heading": "", "text": t} for i, t in enumerate(pages)]},
+            ),
+            201,
+        )["artifact_id"]
 
     def search(self, q: str = "", who: str = "ivy", *, status: int = 200, **body):
-        r = self.s.post("/v1/search", params={"viewer": self.id(who)}, json={"q": q, **body})
-        assert r.status_code == status, r.text
-        return r.json()
+        return ok(self.s.post("/v1/search", params={"viewer": self.id(who)}, json={"q": q, **body}), status)
 
     def hits(self, q: str = "", who: str = "ivy", kind: str | None = None, **body) -> list[dict]:
-        groups = self.search(q, who, **body)["groups"]
-        return [i for g in groups if kind in (None, g["kind"]) for i in g["items"]]
+        return [i for g in self.search(q, who, **body)["groups"] if kind in (None, g["kind"]) for i in g["items"]]
 
     def ids(self, q: str = "", who: str = "ivy", kind: str | None = None, **body) -> list[str]:
         return [h["id"] for h in self.hits(q, who, kind, **body)]
 
     def page(self, who: str = "ivy", room: str | None = None, status: int = 200, **params):
-        r = self.s.get(f"/v1/spaces/{room or self.room}/messages/page", params={"viewer": self.id(who), **params})
-        assert r.status_code == status, r.text
-        return r.json()
+        return ok(self.s.get(f"/v1/spaces/{room or self.room}/messages/page", params={"viewer": self.id(who), **params}), status)
 
 
 @pytest.fixture(scope="module")
@@ -110,13 +101,8 @@ def test_finds_each_kind_and_says_where_it_is(w):
     asked = w.say("What is the mezzanine coupon?", kind="task")
     answered = w.say("The mezzanine coupon is 9.5%.", kind="agent")
     file = w.upload("Mezz terms.pdf", ["Cover page", "The mezzanine lender may accelerate.", "Nothing"])
-    note = w.s.post(
-        f"/v1/spaces/{w.room}/memories", json={"created_by": w.id("ivy"), "title": "Pricing", "body": "Mezzanine at 9.5%"}
-    ).json()["memory_id"]
-    skill = w.s.post(
-        "/v1/skills",
-        json={"actor": w.id("ivy"), "slug": f"mezz-{w.tag}", "name": "Mezzanine review", "instructions": "Check the terms."},
-    ).json()["skill_id"]
+    note = w.note("Pricing", "Mezzanine at 9.5%")
+    skill = w.skill(f"mezz-{w.tag}", "Mezzanine review", "Check the terms.")
     by_kind = {g["kind"]: g["items"] for g in w.search("mezzanine")["groups"]}
     assert {h["id"] for h in by_kind["message"]} == {said, asked}
     first = next(h for h in by_kind["message"] if h["id"] == said)
@@ -142,16 +128,14 @@ def test_words_phrases_minus_or_and_codes(w):
     assert set(w.ids("turbine")) == {a, b, c}
     assert w.ids("NW-2031") == [a] == w.ids("nw 2031") == w.ids("nw2031 OR NW-2031")
     assert set(w.ids("nw-20")) == {a, c}  # as it is being typed
-    assert w.ids('"turbine order"') == [a]
-    assert w.ids('"order the turbine"') == [b]
-    assert set(w.ids("turbine -invoice")) == {c}
-    assert set(w.ids('turbine -"turbine order"')) == {b, c}
+    assert w.ids('"turbine order"') == [a] and w.ids('"order the turbine"') == [b]
+    assert set(w.ids("turbine -invoice")) == {c} and set(w.ids('turbine -"turbine order"')) == {b, c}
     assert set(w.ids("blades OR inspected")) == {b, c}
     assert w.ids("turbine order")[0] == a  # the exact phrase comes first though it is older
     assert w.ids("tu") == [] and set(w.ids("tur")) == {a, b, c}
     for odd in ("", "   ", "-", '"', "'; drop table message; --", "a & b | !c:*", "%", "\\", "((", "in:", "🙂", "-turbine", "x" * 300):
         w.search(odd)
-    assert w.s.post("/v1/search", params={"viewer": w.id("ivy")}, json={"q": "x" * 301}).status_code == 422
+    w.search("x" * 301, status=422)
 
 
 def test_ranking_prefers_titles_then_exact_then_recent(w):
@@ -178,18 +162,15 @@ def test_typed_filters_and_what_cannot_be_resolved(w):
     assert w.ids("ferrite before:2026-02-11", tz="Asia/Tokyo") == []  # it was already the 11th there
     assert w.ids("ferrite", space_id=other, person_id="agent") == [bot]
     assert w.ids("from:joe", space_id=other, kind="message")[0] == there  # filters alone list what there is
-    applied = w.search("ferrite in:quarry from:me")["filters"]
-    assert [f["label"] for f in applied] == [f"Quarry Loan {w.tag}", "You"]
+    assert [f["label"] for f in w.search("ferrite in:quarry from:me")["filters"]] == [f"Quarry Loan {w.tag}", "You"]
 
     # A room or person the viewer doesn't share answers exactly like one that doesn't exist.
     secret = w.make_room("Obsidian Merger", "kim")
     w.say("ferrite", "kim", secret)
-    real, made_up = w.search("ferrite in:obsidian"), w.search("ferrite in:nothing")
-    assert real["groups"] == made_up["groups"] == []
-    assert real["problems"][0].replace("obsidian", "x") == made_up["problems"][0].replace("nothing", "x")
-    real, made_up = w.search("ferrite from:kim"), w.search("ferrite from:zed")
-    assert real["groups"] == made_up["groups"] == []
-    assert real["problems"][0].replace("kim", "x") == made_up["problems"][0].replace("zed", "x")
+    for q_real, q_fake, r_tok, f_tok in (("ferrite in:obsidian", "ferrite in:nothing", "obsidian", "nothing"), ("ferrite from:kim", "ferrite from:zed", "kim", "zed")):
+        real, made_up = w.search(q_real), w.search(q_fake)
+        assert real["groups"] == made_up["groups"] == []
+        assert real["problems"][0].replace(r_tok, "x") == made_up["problems"][0].replace(f_tok, "x")
     w.search("ferrite", space_id=secret, status=404)
     w.search("ferrite", space_id="spc_none", status=404)
     assert w.search("ferrite before:soon")["problems"]
@@ -200,8 +181,7 @@ def test_typed_filters_and_what_cannot_be_resolved(w):
 def test_an_outsider_finds_nothing_and_is_told_nothing(w):
     w.say("palladium hedge")
     w.upload("Palladium.pdf", ["palladium text"])
-    got = w.search("palladium", "kim")
-    assert got == {"groups": [], "filters": [], "problems": [], "incomplete": False}
+    assert w.search("palladium", "kim") == {"groups": [], "filters": [], "problems": [], "incomplete": False}
     assert w.s.post("/v1/search", params={"viewer": "nobody"}, json={"q": "x"}).status_code == 404
 
 
@@ -209,15 +189,13 @@ def test_joining_late_leaves_the_earlier_part_out(w):
     room = w.make_room("Late", "ivy")
     before = w.say("rhodium before", room=room)
     old_file = w.upload("Rhodium old.pdf", ["rhodium page"], room=room)
-    w.s.post(f"/v1/spaces/{room}/members", json={"principal_id": w.id("lee"), "added_by": w.id("ivy")}).raise_for_status()
+    w.add_member(room, "lee")
     after = w.say("rhodium after", room=room)
     reply = w.say("rhodium reply to the old one", room=room, root=before)
-    assert w.ids("rhodium", "lee") == [after]
-    assert w.ids("rhodium", "lee", person_id=w.id("ivy")) == [after]
+    assert w.ids("rhodium", "lee") == [after] == w.ids("rhodium", "lee", person_id=w.id("ivy"))
     assert {before, after, reply, old_file} <= set(w.ids("rhodium", "ivy"))
 
-    page = w.page("lee", room)["messages"]
-    assert [m["message_id"] for m in page if m["kind"] == "chat"] == [after]
+    assert [m["message_id"] for m in w.page("lee", room)["messages"] if m["kind"] == "chat"] == [after]
     assert w.page("lee", room)["older"] is None
     w.page("lee", room, around=before, status=404)
     w.page("lee", room, around=reply, status=404)  # its thread starts before Lee joined
@@ -244,50 +222,38 @@ def test_labels_are_checked_on_every_kind(w):
     assert w.page("ivy", around=reply)["thread_root_id"] == root
 
     # Losing the group takes effect on the next search.
-    with w.tx() as conn:
-        conn.execute("delete from principal_group where principal_id = %s and group_id = %s", (w.id("ivy"), w.group))
+    w.f.sql("delete from principal_group where principal_id = %s and group_id = %s", w.id("ivy"), w.group)
     try:
         assert w.search("osmium")["groups"] == []
     finally:
-        with w.tx() as conn:
-            conn.execute("insert into principal_group (principal_id, group_id) values (%s, %s)", (w.id("ivy"), w.group))
+        w.f.sql("insert into principal_group (principal_id, group_id) values (%s, %s)", w.id("ivy"), w.group)
 
 
 def test_what_is_deleted_or_left_is_gone_at_once(w):
-    note = w.s.post(
-        f"/v1/spaces/{w.room}/memories", json={"created_by": w.id("ivy"), "title": "Iridium", "body": "iridium fact"}
-    ).json()["memory_id"]
+    note = w.note("Iridium", "iridium fact")
     assert w.ids("iridium") == [note]
-    w.s.delete(f"/v1/spaces/{w.room}/memories/{note}", params={"actor": w.id("ivy")}).raise_for_status()
+    ok(w.s.delete(f"/v1/spaces/{w.room}/memories/{note}", params={"actor": w.id("ivy")}))
     assert w.ids("iridium") == []
 
     room = w.make_room("Brief", "ivy", "lee")
     said = w.say("iridium talk", room=room)
     assert w.ids("iridium", "lee") == [said]
-    w.s.delete(f"/v1/spaces/{room}/members/{w.id('lee')}", params={"removed_by": w.id("ivy")}).raise_for_status()
+    w.remove_member(room, "lee")
     assert w.ids("iridium", "lee") == []
     w.page("lee", room, status=404)
-    with w.tx() as conn:
-        conn.execute("update message set body = '{\"text\": \"edited away\"}' where message_id = %s", (said,))
+    w.f.sql("update message set body = '{\"text\": \"edited away\"}' where message_id = %s", said)
     assert w.ids("iridium") == [] and w.ids("edited away") == [said]
 
 
 def test_an_expired_wall_crossing_ends_search_in_the_same_call(w):
     room = w.make_room("Walled", "ivy", "kim")
-    made = w.s.post(
-        "/v1/wall-crossings",
-        json={"principal_id": w.id("dan"), "space_id": room, "requested_by": w.id("ivy"), "purpose": "Diligence",
-              "duration_hours": 1},
-    ).json()
-    w.s.post(
-        f"/v1/wall-crossings/{made['crossing_id']}/decide", json={"approver": w.id("eve"), "allow": True}
-    ).raise_for_status()
+    made = ok(w.s.post("/v1/wall-crossings", json={
+        "principal_id": w.id("dan"), "space_id": room, "requested_by": w.id("ivy"), "purpose": "Diligence", "duration_hours": 1,
+    }))
+    ok(w.s.post(f"/v1/wall-crossings/{made['crossing_id']}/decide", json={"approver": w.id("eve"), "allow": True}))
     said = w.say("ruthenium offtake", room=room)
     assert w.ids("ruthenium", "dan") == [said]
-    with w.tx() as conn:
-        conn.execute(
-            "update wall_crossing set expires_at = now() - interval '1 second' where crossing_id = %s", (made["crossing_id"],)
-        )
+    w.f.sql("update wall_crossing set expires_at = now() - interval '1 second' where crossing_id = %s", made["crossing_id"])
     assert w.ids("ruthenium", "dan") == []
     w.page("dan", room, status=404)
 
@@ -295,14 +261,13 @@ def test_an_expired_wall_crossing_ends_search_in_the_same_call(w):
 def test_archived_rooms_are_marked_and_past_members_are_found_only_by_what_they_left(w):
     room = w.make_room("Closed", "ivy", "lee")
     said = w.say("tantalum wrap-up", "lee", room)
-    w.s.delete(f"/v1/spaces/{room}/members/{w.id('lee')}", params={"removed_by": w.id("ivy")}).raise_for_status()
-    with w.tx() as conn:
-        conn.execute("update space set archived_at = now() where space_id = %s", (room,))
+    w.remove_member(room, "lee")
+    w.f.sql("update space set archived_at = now() where space_id = %s", room)
     [hit] = w.hits("tantalum")
     assert hit["id"] == said and hit["space"]["archived"]
     assert w.ids("tantalum from:lee") == [said]
     assert w.search("tantalum from:lee", "kim")["problems"]
-    people = w.s.post("/v1/search/people", params={"viewer": w.id("ivy")}, json={"q": "jo"}).json()
+    people = ok(w.s.post("/v1/search/people", params={"viewer": w.id("ivy")}, json={"q": "jo"}))
     assert [p["principal_id"] for p in people] == [w.id("joe")]
 
 
@@ -313,20 +278,18 @@ def test_files_group_pages_and_keep_to_the_version_that_matches(w):
     [hit] = w.hits("cobalt covenant", kind="file")
     assert hit["page"] == 1 and hit["pages"] == [3] and hit["mark"] == "cobalt covenant" and not hit["older_version"]
     assert w.hits("memo offsets", kind="file") == []
-    with w.tx() as conn:
-        conn.execute(
-            """insert into artifact (artifact_id, space_id, epoch, label_ids, uri, kind, name, title, series_id, version, inline_content, render_mode)
-               select artifact_id || 'v2', space_id, epoch, '{}', 'inline', 'markdown', name, title, series_id, 2, 'only cobalt here', 'markdown'
-               from artifact where artifact_id = %s""",
-            (one,),
-        )
+    w.f.sql(
+        """insert into artifact (artifact_id, space_id, epoch, label_ids, uri, kind, name, title, series_id, version, inline_content, render_mode)
+           select artifact_id || 'v2', space_id, epoch, '{}', 'inline', 'markdown', name, title, series_id, 2, 'only cobalt here', 'markdown'
+           from artifact where artifact_id = %s""",
+        one,
+    )
     [hit] = w.hits("cobalt covenant", kind="file")
     assert hit["id"] == one and hit["older_version"]
     [hit] = w.hits("only cobalt here", kind="file")
     assert hit["id"] == f"{one}v2" and hit["version"] == 2 and hit["author"]["agent"]
     # One word in the name and another on a page still finds the page.
-    [hit] = w.hits("memo again", kind="file")
-    assert hit["page"] == 3
+    assert w.hits("memo again", kind="file")[0]["page"] == 3
 
 
 def test_text_inside_charts_and_web_pages(w):
@@ -350,8 +313,7 @@ def test_paging_through_results_gives_each_once(w):
     same = datetime(2026, 4, 1, tzinfo=UTC)
     made = {w.say(f"gallium {i}", at=same + timedelta(minutes=i // 3)) for i in range(23)}
     for sort in ("best", "newest"):
-        seen: list[str] = []
-        cursor = None
+        seen, cursor = [], None
         for _ in range(10):
             [g] = w.search("gallium", kinds=["message"], limit=5, sort=sort, cursor=cursor)["groups"]
             seen += [i["id"] for i in g["items"]]
@@ -386,8 +348,7 @@ def test_another_feature_can_add_its_rows(w):
             src.SOURCES["grid"] = prev_grid
         else:
             src.SOURCES.pop("grid", None)
-        with w.tx() as conn:
-            conn.execute("drop table test_grid")
+        w.f.sql("drop table test_grid")
 
 
 # ---------------------------------------------------------------- paging back through a conversation
@@ -436,141 +397,79 @@ def test_the_plain_message_list_keeps_its_shape(w):
     room = w.make_room("List", "ivy", "joe")
     made = [w.say(f"m{i}", room=room, at=START) for i in range(5)]
     w.say("hidden", room=room, labels=[w.label])
-    got = w.s.get(f"/v1/spaces/{room}/messages", params={"viewer": w.id("joe"), "limit": 3}).json()
+    got = ok(w.s.get(f"/v1/spaces/{room}/messages", params={"viewer": w.id("joe"), "limit": 3}))
     assert isinstance(got, list) and len(got) == 3  # the hidden one doesn't use up a place
     assert {m["message_id"] for m in got} & set(made)
 
 
 def test_filter_only_kinds_and_nul_rejection(w):
-    assert w.room in w.ids("type:room")
-    assert w.id("joe") in w.ids("type:person")
+    assert w.room in w.ids("type:room") and w.id("joe") in w.ids("type:person")
     assert w.id("eve") not in w.ids("type:person") and w.id("dan") not in w.ids("type:person")
-    personal_skill = w.s.post(
-        "/v1/skills",
-        json={"actor": w.id("ivy"), "slug": f"only-ivy-{w.tag}", "name": "Ivy private check", "instructions": "Private."},
-    ).json()["skill_id"]
+    personal_skill = w.skill(f"only-ivy-{w.tag}", "Ivy private check", "Private.")
     assert personal_skill in w.ids("type:skill", limit=50)
     assert personal_skill not in w.ids("type:skill", "joe", limit=50)
-    assert w.s.post("/v1/search", params={"viewer": w.id("ivy")}, json={"q": "bad\x00query"}).status_code == 400
-    assert w.s.get(f"/v1/spaces/{w.room}/messages/page", params={"viewer": w.id("ivy"), "before": "a\x00b"}).status_code == 400
+    w.search("bad\x00query", status=400)
+    w.page("ivy", status=400, before="a\x00b")
 
 
 def test_older_scenarios_grids_and_monitors_are_found_behind_many_newer_rows(w):
     room = w.make_room("Deep History", "ivy", "joe")
-    old_at = datetime(2025, 1, 1, 9, 0, tzinfo=UTC)
-    newer_base = datetime(2026, 6, 1, 9, 0, tzinfo=UTC)
+    old_at, newer_base = datetime(2025, 1, 1, 9, 0, tzinfo=UTC), datetime(2026, 6, 1, 9, 0, tzinfo=UTC)
 
     # Create one old matching scenario, grid (with readable + hidden columns), and monitor;
     # plus 130 newer non-matching rows of each kind (past best-mode 80/120 and newest-mode 14/21 windows).
-    old_sc = f"art_sc_old_{w.tag}"
-    old_grd = f"grd_old_{w.tag}"
-    old_mon = f"mon_old_{w.tag}"
-    old_sc_lbl = f"art_sc_sec_{w.tag}"
-    many_v_series = f"art_sc_many_{w.tag}"
-    with w.tx() as conn:
-        # Old matching scenario (with chunk text matching a second word too)
+    old_sc, old_grd, old_mon = f"art_sc_old_{w.tag}", f"grd_old_{w.tag}", f"mon_old_{w.tag}"
+    old_sc_lbl, many_v_series = f"art_sc_sec_{w.tag}", f"art_sc_many_{w.tag}"
+    ivy = w.id("ivy")
+
+    sc_sql = """insert into artifact
+                  (artifact_id, space_id, epoch, label_ids, uri, kind, name, title, series_id, version,
+                   uploaded_by, render_mode, inline_content, meta, created_at)
+                values (%s, %s, 1, %s, %s, 'scenario', %s, %s, %s, %s, %s, 'scenario', '{}', %s, %s)"""
+    sc_rows = [
+        (old_sc, room, [], "inline://old", "antimony.scenario.json", "Antimony Rate Shock", old_sc, 1, ivy, '{"description": "Senior facility test"}', old_at),
+        (old_sc_lbl, room, [w.label], "inline://sec", "antimony-sec.scenario.json", "Antimony Secret Model", old_sc_lbl, 1, ivy, "{}", old_at + timedelta(seconds=1)),
+        *[(many_v_series if v == 1 else f"{many_v_series}_v{v}", room, [], "inline://mv", "antimony-v.scenario.json", "Antimony Many Versions", many_v_series, v, ivy, "{}", newer_base + timedelta(minutes=v)) for v in range(1, 31)],
+        *[(f"art_sc_noise_{w.tag}_{i:03d}", room, [], "inline://n", "other.scenario.json", f"Noise Calculator {i}", f"art_sc_noise_{w.tag}_{i:03d}", 1, ivy, "{}", newer_base + timedelta(hours=2, minutes=i)) for i in range(130)],
+    ]
+    grid_rows = [
+        (old_grd, room, "Legacy Data Room", ivy, old_at),
+        *[(f"grd_n_{w.tag}_{i:03d}", room, f"Noise Grid {i}", ivy, newer_base + timedelta(minutes=i)) for i in range(130)],
+    ]
+    mon_rows = [
+        (old_mon, room, "Old Watchlist", ivy, ivy, json.dumps([{"id": "s1", "name": "Antimony Corp"}]), json.dumps([{"id": "f1", "name": "Leverage"}]), old_at),
+        *[(f"mon_n_{w.tag}_{i:03d}", room, f"Noise Monitor {i}", ivy, ivy, '[{"id":"s1","name":"Other"}]', "[]", newer_base + timedelta(minutes=i)) for i in range(130)],
+    ]
+    with w.tx() as conn, conn.cursor() as cur:
+        cur.executemany(sc_sql, sc_rows)
         conn.execute(
-            """insert into artifact
-                 (artifact_id, space_id, epoch, label_ids, uri, kind, name, title, series_id, version,
-                  uploaded_by, render_mode, inline_content, meta, created_at)
-               values (%s, %s, 1, '{}', 'inline://old', 'scenario', 'antimony.scenario.json',
-                       'Antimony Rate Shock', %s, 1, %s, 'scenario', '{}',
-                       '{"description": "Senior facility test"}', %s)""",
-            (old_sc, room, old_sc, w.id("ivy"), old_at),
-        )
-        conn.execute(
-            """insert into space_file_chunk (chunk_id, artifact_id, space_id, epoch, page, ord, heading, text)
-               values (%s, %s, %s, 1, null, 0, 'Inputs', 'covenant headroom stress')""",
+            "insert into space_file_chunk (chunk_id, artifact_id, space_id, epoch, page, ord, heading, text) values (%s, %s, %s, 1, null, 0, 'Inputs', 'covenant headroom stress')",
             (f"{old_sc}#0", old_sc, room),
         )
-        # Old labeled scenario (Joe must NOT find it)
-        conn.execute(
-            """insert into artifact
-                 (artifact_id, space_id, epoch, label_ids, uri, kind, name, title, series_id, version,
-                  uploaded_by, render_mode, inline_content, meta, created_at)
-               values (%s, %s, 1, %s, 'inline://sec', 'scenario', 'antimony-sec.scenario.json',
-                       'Antimony Secret Model', %s, 1, %s, 'scenario', '{}', '{}', %s)""",
-            (old_sc_lbl, room, [w.label], old_sc_lbl, w.id("ivy"), old_at + timedelta(seconds=1)),
-        )
-        # One newer matching scenario series with 30 versions (tests batching past duplicate versions of one series)
-        for v in range(1, 31):
-            aid = many_v_series if v == 1 else f"{many_v_series}_v{v}"
-            conn.execute(
-                """insert into artifact
-                     (artifact_id, space_id, epoch, label_ids, uri, kind, name, title, series_id, version,
-                      uploaded_by, render_mode, inline_content, meta, created_at)
-                   values (%s, %s, 1, '{}', 'inline://mv', 'scenario', 'antimony-v.scenario.json',
-                           'Antimony Many Versions', %s, %s, %s, 'scenario', '{}', '{}', %s)""",
-                (aid, room, many_v_series, v, w.id("ivy"), newer_base + timedelta(minutes=v)),
-            )
-        # 130 newer non-matching scenarios
-        for i in range(130):
-            aid = f"art_sc_noise_{w.tag}_{i:03d}"
-            conn.execute(
-                """insert into artifact
-                     (artifact_id, space_id, epoch, label_ids, uri, kind, name, title, series_id, version,
-                      uploaded_by, render_mode, inline_content, meta, created_at)
-                   values (%s, %s, 1, '{}', 'inline://n', 'scenario', 'other.scenario.json',
-                           %s, %s, 1, %s, 'scenario', '{}', '{}', %s)""",
-                (aid, room, f"Noise Calculator {i}", aid, w.id("ivy"), newer_base + timedelta(hours=2, minutes=i)),
-            )
-
-        # Old matching grid (matched by a column question, plus a labeled column Joe may not read)
-        conn.execute(
-            """insert into grid (grid_id, space_id, epoch, label_ids, title, created_by, created_at)
-               values (%s, %s, 1, '{}', 'Legacy Data Room', %s, %s)""",
-            (old_grd, room, w.id("ivy"), old_at),
-        )
+        cur.executemany("insert into grid (grid_id, space_id, epoch, label_ids, title, created_by, created_at) values (%s, %s, 1, '{}', %s, %s, %s)", grid_rows)
         conn.execute(
             """insert into grid_column
                  (column_id, grid_id, space_id, epoch, label_ids, position, title, question, answer_type, created_by)
                values (%s, %s, %s, 1, '{}', 0, 'Antimony cap', 'What is the antimony cap?', 'text', %s),
                       (%s, %s, %s, 1, %s, 1, 'Secret col', 'Bismuth restricted term', 'text', %s)""",
-            (f"col_a_{w.tag}", old_grd, room, w.id("ivy"), f"col_s_{w.tag}", old_grd, room, [w.label], w.id("ivy")),
+            (f"col_a_{w.tag}", old_grd, room, ivy, f"col_s_{w.tag}", old_grd, room, [w.label], ivy),
         )
-        # 130 newer non-matching grids
-        for i in range(130):
-            conn.execute(
-                """insert into grid (grid_id, space_id, epoch, label_ids, title, created_by, created_at)
-                   values (%s, %s, 1, '{}', %s, %s, %s)""",
-                (f"grd_n_{w.tag}_{i:03d}", room, f"Noise Grid {i}", w.id("ivy"), newer_base + timedelta(minutes=i)),
-            )
-
-        # Old matching monitor (matched by subject name)
-        conn.execute(
+        cur.executemany(
             """insert into monitor
                  (monitor_id, space_id, epoch, label_ids, name, created_by, run_as, subjects, figures, conditions, created_at)
-               values (%s, %s, 1, '{}', 'Old Watchlist', %s, %s, %s, %s, '[]', %s)""",
-            (
-                old_mon, room, w.id("ivy"), w.id("ivy"),
-                json.dumps([{"id": "s1", "name": "Antimony Corp"}]),
-                json.dumps([{"id": "f1", "name": "Leverage"}]),
-                old_at,
-            ),
+               values (%s, %s, 1, '{}', %s, %s, %s, %s, %s, '[]', %s)""",
+            mon_rows,
         )
-        # 130 newer non-matching monitors
-        for i in range(130):
-            conn.execute(
-                """insert into monitor
-                     (monitor_id, space_id, epoch, label_ids, name, created_by, run_as, subjects, figures, conditions, created_at)
-                   values (%s, %s, 1, '{}', %s, %s, %s, '[{"id":"s1","name":"Other"}]', '[]', '[]', %s)""",
-                (f"mon_n_{w.tag}_{i:03d}", room, f"Noise Monitor {i}", w.id("ivy"), w.id("ivy"), newer_base + timedelta(minutes=i)),
-            )
 
     for sort in ("best", "newest"):
         # Older scenario, grid, and monitor MUST all be found in both sort modes!
         sc_ids = w.ids("antimony", "ivy", kind="scenario", sort=sort, limit=6)
-        assert old_sc in sc_ids, (sort, sc_ids)
-        assert f"{many_v_series}_v30" in sc_ids, (sort, sc_ids)
-        assert old_sc_lbl in sc_ids, (sort, sc_ids)
-        # Multi-word match across title + chunk works
+        assert old_sc in sc_ids and f"{many_v_series}_v30" in sc_ids and old_sc_lbl in sc_ids, (sort, sc_ids)
         assert w.ids("antimony headroom", "ivy", kind="scenario", sort=sort, limit=6) == [old_sc]
-        # Joe cannot see the labeled scenario
         joe_sc = w.ids("antimony", "joe", kind="scenario", sort=sort, limit=6)
         assert old_sc in joe_sc and old_sc_lbl not in joe_sc
 
         assert w.ids("antimony", "ivy", kind="grid", sort=sort, limit=6) == [old_grd]
-        # Labeled column must not make the grid match for Joe
         assert w.ids("bismuth", "ivy", kind="grid", sort=sort, limit=6) == [old_grd]
         assert w.ids("bismuth", "joe", kind="grid", sort=sort, limit=6) == []
 
@@ -580,45 +479,35 @@ def test_older_scenarios_grids_and_monitors_are_found_behind_many_newer_rows(w):
 
 def test_an_answer_deep_in_a_grid_and_a_colleague_far_down_the_alphabet_are_found(w):
     room = w.make_room("Wide Room", "ivy", "joe")
-    gid, tag = f"grd_deep_{w.tag}", w.tag
+    gid, tag, ivy = f"grd_deep_{w.tag}", w.tag, w.id("ivy")
     file = w.upload("lease.pdf", ["Nothing"], room=room)
     with w.tx() as conn, conn.cursor() as cur:
+        conn.execute("insert into grid (grid_id, space_id, epoch, label_ids, title, created_by) values (%s, %s, 1, '{}', 'Leases', %s)", (gid, room, ivy))
         conn.execute(
-            "insert into grid (grid_id, space_id, epoch, label_ids, title, created_by) values (%s, %s, 1, '{}', 'Leases', %s)",
-            (gid, room, w.id("ivy")),
-        )
-        conn.execute(
-            """insert into grid_column (column_id, grid_id, space_id, epoch, label_ids, position, title, question, answer_type, created_by)
-               values (%s, %s, %s, 1, '{}', 0, 'Landlord', 'Who is the landlord?', 'text', %s)""",
-            (f"col_{tag}", gid, room, w.id("ivy")),
+            "insert into grid_column (column_id, grid_id, space_id, epoch, label_ids, position, title, question, answer_type, created_by) values (%s, %s, %s, 1, '{}', 0, 'Landlord', 'Who is the landlord?', 'text', %s)",
+            (f"col_{tag}", gid, room, ivy),
         )
         n = 200
         cur.executemany(
-            """insert into artifact (artifact_id, space_id, epoch, label_ids, uri, kind, name, title, series_id, version, uploaded_by, created_at)
-               select %s, space_id, epoch, label_ids, uri, kind, name, title, %s, 1, uploaded_by, created_at from artifact where artifact_id = %s""",
+            "insert into artifact (artifact_id, space_id, epoch, label_ids, uri, kind, name, title, series_id, version, uploaded_by, created_at) select %s, space_id, epoch, label_ids, uri, kind, name, title, %s, 1, uploaded_by, created_at from artifact where artifact_id = %s",
             [(f"art_deep_{tag}_{i}", f"art_deep_{tag}_{i}", file) for i in range(n)],
         )
         cur.executemany(
-            """insert into grid_row (row_id, grid_id, space_id, epoch, label_ids, artifact_id, position, added_by)
-               values (%s, %s, %s, 1, '{}', %s, %s, %s)""",
-            [(f"row_{tag}_{i}", gid, room, f"art_deep_{tag}_{i}", i, w.id("ivy")) for i in range(n)],
+            "insert into grid_row (row_id, grid_id, space_id, epoch, label_ids, artifact_id, position, added_by) values (%s, %s, %s, 1, '{}', %s, %s, %s)",
+            [(f"row_{tag}_{i}", gid, room, f"art_deep_{tag}_{i}", i, ivy) for i in range(n)],
         )
         cur.executemany(
-            """insert into grid_answer (answer_id, grid_id, row_id, column_id, space_id, epoch, label_ids, attempt, kind, display, created_by)
-               values (%s, %s, %s, %s, %s, 1, %s, 1, 'agent', %s, 'agent:lead')""",
+            "insert into grid_answer (answer_id, grid_id, row_id, column_id, space_id, epoch, label_ids, attempt, kind, display, created_by) values (%s, %s, %s, %s, %s, 1, %s, 1, 'agent', %s, 'agent:lead')",
             [(f"ans_{tag}_{i}", gid, f"row_{tag}_{i}", f"col_{tag}", room, [w.label] if i == 180 else [],
               "Tellurium Estates" if i == 150 else "Rhodium Holdings" if i == 180 else f"Landlord {i}") for i in range(n)],
         )  # fmt: skip
         cur.executemany(
-            """insert into grid_cell (row_id, column_id, grid_id, space_id, epoch, state, answer_id)
-               values (%s, %s, %s, %s, 1, 'answered', %s)""",
+            "insert into grid_cell (row_id, column_id, grid_id, space_id, epoch, state, answer_id) values (%s, %s, %s, %s, 1, 'answered', %s)",
             [(f"row_{tag}_{i}", f"col_{tag}", gid, room, f"ans_{tag}_{i}") for i in range(n)],
         )
         crowd = [(f"crowd_{tag}_{i:04d}", f"Aaron Crowd {i:04d}") for i in range(2100)] + [(f"zz_{tag}", "Zenobia Zwicky")]
         cur.executemany("insert into principal (principal_id, display_name, barrier) values (%s, %s, 'public')", crowd)
-        cur.executemany(
-            "insert into space_member (space_id, principal_id, joined_epoch) values (%s, %s, 1)", [(room, p) for p, _ in crowd]
-        )
+        cur.executemany("insert into space_member (space_id, principal_id, joined_epoch) values (%s, %s, 1)", [(room, p) for p, _ in crowd])
     (hit,) = w.hits("tellurium", kind="grid")
     assert hit["id"] == gid and "Tellurium Estates" in hit["snippet"]
     assert w.ids("landlord -tellurium", kind="grid") == []
@@ -626,47 +515,43 @@ def test_an_answer_deep_in_a_grid_and_a_colleague_far_down_the_alphabet_are_foun
 
     assert w.ids("zenobia", kind="person") == [f"zz_{tag}"]
     for typed in ("zwi", "Zenobia", f"zz_{tag}", "zenobia  zw"):
-        found = w.s.post("/v1/search", params={"viewer": w.id("ivy")}, json={"q": f'from:"{typed}"'}).json()
+        found = w.search(f'from:"{typed}"')
         assert not found["problems"], (typed, found["problems"])
     assert w.ids("100% zwicky", kind="person") == []
 
 
 def test_hidden_prompts_and_answers_sent_to_a_channel_stay_hidden(w):
     """The task list and the channel log say that something happened, not what it said, to people who can't read it."""
-    task, binding = f"tsk_h_{w.tag}", f"chb_{w.tag}"
+    task, binding, ivy = f"tsk_h_{w.tag}", f"chb_{w.tag}", w.id("ivy")
     answer = w.say("Zirconium price is 41", kind="agent", labels=[w.label])
     open_answer = w.say("Lunch is at noon", kind="agent")
-    w.s.post("/v1/agent-definitions", json={"role": "sr_lead", "version": 1, "tools": []}).raise_for_status()
+    ok(w.s.post("/v1/agent-definitions", json={"role": "sr_lead", "version": 1, "tools": []}))
     with w.tx() as conn:
         conn.execute(
-            """insert into task (task_id, root_task_id, space_id, epoch, requested_by, agent_role, agent_version, status, purpose, scope)
-               values (%s, %s, %s, 1, %s, 'sr_lead', 1, 'done', 'chat', '{}')""",
-            (task, task, w.room, w.id("ivy")),
+            "insert into task (task_id, root_task_id, space_id, epoch, requested_by, agent_role, agent_version, status, purpose, scope) values (%s, %s, %s, 1, %s, 'sr_lead', 1, 'done', 'chat', '{}')",
+            (task, task, w.room, ivy),
         )
         conn.execute(
-            """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id)
-               values (%s, %s, 1, %s, 'task', '{"prompt": "zirconium?"}', %s, %s)""",
-            (f"msg_h_{w.tag}", w.room, w.id("ivy"), [w.label], task),
+            "insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id) values (%s, %s, 1, %s, 'task', '{\"prompt\": \"zirconium?\"}', %s, %s)",
+            (f"msg_h_{w.tag}", w.room, ivy, [w.label], task),
         )
         conn.execute(
-            """insert into channel_binding (binding_id, space_id, provider, external_channel_id, external_channel_name, signing_secret, created_by)
-               values (%s, %s, 'slack', %s, 'deal', 'x', %s)""",
-            (binding, w.room, f"C{w.tag}", w.id("ivy")),
+            "insert into channel_binding (binding_id, space_id, provider, external_channel_id, external_channel_name, signing_secret, created_by) values (%s, %s, 'slack', %s, 'deal', 'x', %s)",
+            (binding, w.room, f"C{w.tag}", ivy),
         )
         for mid, text in ((answer, "Zirconium price is 41"), (open_answer, "Lunch is at noon")):
             conn.execute(
-                """insert into channel_delivery (delivery_id, binding_id, space_id, epoch, provider, kind, reference_id, card_payload)
-                   values (%s, %s, %s, 1, 'slack', 'agent_answer', %s, %s)""",
+                "insert into channel_delivery (delivery_id, binding_id, space_id, epoch, provider, kind, reference_id, card_payload) values (%s, %s, %s, 1, 'slack', 'agent_answer', %s, %s)",
                 (f"cbd_{mid}", binding, w.room, mid, json.dumps({"text": text})),
             )
 
     def prompt(who: str):
-        rows = w.s.get(f"/v1/spaces/{w.room}/tasks", params={"viewer": w.id(who)}).json()
-        detail = w.s.get(f"/v1/tasks/{task}/details", params={"viewer": w.id(who)}).json()
+        rows = ok(w.s.get(f"/v1/spaces/{w.room}/tasks", params={"viewer": w.id(who)}))
+        detail = ok(w.s.get(f"/v1/tasks/{task}/details", params={"viewer": w.id(who)}))
         return next(r["prompt"] for r in rows if r["task_id"] == task), detail["prompt"]
 
     def sent(who: str) -> dict:
-        rows = w.s.get(f"/v1/channel-bindings/{binding}/deliveries", params={"viewer": w.id(who)}).json()
+        rows = ok(w.s.get(f"/v1/channel-bindings/{binding}/deliveries", params={"viewer": w.id(who)}))
         return {r["reference_id"]: r["card_payload"].get("text") for r in rows}
 
     assert prompt("ivy") == ("zirconium?", "zirconium?") and prompt("joe") == (None, None)

@@ -9,10 +9,16 @@ import re
 import socket
 from typing import Any
 from urllib.parse import urlparse
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from conclave_contracts import server_of_tool, tool_matches
-from conclave_policy import authorize_join, authorize_tool, barrier_conflicts, groups_of, meets_admission
+from conclave_policy import (
+    authorize_join,
+    authorize_tool,
+    barrier_conflicts,
+    check_platform_connector_policy,
+    groups_of,
+    meets_admission,
+)
 from conclave_service import ServiceIdentity
 from fastapi import HTTPException
 
@@ -167,7 +173,6 @@ def connector_permits_space(cc: dict[str, Any], space_id: str | None, division_i
 _DIVISION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_]{1,48}$")
 _SPACE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,60}$")
 _TOOL_PATTERN_RE = re.compile(r"^[a-z0-9_-]+\.(\*|[a-z0-9_-]+)$")
-_CRON_BOUNDS = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
 _VALID_AGENT_ROLES = {"lead", "analyst", "researcher", "reviewer"}
 _PROMPT_ROLES = {"lead", "researcher", "reviewer", "analyst", "extractor", "checker", "watcher",
                  "mode_sandbox", "mode_research", "mode_audit"}  # fmt: skip
@@ -247,60 +252,8 @@ def _validate_arg_rules(arg_rules: dict[str, Any]) -> None:
         _validate_regex(v, "arg_rules.subject_regex", max_len=200)
 
 
-def _validate_cron_field(field: str, lo: int, hi: int) -> bool:
-    if not field:
-        return False
-    for part in field.split(","):
-        if not part:
-            return False
-        step_split = part.split("/")
-        if len(step_split) > 2:
-            return False
-        base = step_split[0]
-        if len(step_split) == 2:
-            if not step_split[1].isdigit():
-                return False
-            step = int(step_split[1])
-            if step < 1 or step > (hi - lo + 1):
-                return False
-        if base == "*":
-            continue
-        if "-" in base:
-            bounds = base.split("-")
-            if len(bounds) != 2 or not (bounds[0].isdigit() and bounds[1].isdigit()):
-                return False
-            a, b = int(bounds[0]), int(bounds[1])
-            if a < lo or b > hi or a > b:
-                return False
-        else:
-            if not base.isdigit():
-                return False
-            v = int(base)
-            if v < lo or v > hi:
-                return False
-    return True
-
-
-def _validate_cron(expr: str | None) -> None:
-    if expr is None:
-        return
-    parts = expr.strip().split()
-    if len(parts) != 5:
-        raise HTTPException(400, "schedule_cron must be a valid 5-field cron expression")
-    for field, (lo, hi) in zip(parts, _CRON_BOUNDS, strict=True):
-        if not _validate_cron_field(field, lo, hi):
-            raise HTTPException(400, "schedule_cron must be a valid 5-field cron expression")
-    if parts[0] == "*" and parts[1] == "*":
-        raise HTTPException(400, "schedule_cron cannot run every minute; specify a minute or step (e.g. */5)")
-
-
-def _validate_timezone(tz: str) -> str:
-    cleaned = tz.strip() or "America/New_York"
-    try:
-        ZoneInfo(cleaned)
-    except ZoneInfoNotFoundError as exc:
-        raise HTTPException(400, f"unknown timezone {cleaned!r}") from exc
-    return cleaned
+from .cron import validate_cron as _validate_cron  # noqa: F401 - re-exported
+from .cron import validate_timezone as _validate_timezone  # noqa: F401 - re-exported
 
 
 def can_view_playbook(conn, pb: dict, viewer: str) -> bool:
@@ -382,9 +335,6 @@ def workflow_for_task(conn, task: dict) -> dict | None:
     ).fetchone()
 
 
-_WORKFLOW_INTERNAL_SERVERS = frozenset({"workflow_state", "digest", "events"})
-
-
 def is_connector_write_tool(cc: dict[str, Any] | None, server: str, tool: str) -> bool:
     """True when ``tool`` is a write/mutating call on ``server`` (respecting explicit replay_safe read lists)."""
     if server == "actions":
@@ -417,17 +367,20 @@ def check_tool_policy_allowed(
     pc = latest_platform_config(conn)
     cc = conn.execute("select * from connector_config where server_id = %s", (server,)).fetchone()
     is_write_connector = is_connector_write_tool(cc, server, tool)
-    if pc.get("actions_frozen") and is_write_connector:
-        return "outbound actions are frozen by platform policy"
-    if server in (pc.get("disabled_servers") or []):
-        return f"server {server} is disabled by platform policy"
     eff_tools = _effective_policy_tools(tool, args or {})
-    if any(
-        tool_matches(p, t_name)
-        for p in (pc.get("disabled_tools") or [])
-        for t_name in eff_tools
-    ):
-        return f"{tool} is disabled by platform policy"
+    platform_denial = check_platform_connector_policy(
+        conn,
+        space_id=task["space_id"],
+        division_id=space.get("division_id") if space else None,
+        server=server,
+        tool=tool,
+        eff_tools=eff_tools,
+        is_write_connector=is_write_connector,
+        pc=pc,
+        check_connector_and_division=False,
+    )
+    if platform_denial:
+        return platform_denial
     from .features import disabled_tools_for_task, is_feature_enabled
 
     feature_blocked = disabled_tools_for_task(conn, task, space)
@@ -470,19 +423,20 @@ def check_tool_policy_allowed(
             return f"{task['requested_by']} may not use {tool}"
 
     div_id = space.get("division_id") if space else None
-    if cc:
-        if not cc["enabled"]:
-            return f"connector {server} is disabled"
-        if cc["rollout_scope"] == "divisions" and div_id not in (cc["allowed_divisions"] or []):
-            return f"connector {server} is not enabled for this division"
-        if cc["rollout_scope"] == "spaces" and task["space_id"] not in (cc["allowed_spaces"] or []):
-            return f"connector {server} is not enabled for this space"
-    if check_scope and div_id and server not in _WORKFLOW_INTERNAL_SERVERS:
-        div = conn.execute("select enabled_tools from division where division_id = %s", (div_id,)).fetchone()
-        if div and div["enabled_tools"] and not all(
-            any(tool_matches(p, t_name) for p in div["enabled_tools"]) for t_name in eff_tools
-        ):
-            return f"{tool} is disabled for division {div_id}"
+    cd_denial = check_platform_connector_policy(
+        conn,
+        space_id=task["space_id"],
+        division_id=div_id,
+        server=server,
+        tool=tool,
+        eff_tools=eff_tools,
+        is_write_connector=is_write_connector,
+        cc=cc,
+        check_platform=False,
+        check_division=check_scope,
+    )
+    if cd_denial:
+        return cd_denial
     # Enforce platform export DLP deny regex on outbound arguments sent to external custom connectors (F3).
     if server not in _BUILTIN_MCP_SERVERS and args and (pc.get("export_deny_regex") or "").strip():
         try:

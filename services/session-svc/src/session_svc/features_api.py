@@ -31,6 +31,7 @@ from .features import (
 )
 from .notify import notify
 from .permissions import can, can_any, require_permission
+from .stage_approval import CancelRequestIn, NotifyReminderIn, WorkflowBindIn, advance_stage_decision
 
 RequestStatus = Literal["pending", "approved", "scheduled", "applied", "declined", "expired", "cancelled"]
 
@@ -85,17 +86,9 @@ class FeatureDecisionIn(BaseModel):
     reason: str = Field(default="", max_length=1000)
 
 
-class FeatureWorkflowBindIn(BaseModel):
-    workflow_id: str = Field(min_length=1, max_length=200)
-
-
-class FeatureNotifyIn(BaseModel):
-    reminder: bool = False
-
-
-class FeatureCancelIn(BaseModel):
-    actor: str = Field(min_length=1, max_length=120)
-    reason: str = Field(default="", max_length=500)
+FeatureWorkflowBindIn = WorkflowBindIn
+FeatureNotifyIn = NotifyReminderIn
+FeatureCancelIn = CancelRequestIn
 
 
 def _needs_approval(
@@ -712,19 +705,16 @@ def build_features_router(db: Database) -> APIRouter:
             if not ok:
                 raise HTTPException(403, deny_reason or "not authorized to decide this stage")
 
-            stages = list(row.get("stages") or [])
-            idx = int(row.get("current_stage") or 0)
             clean_reason = body.reason.strip()[:1000] or None
-            now_iso = datetime.now(UTC).isoformat()
-            stages[idx] = {
-                **stages[idx],
-                "status": "approved" if body.allow else "declined",
-                "decided_by": body.principal_id,
-                "decided_at": now_iso,
-                **({"reason": clean_reason} if clean_reason else {}),
-            }
+            stages, outcome, next_idx = advance_stage_decision(
+                row.get("stages") or [],
+                int(row.get("current_stage") or 0),
+                principal_id=body.principal_id,
+                allow=body.allow,
+                reason=clean_reason,
+            )
 
-            if not body.allow:
+            if outcome == "declined":
                 updated = conn.execute(
                     """
                     update feature_change_request
@@ -750,7 +740,7 @@ def build_features_router(db: Database) -> APIRouter:
                     "request": _enrich_request(conn, updated, {flag["feature_key"]: flag}, body.principal_id),
                 }
 
-            if idx + 1 < len(stages):
+            if outcome == "next_stage":
                 updated = conn.execute(
                     """
                     update feature_change_request
@@ -759,7 +749,7 @@ def build_features_router(db: Database) -> APIRouter:
                     where request_id = %s
                     returning *
                     """,
-                    (json.dumps(stages), idx + 1, clean_reason, request_id),
+                    (json.dumps(stages), next_idx, clean_reason, request_id),
                 ).fetchone()
                 notify_feature_stage_in_tx(conn, updated, flag)
                 return {
