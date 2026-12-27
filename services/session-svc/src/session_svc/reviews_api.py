@@ -35,11 +35,13 @@ from .artifacts_api import (
     viewer_artifact,
 )
 from .comments_api import comment_labels, load_comments
+from .config_common import latest_platform_config
 from .diffs import _build_hunks, _text_lines
 from .epochs import epoch_info
 from .launches import Outcome, cancel_runs, enqueue_run, on_result
 from .live import hub
 from .mentions import CHAT_ROLES
+from .model_pool import require_enabled_model
 from .notify import notify
 from .stored_files import StoredFile, save_artifact
 from .text_edits import apply_chart_edits, apply_text_edits, chart_blocks, text_blocks
@@ -540,6 +542,7 @@ def build_reviews_router(db: Database) -> APIRouter:
             space, _mem, art, mine = viewer_artifact(conn, space_id, artifact_id, body.actor)
             if space.get("archived_at") is not None:
                 raise HTTPException(409, "this session is archived; unarchive it to apply comments")
+            require_enabled_model(latest_platform_config(conn), body.model_id)
             mode = _mode(art)
             if mode not in TEXT_MODES | OFFICE_MODES:
                 raise HTTPException(400, "comments can't be applied to this type of document")

@@ -20,12 +20,14 @@ from .config_common import (
     _SLUG_RE,
     _validate_cron,
     _validate_timezone,
+    latest_platform_config,
     workflow_for_task,
 )
 from .epochs import epoch_info
 from .event_bus import MAX_CHAIN_DEPTH, next_cron_time
 from .helpers import _context_label_set, _ensure_personal_space, _task
 from .launches import cancel_runs, enqueue_workflow_run
+from .model_pool import require_enabled_model
 from .permissions import can, can_any, require_permission
 from .scheduler import ensure_scheduler_principal
 from .uploads import _room_file_min_epoch
@@ -568,6 +570,7 @@ def build_workflows_router(db: Database) -> APIRouter:
             raise HTTPException(400, f"invalid workflow slug {slug!r}")
         with db.tx() as conn:
             require_active_principal(conn, body.actor)
+            require_enabled_model(latest_platform_config(conn), body.model_id)
             owner_id: str | None = None
             div_id = body.division_id
             space_id = body.space_id
@@ -658,6 +661,8 @@ def build_workflows_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "unknown workflow")
             if not _can_manage_workflow(conn, wf, body.actor):
                 raise HTTPException(403, "not authorized to modify this workflow")
+            if body.model_id is not None and body.model_id.strip() != wf["model_id"]:
+                require_enabled_model(latest_platform_config(conn), body.model_id)
             eff_approver = body.approver_mode if body.approver_mode is not None else wf["approver_mode"]
             if wf["run_as"] == "space_service" and eff_approver == "owner":
                 raise HTTPException(400, "division workflows must use approver_mode 'division_admin' or 'space_member'")

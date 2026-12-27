@@ -23,6 +23,7 @@ from conclave_service import ServiceIdentity
 from fastapi import HTTPException
 
 from .compliance import expire_wall_crossings, has_active_wall_crossing
+from .model_pool import DEFAULT_MODEL_POOLS
 from .permissions import can_any
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
@@ -209,7 +210,6 @@ _NEVER_REPLAY_SAFE = {
     "diagrams.create",
     "diagrams.update",
 }
-_OPENROUTER_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._:/+-]{1,180}$")
 
 
 def _is_internal_system_caller(identity: ServiceIdentity, actor: str) -> bool:
@@ -513,5 +513,10 @@ def latest_platform_config(conn) -> dict:
             "export_deny_regex": "",
             "verification_floor": "off",
             "system_prompts": {},
+            "model_pools": DEFAULT_MODEL_POOLS,
+            "max_subagent_turns": 40,
+            "max_concurrent_subagents": 3,
+            "lead_thinking_level": "medium",
+            "subagent_thinking_level": "medium",
         }
     return row

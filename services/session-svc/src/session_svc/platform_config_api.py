@@ -18,7 +18,6 @@ from .config_common import (
     _BUILTIN_MCP_SERVERS,
     _MAX_SYSTEM_PROMPT_CHARS,
     _NEVER_REPLAY_SAFE,
-    _OPENROUTER_MODEL_ID_RE,
     _PROMPT_ROLES,
     _is_internal_system_caller,
     _validate_regex,
@@ -31,6 +30,13 @@ from .config_common import (
 )
 from .epochs import start_new_epoch
 from .features import globally_disabled_feature_tools
+from .model_pool import (
+    EnabledModelIn,
+    carried_defaults,
+    check_defaults,
+    merge_pools,
+    runtime_models,
+)
 from .permissions import require_permission
 from .secrets_crypto import decrypt_connector_secret
 
@@ -44,11 +50,19 @@ _MODEL_SETTINGS = frozenset(
         "max_concurrent_tasks_per_room",
         "verification_floor",
         "system_prompts",
+        "model_pools",
+        "max_subagent_turns",
+        "max_concurrent_subagents",
+        "lead_thinking_level",
+        "subagent_thinking_level",
     }
 )
 _SAFETY_SETTINGS = frozenset(
     {"actions_frozen", "disabled_servers", "disabled_tools", "export_deny_regex", "default_label_mode"}
 )
+
+
+ThinkingLevel = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 
 
 class PlatformConfigIn(BaseModel):
@@ -66,6 +80,12 @@ class PlatformConfigIn(BaseModel):
     export_deny_regex: str | None = None
     verification_floor: Literal["off", "on", "required"] | None = None
     system_prompts: dict[str, str] | None = None
+    # Whole lists, for the providers named. The scripted demo's single model is fixed.
+    model_pools: dict[Literal["openrouter", "bedrock"], list[EnabledModelIn]] | None = None
+    max_subagent_turns: int | None = Field(default=None, ge=5, le=80)
+    max_concurrent_subagents: int | None = Field(default=None, ge=1, le=10)
+    lead_thinking_level: ThinkingLevel | None = None
+    subagent_thinking_level: ThinkingLevel | None = None
     base_version: int | None = None  # the version the form was filled from
 
 
@@ -299,23 +319,15 @@ def build_platform_config_router(db: Database) -> APIRouter:
             )
             eff_lead = (body.lead_model if body.lead_model is not None else cur["lead_model"]).strip()
             eff_spec = (body.specialist_model if body.specialist_model is not None else cur["specialist_model"]).strip()
-            # H5: Prevent silently carrying a Bedrock model ID (no '/') when switching to OpenRouter,
-            # and reject malformed OpenRouter model IDs explicitly at save time.
-            if eff_provider == "openrouter":
-                if body.lead_model is None and eff_lead and not _OPENROUTER_MODEL_ID_RE.fullmatch(eff_lead):
-                    eff_lead = ""
-                if body.specialist_model is None and eff_spec and not _OPENROUTER_MODEL_ID_RE.fullmatch(eff_spec):
-                    eff_spec = ""
-                if eff_lead and not _OPENROUTER_MODEL_ID_RE.fullmatch(eff_lead):
-                    raise HTTPException(
-                        400,
-                        f"invalid OpenRouter lead_model {eff_lead!r}: use 'provider/model' format (e.g. 'anthropic/claude-sonnet-4.5')",
-                    )
-                if eff_spec and not _OPENROUTER_MODEL_ID_RE.fullmatch(eff_spec):
-                    raise HTTPException(
-                        400,
-                        f"invalid OpenRouter specialist_model {eff_spec!r}: use 'provider/model' format",
-                    )
+            eff_pools = merge_pools(cur["model_pools"], body.model_pools)
+            # H5: Never carry one provider's model over to another when an admin switches without naming a new one.
+            if eff_provider != cur.get("model_provider", ""):
+                kept_lead, kept_spec = carried_defaults(eff_provider, eff_pools, eff_lead, eff_spec)
+                eff_lead = kept_lead if body.lead_model is None else eff_lead
+                eff_spec = kept_spec if body.specialist_model is None else eff_spec
+            # Checked only when one of these changes, so an older install's settings never get in the way of a freeze.
+            if changed & {"model_provider", "lead_model", "specialist_model", "model_pools"}:
+                check_defaults(eff_provider, eff_pools, eff_lead, eff_spec)
             eff_prompts: dict[str, str] = {
                 k: v for k, v in dict(cur.get("system_prompts") or {}).items() if isinstance(v, str) and v.strip()
             }
@@ -330,9 +342,10 @@ def build_platform_config_router(db: Database) -> APIRouter:
                 insert into platform_config (
                   model_provider, lead_model, specialist_model, default_label_mode, max_task_runtime_seconds,
                   max_concurrent_tasks_per_room, actions_frozen, disabled_servers, disabled_tools,
-                  export_deny_regex, verification_floor, system_prompts, changed_by, reason
+                  export_deny_regex, verification_floor, system_prompts, model_pools, max_subagent_turns,
+                  max_concurrent_subagents, lead_thinking_level, subagent_thinking_level, changed_by, reason
                 )
-                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)
+                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s, %s, %s, %s)
                 returning *
                 """,
                 (
@@ -354,6 +367,13 @@ def build_platform_config_router(db: Database) -> APIRouter:
                     else cur["export_deny_regex"],
                     body.verification_floor if body.verification_floor is not None else cur["verification_floor"],
                     json.dumps(eff_prompts),
+                    json.dumps(eff_pools),
+                    body.max_subagent_turns if body.max_subagent_turns is not None else cur["max_subagent_turns"],
+                    body.max_concurrent_subagents
+                    if body.max_concurrent_subagents is not None
+                    else cur["max_concurrent_subagents"],
+                    body.lead_thinking_level or cur["lead_thinking_level"],
+                    body.subagent_thinking_level or cur["subagent_thinking_level"],
                     body.actor,
                     body.reason,
                 ),
@@ -409,6 +429,13 @@ def build_platform_config_router(db: Database) -> APIRouter:
             "disabled_feature_tools": disabled_feature_tools,
             "export_deny_regex": pc["export_deny_regex"],
             "system_prompts": pc.get("system_prompts") or {},
+            "enabled_models": runtime_models(pc),
+            # Every provider's list: with no provider chosen, only the agents service knows which one it runs on.
+            "model_pools": pc["model_pools"],
+            "max_subagent_turns": pc["max_subagent_turns"],
+            "max_concurrent_subagents": pc["max_concurrent_subagents"],
+            "lead_thinking_level": pc["lead_thinking_level"],
+            "subagent_thinking_level": pc["subagent_thinking_level"],
             "connectors": connectors,
             "replay_safe_tools": replay_safe,
             "division_budgets": division_budgets,

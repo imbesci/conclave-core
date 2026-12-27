@@ -207,10 +207,14 @@ def test_encrypted_write_only_provider_secrets_and_model_provider(ext_world):
     # Internal worker route decrypts accurately.
     assert ok(s.get("/v1/internal/provider-secrets/openrouter"), 200)["api_key"] == raw_key
 
-    # Switch platform model_provider to openrouter + arbitrary model ID.
+    # Switch platform model_provider to openrouter + any model ID, enabled in the same change.
     ok(s.post("/v1/config/platform", json={
         "actor": "ps_admin", "reason": "Switch to OpenRouter", "model_provider": "openrouter",
         "lead_model": "anthropic/claude-sonnet-4.5", "specialist_model": "google/gemini-2.5-flash",
+        "model_pools": {"openrouter": [
+            {"id": "anthropic/claude-sonnet-4.5", "name": "Claude Sonnet 4.5"},
+            {"id": "google/gemini-2.5-flash", "name": "Gemini 2.5 Flash"},
+        ]},
     }), 200)
     rt = s.get("/v1/config/runtime").json()
     assert (rt["model_provider"], rt["lead_model"], rt["specialist_model"], rt["openrouter_secret_stored"]) == (
