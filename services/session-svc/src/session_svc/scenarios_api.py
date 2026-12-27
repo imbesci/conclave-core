@@ -46,6 +46,7 @@ from .versioned_artifacts import (
     build_version_meta,
     conflict_409,
     insert_inline_artifact_row,
+    latest_in_own_rooms,
     post_artifact_card_message,
     prepare_inline_json,
     safe_artifact_filename,
@@ -269,6 +270,32 @@ def _require_viewer_scenario(conn, scenario_id: str, viewer: str) -> tuple[dict,
     if art["kind"] != SCENARIO_KIND:
         raise HTTPException(404, "calculator not found")
     return dict(space), {"joined_epoch": min_epoch}, dict(art), mine
+
+
+def _list_item(r: dict[str, Any], space_id: str, space_name: str, version_count: int) -> dict[str, Any]:
+    """One calculator as the lists show it: ``r`` is its latest version that the viewer may read."""
+    meta = r["meta"] if isinstance(r["meta"], dict) else {}
+    return {
+        "scenario_id": r["artifact_id"],
+        "series_id": r["series_id"],
+        "space_id": space_id,
+        "space_name": space_name,
+        "version": int(r["version"]),
+        "version_count": version_count,
+        "title": r["title"] or "",
+        "description": str(meta.get("description") or ""),
+        "headline": meta.get("headline") or [],
+        "inputs_count": int(meta.get("inputs_count") or 0),
+        "outputs_count": int(meta.get("outputs_count") or 0),
+        "cases_count": int(meta.get("cases_count") or 0),
+        "has_sensitivity": bool(meta.get("has_sensitivity")),
+        "has_periods": bool(meta.get("has_periods")),
+        "saved_by": meta.get("saved_by") or r["uploaded_by"],
+        "saved_by_name": meta.get("saved_by_name") or "",
+        "author_role": meta.get("author_role"),
+        "template_id": meta.get("template_id"),
+        "created_at": r["created_at"],
+    }
 
 
 def _visible_versions(conn, space: dict, mem: dict, series_id: str, mine: set[int]) -> list[dict[str, Any]]:
@@ -755,6 +782,18 @@ def build_scenarios_router(db: Database) -> APIRouter:
 
     # ------------------------------------------------------------------ human routes
 
+    @router.get("/v1/scenarios")
+    def list_my_scenarios(viewer: str, q: str | None = None, limit: int = 100, _=EdgeOrCoreCaller) -> list[dict[str, Any]]:
+        """List the latest visible version of every calculator in all open rooms ``viewer`` is in."""
+        with db.tx() as conn:
+            from .features import is_feature_enabled
+
+            rows = latest_in_own_rooms(
+                conn, viewer=viewer, kind=SCENARIO_KIND, needle=q or "", limit=max(1, min(limit, 200)),
+                room_allowed=lambda space_id: is_feature_enabled(conn, "calculators", viewer, space_id=space_id),
+            )
+            return [_list_item(r, r["space_id"], r["space_name"], int(r["version_count"])) for r in rows]
+
     @router.get("/v1/spaces/{space_id}/scenarios")
     def list_space_scenarios(
         space_id: str,
@@ -798,29 +837,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 desc = str(meta.get("description") or "")
                 if needle and needle not in title.casefold() and needle not in desc.casefold():
                     continue
-                items.append(
-                    {
-                        "scenario_id": r["artifact_id"],
-                        "series_id": sid,
-                        "space_id": space_id,
-                        "space_name": space["name"],
-                        "version": int(r["version"]),
-                        "version_count": counts[sid],
-                        "title": title,
-                        "description": desc,
-                        "headline": meta.get("headline") or [],
-                        "inputs_count": int(meta.get("inputs_count") or 0),
-                        "outputs_count": int(meta.get("outputs_count") or 0),
-                        "cases_count": int(meta.get("cases_count") or 0),
-                        "has_sensitivity": bool(meta.get("has_sensitivity")),
-                        "has_periods": bool(meta.get("has_periods")),
-                        "saved_by": meta.get("saved_by") or r["uploaded_by"],
-                        "saved_by_name": meta.get("saved_by_name") or "",
-                        "author_role": meta.get("author_role"),
-                        "template_id": meta.get("template_id"),
-                        "created_at": r["created_at"],
-                    }
-                )
+                items.append(_list_item(r, space_id, space["name"], counts[sid]))
             items.sort(key=lambda x: x["created_at"], reverse=True)
             return items[:bounded_limit]
 

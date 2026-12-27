@@ -20,6 +20,7 @@ VIEWER_ACCESS_FUNCTIONS = frozenset(
     {
         "require_active_principal",
         "room_scope",
+        "own_rooms_scope",
         "thread_root_visible",
         "hidden_thread_roots",
         "live_thread_visibility",
