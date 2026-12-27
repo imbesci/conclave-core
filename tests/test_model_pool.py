@@ -163,18 +163,9 @@ def test_a_workflow_can_only_be_saved_with_an_enabled_model(on_openrouter, apps)
     assert ok(patch(model_id=""))["model_id"] == ""
 
 
-@pytest.mark.parametrize(
-    ("provider", "lead", "specialist", "pool", "first"),
-    [
-        ("", BEDROCK_SONNET, "", "bedrock", None),
-        ("openrouter", SONNET, HAIKU, "openrouter", None),
-        ("openrouter", "lab/custom-lead", "openai/gpt-5.2", "openrouter", ["lab/custom-lead", "openai/gpt-5.2"]),
-        ("openrouter", "lab/custom-lead", "deepseek/deepseek-r1-0528", "openrouter", ["lab/custom-lead"]),
-        ("", "lab/custom-lead", "", "openrouter", ["lab/custom-lead"]),
-        ("bedrock", "amazon.nova-micro-v1:0", "", "bedrock", ["amazon.nova-micro-v1:0"]),
-    ],
-)
-def test_migration_seeds_pools_with_the_models_in_use(apps, provider, lead, specialist, pool, first):
+@pytest.fixture
+def before_pools(apps):
+    """A throwaway database just before migration 0042, and what applies the rest and returns the settings in force."""
     from conclave_db import apply_migrations
 
     name = f"conclave_core_test_pool_{uuid.uuid4().hex[:8]}"
@@ -190,34 +181,147 @@ def test_migration_seeds_pools_with_the_models_in_use(apps, provider, lead, spec
                 with conn.transaction():
                     conn.execute(path.read_text())
                     conn.execute("insert into schema_migration (name) values (%s)", (path.name,))
-            old = conn.execute(
-                """insert into platform_config
-                     (model_provider, lead_model, specialist_model, actions_frozen, disabled_tools, system_prompts, changed_by, reason)
-                   values (%s, %s, %s, true, '{actions.*}', %s, 'frank', 'as it was') returning *""",
-                (provider, lead, specialist, json.dumps({"lead": "Be brief."})),
-            ).fetchone()
-            assert apply_migrations(url)[0] == "0042_model_pool.sql"
-            row = conn.execute("select * from platform_config order by version desc limit 1").fetchone()
-            models = row["model_pools"][pool]
-            ids = [m["id"] for m in models]
-            other = "bedrock" if pool == "openrouter" else "openrouter"
-            assert row["model_pools"][other] == DEFAULT_MODEL_POOLS[other]
-            assert len(ids) == len(set(ids)) <= 10
-            assert {lead, specialist} - {""} <= set(ids)
-            assert (row["max_subagent_turns"], row["max_concurrent_subagents"]) == (40, 3)
-            assert (row["lead_thinking_level"], row["subagent_thinking_level"]) == ("medium", "medium")
-            if first is None:
-                assert row["version"] == old["version"] and models == DEFAULT_MODEL_POOLS[pool]
-            else:
-                # A new version carries the change; the old one still says what it said, and nothing else moved.
-                assert row["version"] > old["version"] and row["changed_by"] == "system"
-                assert ids[: len(first)] == first
-                new = {"version", "changed_by", "reason", "created_at"}
-                assert {k: row[k] for k in old if k not in new} == {k: v for k, v in old.items() if k not in new}
-                named = {m["id"]: m for m in models}
-                assert named[lead]["name"] == lead.split("/")[-1]
-                if specialist == "openai/gpt-5.2":
-                    assert named[specialist]["name"] == "GPT-5.2" and named[specialist]["note"]
+
+            def upgrade():
+                assert apply_migrations(url)[0] == "0042_model_pool.sql"
+                return conn.execute("select * from platform_config order by version desc limit 1").fetchone()
+
+            yield conn, upgrade
     finally:
         with psycopg.connect(f"{BASE}/postgres", autocommit=True) as pg:
             pg.execute(f'drop database if exists "{name}" with (force)')
+
+
+def _settings(conn, provider, lead, specialist=""):
+    return conn.execute(
+        """insert into platform_config
+             (model_provider, lead_model, specialist_model, actions_frozen, disabled_tools, system_prompts, changed_by, reason)
+           values (%s, %s, %s, true, '{actions.*}', %s, 'frank', 'as it was') returning *""",
+        (provider, lead, specialist, json.dumps({"lead": "Be brief."})),
+    ).fetchone()
+
+
+@pytest.mark.parametrize(
+    ("provider", "lead", "specialist", "pool", "first"),
+    [
+        ("", BEDROCK_SONNET, "", "bedrock", None),
+        ("openrouter", SONNET, HAIKU, "openrouter", None),
+        ("openrouter", "lab/custom-lead", "openai/gpt-5.2", "openrouter", ["lab/custom-lead", "openai/gpt-5.2"]),
+        ("openrouter", "lab/custom-lead", "deepseek/deepseek-r1-0528", "openrouter", ["lab/custom-lead"]),
+        ("", "lab/custom-lead", "", "openrouter", ["lab/custom-lead"]),
+        ("bedrock", "amazon.nova-micro-v1:0", "", "bedrock", ["amazon.nova-micro-v1:0"]),
+    ],
+)
+def test_migration_seeds_pools_with_the_models_in_use(before_pools, provider, lead, specialist, pool, first):
+    conn, upgrade = before_pools
+    old = _settings(conn, provider, lead, specialist)
+    row = upgrade()
+    models = row["model_pools"][pool]
+    ids = [m["id"] for m in models]
+    other = "bedrock" if pool == "openrouter" else "openrouter"
+    assert row["model_pools"][other] == DEFAULT_MODEL_POOLS[other]
+    assert len(ids) == len(set(ids)) <= 10
+    assert {lead, specialist} - {""} <= set(ids)
+    assert (row["max_subagent_turns"], row["max_concurrent_subagents"]) == (40, 3)
+    assert (row["lead_thinking_level"], row["subagent_thinking_level"]) == ("medium", "medium")
+    if first is None:
+        assert row["version"] == old["version"] and models == DEFAULT_MODEL_POOLS[pool]
+    else:
+        # A new version carries the change; the old one still says what it said, and nothing else moved.
+        assert row["version"] > old["version"] and row["changed_by"] == "system"
+        assert ids[: len(first)] == first
+        new = {"version", "changed_by", "reason", "created_at"}
+        assert {k: row[k] for k in old if k not in new} == {k: v for k, v in old.items() if k not in new}
+        named = {m["id"]: m for m in models}
+        assert named[lead]["name"] == lead.split("/")[-1]
+        if specialist == "openai/gpt-5.2":
+            assert named[specialist]["name"] == "GPT-5.2" and named[specialist]["note"]
+
+
+def _in_use(conn, *, runs=(), preferences=(), workflows=()):
+    """Rows as (what, days ago). Only what the migration reads is real, so foreign keys are left unchecked."""
+    conn.execute("set session_replication_role = replica")
+    for n, (usage, days) in enumerate(runs):
+        conn.execute(
+            """insert into task (task_id, space_id, epoch, requested_by, agent_role, agent_version, root_task_id, scope,
+                                 status, created_at, usage)
+               values (%s, 'sp', 1, 'ana', 'lead', 1, %s, '{}', 'done', now() - make_interval(days => %s), %s)""",
+            (f"t{n}", f"t{n}", days, json.dumps(usage if isinstance(usage, dict) else {"models": {usage: {}}})),
+        )
+    for n, (mid, days, provider) in enumerate(preferences):
+        conn.execute(
+            """insert into user_preference (principal_id, default_model, extras, updated_at)
+               values (%s, %s, %s, now() - make_interval(days => %s))""",
+            (f"p{n}", mid, json.dumps({"default_model_provider": provider} if provider else {}), days),
+        )
+    for n, (mid, days) in enumerate(workflows):
+        conn.execute(
+            """insert into workflow_agent (workflow_id, slug, name, scope, model_id, created_by, updated_at)
+               values (%s, %s, 'W', 'user', %s, 'ana', now() - make_interval(days => %s))""",
+            (f"wf{n}", f"wf{n}", mid, days),
+        )
+    conn.execute("set session_replication_role = origin")
+
+
+def _ids_of(row, pool="openrouter"):
+    return [m["id"] for m in row["model_pools"][pool]]
+
+
+def test_migration_keeps_models_people_picked_for_the_provider_in_use(before_pools):
+    conn, upgrade = before_pools
+    _settings(conn, "openrouter", "google/gemini-4-neon")
+    _in_use(
+        conn,
+        runs=[
+            ("openrouter/anthropic/claude-opus-5.5", 2),
+            ("openrouter/lab/last-month", 29),
+            ("openrouter/lab/too-old", 31),
+            ("amazon-bedrock/us.made.up-v1:0", 1),
+            ("conclave-scripted/planner", 1),
+            ({}, 1),
+            ({"models": None}, 1),
+            ({"models": ["odd"]}, 1),
+        ],
+        preferences=[("lab/preferred", 40, None), ("", 1, None), ("amazon.nova-micro-v1:0", 1, "bedrock"), ("amazon.other", 1, None)],
+        workflows=[("lab/workflow", 5), ("", 1), ("amazon.nova-micro-v1:0", 1)],
+    )
+    row = upgrade()
+    used = ["google/gemini-4-neon", "anthropic/claude-opus-5.5", "lab/workflow", "lab/last-month", "lab/preferred"]
+    # Unused models go from the end of the list, and the rest keep their order.
+    assert _ids_of(row) == used + [m["id"] for m in DEFAULT_MODEL_POOLS["openrouter"][:5]]
+    assert row["model_pools"]["openrouter"][1] == {"id": used[1], "name": "claude-opus-5.5", "note": ""}
+    assert row["model_pools"]["bedrock"] == DEFAULT_MODEL_POOLS["bedrock"]
+    assert row["reason"] == "Enabled the models already in use"
+
+
+def test_migration_never_drops_a_default_in_use_for_an_unused_one(before_pools):
+    conn, upgrade = before_pools
+    _settings(conn, "openrouter", SONNET)
+    _in_use(conn, runs=[("openrouter/deepseek/deepseek-r1-0528", 3), ("openrouter/lab/new", 4)])
+    ids = _ids_of(upgrade())
+    assert ids[:3] == [SONNET, "deepseek/deepseek-r1-0528", "lab/new"]
+    assert len(ids) == 10 and "google/gemini-3.5-flash" not in ids
+
+
+def test_migration_keeps_the_latest_10_when_more_are_in_use(before_pools):
+    conn, upgrade = before_pools
+    _settings(conn, "openrouter", "lab/lead", "lab/specialist")
+    _in_use(conn, runs=[(f"openrouter/lab/m{n}", n) for n in range(1, 12)])
+    row = upgrade()
+    assert _ids_of(row) == ["lab/lead", "lab/specialist", *(f"lab/m{n}" for n in range(1, 9))]
+    assert "OpenRouter had 13 models in use" in row["reason"] and "10 in all" in row["reason"]
+
+
+def test_migration_reads_bedrock_runs_by_their_own_name(before_pools):
+    conn, upgrade = before_pools
+    _settings(conn, "bedrock", BEDROCK_SONNET)
+    _in_use(conn, runs=[("amazon-bedrock/amazon.nova-micro-v1:0", 1), ("openrouter/lab/other", 1)])
+    row = upgrade()
+    assert _ids_of(row, "bedrock")[:2] == [BEDROCK_SONNET, "amazon.nova-micro-v1:0"]
+    assert row["model_pools"]["openrouter"] == DEFAULT_MODEL_POOLS["openrouter"]
+
+
+def test_migration_without_any_settings_row(before_pools):
+    conn, upgrade = before_pools
+    conn.execute("truncate platform_config")
+    assert upgrade() is None

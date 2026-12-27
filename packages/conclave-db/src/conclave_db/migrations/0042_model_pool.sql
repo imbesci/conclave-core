@@ -2,7 +2,7 @@
 -- platform_config like every other platform setting.
 --
 -- The default is the list the model picker offered until now. Three older OpenRouter models are left out because a
--- provider can have at most 10; one of them is put back below when it is in use. A default, not an update: the table is
+-- provider can have at most 10; they are put back below when they are in use. A default, not an update: the table is
 -- append-only, and rows written before this keep their audit trail. Same lists as DEFAULT_MODEL_POOLS in model_pool.py.
 alter table platform_config
   add column if not exists model_pools jsonb not null default '{
@@ -37,50 +37,104 @@ alter table platform_config
   add column if not exists subagent_thinking_level text not null default 'medium'
     check (subagent_thinking_level in ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'));
 
--- Models in use now stay enabled: when the lead or specialist model isn't in the list, a new version adds it.
+-- Models in use now stay enabled. Until now anyone could type an OpenRouter id for one run, so besides the lead and
+-- specialist models that means: models of runs in the last 30 days, people's own default models, and models saved on
+-- workflows. When one isn't in the list, a new version puts all of them first, latest use first, and drops unused
+-- models from the end to stay within 10.
 do $$
 declare
   cur   platform_config;
   pools jsonb;
   pool  jsonb;
   used  text[];
-  model text;
   prov  text;
-  entry jsonb;
-  spare int;
+  why   text := 'Enabled the models already in use';
 begin
   select * into cur from platform_config order by version desc limit 1;
   if not found then
     return;
   end if;
   pools := cur.model_pools;
-  used := array[trim(cur.specialist_model), trim(cur.lead_model)];
-  foreach model in array used loop
-    continue when model !~ '^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}$';
-    -- With no provider chosen, the id says whose it is: only OpenRouter's have a slash.
-    prov := case
-      when cur.model_provider in ('openrouter', 'bedrock') then cur.model_provider
-      when position('/' in model) > 0 then 'openrouter'
-      else 'bedrock'
-    end;
+  foreach prov in array array['openrouter', 'bedrock'] loop
     pool := pools -> prov;
-    continue when pool @> jsonb_build_array(jsonb_build_object('id', model));
-    if jsonb_array_length(pool) >= 10 then
-      select max(e.ord)::int - 1 into spare
-      from jsonb_array_elements(pool) with ordinality as e(m, ord)
-      where e.m ->> 'id' <> all (used);
-      pool := pool - spare;
+    with setting (id, rank) as (
+      values (trim(cur.lead_model), 0), (trim(cur.specialist_model), 1)
+    ),
+    seen (id, rank, at) as (
+      -- With no provider chosen, the id says whose it is: only OpenRouter's have a slash.
+      select id, rank, null::timestamptz from setting
+      where prov = case
+        when cur.model_provider in ('openrouter', 'bedrock') then cur.model_provider
+        when position('/' in id) > 0 then 'openrouter'
+        else 'bedrock'
+      end
+      union all
+      -- Runs record 'openrouter/<id>' and 'amazon-bedrock/<id>'.
+      select substr(m.key, position('/' in m.key) + 1), 2, coalesce(t.ended_at, t.created_at)
+      from task t
+      cross join lateral jsonb_object_keys(
+        case when jsonb_typeof(t.usage -> 'models') = 'object' then t.usage -> 'models' else '{}'::jsonb end
+      ) as m(key)
+      where cur.model_provider in ('', prov)
+        and coalesce(t.ended_at, t.created_at) >= now() - interval '30 days'
+        and split_part(m.key, '/', 1) = case prov when 'bedrock' then 'amazon-bedrock' else prov end
+      union all
+      select saved.id, 2, saved.at
+      from (
+        select trim(default_model), updated_at, extras ->> 'default_model_provider' from user_preference
+        union all
+        select trim(model_id), updated_at, null from workflow_agent
+      ) as saved(id, at, provider)
+      where cur.model_provider in ('', prov)
+        and prov = coalesce(
+          nullif(saved.provider, ''), case when position('/' in saved.id) > 0 then 'openrouter' else 'bedrock' end
+        )
+    ),
+    ranked as (
+      select id, min(rank) as rank, max(at) as at from seen
+      where id ~ '^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}$'
+        -- As each provider writes them. The two settings are kept as they are: they already run.
+        and (rank < 2 or (prov = 'openrouter') = (id ~ '^[A-Za-z0-9._-]+/[A-Za-z0-9._:/+-]{1,180}$'))
+      group by id
+    )
+    select coalesce(array_agg(id order by rank, at desc nulls last, id), '{}') into used from ranked;
+
+    if cardinality(used) > 10 then
+      why := why || format(
+        '. %s had %s models in use: kept the lead and specialist models and the most recently used, 10 in all',
+        case prov when 'bedrock' then 'Amazon Bedrock' else 'OpenRouter' end, cardinality(used)
+      );
+      used := used[1:10];
     end if;
-    select jsonb_build_object('id', model, 'name', k.name, 'note', k.note) into entry
-    from (values
-      ('anthropic/claude-opus-4.5', 'Claude Opus 4.5', 'Hardest reasoning and long documents. Slower, and among the most expensive.'),
-      ('openai/gpt-5.2', 'GPT-5.2', 'Hard reasoning, code and calculations. Slower and more expensive.'),
-      ('google/gemini-2.5-pro-preview', 'Gemini 2.5 Pro', 'Long documents, charts and images. Medium speed, higher cost.')
-    ) as k(id, name, note)
-    where k.id = model;
-    pools := jsonb_set(pools, array[prov], jsonb_build_array(coalesce(
-      entry, jsonb_build_object('id', model, 'name', left(regexp_replace(model, '^.*/', ''), 80), 'note', '')
-    )) || pool);
+    continue when not exists (
+      select 1 from unnest(used) as u(id) where not pool @> jsonb_build_array(jsonb_build_object('id', u.id))
+    );
+
+    select jsonb_agg(entry order by place) into pool
+    from (
+      select entry, place from (
+        select coalesce(
+                 (select e.m from jsonb_array_elements(pool) as e(m) where e.m ->> 'id' = u.id),
+                 (select jsonb_build_object('id', k.id, 'name', k.name, 'note', k.note)
+                  from (values
+                    ('anthropic/claude-opus-4.5', 'Claude Opus 4.5', 'Hardest reasoning and long documents. Slower, and among the most expensive.'),
+                    ('openai/gpt-5.2', 'GPT-5.2', 'Hard reasoning, code and calculations. Slower and more expensive.'),
+                    ('google/gemini-2.5-pro-preview', 'Gemini 2.5 Pro', 'Long documents, charts and images. Medium speed, higher cost.')
+                  ) as k(id, name, note)
+                  where k.id = u.id),
+                 jsonb_build_object('id', u.id, 'name', left(regexp_replace(u.id, '^.*/', ''), 80), 'note', '')
+               ) as entry,
+               u.ord as place
+        from unnest(used) with ordinality as u(id, ord)
+        union all
+        select e.m, 100 + e.ord
+        from jsonb_array_elements(pool) with ordinality as e(m, ord)
+        where e.m ->> 'id' <> all (used)
+      ) as wanted
+      order by place
+      limit 10
+    ) as kept;
+    pools := jsonb_set(pools, array[prov], pool);
   end loop;
   if pools <> cur.model_pools then
     insert into platform_config (
@@ -92,7 +146,7 @@ begin
       cur.model_provider, cur.lead_model, cur.specialist_model, cur.default_label_mode, cur.max_task_runtime_seconds,
       cur.max_concurrent_tasks_per_room, cur.actions_frozen, cur.disabled_servers, cur.disabled_tools,
       cur.export_deny_regex, cur.verification_floor, cur.system_prompts, pools, 'system',
-      'Enabled the models already in use'
+      why
     );
   end if;
 end $$;
