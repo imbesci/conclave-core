@@ -202,6 +202,7 @@ _NEVER_REPLAY_SAFE = {
     "sandbox.reset",
     "sandbox.load_data",
     "sandbox.seed_from_parent",
+    "sandbox.copy_from_subagent",
     "sandbox.acquire",
     "artifacts.create",
     "artifacts.revise",
