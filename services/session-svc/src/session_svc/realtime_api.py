@@ -15,7 +15,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from .helpers import _context_label_set, _space
-from .live import hub, strip_internal
+from .live import hub, strip_internal, utc_iso
 from .viewer_access import (
     hidden_thread_roots,
     live_thread_visibility,
@@ -48,6 +48,9 @@ class StreamEventIn(BaseModel):
     step_id: str | None = Field(default=None, max_length=120)
     tool: str | None = Field(default=None, max_length=120)
     label: str | None = Field(default=None, max_length=240)
+    title: str | None = Field(default=None, max_length=120, description="On a delegate step: what the lead calls it")
+    started_at: str | None = Field(default=None, max_length=64)
+    ended_at: str | None = Field(default=None, max_length=64)
     status: str | None = Field(default=None, max_length=32)
     args_preview: str | None = Field(default=None, max_length=400)
     detail: str | None = Field(default=None, max_length=1200)
@@ -59,6 +62,7 @@ class StreamEventIn(BaseModel):
     lines: int | None = Field(default=None, ge=0, le=1_000_000)
     chars: int | None = Field(default=None, ge=0, le=10_000_000)
     preview: str | None = Field(default=None, max_length=600)
+    child_task_id: str | None = Field(default=None, max_length=120)
 
 
 def build_realtime_router(db: Database) -> APIRouter:
@@ -119,22 +123,34 @@ def build_realtime_router(db: Database) -> APIRouter:
     def push_task_stream(task_id: str, body: StreamEventIn, _=AppCaller) -> dict:
         """Ephemeral live streaming update from an active agent task (never written to WORM audit)."""
         with db.tx() as conn:
-            # FOR SHARE serializes cleanly against deliver()/set_status() exclusive task UPDATEs (M9).
+            # FOR SHARE serializes cleanly against deliver()/set_status() exclusive task UPDATEs (M9). The root first, as
+            # there: ending a run locks it and then its subagents.
+            conn.execute(
+                "select 1 from task where task_id = (select root_task_id from task where task_id = %s) for share",
+                (task_id,),
+            )
             t = conn.execute(
-                "select task_id, root_task_id, space_id, epoch, status, thread_root_id from task where task_id = %s for share",
+                "select task_id, root_task_id, parent_task_id, agent_role, title, space_id, epoch, status, thread_root_id,"
+                " created_at from task where task_id = %s for share",
                 (task_id,),
             ).fetchone()
             if not t:
                 raise HTTPException(404, "unknown task")
+            # The live answer is the lead's. Of a subagent only the steps are shown, under the lead's.
+            is_child = t["parent_task_id"] is not None
+            if is_child and body.kind != "activity":
+                return {"ignored": True, "reason": "child_stream_activity_only"}
+            run_started_at = t["created_at"]
             if body.kind != "clear":
                 if t["status"] != "running":
                     return {"ignored": True, "status": t["status"]}
                 if t["root_task_id"] != task_id:
                     rt = conn.execute(
-                        "select status from task where task_id = %s for share", (t["root_task_id"],)
+                        "select status, created_at from task where task_id = %s for share", (t["root_task_id"],)
                     ).fetchone()
                     if not rt or rt["status"] != "running":
                         return {"ignored": True, "status": rt["status"] if rt else "missing"}
+                    run_started_at = rt["created_at"]
             space = _space(conn, t["space_id"], for_update=False)
             if body.kind != "clear" and t["epoch"] != space["current_epoch"]:
                 return {"ignored": True, "status": "stale_epoch"}
@@ -148,13 +164,28 @@ def build_realtime_router(db: Database) -> APIRouter:
                 vis_labels = r_labels
             # A draft shows what the agent has read, so it is for the people who may open the finished answer.
             vis_labels = sorted({*vis_labels, *_context_label_set(conn, t)})
+            child = t if is_child else None
+            if body.child_task_id and not is_child:
+                child = conn.execute(
+                    "select task_id, title, created_at from task"
+                    " where task_id = %s and root_task_id = %s and parent_task_id is not null",
+                    (body.child_task_id, task_id),
+                ).fetchone()
             hub.publish_stream(
                 space_id=t["space_id"],
                 task_id=t["root_task_id"],
                 epoch=int(t["epoch"]),
                 kind=body.kind,
                 seq=body.seq,
-                role=body.role,
+                role=t["agent_role"] if is_child and "role" not in body.model_fields_set else body.role,
+                agent_task_id=t["task_id"],
+                parent_task_id=t["parent_task_id"],
+                child_task_id=child["task_id"] if child and not is_child else None,
+                title=(body.title or "").strip() or (child["title"] if child else None),
+                started_at=body.started_at,
+                ended_at=body.ended_at,
+                run_started_at=utc_iso(run_started_at),
+                child_created_at=utc_iso(child["created_at"]) if child else None,
                 thread_root_id=tr_id,
                 vis_epoch=vis_epoch,
                 vis_labels=vis_labels,

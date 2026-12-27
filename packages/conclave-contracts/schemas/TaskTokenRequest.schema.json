@@ -1,5 +1,18 @@
 {
   "properties": {
+    "approval_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional approved approval_id binding a service-workflow write mint to one exact approved call",
+      "title": "Approval Id"
+    },
     "task_id": {
       "title": "Task Id",
       "type": "string"

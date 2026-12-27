@@ -592,6 +592,10 @@ _SAFE_FIELDS: dict[str, frozenset[str]] = {
     "read_log": frozenset({
         "id", "task_id", "root_task_id", "label_id", "server", "read_at",
     }),
+    "sandbox_audit_event": frozenset({
+        "event_id", "space_id", "epoch", "task_id", "root_task_id", "session_id", "session_kind", "sandbox_id",
+        "parent_session_id", "event_kind", "occurred_at", "created_at",
+    }),
     "skill": frozenset({
         "skill_id", "scope", "owner_id", "kind", "preferred_role", "enabled",
         "created_by", "updated_by", "created_at", "updated_at",

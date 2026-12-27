@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 from .artifacts_api import effective_render_mode, infer_mime_type, infer_render_mode
 from .config_api import check_tool_policy_allowed
 from .epochs import epoch_info
-from .helpers import _principal, _space
+from .helpers import LEFT_BY_UNFINISHED_CHILD, _principal, _space
 from .live import hub
 from .mentions import parse_mentions, room_people
 from .send_gate import require_verified_message
@@ -73,26 +73,29 @@ class ArtifactIn(BaseModel):
 
 
 def _same_run_file(conn, body: ArtifactIn, min_epoch: int) -> dict | None:
-    """The latest file this run already saved under the same name, if any."""
-    run = conn.execute(
-        "select root_task_id from task where task_id = %s and space_id = %s", (body.task_id, body.space_id)
-    ).fetchone()
-    if not run:
+    """The latest file this very task already saved under the same name, if any.
+
+    Not the whole run's: two subagents that each save a ``summary.xlsx`` made two files, not two versions of one. That is
+    on purpose. To revise a file from another task, name it with ``series_id`` or ``parent_artifact_id``; a name in common
+    never lets a subagent replace its lead's file or a sibling's."""
+    if not conn.execute(
+        "select 1 from task where task_id = %s and space_id = %s", (body.task_id, body.space_id)
+    ).fetchone():
         return None
     # Two saves at once must not both find nothing and start separate files.
     conn.execute(
-        "select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"artifact-name:{run['root_task_id']}:{body.name}",)
+        "select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"artifact-name:{body.task_id}:{body.name}",)
     )
     return conn.execute(
         """
         select a.artifact_id, a.series_id, a.epoch, a.label_ids
-        from artifact a join task t on t.task_id = a.task_id
-        where t.root_task_id = %s and a.space_id = %s and a.name = %s and a.kind = %s
+        from artifact a
+        where a.task_id = %s and a.space_id = %s and a.name = %s and a.kind = %s
           and a.uploaded_by is null and a.epoch between %s and %s
         order by a.created_at desc, a.version desc
         limit 1
         """,
-        (run["root_task_id"], body.space_id, body.name, body.kind, min_epoch, body.epoch),
+        (body.task_id, body.space_id, body.name, body.kind, min_epoch, body.epoch),
     ).fetchone()
 
 
@@ -274,10 +277,22 @@ def build_messages_router(db: Database) -> APIRouter:
                     auto_title = cleaned_title[:56].rstrip(" .,;:-")
                     if len(cleaned_title) > 56:
                         auto_title += "…"
-                    conn.execute(
-                        "update space set name = %s, title_customized = true where space_id = %s and not title_customized",
+                    updated_title = conn.execute(
+                        """update space
+                           set name = %s,
+                               title_customized = true,
+                               title_source = case
+                                 when title_source in ('default', 'pending', 'user') then 'fallback'
+                                 else title_source
+                               end
+                           where space_id = %s and not title_customized
+                           returning current_epoch""",
                         (auto_title, space_id),
-                    )
+                    ).fetchone()
+                    if updated_title:
+                        hub.publish_space_event(
+                            space_id, "renamed", epoch=int(updated_title["current_epoch"]), conn=conn
+                        )
             hub.publish_space_event(
                 space_id,
                 "message",
@@ -639,7 +654,9 @@ def build_messages_router(db: Database) -> APIRouter:
                 conn, space_id, viewer, not_member_status=403, not_member_detail="not a member"
             )
             rows = conn.execute(
-                "select * from artifact where space_id = %s and epoch >= %s order by created_at desc",
+                f"""select a.* from artifact a left join task t on t.task_id = a.task_id
+                    where a.space_id = %s and a.epoch >= %s and not {LEFT_BY_UNFINISHED_CHILD}
+                    order by a.created_at desc""",
                 (space_id, min_epoch),
             ).fetchall()
             visible_rows = [r for r in rows if label_set_readable(r["label_ids"], mine)]

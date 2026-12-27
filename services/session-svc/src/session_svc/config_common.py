@@ -10,7 +10,7 @@ import socket
 from typing import Any
 from urllib.parse import urlparse
 
-from conclave_contracts import server_of_tool, tool_matches
+from conclave_contracts import CHILD_DENIED_TOOLS, server_of_tool, tool_matches
 from conclave_policy import (
     authorize_join,
     authorize_tool,
@@ -173,8 +173,8 @@ def connector_permits_space(cc: dict[str, Any], space_id: str | None, division_i
 _DIVISION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_]{1,48}$")
 _SPACE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,60}$")
 _TOOL_PATTERN_RE = re.compile(r"^[a-z0-9_-]+\.(\*|[a-z0-9_-]+)$")
-_VALID_AGENT_ROLES = {"lead", "analyst", "researcher", "reviewer"}
-_PROMPT_ROLES = {"lead", "researcher", "reviewer", "analyst", "extractor", "checker", "watcher",
+_VALID_AGENT_ROLES = {"lead", "subagent", "analyst", "researcher", "reviewer"}
+_PROMPT_ROLES = {"lead", "subagent", "researcher", "reviewer", "analyst", "extractor", "checker", "watcher",
                  "mode_sandbox", "mode_research", "mode_audit"}  # fmt: skip
 _MAX_SYSTEM_PROMPT_CHARS = 32_000
 _VALID_BARRIERS = {"public", "private"}
@@ -200,6 +200,7 @@ _NEVER_REPLAY_SAFE = {
     "sandbox.release",
     "sandbox.reset",
     "sandbox.load_data",
+    "sandbox.seed_from_parent",
     "sandbox.acquire",
     "artifacts.create",
     "artifacts.revise",
@@ -363,6 +364,12 @@ def check_tool_policy_allowed(
     allowed past the static ``can_act`` check so the approval gate can enforce Tier 1 (clean internal) vs Tier 2
     (human-authorized approval card) — ``broker-svc`` independently enforces the exact same rule before minting.
     """
+    if task.get("parent_task_id") is not None:
+        if tool in CHILD_DENIED_TOOLS:
+            return f"{tool} is not available to a delegated task"
+        root = conn.execute("select status from task where task_id = %s", (task["root_task_id"],)).fetchone()
+        if not root or root["status"] != "running":
+            return f"the run this task belongs to is {root['status'] if root else 'gone'}"
     server = server_of_tool(tool)
     pc = latest_platform_config(conn)
     cc = conn.execute("select * from connector_config where server_id = %s", (server,)).fetchone()

@@ -28,6 +28,10 @@ def tool_matches(pattern: str, tool: str) -> bool:
     return pattern == tool
 
 
+CHILD_DENIED_TOOLS = frozenset({"sandbox.reset", "sandbox.release"})
+"""Tools a delegated task may never use, whatever its scope says (``sandbox.*`` included): they wipe a session."""
+
+
 class EpochInfo(BaseModel):
     space_id: str
     epoch: int
@@ -59,9 +63,11 @@ class TaskRecord(BaseModel):
     agent_version: int
     parent_task_id: str | None = None
     root_task_id: str
+    title: str | None = Field(default=None, description="What a lead calls the work it handed to this subagent")
     scope: list[str]
     status: str
     created_at: datetime | None = None
+    ended_at: datetime | None = None
     token_budget: int | None = None
     usage: dict[str, Any] = Field(default_factory=dict)
     purpose: str = Field(default="chat", description="chat, or the feature that started this run in the background")
@@ -73,6 +79,10 @@ class TaskRecord(BaseModel):
     workflow_instructions: str | None = None
     workflow_write_policy: str | None = None
     workflow_output_mode: str | None = None
+    auto_title: bool = Field(
+        default=False,
+        description="Transient flag: true only on POST /v1/tasks when this task claimed auto-titling for a new personal session (GET returns false)",
+    )
 
 
 class TaskTokenRequest(BaseModel):

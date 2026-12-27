@@ -83,7 +83,7 @@ def test_follow_ups_share_a_session_and_threads_do_not(apps, world, room):
     first, second = _task(apps, room, world["ada"]), _task(apps, room, world["bo"])
     child = apps["session"].post("/v1/tasks", json={"agent_role": "analyst_s", "parent_task_id": first}).json()["task_id"]
     main = _scope(apps, first)
-    assert main["key"] == _scope(apps, second)["key"] == _scope(apps, child)["key"]
+    assert main["key"] == _scope(apps, second)["key"] != _scope(apps, child)["key"]
     assert not main["background"] and main["allowed"]
 
     t1, t2 = _post(apps, room, world["ada"]), _post(apps, room, world["bo"])

@@ -7,7 +7,7 @@ the broker intersects three things and signs a token for one task, one MCP serve
   2. the agent's job: the tool must be in the task's scope (its role's tools, narrowed by any parent task)
   3. the requester: Cedar must allow this person to use this tool
 
-Revocation is a refusal to mint: an ended epoch or a cancelled task gets nothing.
+Revocation is a refusal to mint: an ended epoch or a cancelled task gets nothing, nor does a subagent whose run is over.
 """
 
 from __future__ import annotations
@@ -16,7 +16,13 @@ import os
 import time
 import uuid
 
-from conclave_contracts import TaskTokenRequest, TaskTokenResponse, server_of_tool, tool_matches
+from conclave_contracts import (
+    CHILD_DENIED_TOOLS,
+    TaskTokenRequest,
+    TaskTokenResponse,
+    server_of_tool,
+    tool_matches,
+)
 from conclave_db import Database
 from conclave_policy import (
     authorize_tool,
@@ -84,6 +90,12 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
         is_write_connector = server == "actions" or (
             bool(cc and cc.get("access_mode") == "read_write") and req.tool not in safe_tools and leaf not in safe_tools
         )
+        is_child = task["parent_task_id"] is not None or task["root_task_id"] != task["task_id"]
+        root = (
+            conn.execute("select status from task where task_id = %s", (task["root_task_id"],)).fetchone()
+            if is_child
+            else task
+        )
         wf_row = None
         if task.get("purpose") == "workflow":
             run_ref = task.get("purpose_ref")
@@ -99,6 +111,10 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
                 ).fetchone()
         if task["status"] != "running":
             denial = f"task is {task['status']}"
+        elif not root or root["status"] != "running":
+            denial = f"root task is {root['status'] if root else 'missing'}"
+        elif is_child and req.tool in CHILD_DENIED_TOOLS:
+            denial = f"{req.tool} is not available to a delegated task"
         elif not requester.get("active", True):
             denial = "requester account is inactive"
         elif epoch["end_reason"] == "revocation":

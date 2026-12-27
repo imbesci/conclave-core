@@ -14,9 +14,10 @@ import logging
 import threading
 import time
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 import psycopg
@@ -26,7 +27,10 @@ from conclave_labels import label_set_readable
 log = logging.getLogger("conclave.session.live")
 
 MAX_DRAFT_CHARS = 131_072
-MAX_ACTIVITIES = 40
+MAX_ACTIVITIES_PER_AGENT = 40  # each agent keeps its own latest steps, so busy ones never push out another's
+MAX_TOTAL_ACTIVITIES = 200
+MAX_SUBAGENTS = 100
+ENDED = ("done", "failed", "cancelled")
 DRAFT_TTL_SECONDS = 3600.0  # a step can be silent for long; the end of a run clears its draft at once
 CLOSED_TOMBSTONE_TTL_SECONDS = 120.0
 PRESENCE_TTL_SECONDS = 40.0
@@ -34,6 +38,18 @@ TYPING_TTL_SECONDS = 6.0
 SWEEP_INTERVAL_SECONDS = 5.0
 NOTIFY_CHANNEL = "conclave_live"
 AUTH_EVICT_CHANNEL = "auth:evict"
+
+
+def utc_iso(value: datetime | str | None = None) -> str:
+    """A time as an ISO string in UTC. Anything that isn't a time gives the present one."""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            value = None
+    if value is None:
+        value = datetime.now(UTC)
+    return (value if value.tzinfo else value.replace(tzinfo=UTC)).astimezone(UTC).isoformat()
 
 
 @dataclass
@@ -49,9 +65,12 @@ class TaskStreamDraft:
     thinking: str = ""
     thinking_before: str = ""  # the reasoning of the model's earlier turns, kept in front of the present one
     activities: list[dict[str, Any]] = field(default_factory=list)
+    subagents: dict[str, dict[str, Any]] = field(default_factory=dict)  # by the subagent's task id, oldest first
+    subagent_steps: dict[str, set[str]] = field(default_factory=dict)  # every step counted, also those no longer listed
     steers: list[dict[str, Any]] = field(default_factory=list)
     writing: dict[str, Any] | None = None  # the tool call the model is still writing: {"tool", "lines"}
     phase: str = ""  # the kind of the last frame, so whoever opens the page later sees what is going on now
+    started_at: str | None = None  # when the run began, not when its first frame came
     seq: int = 0
     updated_at: float = field(default_factory=time.monotonic)
 
@@ -70,14 +89,134 @@ class TaskStreamDraft:
             "text": self.text,
             "thinking": self.thinking,
             "activities": list(self.activities),
+            "subagents": [dict(s) for s in self.subagents.values()],
             "steers": list(self.steers),
             "writing": self.writing,
             "phase": self.phase,
             "seq": self.seq,
+            "started_at": self.started_at,
         }
         if self.thread_root_id:
             snap["thread_root_id"] = self.thread_root_id
         return snap
+
+    def add_activity(self, event: dict[str, Any], *, from_subagent: bool) -> None:
+        """Keep a step, under the agent that took it, and bring its subagent up to date. The event gets the step's title
+        and times and how the subagent stands, so that open pages show the same as those opened later."""
+        now = event.get("_at") or utc_iso()
+        agent = str(event.get("agent_task_id") or self.task_id)
+        step_id = str(event.get("step_id") or event.get("tool") or len(self.activities))
+        entry: dict[str, Any] = {
+            "step_id": step_id,
+            "tool": str(event.get("tool") or ""),
+            "label": str(event.get("label") or ""),
+            "role": str(event.get("role") or self.role),
+            "status": str(event.get("status") or "running"),
+            "agent_task_id": agent,
+        }
+        for key, limit in (
+            ("parent_task_id", 120), ("child_task_id", 120), ("title", 120), ("args_preview", 400), ("detail", 1200),
+            ("error", 1200), ("started_at", 64), ("ended_at", 64),
+        ):  # fmt: skip
+            if event.get(key):
+                entry[key] = str(event[key])[:limit]
+        if entry["status"] in ENDED:
+            entry.setdefault("ended_at", now)
+        else:
+            entry.pop("ended_at", None)  # it goes on
+        for idx, existing in enumerate(self.activities):
+            if existing["step_id"] == step_id and existing["agent_task_id"] == agent:
+                for key in ("args_preview", "child_task_id"):
+                    if existing.get(key):
+                        entry.setdefault(key, existing[key])
+                # What it is called and when it got in line, began and ended is settled the first time it is said.
+                for key in ("title", "queued_at", "started_at", *(("ended_at",) if entry["status"] in ENDED else ())):
+                    if existing.get(key):
+                        entry[key] = existing[key]
+                self.activities[idx] = entry
+                break
+        else:
+            self.activities.append(entry)
+            self._trim_activities(agent)
+        if entry["status"] != "queued":
+            entry.setdefault("started_at", now)
+        elif not entry.get("started_at"):  # one that worked before is only back in line
+            entry.setdefault("queued_at", now)
+        began = event.get("_child_created_at") or now
+        if from_subagent:
+            event["subagent"] = dict(self._subagent_step(agent, entry, began))
+        elif entry.get("child_task_id"):
+            event["subagent"] = dict(self._delegate_step(entry, str(event.get("started_at") or began)))
+        for key in ("title", "queued_at", "started_at", "ended_at"):
+            event.pop(key, None)
+            if entry.get(key):
+                event[key] = entry[key]
+
+    def _trim_activities(self, agent: str) -> None:
+        """Drop the oldest step of an agent with too many, or of the one with the most when there are too many in all."""
+        counts = Counter(a["agent_task_id"] for a in self.activities)
+        if counts[agent] <= MAX_ACTIVITIES_PER_AGENT:
+            if len(self.activities) <= MAX_TOTAL_ACTIVITIES:
+                return
+            agent = counts.most_common(1)[0][0]
+        self.activities.pop(next(i for i, a in enumerate(self.activities) if a["agent_task_id"] == agent))
+
+    def _subagent(self, task_id: str, parent: str | None) -> dict[str, Any]:
+        sub = self.subagents.get(task_id)
+        if sub is None:
+            sub = {"task_id": task_id, "parent_task_id": parent or self.task_id, "role": "", "status": "running", "step_count": 0}
+            self.subagents[task_id] = sub
+            if len(self.subagents) > MAX_SUBAGENTS:
+                oldest = next(iter(self.subagents))
+                self.subagents.pop(oldest)
+                self.subagent_steps.pop(oldest, None)
+        return sub
+
+    def _delegate_step(self, entry: dict[str, Any], began: str) -> dict[str, Any]:
+        """The lead's own step for a subagent: what it was asked, and how that stands."""
+        sub = self._subagent(entry["child_task_id"], self.task_id)
+        sub["role"] = entry["tool"].partition(".")[2] or sub["role"]
+        sub["spawned_from_step_id"] = entry["step_id"]
+        sub.setdefault("queued_at", entry.get("queued_at") or began)
+        if entry.get("title"):
+            sub.setdefault("title", entry["title"])
+        if entry.get("args_preview"):
+            sub["brief"] = entry["args_preview"]
+        for key in ("detail", "error"):
+            sub.pop(key, None)
+            if entry.get(key):
+                sub[key] = entry[key]
+        if sub["status"] not in ENDED:
+            sub["status"] = entry["status"]
+            if entry["status"] == "running" or entry["status"] in ENDED:
+                sub.setdefault("started_at", began)
+            if entry["status"] in ENDED:
+                sub["ended_at"] = entry["ended_at"]
+        return sub
+
+    def _subagent_step(self, agent: str, entry: dict[str, Any], began: str) -> dict[str, Any]:
+        """A subagent's step. It waits only when none of its steps is still going, and stays in line for a slot until one
+        goes on: what its other steps say meanwhile was sent before."""
+        sub = self._subagent(agent, entry.get("parent_task_id"))
+        sub["role"] = entry["role"]
+        sub["last_step_label"] = entry["label"]
+        sub.setdefault("queued_at", began)
+        sub.setdefault("first_step_id", entry["step_id"])
+        sub["last_step_id"] = entry["step_id"]
+        if entry.get("title"):
+            sub.setdefault("title", entry["title"])
+        steps = self.subagent_steps.setdefault(agent, set())
+        steps.add(entry["step_id"])
+        sub["step_count"] = len(steps)
+        if sub["status"] not in ENDED and (sub["status"] != "queued" or entry["status"] == "running"):
+            now = {a["status"] for a in self.activities if a["agent_task_id"] == agent}
+            waits = "waiting" in now and "running" not in now
+            if not waits and sub["status"] in ("waiting", "queued"):
+                sub.pop("detail", None)
+            sub["status"] = "waiting" if waits else "running"
+            if not waits:
+                sub.setdefault("started_at", began)
+        return sub
 
 
 def strip_internal(event: dict[str, Any]) -> dict[str, Any]:
@@ -158,7 +297,9 @@ class LiveHub:
                         connected_once = True
                         # Keep ONE connection open across notifies(timeout=2.0) windows (H3).
                         while not self._pg_stop.is_set():
-                            for note in conn.notifies(timeout=2.0):
+                            # Taken in full before any is handled: the connection is locked while it hands them out, so
+                            # loading a spilled frame meanwhile would wait forever.
+                            for note in list(conn.notifies(timeout=2.0, stop_after=1)):
                                 if self._pg_stop.is_set():
                                     break
                                 try:
@@ -585,7 +726,22 @@ class LiveHub:
                 return False
             self._closed_tasks.pop(task_id, None)
 
-        draft = self._drafts[space_id].get(task_id)
+        draft = self._drafts.get(space_id, {}).get(task_id)
+        if kind == "subagent":
+            # How a subagent ended, for those who watch its run. It starts no draft and touches nothing of the lead's.
+            sub = draft.subagents.get(str(event.get("child_task_id") or "")) if draft else None
+            if not sub or sub["status"] in ENDED:
+                return False
+            sub["status"] = str(event.get("status") or "done")
+            sub["ended_at"] = event["ended_at"] = str(event.get("ended_at") or event.get("_at") or utc_iso())
+            sub.pop("detail", None)
+            event["subagent"] = dict(sub)
+            event["run_started_at"] = draft.started_at
+            draft.updated_at = time.monotonic()
+            return True
+        from_subagent = bool(event.get("parent_task_id")) or (event.get("agent_task_id") or task_id) != task_id
+        if from_subagent and kind != "activity":
+            return False
         ev_vis_epoch = event.get("_vis_epoch")
         ev_vis_labels = list(event.get("_vis_labels") or [])
         if not draft:
@@ -593,10 +749,11 @@ class LiveHub:
                 task_id=task_id,
                 space_id=space_id,
                 epoch=int(event.get("epoch") or 0),
-                role=str(event.get("role") or "lead"),
+                role="lead" if from_subagent else str(event.get("role") or "lead"),
                 thread_root_id=str(event["thread_root_id"]) if event.get("thread_root_id") else None,
                 vis_epoch=int(ev_vis_epoch) if isinstance(ev_vis_epoch, int) else None,
                 vis_labels=ev_vis_labels,
+                started_at=event.get("_run_started_at") or event.get("_at") or utc_iso(),
             )
             self._drafts[space_id][task_id] = draft
         else:
@@ -608,6 +765,16 @@ class LiveHub:
                 )
             if ev_vis_labels:
                 draft.vis_labels = sorted(set(draft.vis_labels) | set(ev_vis_labels))
+        # For pages that are open since before the run began and so never get a snapshot of it.
+        event["run_started_at"] = draft.started_at
+
+        if from_subagent:
+            # The draft is the lead's: a subagent adds its steps and leaves the words, the phase and the counter alone.
+            draft.updated_at = time.monotonic()
+            draft.add_activity(event, from_subagent=True)
+            # An open page lists only the latest steps, so it can't tell a new one from one it no longer has.
+            event["step_count"] = draft.subagents[str(event.get("agent_task_id") or task_id)]["step_count"]
+            return True
 
         seq = int(event.get("seq") or 0)
         # Reject duplicate or out-of-order token/thinking frames (seq <= draft.seq) so deltas are strictly idempotent (H2).
@@ -646,32 +813,7 @@ class LiveHub:
             elif isinstance(event.get("delta"), str):
                 draft.thinking = (draft.thinking + event["delta"])[-MAX_DRAFT_CHARS:]
         elif kind == "activity":
-            step_id = str(event.get("step_id") or event.get("tool") or len(draft.activities))
-            entry: dict[str, Any] = {
-                "step_id": step_id,
-                "tool": str(event.get("tool") or ""),
-                "label": str(event.get("label") or ""),
-                "role": str(event.get("role") or draft.role),
-                "status": str(event.get("status") or "running"),
-            }
-            if event.get("args_preview"):
-                entry["args_preview"] = str(event["args_preview"])[:400]
-            if event.get("detail"):
-                entry["detail"] = str(event["detail"])[:1200]
-            if event.get("error"):
-                entry["error"] = str(event["error"])[:1200]
-            updated = False
-            for idx, existing in enumerate(draft.activities):
-                if existing.get("step_id") == step_id:
-                    if not entry.get("args_preview") and existing.get("args_preview"):
-                        entry["args_preview"] = existing["args_preview"]
-                    draft.activities[idx] = entry
-                    updated = True
-                    break
-            if not updated:
-                draft.activities.append(entry)
-                if len(draft.activities) > MAX_ACTIVITIES:
-                    draft.activities = draft.activities[-MAX_ACTIVITIES:]
+            draft.add_activity(event, from_subagent=False)
         elif kind == "steer":
             steer_id = str(event.get("steer_id") or "")
             if steer_id:
@@ -778,8 +920,20 @@ class LiveHub:
         preview: str | None = None,
         vis_epoch: int | None = None,
         vis_labels: list[int] | None = None,
+        agent_task_id: str | None = None,
+        parent_task_id: str | None = None,
+        child_task_id: str | None = None,
+        title: str | None = None,
+        started_at: str | None = None,
+        ended_at: str | None = None,
+        run_started_at: str | None = None,
+        child_created_at: str | None = None,
         conn=None,
     ) -> dict[str, Any]:
+        """``task_id`` is the run whose draft this belongs to, ``agent_task_id`` the task of the agent that sent it, with
+        ``parent_task_id`` when that is a subagent. ``child_task_id`` links a lead's delegate step to its subagent. The run's and the subagent's
+        own start (``run_started_at``, ``child_created_at``) are for the draft. Pages hear them from it: every frame gets the
+        draft's ``run_started_at``, and one about a subagent all that the draft has on it, as ``subagent``."""
         event: dict[str, Any] = {
             "type": "stream",
             "kind": kind,
@@ -833,6 +987,25 @@ class LiveHub:
             event["chars"] = int(chars)
         if preview is not None:
             event["preview"] = preview[:600]
+        if agent_task_id:
+            event["agent_task_id"] = agent_task_id
+        if parent_task_id:
+            event["parent_task_id"] = parent_task_id
+        if child_task_id:
+            event["child_task_id"] = child_task_id
+        if title:
+            event["title"] = title[:120]
+        if started_at:
+            event["started_at"] = utc_iso(started_at)
+        if ended_at:
+            event["ended_at"] = utc_iso(ended_at)
+        event["_at"] = utc_iso()  # one clock for every replica
+        if kind in ("activity", "subagent"):
+            event["server_time"] = event["_at"]  # so a page whose own clock is off can still tell how long things take
+        if run_started_at:
+            event["_run_started_at"] = run_started_at
+        if child_created_at:
+            event["_child_created_at"] = child_created_at
 
         pg_event = dict(event)
         if kind == "token" and "delta" in pg_event:
@@ -861,6 +1034,35 @@ class LiveHub:
             epoch=epoch,
             kind="clear",
             terminal=terminal,
+            thread_root_id=thread_root_id,
+            vis_epoch=vis_epoch,
+            vis_labels=vis_labels,
+            conn=conn,
+        )
+
+    def update_subagent_status(
+        self,
+        space_id: str,
+        task_id: str,
+        child_task_id: str,
+        status: str,
+        *,
+        ended_at: str | None = None,
+        epoch: int = 0,
+        thread_root_id: str | None = None,
+        vis_epoch: int | None = None,
+        vis_labels: list[int] | None = None,
+        conn=None,
+    ) -> None:
+        """Tell those who watch run ``task_id`` how one of its subagents ended. The run itself goes on."""
+        self.publish_stream(
+            space_id=space_id,
+            task_id=task_id,
+            epoch=epoch,
+            kind="subagent",
+            status=status,
+            ended_at=ended_at or utc_iso(),
+            child_task_id=child_task_id,
             thread_root_id=thread_root_id,
             vis_epoch=vis_epoch,
             vis_labels=vis_labels,
@@ -925,8 +1127,9 @@ class LiveHub:
         with self._lock:
             notes = self._sweep_all_locked(force=False)
             self._prune_locked(space_id)
+            now = utc_iso()
             snaps = [
-                d.snapshot()
+                {**d.snapshot(), "server_time": now}
                 for d in self._drafts.get(space_id, {}).values()
                 if (not private or d.effective_epoch >= min_epoch)
                 and (permitted is None or label_set_readable(d.vis_labels, permitted))

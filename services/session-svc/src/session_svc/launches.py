@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 
 from . import events
 from .epochs import epoch_info
-from .helpers import _context_label_set
+from .helpers import _close_children, _context_label_set
 from .jobs import periodic
 from .live import hub
 
@@ -642,6 +642,7 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                     task_id,
                 ),
             )
+            _close_children(conn, task_id)
             hub.clear_task(task["space_id"], task_id, task["epoch"], terminal=True, conn=conn)
             if not error:  # failures reach the handler through the launch-outcomes job, like every other bad ending
                 outcome = Outcome(

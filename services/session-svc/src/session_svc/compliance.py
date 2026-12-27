@@ -791,14 +791,24 @@ def build_compliance_router(db: Database) -> APIRouter:
                 ).fetchall()
                 tasks = visible_here(tasks)
                 tids = [t["task_id"] for t in tasks]
+                # A lead words a title from what it has read, so it is for those who may read all of that.
+                context_labels = [
+                    r["label_id"]
+                    for r in conn.execute(
+                        "select distinct label_id from read_log where root_task_id = %s", (root_task_id,)
+                    ).fetchall()
+                ]
+                show_titles = comp_view or label_set_readable(context_labels, mine)
                 for t in tasks:
                     tid = f"task:{t['task_id']}"
+                    title = t.get("title") if show_titles else None
                     add_node(
                         tid,
                         "task",
-                        f"{t['agent_role']} agent ({t['status']})",
+                        f"{title or t['agent_role'] + ' agent'} ({t['status']})",
                         task_id=t["task_id"],
                         role=t["agent_role"],
+                        task_title=title,
                         requested_by=t["requested_by"],
                         status=t["status"],
                         epoch=t["epoch"],
@@ -852,6 +862,44 @@ def build_compliance_router(db: Database) -> APIRouter:
                         size_bytes=a["size_bytes"],
                     )
                     edges.append({"from": f"task:{a['task_id']}", "to": aid, "relation": "exported"})
+
+                # The Python sessions these tasks worked in and the sandboxes that ran them: ids only.
+                linked: set[tuple[str, str, str]] = set()
+
+                def link(source: str, target: str, relation: str) -> None:
+                    if (source, target, relation) not in linked:
+                        linked.add((source, target, relation))
+                        edges.append({"from": source, "to": target, "relation": relation})
+
+                def add_session(session_id: str, session_kind: str | None, **meta: Any) -> str:
+                    nid = f"session:{session_id}"
+                    title = f"Python session ({session_kind})" if session_kind else "Python session"
+                    add_node(nid, "sandbox_session", title, session_id=session_id, session_kind=session_kind, **meta)
+                    return nid
+
+                sandbox_events = conn.execute(
+                    """select task_id, session_id, session_kind, sandbox_id, parent_session_id, occurred_at, created_at
+                       from sandbox_audit_event where task_id = any(%s)
+                       order by occurred_at, source_event_id nulls last, created_at, event_id""",
+                    (tids,),
+                ).fetchall()
+                # The first event of each says since when it was there.
+                for ev in sandbox_events:
+                    add_session(
+                        ev["session_id"], ev["session_kind"], occurred_at=ev["occurred_at"], created_at=ev["created_at"]
+                    )
+                for ev in sandbox_events:
+                    task_node, session_node = f"task:{ev['task_id']}", f"session:{ev['session_id']}"
+                    link(task_node, session_node, "used_session")
+                    if ev["sandbox_id"]:
+                        sandbox_node = f"sandbox:{ev['sandbox_id']}"
+                        add_node(
+                            sandbox_node, "sandbox", "Sandbox", sandbox_id=ev["sandbox_id"], occurred_at=ev["occurred_at"],
+                            created_at=ev["created_at"],
+                        )  # fmt: skip
+                        link(task_node, sandbox_node, "ran_in")
+                    if ev["parent_session_id"]:
+                        link(add_session(ev["parent_session_id"], None), session_node, "seeded")
 
                 aprs = conn.execute(
                     "select * from approval where task_id = any(%s) order by created_at", (tids,)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +81,38 @@ class CoreClient:
 
     async def check_sandbox_scopes(self, scopes: list[dict]) -> list[dict]:
         return (await self._post(f"{self.session_url}/v1/sandbox-scopes/check", {"scopes": scopes}))["scopes"]
+
+    async def record_sandbox_audit(
+        self,
+        *,
+        task_id: str,
+        session_id: str,
+        session_kind: str,
+        event_kind: str,
+        sandbox_id: str | None = None,
+        parent_session_id: str | None = None,
+        detail: dict[str, Any] | None = None,
+        source_event_id: int | None = None,
+        occurred_at: datetime | None = None,
+    ) -> None:
+        """Put a sandbox lifecycle event in core's audit trail: ids and counts only.
+
+        ``source_event_id`` is the sandbox's own number for the event. Sent again with the same one, it is kept once.
+        ``occurred_at`` is when it happened, if that isn't now."""
+        await self._post(
+            f"{self.session_url}/v1/sandbox-audit",
+            {
+                "task_id": task_id,
+                "session_id": session_id,
+                "session_kind": session_kind,
+                "event_kind": event_kind,
+                "sandbox_id": sandbox_id,
+                "parent_session_id": parent_session_id,
+                "detail": detail or {},
+                "source_event_id": source_event_id,
+                "occurred_at": occurred_at.isoformat() if occurred_at else None,
+            },
+        )
 
     async def task_sources(self, task_id: str) -> list[dict[str, Any]]:
         return await self._get(f"{self.session_url}/v1/tasks/{task_id}/sources")

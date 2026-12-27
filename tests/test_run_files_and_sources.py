@@ -44,11 +44,12 @@ def test_saving_a_name_again_in_one_run_adds_a_version(world):
     lead = _task(s)
     analyst = _task(s, parent=lead)
     first = _save(s, label, analyst)
-    # A second specialist in the same run is still the same piece of work.
-    second = _save(s, label, _task(s, parent=lead))
+    # The same specialist saving it again is still the same piece of work; another one's is a file of its own.
+    second = _save(s, label, analyst)
     assert (first["version"], second["version"]) == (1, 2)
     assert second["series_id"] == first["series_id"]
 
+    assert _save(s, label, _task(s, parent=lead))["version"] == 1
     assert _save(s, label, analyst, name="Other.pptx")["version"] == 1
     assert _save(s, label, analyst, revise_same_name=False)["version"] == 1
     assert _save(s, label, _task(s))["version"] == 1, "another run's file is a different file"

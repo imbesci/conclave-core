@@ -5,6 +5,7 @@ validate the same shapes. Regenerate with ``uv run python packages/conclave-cont
 """
 
 from .models import (
+    CHILD_DENIED_TOOLS,
     AgentDefinition,
     ArtifactRecord,
     EpochInfo,
@@ -24,6 +25,7 @@ CONCLAVE_META_KEY = "conclave"
 """Key under an MCP tool result's ``_meta`` where servers put ``ToolResultMeta``."""
 
 __all__ = [
+    "CHILD_DENIED_TOOLS",
     "CONCLAVE_META_KEY",
     "AgentDefinition",
     "ArtifactRecord",

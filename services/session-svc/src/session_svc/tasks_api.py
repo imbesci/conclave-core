@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Literal
 
-from conclave_contracts import AgentDefinition, TaskRecord
+from conclave_contracts import CHILD_DENIED_TOOLS, AgentDefinition, TaskRecord
 from conclave_db import Database
 from conclave_labels import Label, label_set_readable
 from conclave_policy import intern_label, viewer_permitted
@@ -16,6 +17,7 @@ from conclave_service import (
     ServiceIdentity,
     new_id,
     require_app_caller,
+    require_caller_roles,
 )
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -27,6 +29,8 @@ from .config_api import latest_platform_config
 from .config_common import _BUILTIN_MCP_SERVERS, connector_permits_space, workflow_for_task
 from .epochs import epoch_info, members
 from .helpers import (
+    LEFT_BY_UNFINISHED_CHILD,
+    _close_children,
     _context_label_set,
     _ensure_personal_space,
     _event,
@@ -37,7 +41,7 @@ from .helpers import (
     log,
 )
 from .jobs import periodic
-from .live import hub
+from .live import hub, utc_iso
 from .messages_api import latest_versions
 from .notify import notify
 from .scheduler import finalize_playbook_run, service_principal_id
@@ -52,6 +56,86 @@ from .viewer_access import (
 from .workflows_api import finalize_workflow_run
 
 MAX_ATTACHED_ARTIFACTS = 50
+_AGENTS_WORKER_OR_CORE = require_caller_roles("agents:conclave-agents-worker", "core:conclave-core")
+_AUTO_TITLE_THINK_CLOSED_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
+_AUTO_TITLE_THINK_UNCLOSED_RE = re.compile(r"<think>[\s\S]*$", re.IGNORECASE)
+# Strip control, bidi, zero-width (preserving ZWNJ \u200c and ZWJ \u200d), invisible filler, and tag chars.
+_AUTO_TITLE_CTRL_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0085\u061c\u115f\u1160\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\u2800\u3164\ufeff\uffa0\U000e0000-\U000e007f]"
+)
+_AUTO_TITLE_MD_LEAD_RE = re.compile(r"^(?:#+\s+|[-*•]\s+)")
+_AUTO_TITLE_PREFIX_RE = re.compile(r"^(?:(?:session\s+)?title|name)\s*:\s*", re.IGNORECASE)
+_AUTO_TITLE_PREAMBLE_RE = re.compile(
+    r"^(?:(?:sure|certainly|of course)[!,.]?\s+)?(?:here(?:'s|\s+is)\b.*|suggested\s+title\b.*|session\s+title\b.*)$",
+    re.IGNORECASE,
+)
+_AUTO_TITLE_REFUSAL_RE = re.compile(
+    r"^(?:i\s+(?:can(?:not|'t)|am\s+unable|apologize|sorry)|sorry,?\s+i\b|as\s+an\s+ai\b)",
+    re.IGNORECASE,
+)
+_AUTO_TITLE_GENERIC = frozenset({"new session", "new chat", "untitled", "untitled session", "session", "chat"})
+_AUTO_TITLE_TRAIL_PERIOD_RE = re.compile(r"(?<![A-Za-z]\.[A-Za-z])\.+$")
+_AUTO_TITLE_ALNUM_RE = re.compile(r"[^\W_]", re.UNICODE)
+
+
+class AutoTitleIn(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+
+
+def _strip_auto_title_trailing(text: str) -> str:
+    text = text.rstrip(" :;,-")
+    text = _AUTO_TITLE_TRAIL_PERIOD_RE.sub("", text)
+    return text.rstrip(" :;,-")
+
+
+def _sanitize_auto_title(raw: str) -> str:
+    if "\x00" in raw:
+        raise HTTPException(400, "title can't contain NUL characters")
+    without_think = _AUTO_TITLE_THINK_UNCLOSED_RE.sub(
+        " ", _AUTO_TITLE_THINK_CLOSED_RE.sub(" ", raw)
+    )
+    cleaned_lines = [
+        ln
+        for ln in (_AUTO_TITLE_CTRL_RE.sub(" ", line).strip() for line in without_think.splitlines())
+        if ln
+    ]
+    if not cleaned_lines:
+        raise HTTPException(400, "title cannot be empty")
+    first = cleaned_lines[0]
+    if len(cleaned_lines) > 1 and (first.endswith(":") or _AUTO_TITLE_PREAMBLE_RE.match(first)):
+        first = cleaned_lines[1]
+    first = _AUTO_TITLE_MD_LEAD_RE.sub("", first)
+    first = _AUTO_TITLE_PREFIX_RE.sub("", first).strip()
+    for _ in range(3):
+        prev = first
+        if len(first) >= 4 and (
+            (first.startswith("**") and first.endswith("**"))
+            or (first.startswith("__") and first.endswith("__"))
+        ):
+            first = first[2:-2].strip()
+        elif len(first) >= 2 and (
+            (first[0] == first[-1] and first[0] in ('"', "'", "`", "*", "_"))
+            or (first[0] == "\u201c" and first[-1] == "\u201d")
+            or (first[0] == "\u2018" and first[-1] == "\u2019")
+        ):
+            first = first[1:-1].strip()
+        if first == prev:
+            break
+    first = _strip_auto_title_trailing(re.sub(r"\s+", " ", first).strip())
+    if len(first) > 80:
+        cut = first[:80]
+        if " " in cut and len(cut.rsplit(" ", 1)[0]) >= 24:
+            cut = cut.rsplit(" ", 1)[0]
+        first = _strip_auto_title_trailing(cut)
+    if (
+        len(first) < 2
+        or not _AUTO_TITLE_ALNUM_RE.search(first)
+        or first.lower() in _AUTO_TITLE_GENERIC
+        or _AUTO_TITLE_PREAMBLE_RE.match(first)
+        or _AUTO_TITLE_REFUSAL_RE.match(first)
+    ):
+        raise HTTPException(400, "title cannot be empty")
+    return first
 
 
 class TaskIn(BaseModel):
@@ -59,6 +143,7 @@ class TaskIn(BaseModel):
     requested_by: str | None = None
     agent_role: str
     parent_task_id: str | None = None
+    title: str | None = Field(default=None, max_length=120, description="What a lead calls the work it hands over")
     thread_root_id: str | None = None
     allowed_tools: list[str] | None = None
     source_artifact_ids: list[str] = Field(default_factory=list, max_length=MAX_ATTACHED_ARTIFACTS)
@@ -73,6 +158,7 @@ def _create_task_in_tx(
     space_id: str | None = None,
     requested_by: str | None = None,
     parent_task_id: str | None = None,
+    title: str | None = None,
     thread_root_id: str | None = None,
     allowed_tools: list[str] | None = None,
     source_artifact_ids: list[str] | None = None,
@@ -83,17 +169,31 @@ def _create_task_in_tx(
     result_schema: dict[str, Any] | None = None,
     check_answer: bool = False,
 ) -> dict:
+    if title and "\x00" in title:
+        raise HTTPException(400, "title can't contain NUL characters")
     definition = conn.execute(
         "select * from agent_definition where role = %s order by version desc limit 1", (agent_role,)
     ).fetchone()
     if not definition:
         raise HTTPException(400, f"no agent definition for role {agent_role}")
+    # "*" means whatever the parent has. Without a parent there is nothing to narrow it to.
+    if not parent_task_id and (agent_role == "subagent" or "*" in definition["tools"]):
+        raise HTTPException(400, "subagent tasks require a parent_task_id")
     if parent_task_id:
-        parent = _task(conn, parent_task_id)
+        # Held until the child is in, so a parent that ends meanwhile either refuses it or closes it with the rest.
+        parent = conn.execute("select * from task where task_id = %s for share", (parent_task_id,)).fetchone()
+        if not parent:
+            raise HTTPException(404, "unknown task")
+        if parent["parent_task_id"] is not None:
+            raise HTTPException(400, "nested delegation beyond depth 1 is not permitted")
         if parent["status"] != "running":
             raise HTTPException(409, "parent task is not running")
         space_id, epoch, requested_by = parent["space_id"], parent["epoch"], parent["requested_by"]
         scope = intersect_scope(definition["tools"], parent["scope"])
+        if allowed_tools is not None:  # an empty list means no tools, not no limit
+            scope = intersect_scope(allowed_tools, scope)
+        # `sandbox.*` can't be written without these two, so the broker and the tool policy refuse them to children too.
+        scope = [t for t in scope if t not in CHILD_DENIED_TOOLS]
         root = parent["root_task_id"]
         thread_root_id = parent.get("thread_root_id")
     else:
@@ -181,8 +281,8 @@ def _create_task_in_tx(
     conn.execute(
         """
         insert into task (task_id, space_id, epoch, requested_by, agent_role, agent_version, parent_task_id, root_task_id,
-                          scope, thread_root_id, purpose, purpose_ref, result_schema, check_answer)
-        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                          scope, thread_root_id, purpose, purpose_ref, result_schema, check_answer, title)
+        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
         (
             task_id,
@@ -199,6 +299,7 @@ def _create_task_in_tx(
             parent["purpose_ref"] if parent_task_id else purpose_ref,
             json.dumps(result_schema) if result_schema else None,
             check_answer and not parent_task_id,
+            (title or "").strip() or None,
         ),
     )
     # C1 & C2: Atomically validate and record read_log taint for any attached/referenced source artifacts
@@ -302,7 +403,22 @@ def _create_task_in_tx(
                         else "{}",
                     ),
                 )
-    return _task(conn, task_id)
+    auto_title = False
+    if parent_task_id is None and purpose == "chat":
+        claimed = conn.execute(
+            """update space
+               set title_source = 'pending'
+               where space_id = %s
+                 and kind = 'personal'
+                 and space_id <> 'personal_' || created_by
+                 and archived_at is null
+                 and not title_customized
+                 and title_source = 'default'
+               returning 1""",
+            (space_id,),
+        ).fetchone()
+        auto_title = claimed is not None
+    return {**_task(conn, task_id), "auto_title": auto_title}
 
 
 def _post_task_message_in_tx(conn, *, space_id: str, epoch: int, author: str, task_id: str, body: dict) -> str:
@@ -356,7 +472,14 @@ class DeliverIn(BaseModel):
 
 
 def end_run(conn, task_id: str, status: str, usage: dict[str, Any] | None = None) -> None:
-    """End a run and everything it started, tell the open pages, and close its approvals and playbook run."""
+    """End a task and everything it started, and close the approvals they were waiting for.
+
+    Only the end of the whole run tells the open pages and closes its playbook or workflow run. A subagent that ends
+    leaves its lead at work, whose live answer must go on.
+    """
+    # Locked before looking for its subagents: one that is just being started holds this row until it is in, so it is
+    # either found below or refused because its parent is over. Also before playbook_run, in the same order as deliver().
+    conn.execute("select 1 from task where task_id = %s for update", (task_id,))
     tree_rows = conn.execute(
         """
         with recursive tree as (
@@ -369,7 +492,6 @@ def end_run(conn, task_id: str, status: str, usage: dict[str, Any] | None = None
     ).fetchall()
     tree_ids = [r["task_id"] for r in tree_rows]
     if tree_ids:
-        # Lock task rows before touching playbook_run (consistent lock order with deliver()).
         conn.execute(
             "update task set status = %s, ended_at = now() where task_id = any(%s) and status = 'running'",
             (status, tree_ids),
@@ -379,19 +501,44 @@ def end_run(conn, task_id: str, status: str, usage: dict[str, Any] | None = None
                 "update task set usage = %s::jsonb where task_id = %s",
                 (json.dumps(usage, default=str), task_id),
             )
-        root_row = tree_rows[0]
+        is_root = any(r["task_id"] == task_id and r["root_task_id"] == task_id for r in tree_rows)
+        # An approval of the root's own outlives a run that ends well; nobody is left to use a subagent's.
+        withdrawn = [t for t in tree_ids if not is_root or t != task_id or status in ("cancelled", "failed")]
+        if withdrawn:
+            conn.execute(
+                "update approval set status = 'cancelled', decided_at = now() where task_id = any(%s) and status = 'pending'",
+                (withdrawn,),
+            )
+        ended = next(r for r in tree_rows if r["task_id"] == task_id)
         sp_row = conn.execute(
-            "select space_id, kind from space where space_id = %s", (root_row["space_id"],)
+            "select space_id, kind from space where space_id = %s", (ended["space_id"],)
         ).fetchone()
         eff_epoch, eff_labels, tr_id = (
-            effective_thread_visibility(conn, sp_row, epoch=int(root_row["epoch"]), task=root_row)
+            effective_thread_visibility(conn, sp_row, epoch=int(ended["epoch"]), task=ended)
             if sp_row
-            else (int(root_row["epoch"]), [], root_row.get("thread_root_id"))
+            else (int(ended["epoch"]), [], ended.get("thread_root_id"))
         )
+        if not is_root:
+            # Only for those who may see its steps too.
+            vis_labels = sorted({*eff_labels, *_context_label_set(conn, ended)})
+            ended_at = conn.execute("select ended_at from task where task_id = %s", (task_id,)).fetchone()["ended_at"]
+            hub.update_subagent_status(
+                ended["space_id"],
+                ended["root_task_id"],
+                task_id,
+                status,
+                ended_at=utc_iso(ended_at),
+                epoch=int(ended["epoch"]),
+                thread_root_id=tr_id,
+                vis_epoch=eff_epoch,
+                vis_labels=vis_labels,
+                conn=conn,
+            )
+            return
         hub.clear_task(
-            root_row["space_id"],
-            root_row["root_task_id"],
-            int(root_row["epoch"]),
+            ended["space_id"],
+            ended["root_task_id"],
+            int(ended["epoch"]),
             terminal=True,
             thread_root_id=tr_id,
             vis_epoch=eff_epoch,
@@ -399,23 +546,31 @@ def end_run(conn, task_id: str, status: str, usage: dict[str, Any] | None = None
             conn=conn,
         )
         hub.publish_space_event(
-            root_row["space_id"],
+            ended["space_id"],
             "status",
             epoch=eff_epoch,
-            task_id=root_row["root_task_id"],
+            task_id=ended["root_task_id"],
             thread_root_id=tr_id,
             vis_epoch=eff_epoch,
             vis_labels=eff_labels,
             conn=conn,
         )
         if status in ("cancelled", "failed"):
-            conn.execute(
-                "update approval set status = 'cancelled', decided_at = now() where task_id = any(%s) and status = 'pending'",
-                (tree_ids,),
-            )
-            for tid in tree_ids:
-                finalize_playbook_run(conn, tid, status=status)
-                finalize_workflow_run(conn, tid, status=status)
+            finalize_playbook_run(conn, task_id, status=status)
+            finalize_workflow_run(conn, task_id, status=status)
+            if sp_row and sp_row["kind"] == "personal":
+                # SKIP LOCKED avoids lock-order inversion with archive (which locks space then task and resets pending itself).
+                unlocked = conn.execute(
+                    """select 1 from space
+                       where space_id = %s and not title_customized and title_source = 'pending'
+                       for update skip locked""",
+                    (ended["space_id"],),
+                ).fetchone()
+                if unlocked:
+                    conn.execute(
+                        "update space set title_source = 'default' where space_id = %s",
+                        (ended["space_id"],),
+                    )
 
 
 # A run is left "running" for good when its worker or workflow is lost. The margin covers waiting for a sandbox or a retry.
@@ -427,7 +582,7 @@ LOST_CHAT_SECONDS = 24 * 3600
 def end_lost_runs(conn) -> int:
     """End runs that can't still be working, so they stop using up the firm's and the rooms' limits. The feature that
     asked hears of it like any other failed run. A chat run may wait for an approval for days, so it is left alone while
-    one is open and until a day after the last thing it did."""
+    one is open and until a day after the last thing it did. Subagents whose run is already over go too."""
     limit = int(latest_platform_config(conn)["max_task_runtime_seconds"]) * 2 + LOST_MARGIN_SECONDS
     lost = conn.execute(
         """select t.task_id from task t
@@ -451,6 +606,20 @@ def end_lost_runs(conn) -> int:
             "update task set result = %s where task_id = %s and result is null",
             (json.dumps({"error": "the run stopped responding"}), r["task_id"]),
         )
+    # From the few that are still running or pending, each with an index of its own, to the runs they belong to.
+    left_running = conn.execute(
+        """select distinct c.root_task_id from task c join task r on r.task_id = c.root_task_id
+           where c.parent_task_id is not null and c.status = 'running' and r.status <> 'running'
+           order by c.root_task_id limit 200"""
+    ).fetchall()
+    left_pending = conn.execute(
+        """select distinct c.root_task_id from approval a join task c on c.task_id = a.task_id
+             join task r on r.task_id = c.root_task_id
+           where a.status = 'pending' and c.parent_task_id is not null and r.status <> 'running'
+           order by c.root_task_id limit 200"""
+    ).fetchall()
+    for root_task_id in sorted({r["root_task_id"] for r in [*left_running, *left_pending]}):
+        _close_children(conn, root_task_id)
     return len(lost)
 
 
@@ -481,6 +650,7 @@ def build_tasks_router(db: Database) -> APIRouter:
                 space_id=body.space_id,
                 requested_by=body.requested_by,
                 parent_task_id=body.parent_task_id,
+                title=body.title,
                 thread_root_id=body.thread_root_id,
                 allowed_tools=body.allowed_tools,
                 source_artifact_ids=body.source_artifact_ids,
@@ -501,7 +671,9 @@ def build_tasks_router(db: Database) -> APIRouter:
                 if expired:
                     t = _task(conn, task_id)
             if viewer:
-                t, space, _min_epoch, _mine = visible_task(conn, task_id, viewer)
+                t, space, _min_epoch, mine = visible_task(conn, task_id, viewer)
+                if t["title"] and not label_set_readable(_context_label_set(conn, t), mine):
+                    t["title"] = None
             else:
                 space = _space(conn, t["space_id"], for_update=False)
             token_budget: int | None = None
@@ -532,19 +704,23 @@ def build_tasks_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             task, space, _min_epoch, mine = visible_task(conn, task_id, viewer, not_member_status=403)
             children = conn.execute(
-                "select task_id, agent_role, status, scope, created_at, ended_at from task where root_task_id = %s order by created_at",
+                "select task_id, parent_task_id, agent_role, title, status, scope, created_at, ended_at from task where root_task_id = %s order by created_at",
                 (task["root_task_id"],),
             ).fetchall()
             artifacts = [
                 a
                 for a in conn.execute(
-                    "select * from artifact where task_id = any(%s) order by created_at",
+                    f"""select a.* from artifact a join task t on t.task_id = a.task_id
+                        where a.task_id = any(%s) and not {LEFT_BY_UNFINISHED_CHILD} order by a.created_at""",
                     ([c["task_id"] for c in children],),
                 ).fetchall()
                 if label_set_readable(a["label_ids"], mine)
             ]
             label_ids = _context_label_set(conn, task)
             can_read_context = label_set_readable(label_ids, mine)
+            if not can_read_context:  # a lead words the titles from what it has read
+                for t in (task, *children):
+                    t["title"] = None
             from .viewer_access import compliance_may_see_space_item, viewer_may_read_approval
 
             all_task_approvals = conn.execute(
@@ -575,6 +751,16 @@ def build_tasks_router(db: Database) -> APIRouter:
                    from token_mint_log where task_id = any(%s) order by created_at""",
                 ([c["task_id"] for c in children],),
             ).fetchall()
+            sandbox_events = conn.execute(
+                """select event_id, task_id, root_task_id, session_id, session_kind, sandbox_id, parent_session_id,
+                          event_kind, detail, occurred_at, created_at
+                   from sandbox_audit_event where root_task_id = %s
+                   order by occurred_at, source_event_id nulls last, created_at, event_id""",
+                (task["root_task_id"],),
+            ).fetchall()
+            if not can_read_context:
+                for ev in sandbox_events:
+                    ev.pop("detail", None)
         return {
             "task": task,
             "prompt": (prompt_msg["body"].get("prompt") if prompt_msg else None),
@@ -585,6 +771,7 @@ def build_tasks_router(db: Database) -> APIRouter:
             "artifacts": artifacts,
             "approvals": approvals,
             "token_mints": token_mints,
+            "sandbox_events": sandbox_events,
             "usage": task.get("usage") or {},
         }
 
@@ -622,6 +809,38 @@ def build_tasks_router(db: Database) -> APIRouter:
                     raise HTTPException(409, "a background run ends with a result")
             end_run(conn, task_id, body.status, body.usage)
         return {"ok": True}
+
+    @router.post("/v1/tasks/{task_id}/auto-title")
+    def set_auto_title(task_id: str, body: AutoTitleIn, _=_AGENTS_WORKER_OR_CORE) -> dict:
+        """Apply a solo-LLM-generated title to an untitled personal session; never overwrites a manual rename."""
+        cleaned = _sanitize_auto_title(body.title)
+        with db.tx() as conn:
+            task = _task(conn, task_id)
+            if task["parent_task_id"] is not None or task.get("purpose") != "chat":
+                raise HTTPException(400, "auto-title is only valid for root chat tasks")
+            space = _space(conn, task["space_id"], for_update=True)
+            if space["kind"] != "personal" or space["space_id"] == f"personal_{space['created_by']}":
+                raise HTTPException(400, "auto-title only applies to personal sessions")
+            if task["status"] == "cancelled" and not conn.execute(
+                "select 1 from message where task_id = %s limit 1", (task_id,)
+            ).fetchone():
+                return {"updated": False, "space_id": space["space_id"], "name": space["name"]}
+            row = conn.execute(
+                """update space
+                   set name = %s, title_customized = true, title_source = 'auto'
+                   where space_id = %s
+                     and kind = 'personal'
+                     and space_id <> 'personal_' || created_by
+                     and archived_at is null
+                     and ((not title_customized and title_source in ('default', 'pending'))
+                          or title_source = 'fallback')
+                   returning space_id, name, current_epoch""",
+                (cleaned, space["space_id"]),
+            ).fetchone()
+            if not row:
+                return {"updated": False, "space_id": space["space_id"], "name": space["name"]}
+            hub.publish_space_event(space["space_id"], "renamed", epoch=int(row["current_epoch"]), conn=conn)
+            return {"updated": True, "space_id": row["space_id"], "name": row["name"]}
 
     @router.post("/v1/tasks/{task_id}/reads")
     def record_reads(task_id: str, body: ReadsIn, _=ServiceCaller) -> dict:
@@ -685,6 +904,10 @@ def build_tasks_router(db: Database) -> APIRouter:
             task = conn.execute("select * from task where task_id = %s for update", (task_id,)).fetchone()
             if not task:
                 raise HTTPException(404, "unknown task")
+            if task["parent_task_id"] is not None:
+                raise HTTPException(
+                    409, {"error": "task_not_deliverable", "reason": "only a root task may deliver"}
+                )
             earlier = conn.execute(
                 "select message_id, space_id, label_ids from message where task_id = %s and kind = 'agent' order by created_at limit 1",
                 (task_id,),
@@ -986,6 +1209,8 @@ def build_tasks_router(db: Database) -> APIRouter:
                         "message_id": message_id,
                         "label_ids": eff_labels,
                     }
+            # Every way here ends the run, so its subagents end with it.
+            _close_children(conn, task_id)
             if blocked_exc is None:
                 if payload.usage:
                     conn.execute(

@@ -12,7 +12,7 @@ from conclave_service import EdgeOrCoreCaller, ServiceCaller
 from fastapi import APIRouter, HTTPException
 
 from .compliance import expire_wall_crossings
-from .helpers import _context_label_set, _space, _task
+from .helpers import LEFT_BY_UNFINISHED_CHILD, _context_label_set, _space, _task
 from .viewer_access import thread_root_visible
 
 # High enough that a long run keeps every source: the list is sorted by server, so a low cap silently drops whole servers.
@@ -188,14 +188,19 @@ def _load_citation_evidence(
                 for r in conn.execute("select task_id from task where root_task_id = %s", (root_task_id,)).fetchall()
             ]
             arts = conn.execute(
-                "select artifact_id, name, kind, size_bytes, label_ids, epoch, space_id, created_at from artifact where task_id = any(%s) order by created_at desc",
-                (tids,),
+                f"""select a.artifact_id, a.name, a.kind, a.size_bytes, a.label_ids, a.epoch, a.space_id, a.created_at
+                    from artifact a join task t on t.task_id = a.task_id
+                    where a.task_id = any(%s) and (%s or not {LEFT_BY_UNFINISHED_CHILD})
+                    order by a.created_at desc""",
+                (tids, allow_comp_override),
             ).fetchall()
             ev_art_id = evidence.get("artifact_id")
             if isinstance(ev_art_id, str) and ev_art_id:
                 extra_art = conn.execute(
-                    "select artifact_id, name, kind, size_bytes, label_ids, epoch, space_id, created_at from artifact where artifact_id = %s and space_id = %s",
-                    (ev_art_id, space_id),
+                    f"""select a.artifact_id, a.name, a.kind, a.size_bytes, a.label_ids, a.epoch, a.space_id, a.created_at
+                        from artifact a left join task t on t.task_id = a.task_id
+                        where a.artifact_id = %s and a.space_id = %s and (%s or not {LEFT_BY_UNFINISHED_CHILD})""",
+                    (ev_art_id, space_id, allow_comp_override),
                 ).fetchone()
                 if extra_art:
                     arts = [extra_art, *arts]

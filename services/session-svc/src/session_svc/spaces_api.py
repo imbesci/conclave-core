@@ -127,6 +127,7 @@ def build_spaces_router(db: Database) -> APIRouter:
                 raise HTTPException(400, "personal sessions cannot include other members")
             clean_name = (body.name or "").strip()[:120] or "New session"
             title_custom = clean_name.lower() not in ("new session", "my workspace")
+            title_source = "user" if title_custom else "default"
             space_id = body.space_id or new_id("ps")
             with db.tx() as conn:
                 if body.space_id and conn.execute(
@@ -134,9 +135,9 @@ def build_spaces_router(db: Database) -> APIRouter:
                 ).fetchone():
                     raise HTTPException(409, "space_id already exists")
                 conn.execute(
-                    """insert into space (space_id, kind, name, created_by, title_customized)
-                       values (%s, 'personal', %s, %s, %s)""",
-                    (space_id, clean_name, body.created_by, title_custom),
+                    """insert into space (space_id, kind, name, created_by, title_customized, title_source)
+                       values (%s, 'personal', %s, %s, %s, %s)""",
+                    (space_id, clean_name, body.created_by, title_custom, title_source),
                 )
                 space = _space(conn, space_id, for_update=True)
                 _admit(conn, space, body.created_by)
@@ -160,8 +161,8 @@ def build_spaces_router(db: Database) -> APIRouter:
                 if not cross_ok:
                     raise HTTPException(403, {"error": "admission_denied", "reason": cross_reason})
             conn.execute(
-                """insert into space (space_id, kind, name, created_by, admission, barriers, division_id, label_mode, title_customized)
-                   values (%s, %s, %s, %s, %s, %s, %s, %s, true)""",
+                """insert into space (space_id, kind, name, created_by, admission, barriers, division_id, label_mode, title_customized, title_source)
+                   values (%s, %s, %s, %s, %s, %s, %s, %s, true, 'user')""",
                 (
                     space_id,
                     body.kind,
@@ -213,16 +214,18 @@ def build_spaces_router(db: Database) -> APIRouter:
             if custom_name:
                 clean_name = custom_name
                 title_custom = True
+                title_source = "user"
             else:
                 clean_name = f"Diverged · {source['name']}"[:120]
                 title_custom = False
+                title_source = "default"
 
             new_space_id = new_id("ps")
             conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))
             conn.execute(
-                """insert into space (space_id, kind, name, created_by, title_customized)
-                   values (%s, 'personal', %s, %s, %s)""",
-                (new_space_id, clean_name, body.actor, title_custom),
+                """insert into space (space_id, kind, name, created_by, title_customized, title_source)
+                   values (%s, 'personal', %s, %s, %s, %s)""",
+                (new_space_id, clean_name, body.actor, title_custom, title_source),
             )
             new_space = _space(conn, new_space_id, for_update=True)
             _admit(conn, new_space, body.actor)
@@ -504,12 +507,14 @@ def build_spaces_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "unknown space")
             new_name = space["name"]
             new_custom = bool(space.get("title_customized"))
+            new_source = space.get("title_source") or ("user" if new_custom else "default")
             if body.name is not None:
                 cleaned = body.name.strip()[:120]
                 if not cleaned:
                     raise HTTPException(400, "session name cannot be empty")
                 new_name = cleaned
                 new_custom = True
+                new_source = "user"
             new_archived = space.get("archived_at")
             if body.archived is True and new_archived is None:
                 # Serialize concurrent archive calls for the same owner so >= 1 active personal session always remains.
@@ -536,21 +541,27 @@ def build_spaces_router(db: Database) -> APIRouter:
                         "update approval set status = 'cancelled', decided_at = now() where task_id = any(%s) and status = 'pending'",
                         ([r["task_id"] for r in cancelled],),
                     )
+                if not new_custom and new_source == "pending":
+                    new_source = "default"
                 conn.execute(
-                    "update space set name = %s, title_customized = %s, archived_at = now() where space_id = %s",
-                    (new_name, new_custom, space_id),
+                    "update space set name = %s, title_customized = %s, title_source = %s, archived_at = now() where space_id = %s",
+                    (new_name, new_custom, new_source, space_id),
                 )
             elif body.archived is False:
                 conn.execute(
-                    "update space set name = %s, title_customized = %s, archived_at = null where space_id = %s",
-                    (new_name, new_custom, space_id),
+                    "update space set name = %s, title_customized = %s, title_source = %s, archived_at = null where space_id = %s",
+                    (new_name, new_custom, new_source, space_id),
                 )
             else:
                 conn.execute(
-                    "update space set name = %s, title_customized = %s where space_id = %s",
-                    (new_name, new_custom, space_id),
+                    "update space set name = %s, title_customized = %s, title_source = %s where space_id = %s",
+                    (new_name, new_custom, new_source, space_id),
                 )
             updated = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
+            if updated["name"] != space["name"]:
+                from .live import hub
+
+                hub.publish_space_event(space_id, "renamed", epoch=int(updated["current_epoch"]), conn=conn)
         return {
             "space_id": updated["space_id"],
             "kind": updated["kind"],

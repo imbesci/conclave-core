@@ -23,6 +23,7 @@ from conclave_policy import viewer_permitted
 from fastapi import HTTPException
 
 from .compliance import expire_wall_crossings
+from .helpers import LEFT_BY_UNFINISHED_CHILD
 from .search_query import Query, plain_text
 from .skills import _can_read_skill, _viewer_divisions
 
@@ -167,6 +168,9 @@ _MAY_SEE = """x.space_id = any(%(rooms)s)
 # The check that counts, against the membership table as it is now.
 _IS_MEMBER = """join space_member sm on sm.space_id = x.space_id and sm.principal_id = %(viewer)s
   join space sp on sp.space_id = x.space_id and (sp.kind <> 'private' or x.epoch >= sm.joined_epoch)"""
+
+# An unfinished file of a subagent is offered nowhere, so an earlier finished version is still the newest one.
+_IS_OFFERED = f"not exists (select 1 from task t where t.task_id = x.task_id and {LEFT_BY_UNFINISHED_CHILD})"
 
 
 def _limits(ask: Ask, author: str = "x.author") -> str:
@@ -408,7 +412,7 @@ def _load_sections(conn, ask: Ask, rows: list[dict]) -> list[Hit]:
                        case when coalesce(x.inline_content, '') <> '' and x.artifact_id = any(%(refs)s)
                          then left(conclave_artifact_text(x.render_mode, x.inline_content), 60000) end as inline_text
                 from artifact x {_IS_MEMBER} left join principal p on p.principal_id = x.uploaded_by
-                where x.artifact_id = any(%(ids)s) and x.kind not in ('scenario', 'diagram')""",
+                where x.artifact_id = any(%(ids)s) and x.kind not in ('scenario', 'diagram') and {_IS_OFFERED}""",
             {
                 "viewer": ask.viewer.principal_id,
                 "ids": list({r["parent_id"] for r in rows}),
@@ -442,7 +446,9 @@ def _load_sections(conn, ask: Ask, rows: list[dict]) -> list[Hit]:
 
 def _named_files(conn, ask: Ask, want: int, key: Key | None) -> list[Hit]:
     p: dict[str, Any] = {**ask.params(), "limit": want}
-    where = _MAY_SEE + " and x.kind not in ('scenario', 'diagram')" + _limits(ask, "coalesce(x.uploaded_by, 'agent')")
+    where = f"{_MAY_SEE} and {_IS_OFFERED} and x.kind not in ('scenario', 'diagram')" + _limits(
+        ask, "coalesce(x.uploaded_by, 'agent')"
+    )
     for i, patterns in enumerate(ask.query.name_patterns()):
         where += f" and conclave_search_name(x.title || ' ' || x.name) like any(%(n{i})s)"
         p[f"n{i}"] = patterns
@@ -501,7 +507,8 @@ def _say_if_older(conn, ask: Ask, hits: list[Hit]) -> None:
         r["series_id"]: r["version"]
         for r in conn.execute(
             f"""select x.series_id, max(x.version) as version from artifact x
-                where x.series_id = any(%(series)s) and x.kind not in ('scenario', 'diagram') and {_MAY_SEE} group by x.series_id""",
+                where x.series_id = any(%(series)s) and x.kind not in ('scenario', 'diagram') and {_MAY_SEE} and {_IS_OFFERED}
+                group by x.series_id""",
             {**ask.params(), "series": [h.extra["series_id"] for h in hits]},
         ).fetchall()
     }
@@ -707,7 +714,7 @@ def _find_scenarios(conn, ask: Ask) -> Found:
     want = _want(ask)
     batch_size = max(want * 2, BATCH)
     base_params: dict[str, Any] = {**ask.params(), "limit": batch_size}
-    base_where = _MAY_SEE + " and x.kind = 'scenario'" + _limits(ask, "coalesce(x.uploaded_by, 'agent')")
+    base_where = f"{_MAY_SEE} and {_IS_OFFERED} and x.kind = 'scenario'" + _limits(ask, "coalesce(x.uploaded_by, 'agent')")
     for i, patterns in enumerate(ask.query.name_patterns()):
         base_where += f""" and (
             conclave_search_name(
@@ -989,7 +996,7 @@ def _find_diagrams(conn, ask: Ask) -> Found:
     want = _want(ask)
     batch_size = max(want * 2, BATCH)
     base_params: dict[str, Any] = {**ask.params(), "limit": batch_size}
-    base_where = _MAY_SEE + " and x.kind = 'diagram'" + _limits(ask, "coalesce(x.uploaded_by, 'agent')")
+    base_where = f"{_MAY_SEE} and {_IS_OFFERED} and x.kind = 'diagram'" + _limits(ask, "coalesce(x.uploaded_by, 'agent')")
     for i, patterns in enumerate(ask.query.name_patterns()):
         base_where += f""" and (
             conclave_search_name(

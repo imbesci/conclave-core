@@ -510,6 +510,8 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             raise HTTPException(400, "slug must be lowercase letters, digits, '-' or '_'")
         if body.role not in _VALID_AGENT_ROLES:
             raise HTTPException(400, f"unknown agent role {body.role!r}")
+        if body.role == "subagent":  # core starts one only under a lead, so no run of this playbook could ever begin
+            raise HTTPException(400, "a playbook can't run as a subagent")
         _validate_cron(body.schedule_cron)
         tz = _validate_timezone(body.schedule_timezone)
         has_cron = bool(body.schedule_cron and body.schedule_cron.strip())

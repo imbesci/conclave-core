@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import httpx
 from conclave_contracts import EpochInfo, TaskTokenClaims, tool_matches
 
 from .auth import current_claims
@@ -19,7 +20,8 @@ class Call:
 
 
 class Guard:
-    """Checks every call: the token names this exact tool, the task is still running, and its epoch has not been revoked.
+    """Checks every call: the token names this exact tool, the task and the run it belongs to are still running, and its
+    epoch has not been revoked.
 
     The space and epoch come from the signed token, so the epoch fetched here is the one the broker pinned.
     Both epoch revocation and task cancellation (including division-space revocation, where the space's epoch
@@ -29,6 +31,14 @@ class Guard:
     def __init__(self, server: str, core: CoreClient) -> None:
         self.server = server
         self.core = core
+
+    async def _running(self, task_id: str) -> bool:
+        try:
+            return (await self.core.task(task_id)).get("status") == "running"
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                return False
+            raise
 
     async def check(self, tool: str) -> Call:
         claims = current_claims()
@@ -43,6 +53,10 @@ class Guard:
             raise PermissionError("access changed or task stopped; the task must stop")
         if task.get("space_id") != claims.space or task.get("epoch") != claims.epoch:
             raise PermissionError("token does not match task epoch")
+        # A subagent stops with its run, even in the moment before core has closed the subagent's own task.
+        root_id = task.get("root_task_id") or claims.root_task
+        if root_id != claims.task_id and not await self._running(root_id):
+            raise PermissionError("access changed or task stopped; the task must stop")
         # Enforce live platform kill-switches and connector rollout scopes even for already-minted tokens (fail-closed).
         if hasattr(self.core, "runtime_config"):
             max_age = 0.0 if self.server == "actions" else 2.0

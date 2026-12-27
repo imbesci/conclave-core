@@ -40,6 +40,7 @@ from .claims import (
 from .config_common import latest_platform_config
 from .epochs import epoch_info, members
 from .evidence import Source, TableRowContext, match_quote, run_sources, source_words, table_context_for
+from .helpers import LEFT_BY_UNFINISHED_CHILD
 from .jobs import periodic
 from .launches import Outcome, cancel_runs, enqueue_run, on_result
 
@@ -459,7 +460,9 @@ def _is_trivial_confirmation(conn, check: dict, text: str, claims: Sequence[Clai
         return False
     if len(text.strip()) <= 280 and check.get("root_task_id"):
         wrote_artifact = conn.execute(
-            "select 1 from artifact where task_id = %s limit 1", (check["root_task_id"],)
+            f"""select 1 from artifact a join task t on t.task_id = a.task_id
+                where t.root_task_id = %s and not {LEFT_BY_UNFINISHED_CHILD} limit 1""",
+            (check["root_task_id"],),
         ).fetchone()
         if wrote_artifact:
             return True

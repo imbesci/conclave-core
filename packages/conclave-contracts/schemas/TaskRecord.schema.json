@@ -8,6 +8,12 @@
       "title": "Agent Version",
       "type": "integer"
     },
+    "auto_title": {
+      "default": false,
+      "description": "Transient flag: true only on POST /v1/tasks when this task claimed auto-titling for a new personal session (GET returns false)",
+      "title": "Auto Title",
+      "type": "boolean"
+    },
     "created_at": {
       "anyOf": [
         {
@@ -20,6 +26,19 @@
       ],
       "default": null,
       "title": "Created At"
+    },
+    "ended_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Ended At"
     },
     "epoch": {
       "title": "Epoch",
@@ -97,6 +116,19 @@
       "title": "Task Id",
       "type": "string"
     },
+    "title": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "What a lead calls the work it handed to this subagent",
+      "title": "Title"
+    },
     "token_budget": {
       "anyOf": [
         {
@@ -113,6 +145,54 @@
       "additionalProperties": true,
       "title": "Usage",
       "type": "object"
+    },
+    "workflow_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Workflow Id"
+    },
+    "workflow_instructions": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Workflow Instructions"
+    },
+    "workflow_output_mode": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Workflow Output Mode"
+    },
+    "workflow_write_policy": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Workflow Write Policy"
     }
   },
   "required": [

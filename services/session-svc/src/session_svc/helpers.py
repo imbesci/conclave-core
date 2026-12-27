@@ -22,6 +22,10 @@ _AgentsOrCoreCaller = require_caller_roles(
 
 log = logging.getLogger("conclave.session")
 
+#: A file ``a`` from a subagent ``t`` that failed or was cancelled. It may be half done, so people aren't offered it. The
+#: lineage in ``compliance`` still shows it: that is the record of what happened.
+LEFT_BY_UNFINISHED_CHILD = "(t.parent_task_id is not null and t.status in ('failed', 'cancelled'))"
+
 
 def _rescope_principal_spaces(
     conn,
@@ -278,7 +282,7 @@ def _event(conn, space_id: str, epoch: int, text: str, **extra: Any) -> None:
 
 def _covers(a: str, b: str) -> bool:
     """Pattern ``a`` allows everything pattern ``b`` allows."""
-    return a == b or (a.endswith(".*") and b.startswith(a[:-1]))
+    return a == b or a == "*" or (a.endswith(".*") and b.startswith(a[:-1]))
 
 
 def intersect_scope(child: list[str], parent: list[str]) -> list[str]:
@@ -298,6 +302,20 @@ def _task(conn, task_id: str) -> dict:
     if not row:
         raise HTTPException(404, "unknown task")
     return row
+
+
+def _close_children(conn, root_task_id: str) -> None:
+    """A run is over: stop the subagents it left behind, and withdraw what they were still asking approval for."""
+    conn.execute(
+        """update task set status = 'cancelled', ended_at = now()
+           where root_task_id = %s and task_id <> %s and status = 'running'""",
+        (root_task_id, root_task_id),
+    )
+    conn.execute(
+        """update approval set status = 'cancelled', decided_at = now()
+           where status = 'pending' and task_id in (select task_id from task where root_task_id = %s and task_id <> %s)""",
+        (root_task_id, root_task_id),
+    )
 
 
 def _context_label_set(conn, task: dict) -> list[int]:
