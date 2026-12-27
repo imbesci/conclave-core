@@ -9,8 +9,9 @@ is, and never takes it from the model or a browser: it asks here, and the answer
   silently becoming ``df`` from another) and spread one thread's labels to every other answer in the room.
 * Background runs (monitors, grids, playbooks and so on) get a session of their own that ends with the run.
 * A subagent gets a session of its own too, whatever its lead works in, so that neither can overwrite the other's
-  variables or files. It ends with the subagent's task. ``parent_scope_key`` names the lead's session, from which the
-  subagent may copy files it is told about. Starting fresh in a chat or thread starts its subagents' sessions fresh too.
+  variables or files. It is kept until the whole run ends, so that the lead can still take files from a subagent that is
+  done, or give it more to do. ``parent_scope_key`` names the lead's session, from which the subagent may copy files it is
+  told about. Starting fresh in a chat or thread starts its subagents' sessions fresh too.
 
 A new epoch is always a new session, so nobody who joins later can reach what was computed before.
 """
@@ -175,6 +176,14 @@ def _current_reset_marker(conn, ref: ScopeRef) -> int:
     return _reset_marker(conn, ref.space_id, ref.thread_root_id)
 
 
+def _at_work(conn, ref: ScopeRef) -> bool:
+    """False for a subagent that is done: its session is kept, but needs no sandbox meanwhile."""
+    if ref.kind != "sub":
+        return True
+    row = conn.execute("select status from task where task_id = %s", (ref.owner_task_id,)).fetchone()
+    return bool(row and row["status"] == "running")
+
+
 def _alive(conn, ref: ScopeRef) -> bool:
     if ref.kind == "sub":
         return bool(
@@ -182,7 +191,7 @@ def _alive(conn, ref: ScopeRef) -> bool:
                 """select 1 from task c join task r on r.task_id = c.root_task_id
                      join epoch e on e.space_id = c.space_id and e.epoch = c.epoch
                    where c.task_id = %s and c.parent_task_id is not null and c.space_id = %s and c.epoch = %s
-                     and c.status = 'running' and r.status = 'running' and e.end_reason is distinct from 'revocation'""",
+                     and c.status <> 'cancelled' and r.status = 'running' and e.end_reason is distinct from 'revocation'""",
                 (ref.owner_task_id, ref.space_id, ref.epoch),
             ).fetchone()
         )
@@ -224,11 +233,16 @@ def build_sandbox_router(db: Database) -> APIRouter:
 
     @router.post("/v1/sandbox-scopes/check")
     def check_scopes(body: ScopesIn, _=_SandboxCaller) -> dict:
-        """For clean-up: which sessions still belong to something, in the order they were asked about."""
+        """For clean-up: which sessions still belong to something and which are at work, in the order they were asked about."""
         with db.tx() as conn:
             return {
                 "scopes": [
-                    {"alive": _alive(conn, r), "reset_marker": _current_reset_marker(conn, r)} for r in body.scopes
+                    {
+                        "alive": _alive(conn, r),
+                        "running": _at_work(conn, r),
+                        "reset_marker": _current_reset_marker(conn, r),
+                    }
+                    for r in body.scopes
                 ]
             }
 

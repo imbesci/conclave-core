@@ -113,6 +113,14 @@ def room_scope(
     return space, min_epoch, mine
 
 
+def own_rooms_scope(conn, viewer: str) -> set[int]:
+    """For a list across all rooms ``viewer`` is in: the labels they can read, once overdue access is gone from every
+    room. The query itself keeps to their ``space_member`` rows, with ``joined_epoch`` in private rooms."""
+    require_active_principal(conn, viewer)
+    expire_wall_crossings(conn, principal_id=viewer)
+    return set(viewer_permitted(conn, viewer))
+
+
 def thread_root_visible(
     conn,
     space: dict,

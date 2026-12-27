@@ -43,6 +43,7 @@ from .versioned_artifacts import (
     build_version_meta,
     conflict_409,
     insert_inline_artifact_row,
+    latest_in_own_rooms,
     prepare_inline_json,
     safe_artifact_filename,
     visible_series_rows,
@@ -123,6 +124,29 @@ def _require_viewer_space(conn, space_id: str, viewer: str):
     space, min_ep, mine = room_scope(conn, space_id, viewer)
     mem = {"joined_epoch": min_ep}
     return space, mem, mine
+
+
+def _list_item(r: dict[str, Any], space_id: str, space_name: str, version_count: int) -> dict[str, Any]:
+    """One diagram as the lists show it: ``r`` is its latest version that the viewer may read."""
+    meta = r["meta"] if isinstance(r["meta"], dict) else {}
+    return {
+        "diagram_id": r["artifact_id"],
+        "series_id": r["series_id"],
+        "space_id": space_id,
+        "space_name": space_name,
+        "version": int(r["version"]),
+        "version_count": version_count,
+        "title": r["title"] or "",
+        "description": str(meta.get("description") or ""),
+        "node_count": int(meta.get("node_count") or 0),
+        "edge_count": int(meta.get("edge_count") or 0),
+        "element_count": int(meta.get("element_count") or 0),
+        "saved_by": meta.get("saved_by") or r["uploaded_by"],
+        "saved_by_name": meta.get("saved_by_name") or "",
+        "author_role": meta.get("author_role"),
+        "template_id": meta.get("template_id"),
+        "created_at": r["created_at"],
+    }
 
 
 def _can_viewer_read_row(space: dict[str, Any], min_ep: int, mine: set[int], row: dict[str, Any]) -> bool:
@@ -744,6 +768,16 @@ def build_diagrams_router(db: Database) -> APIRouter:
 
     # ------------------------------------------------------------------ Human REST routes
 
+    @router.get("/v1/diagrams")
+    def list_my_diagrams(viewer: str, q: str | None = None, limit: int = 100, _=EdgeOrCoreCaller) -> list[dict[str, Any]]:
+        """List the latest visible version of every diagram in all open rooms ``viewer`` is in."""
+        dm.validate_diagram_payload(viewer, q)
+        with db.tx() as conn:
+            rows = latest_in_own_rooms(
+                conn, viewer=viewer, kind=DIAGRAM_KIND, needle=q or "", limit=max(1, min(limit, 200))
+            )
+            return [_list_item(r, r["space_id"], r["space_name"], int(r["version_count"])) for r in rows]
+
     @router.get("/v1/spaces/{space_id}/diagrams")
     def list_space_diagrams(
         space_id: str,
@@ -783,26 +817,7 @@ def build_diagrams_router(db: Database) -> APIRouter:
                 desc = str(meta.get("description") or "")
                 if needle and needle not in title.casefold() and needle not in desc.casefold():
                     continue
-                items.append(
-                    {
-                        "diagram_id": r["artifact_id"],
-                        "series_id": sid,
-                        "space_id": space_id,
-                        "space_name": space["name"],
-                        "version": int(r["version"]),
-                        "version_count": counts[sid],
-                        "title": title,
-                        "description": desc,
-                        "node_count": int(meta.get("node_count") or 0),
-                        "edge_count": int(meta.get("edge_count") or 0),
-                        "element_count": int(meta.get("element_count") or 0),
-                        "saved_by": meta.get("saved_by") or r["uploaded_by"],
-                        "saved_by_name": meta.get("saved_by_name") or "",
-                        "author_role": meta.get("author_role"),
-                        "template_id": meta.get("template_id"),
-                        "created_at": r["created_at"],
-                    }
-                )
+                items.append(_list_item(r, space_id, space["name"], counts[sid]))
             items.sort(key=lambda x: x["created_at"], reverse=True)
             return items[:bounded_limit]
 

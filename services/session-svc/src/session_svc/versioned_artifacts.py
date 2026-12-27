@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from typing import Any
 
 from conclave_labels import label_set_readable
@@ -16,6 +17,7 @@ from fastapi import HTTPException
 
 from .live import hub
 from .stored_files import MAX_CHUNK_CHARS, clean_name
+from .viewer_access import own_rooms_scope
 
 
 def safe_artifact_filename(title: str, default_stem: str, extension: str) -> str:
@@ -90,6 +92,60 @@ def visible_series_rows(
     ).fetchall()
     visible = [r for r in rows if label_set_readable(r["label_ids"], mine)]
     return visible, {r["artifact_id"] for r in visible}
+
+
+#: Of one room, a list across rooms shows this many at most, so that a busy room doesn't push out all others.
+MAX_PER_ROOM = 50
+
+
+def latest_in_own_rooms(
+    conn,
+    *,
+    viewer: str,
+    kind: str,
+    needle: str,
+    limit: int,
+    room_allowed: Callable[[str], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """The latest readable version of every ``kind`` file in the open rooms ``viewer`` is in, newest first, in one query
+    instead of one per room. The rules are those of each room's own list."""
+    mine = own_rooms_scope(conn, viewer)
+    denied: list[str] = []
+    if room_allowed:
+        rooms = conn.execute(
+            """select m.space_id from space_member m join space s using (space_id)
+               where m.principal_id = %s and s.archived_at is null
+                 and exists (select 1 from artifact a where a.space_id = m.space_id and a.kind = %s)""",
+            (viewer, kind),
+        ).fetchall()
+        denied = [r["space_id"] for r in rooms if not room_allowed(r["space_id"])]
+    return conn.execute(
+        """
+        with version as (
+          select a.artifact_id, a.series_id, a.version, a.title, a.uploaded_by, a.meta, a.created_at,
+                 s.space_id, s.name as space_name,
+                 count(*) over series as version_count,
+                 row_number() over (series order by a.version desc, a.created_at desc) as nth
+          from space_member m
+            join space s using (space_id)
+            join artifact a on a.space_id = s.space_id
+          where m.principal_id = %(viewer)s and s.archived_at is null and s.space_id <> all(%(denied)s)
+            and a.kind = %(kind)s and (s.kind <> 'private' or a.epoch >= m.joined_epoch)
+            and a.label_ids <@ %(labels)s::int[]
+          window series as (partition by a.space_id, a.series_id)
+        ), latest as (
+          select *, row_number() over (partition by space_id order by created_at desc) as nth_in_room
+          from version
+          where nth = 1 and (%(needle)s = '' or strpos(lower(title), %(needle)s) > 0
+                             or strpos(lower(coalesce(meta->>'description', '')), %(needle)s) > 0)
+        )
+        select * from latest where nth_in_room <= %(per_room)s order by created_at desc, artifact_id limit %(limit)s
+        """,
+        {
+            "viewer": viewer, "denied": denied, "kind": kind, "labels": sorted(mine), "needle": needle.strip().lower(),
+            "per_room": MAX_PER_ROOM, "limit": limit,
+        },
+    ).fetchall()  # fmt: skip
 
 
 def conflict_409(

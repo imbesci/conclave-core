@@ -450,23 +450,66 @@ def test_starting_fresh_in_a_chat_starts_its_subagents_fresh_too(cf, world):
     assert markers(kid) == main and markers(run_kid) == (0, 0)
 
 
-def test_a_subagents_session_lives_as_long_as_its_task_and_its_run(cf, world):
+def test_a_subagents_session_is_kept_until_its_run_ends(cf, world):
     root = lead(cf, world)
-    one, two = child(cf, world, root), child(cf, world, root)
-    a, b, top = scope(cf, one), scope(cf, two), scope(cf, root)
-    assert alive(cf, a)["alive"] and alive(cf, b)["alive"]
+    one, two, three = (child(cf, world, root) for _ in range(3))
+    a, b, stopped, top = scope(cf, one), scope(cf, two), scope(cf, three), scope(cf, root)
+    assert all(alive(cf, s)["alive"] and alive(cf, s)["running"] for s in (a, b, stopped, top))
     ok(cf.s.post(f"/v1/tasks/{one}/status", json={"status": "done"}))
-    assert not alive(cf, a)["alive"] and alive(cf, b)["alive"]
+    ok(cf.s.post(f"/v1/tasks/{three}/status", json={"status": "cancelled"}))
+    kept = alive(cf, a)
+    assert kept["alive"] and not kept["running"], "its lead may still want its files, but it needs no sandbox"
+    assert not scope(cf, one)["allowed"], "it can't use the session itself any more"
+    assert not alive(cf, stopped)["alive"] and alive(cf, b)["running"]
 
     cf.sql("update task set status = 'done' where task_id = %s", root)  # an orphan nobody has swept up yet
     assert status(cf, two)["status"] == "running" and not alive(cf, b)["alive"]
     assert alive(cf, top)["alive"], "the conversation's own session outlives the run"
+
+    assert not alive(cf, a)["alive"]
 
     again = lead(cf, world)
     c = scope(cf, child(cf, world, again))
     assert alive(cf, c)["alive"]
     cf.sql("update epoch set end_reason = 'revocation' where space_id = %s and epoch = %s", c["space_id"], c["epoch"])
     assert not alive(cf, c)["alive"]
+
+
+@pytest.mark.parametrize("ended", ["done", "failed"])
+def test_a_lead_can_put_a_subagent_that_is_done_back_to_work(cf, world, ended):
+    root = lead(cf, world)
+    one = child(cf, world, root)
+    before = scope(cf, one)
+    call = {"tool": "delegate.subagent", "child_task_id": one}
+    step(cf, root, "d1", **call)
+    ok(cf.s.post(f"/v1/tasks/{one}/status", json={"status": ended}))
+    assert mint(cf, one, "docs.read").status_code >= 400
+
+    got = ok(cf.s.post(f"/v1/tasks/{one}/reopen"))
+    assert (got["task_id"], got["status"], got["ended_at"]) == (one, "running", None)
+    assert ok(mint(cf, one, "docs.read")) and scope(cf, one)["key"] == before["key"]
+    assert ok(cf.s.post(f"/v1/tasks/{one}/reopen"))["status"] == "running", "asked twice"
+
+    # The open pages show it at work again once the lead's new call says so, and not because of a late word on the old one.
+    step(cf, root, "d1", **call)
+    assert draft(world["room"], root).subagents[one]["status"] == ended
+    step(cf, root, "d2", **call)
+    shown = draft(world["room"], root).subagents[one]
+    assert shown["status"] == "running" and "ended_at" not in shown
+    ok(cf.s.post(f"/v1/tasks/{one}/status", json={"status": "done"}))
+    assert draft(world["room"], root).subagents[one]["status"] == "done"
+
+
+def test_who_cannot_be_put_back_to_work(cf, world):
+    root = lead(cf, world)
+    stopped, late = child(cf, world, root), child(cf, world, root)
+    assert cf.s.post(f"/v1/tasks/{root}/reopen").status_code == 400
+    ok(cf.s.post(f"/v1/tasks/{stopped}/status", json={"status": "cancelled"}))
+    assert cf.s.post(f"/v1/tasks/{stopped}/reopen").status_code == 409
+    ok(cf.s.post(f"/v1/tasks/{late}/status", json={"status": "done"}))
+    ok(cf.s.post(f"/v1/tasks/{root}/status", json={"status": "done"}))
+    assert cf.s.post(f"/v1/tasks/{late}/reopen").status_code == 409
+    assert status(cf, late)["status"] == "done"
 
 
 # --- 5. Files with the same name --------------------------------------------------------------------------------------
