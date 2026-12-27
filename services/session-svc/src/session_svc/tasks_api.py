@@ -810,6 +810,30 @@ def build_tasks_router(db: Database) -> APIRouter:
             end_run(conn, task_id, body.status, body.usage)
         return {"ok": True}
 
+    @router.post("/v1/tasks/{task_id}/reopen")
+    def reopen(task_id: str, _=_AGENTS_WORKER_OR_CORE) -> dict:
+        """Put a subagent that is done back to work, for a follow-up from its lead: same task, scope and Python session.
+
+        Only while its run goes on. One that was cancelled stays so, as someone stopped it."""
+        with db.tx() as conn:
+            task = _task(conn, task_id)
+            if task["parent_task_id"] is None:
+                raise HTTPException(400, "only a subagent can be put back to work")
+            # Held until this is in, so a run that ends meanwhile either refuses it or closes it with the rest.
+            parent = conn.execute(
+                "select status from task where task_id = %s for share", (task["parent_task_id"],)
+            ).fetchone()
+            if not parent or parent["status"] != "running":
+                raise HTTPException(409, "parent task is not running")
+            row = conn.execute(
+                """update task set status = 'running', ended_at = null
+                   where task_id = %s and status in ('running', 'done', 'failed') returning *""",
+                (task_id,),
+            ).fetchone()
+            if not row:
+                raise HTTPException(409, "this subagent was stopped")
+            return row
+
     @router.post("/v1/tasks/{task_id}/auto-title")
     def set_auto_title(task_id: str, body: AutoTitleIn, _=_AGENTS_WORKER_OR_CORE) -> dict:
         """Apply a solo-LLM-generated title to an untitled personal session; never overwrites a manual rename."""

@@ -298,6 +298,7 @@ EXEMPT_ROUTES: dict[tuple[str, str], str] = {
     ("GET", "/v1/spaces/{space_id}/epochs/{epoch}"): "internal epoch metadata lookup (expires wall-crossings)",
     ("POST", "/v1/tasks/check-tool-approval"): "agent runtime tool-approval gate",
     ("POST", "/v1/tasks/{task_id}/artifacts"): "agent task artifact creation",
+    ("POST", "/v1/tasks/{task_id}/reopen"): "agents-worker-only: a lead gives a subagent that is done more to do",
     ("POST", "/v1/tasks/{task_id}/auto-title"): "agents-worker-only solo LLM personal session auto-title",
     ("GET", "/v1/tasks/{task_id}/artifacts/{artifact_id}"): "agent task artifact read",
     ("POST", "/v1/tasks/{task_id}/artifacts/{artifact_id}/revise"): "agent task artifact revision",

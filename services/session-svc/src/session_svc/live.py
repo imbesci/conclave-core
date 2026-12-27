@@ -176,6 +176,10 @@ class TaskStreamDraft:
         """The lead's own step for a subagent: what it was asked, and how that stands."""
         sub = self._subagent(entry["child_task_id"], self.task_id)
         sub["role"] = entry["tool"].partition(".")[2] or sub["role"]
+        if sub["status"] in ENDED and sub.get("spawned_from_step_id") not in (None, entry["step_id"]):
+            # Another call for the same subagent: its lead gave it more to do.
+            sub["status"] = "running"
+            sub.pop("ended_at", None)
         sub["spawned_from_step_id"] = entry["step_id"]
         sub.setdefault("queued_at", entry.get("queued_at") or began)
         if entry.get("title"):
