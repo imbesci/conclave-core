@@ -33,7 +33,12 @@ jobs:
           helm lint deploy/helm/conclave-core
           helm template deploy/helm/conclave-core --set database.adminSecret=conclave-app-admin --set seed.enabled=true > /tmp/rendered.yaml
           curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz | tar xz
-          ./kubeconform -strict -summary -ignore-missing-schemas /tmp/rendered.yaml
+          # It downloads the schemas, which now and then fails for a moment.
+          for n in 1 2 3; do
+            ./kubeconform -strict -summary -ignore-missing-schemas /tmp/rendered.yaml && exit 0
+            [ $n = 3 ] || sleep 15
+          done
+          exit 1
 
   image:
     needs: [test, chart]
