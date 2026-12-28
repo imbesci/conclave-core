@@ -415,6 +415,8 @@ def _claim(
 
 
 def _is_claim_figure(text: str, f: Figure) -> bool:
+    if f.raw[-1:] in ("p", "c") and f.raw[-2:-1].isdigit() and re.search(r"\b[A-Z]\w*\s*$", text[max(0, f.start - 60) : f.start]):
+        return False  # "Tranche 2c", "Note 14p"
     if f.has_unit or f.has_currency:
         return True
     if _AFTER_REF_RE.match(text, f.end, min(len(text), f.end + 2)):
@@ -871,7 +873,7 @@ class ReadySource:
         if base_v > _INDEX_MAX or base_t > _INDEX_MAX:
             return self.figures
         targets: list[tuple[Decimal, Decimal]] = [(base_v, base_t)]
-        if part.has_unit:
+        if part.has_unit or (part.has_currency and -2 in self._all_header_scales):  # -2: a table in pence or cents
             if part.kind == "amount":
                 for n in self._all_header_scales:
                     targets.append((base_v.scaleb(-n), base_t.scaleb(-n)))

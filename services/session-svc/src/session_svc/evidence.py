@@ -27,7 +27,11 @@ _HEADER_SCALES = {
     "000": 3, "000s": 3, "'000": 3, "'000s": 3, "thousands": 3, "millions": 6, "billions": 9, "trillions": 12,
 }
 _UNIT = r"""%|percent(?:age\spoints?)?\b|per\s?cent\b|ppts?\b|pp\b|bps\b|basis\spoints?\b|x\b|times\b|turns?\b
-            |(?:thousand|million|billion|trillion|mm|mn|bn|tn|[kmbt])\b"""
+            |(?:thousand|million|billion|trillion|mm|mn|bn|tn|[kmbt])\b
+            |pence\b|cents?\b|¢|(?<=\d)(?-i:[pc])\b"""
+# A hundredth of the main unit. "42c" may be anybody's cents, so it only matches other cents.
+_MINOR_UNITS = {"p": "GBP", "pence": "GBP", "¢": "USD", "cents": "USD", "cent": "CENT", "c": "CENT"}
+_MINOR_SCALE = -2
 _CURRENCY_CODES = (
     r"USD|EUR|GBP|CHF|JPY|CAD|AUD|SGD|HKD|NZD|SEK|NOK|DKK"
     r"|(?-i:INR|CNY|RMB|CNH|BRL|KRW|MXN|ZAR|PLN|TWD|AED|SAR|ILS|RUB|TRY|THB|IDR|MYR|PHP|VND|CZK|HUF|CLP|COP|ARS|NGN|KWD|QAR)"
@@ -37,7 +41,7 @@ _CURRENCY_SIGNS = r"£¥฿৳\u20a0-\u20cf"
 # Any capitals right before "$" name somebody's dollar or peso (R$, MX$, NT$), known here or not: never plain "$".
 _CURRENCY = (
     rf"(?:(?<![A-Za-z])(?:USD|CAD|AUD|HKD|NZD|SGD|US|CA|AU|HK|NZ|SG|[CAS]|Mex|(?-i:[A-Z]{{1,3}})))?\$"
-    rf"|[{_CURRENCY_SIGNS}]|(?<![A-Za-z])(?:{_CURRENCY_CODES}|(?-i:[Kk]r|z[łl]|Rs)\.?)(?![A-Za-z])"
+    rf"|[{_CURRENCY_SIGNS}]|(?<![A-Za-z])(?:{_CURRENCY_CODES}|(?-i:[Kk]r|z[łl]|Rs|GBX)\.?)(?![A-Za-z])"
 )
 _CURRENCY_MAP = {
     "$": "USD", "US$": "USD", "USD$": "USD", "USD": "USD",
@@ -121,6 +125,9 @@ _CURRENCY_NAMED = rf"(?:{_CURRENCY}|{'|'.join(_CURRENCY_WORDS.values())})"
 _HEADER_PAREN_CUR_RE = re.compile(
     rf"\(\s*(?:(?:all|amounts?|figures?|values?|stated|expressed|reported|in)\s+){{0,4}}(?P<cur>{_CURRENCY_NAMED})\s*\)",
     re.IGNORECASE,
+)
+_HEADER_MINOR_RE = re.compile(
+    r"(?:\(\s*(?:in\s+)?|,\s*|\bin\s+)(?P<unit>pence|cents|¢|GBX|(?-i:GBp))(?![A-Za-z])|(?<=\w )\((?P<short>p|c)\)\s*$", re.IGNORECASE
 )
 _LABEL_END_CUR_RE = re.compile(rf"(?:,\s*|\bin\s+)(?P<cur>{_CURRENCY_NAMED})\s*$", re.IGNORECASE)
 _CURRENCY_RE = re.compile(_CURRENCY)
@@ -272,6 +279,9 @@ def header_context(text: str) -> HeaderContext:
                 kinds.add("percent")
             else:
                 kinds.add("multiple")
+    for m in _HEADER_MINOR_RE.finditer(folded):  # "EPS (pence)", "Dividend per share (p)"
+        scales.add(_MINOR_SCALE)
+        currencies.add(_MINOR_UNITS.get((m["unit"] or m["short"]).casefold(), "GBP"))
     return HeaderContext(frozenset(scales), frozenset(kinds), frozenset(currencies))
 
 
@@ -667,6 +677,13 @@ def figures_in(text: str, *, context: HeaderContext | None = None, tables: Table
         unit_text = "x" if is_ratio else m["unit"] or (m["unit2"] if bracketed else None)
         kind, value, step, has_unit = _with_unit(value, step, unit_text)
         cur_code = _currency_code(m["cur"] or m["cur2"] or m["cur3"])
+        minor = _MINOR_UNITS.get((unit_text or "").casefold())
+        if minor and cur_code:
+            value, step, has_unit = value * 100, step * 100, False  # "$0.42c" is already in dollars
+        elif minor:
+            cur_code = minor
+        elif m["cur"] in ("GBp", "GBX", "GBX."):
+            cur_code, value, step, has_unit = "GBP", value / 100, step / 100, True
         has_cur = bool(cur_code)
         # A dash immediately following the previous figure ("14%–16%", "$340M–$350M") is a range separator, not a minus sign.
         is_range_dash = (
@@ -738,6 +755,8 @@ def _with_unit(value: Decimal, step: Decimal, unit: str | None):
         return "percent", value / 100, step / 100, True
     if u in ("x", "times", "turn", "turns"):
         return "multiple", value, step, True
+    if u in _MINOR_UNITS:
+        return "amount", value / 100, step / 100, True
     if u in _SCALES:
         return "amount", value.scaleb(_SCALES[u]), step.scaleb(_SCALES[u]), True
     return "amount", value, step, False
@@ -761,6 +780,8 @@ def matching_figures(claim: Figure, figures: Iterable[Figure]) -> list[Figure]:
             return False
         if f.currency and not claim.currency and not claim.has_unit and claim.header_currencies and f.currency not in claim.header_currencies:
             return False
+        if _MINOR_SCALE in f.header_scales and not f.has_unit and claim.kind == "amount" and (claim.has_currency or claim.has_unit):
+            return any(close(f.value.scaleb(n), f.step.scaleb(n)) for n in f.header_scales)  # 42 under "(pence)" is not £42
         if f.kind == claim.kind and close(f.value, f.step):
             return True
         if not f.has_unit and claim.has_unit:

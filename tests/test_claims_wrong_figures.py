@@ -87,3 +87,59 @@ def test_an_answers_own_table_keeps_its_currency_and_scale():
     scaled = "Results ($ in millions)\n\n| Item | FY2024 |\n|---|---|\n| Northwind revenue (USD) | 344.2 |"
     assert split_claims(scaled)[-1].figures[0].value == 344_200_000
     assert found(scaled.split("\n\n")[1].replace("FY2024", "FY2024 ($M)"), dollars) == "supported"
+
+
+# ---------------------------------------------------------------- pence and cents
+
+
+def eps(amount: str) -> str:
+    return f"Northwind's EPS was {amount} in FY2024."
+
+
+def eps_row(label: str, title: str = "") -> str:
+    return table(title, f"| {label} | 38.0 | 42.0 |")
+
+
+@pytest.mark.parametrize(
+    ("answer", "source"),
+    [
+        (eps("$42"), eps("42¢")),
+        (eps("$42"), eps("42p")),
+        (eps("$42"), eps("42c")),
+        (eps("$42"), eps("42 cents")),
+        (eps("£42"), eps("42p")),
+        (eps("£42"), eps("42 pence")),
+        (eps("£42"), eps("GBp 42")),
+        (eps("42p"), eps("£42")),
+        (eps("4.20p"), eps("£4.20")),
+        (eps("$0.42"), eps("42p")),
+        (eps("£0.42"), eps("42¢")),
+        (eps("£42.0"), eps_row("EPS (pence)")),
+        (eps("£42.0"), eps_row("EPS (p)")),
+        (eps("£42.0"), eps_row("EPS", "(in pence)")),
+        (eps("$42.0"), eps_row("EPS (cents)")),
+    ],
+)
+def test_pence_and_cents_are_not_pounds_and_dollars(answer, source):
+    assert found(answer, source) is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "source"),
+    [
+        (eps("42p"), eps("42p")),
+        (eps("42p"), eps("42 pence")),
+        (eps("£0.42"), eps("42p")),
+        (eps("42p"), eps("£0.42")),
+        (eps("$0.42"), eps("42¢")),
+        (eps("£4.20"), eps("£4.20")),
+        (eps("42.0p"), eps_row("EPS (pence)")),
+        (eps("£0.42"), eps_row("EPS (p)")),
+    ],
+)
+def test_pence_and_cents_are_still_confirmed(answer, source):
+    assert found(answer, source) == "supported"
+
+
+def test_a_tranche_letter_is_not_a_number_of_cents():
+    assert [f.raw for f in split_claims("Northwind's Tranche 2c carries a spread of 250 bps.")[0].figures] == ["250 bps"]

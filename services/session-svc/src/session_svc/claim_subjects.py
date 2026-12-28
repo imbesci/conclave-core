@@ -268,7 +268,7 @@ _PLAIN = (
         aug sep sept oct nov dec fiscal period date close closing closed actual total usd ebitda-based inc corp corporation ltd llc plc
         holdings limited co during metric item value unit units borrower issuer committee board completed taking bringing
         leaving maintains maintained providing provides holds held year-end quarter-end period-end month-end say says said source
-        per cent company's released ranges strong compliance identified run-rate
+        per cent pence cents company's released ranges strong compliance identified run-rate
         """.split()  # noqa: SIM905
     )
 )  # fmt: skip
