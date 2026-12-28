@@ -113,7 +113,9 @@ class ConnectorRefreshIn(BaseModel):
 
 
 _MAX_PROBE_BODY_BYTES = 262_144
-_MAX_CATALOG_TOOLS = 200
+# As many as the agents take from one server (conclave-agents, mcp.ts), so an admin sees what they get.
+_MAX_CATALOG_TOOLS = 500
+_MAX_CATALOG_PAGES = 50
 
 
 def _read_bounded_response(resp: httpx.Response, deadline: float) -> bytes:
@@ -227,17 +229,32 @@ def _probe_mcp_tools(
         with contextlib.suppress(httpx.HTTPError, TimeoutError):
             _post_json(client, {"jsonrpc": "2.0", "method": "notifications/initialized"}, expect_body=False)
 
-        list_status, list_headers, list_raw = _post_json(
-            client,
-            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-        )
-        if list_status >= 400:
-            raise ValueError(f"MCP tools/list failed (HTTP {list_status})")
-        list_data = _parse_mcp_http_bytes(list_raw, list_headers.get("content-type", ""))
-        if list_data.get("error"):
-            code = (list_data["error"] or {}).get("code", "") if isinstance(list_data["error"], dict) else ""
-            raise ValueError(f"MCP tools/list returned JSON-RPC error{f' ({code})' if code else ''}")
-        raw_tools = (list_data.get("result") or {}).get("tools") or []
+        # A server may list its tools in pages. The deadline above holds for all of them together.
+        raw_tools: list[Any] = []
+        cursor: str | None = None
+        seen: set[str] = set()
+        while len(raw_tools) < _MAX_CATALOG_TOOLS and len(seen) < _MAX_CATALOG_PAGES:
+            list_status, list_headers, list_raw = _post_json(
+                client,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2 + len(seen),
+                    "method": "tools/list",
+                    "params": {"cursor": cursor} if cursor else {},
+                },
+            )
+            if list_status >= 400:
+                raise ValueError(f"MCP tools/list failed (HTTP {list_status})")
+            list_data = _parse_mcp_http_bytes(list_raw, list_headers.get("content-type", ""))
+            if list_data.get("error"):
+                code = (list_data["error"] or {}).get("code", "") if isinstance(list_data["error"], dict) else ""
+                raise ValueError(f"MCP tools/list returned JSON-RPC error{f' ({code})' if code else ''}")
+            result = list_data.get("result") or {}
+            raw_tools.extend(result.get("tools") or [])
+            cursor = result.get("nextCursor")
+            if not isinstance(cursor, str) or not cursor or cursor in seen:
+                break
+            seen.add(cursor)
         out: list[dict[str, Any]] = []
         for item in raw_tools[:_MAX_CATALOG_TOOLS]:
             if not isinstance(item, dict) or not item.get("name"):

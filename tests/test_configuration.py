@@ -145,8 +145,13 @@ def test_dynamic_connectors_secrets_refresh_scope_cedar_and_write_approval(apps,
                     "jsonrpc": "2.0",
                     "id": req.get("id"),
                     "result": {
+                        # In two pages, the second one asking for itself again.
+                        "nextCursor": "p2",
                         "tools": [
                             {"name": "list_invoices", "description": "List open AP invoices", "inputSchema": {"type": "object", "properties": {}}},
+                        ]
+                        if not (req.get("params") or {}).get("cursor")
+                        else [
                             {"name": "post_bill", "description": "Post an approved vendor bill to ERP", "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}}},
                         ]
                     },
