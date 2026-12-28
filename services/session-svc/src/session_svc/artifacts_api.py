@@ -552,6 +552,44 @@ def newer_version(conn, space: dict, mem: dict, art: dict, mine: set[int]) -> HT
     )
 
 
+def refuse_if_newer(conn, task: dict, space: dict, art: dict, min_ep: int, permitted: set[int]) -> None:
+    """409 when ``art`` isn't the newest version of its document: an agent's version built on it would drop what was
+    saved since. Takes the lock that saving takes. The message is what the agent reads."""
+    conn.execute("select artifact_id from artifact where series_id = %s for update", (art["series_id"],))
+    top = conn.execute(
+        """select a.artifact_id, a.version, a.epoch, a.label_ids, t.root_task_id from artifact a
+           left join task t on t.task_id = a.task_id
+           where a.series_id = %s order by a.version desc, a.created_at desc limit 1""",
+        (art["series_id"],),
+    ).fetchone()
+    if top["version"] <= art["version"]:
+        return
+    in_reach = space["kind"] != "private" or min_ep <= top["epoch"] <= task["epoch"]
+    if not in_reach or not label_set_readable(top["label_ids"], permitted):
+        raise HTTPException(
+            409,
+            {
+                "code": "newer_version",
+                "message": "Nothing was saved: this document has a newer version that this run can't open. Don't try again. "
+                "Save your text as a new document with artifacts__create, without a parent, and say so in your answer.",
+            },
+        )
+    newest = f"version {top['version']} of this document (artifact_id {top['artifact_id']})"
+    own = top["root_task_id"] is not None and top["root_task_id"] == task["root_task_id"]
+    raise HTTPException(
+        409,
+        {
+            "code": "newer_version",
+            "message": (f"This run already saved {newest}" if own else f"Somebody saved {newest} after the one you named")
+            + ", so nothing was saved now: it would have dropped those changes. "
+            f"Call artifacts__read with artifact_id='{top['artifact_id']}', then make your change to that version. "
+            "To go back to older text on purpose, revise that version with the older text as its content.",
+            "artifact_id": top["artifact_id"],
+            "version": top["version"],
+        },
+    )
+
+
 def build_artifacts_router(db, _space_fn) -> APIRouter:
     router = APIRouter()
 
@@ -687,6 +725,8 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 if not label_set_readable(parent["label_ids"], permitted):
                     raise HTTPException(404, "unknown parent artifact")
                 series_id = parent["series_id"]
+                if body.parent_artifact_id:
+                    refuse_if_newer(conn, task, space, parent, min_ep, permitted)
                 conn.execute("select artifact_id from artifact where series_id = %s for update", (series_id,))
                 locked = conn.execute(
                     "select max(version) as mv from artifact where series_id = %s",
@@ -839,6 +879,7 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
             if not label_set_readable(parent["label_ids"], permitted):
                 raise HTTPException(404, "unknown artifact")
             render_mode = effective_render_mode(parent.get("render_mode"), parent["kind"], parent["name"])
+            refuse_if_newer(conn, task, space, parent, min_ep, permitted)
 
             updated = parent["inline_content"]
             if body.content is not None:
@@ -866,7 +907,6 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
             )
 
             series_id = parent["series_id"]
-            conn.execute("select artifact_id from artifact where series_id = %s for update", (series_id,))
             max_row = conn.execute(
                 "select max(version) as mv from artifact where series_id = %s", (series_id,)
             ).fetchone()

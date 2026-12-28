@@ -170,6 +170,55 @@ def test_interactive_chart_lifecycle_taint_revision_diff_comments_and_dlp(art_wo
         assert _art(s, t_p2, render_mode="markdown", title="Blocked", content="Nope").status_code == 403
 
 
+def test_an_agent_never_saves_over_a_newer_version(art_world):
+    """CC-1: a revision of an older version became the newest one without what had been saved in between."""
+    f, s = art_world, art_world.s
+    room = f.space("art_nina", ["art_leo"], name="Newer Version Room")
+    tid = f.task(room, "art_nina", role="art_lead")["task_id"]
+
+    def revise(aid: str, task: str = tid, **body):
+        return s.post(f"/v1/tasks/{task}/artifacts/{aid}/revise", json=body)
+
+    def versions(aid: str) -> list[int]:
+        return [v["version"] for v in ok(_detail(s, room, aid, "art_nina"), 200)["versions"]]
+
+    v1 = ok(_art(s, tid, render_mode="markdown", title="Note", content="Leverage 3.5x.\n\nOutlook stable."))["artifact_id"]
+    v2 = ok(s.post(f"/v1/spaces/{room}/artifacts/{v1}/edits", json={"actor": "art_leo", "content": "Leverage 3.5x.\n\nOutlook negative."}))["artifact_id"]
+
+    # Edits, full text, and a new version by parent are all refused, and so is an edit whose text is no longer there.
+    for r in (
+        revise(v1, edits=[{"find": "3.5x", "replace": "4.8x"}]),
+        revise(v1, edits=[{"find": "NOT THERE", "replace": "x"}]),
+        revise(v1, content="Leverage 4.8x.\n\nOutlook stable."),
+        _art(s, tid, render_mode="markdown", title="Note", content="Leverage 4.8x.", parent_artifact_id=v1),
+    ):
+        assert r.status_code == 409, r.text
+        detail = r.json()["detail"]
+        assert (detail["code"], detail["artifact_id"], detail["version"]) == ("newer_version", v2, 2)
+        assert v2 in detail["message"] and "This run" not in detail["message"]
+    assert versions(v2) == [2, 1]
+
+    # On the newest version the same edit goes through and keeps what Leo wrote.
+    ok(s.get(f"/v1/tasks/{tid}/artifacts/{v2}"), 200)
+    v3 = ok(revise(v2, edits=[{"find": "3.5x", "replace": "4.8x"}]))
+    text = ok(_detail(s, room, v3["artifact_id"], "art_nina"), 200)["artifact"]["inline_content"]
+    assert v3["version"] == 3 and text == "Leverage 4.8x.\n\nOutlook negative."
+
+    # A run that made the newer version itself is told so, and can go back to the older text on purpose.
+    own = revise(v2, edits=[{"find": "negative", "replace": "stable"}])
+    assert own.status_code == 409 and own.json()["detail"]["message"].startswith("This run already saved version 3")
+    assert own.json()["detail"]["artifact_id"] == v3["artifact_id"]
+    v4 = ok(revise(v3["artifact_id"], content="Leverage 3.5x.\n\nOutlook stable."))
+    assert v4["version"] == 4
+
+    # A newer version that the run may not open is not described, and the run is told what to do instead.
+    with f.tx() as conn:
+        conn.execute("update artifact set label_ids = %s where artifact_id = %s", ([f.label(["art-eq"])], v4["artifact_id"]))
+    hidden = revise(v3["artifact_id"], content="Over it")
+    assert hidden.status_code == 409 and set(hidden.json()["detail"]) == {"code", "message"}
+    assert v4["artifact_id"] not in hidden.text and "artifacts__create" in hidden.text
+
+
 def test_opus56_audit_regressions_core(art_world):
     """Regression suite covering Opus 5.6 audit findings H4, H5, H7, M1-M7, M12, C1/C2, and LOWs."""
     f, s = art_world, art_world.s
