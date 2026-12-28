@@ -358,3 +358,50 @@ def test_the_same_range_limit_or_level_is_still_confirmed(answer, source):
 
 def test_a_quoted_line_is_not_a_limit():
     assert found("Northwind's cash was $50.0M.", "Northwind's cash:\n> $50.0M") == found("Northwind's cash was $50.0M.", "Northwind's cash:\n$50.0M")
+
+
+# ---------------------------------------------------------------- figures there to compare with, or qualified
+
+
+@pytest.mark.parametrize(
+    ("answer", "source"),
+    [
+        ("Northwind's revenue was $310M.", "Northwind's revenue was $344.2M versus $310M."),
+        ("Northwind's revenue was $310M.", "Northwind's revenue was $344.2M vs. $310M."),
+        ("Northwind's revenue was $310M.", "Northwind's revenue was $344.2M (vs $310M)."),
+        ("Northwind's revenue was $310M in FY2024.", "Northwind's revenue was $344.2M in FY2024 versus $310M."),
+        ("Northwind's revenue was $344.2M.", "Northwind's run-rate revenue was $344.2M."),
+        ("Northwind's revenue was $344.2M.", "Northwind's revenue run-rate was $344.2M."),
+        ("Northwind's revenue was $344.2M.", table(MILLIONS, "| Revenue run-rate | 310.0 | 344.2 |")),
+        (REVENUE, "Northwind's run-rate revenue was $344.2M in FY2024."),
+        (REVENUE, "Northwind's run rate revenue was $344.2M in FY2024."),
+        (REVENUE, "Northwind's revenue run-rate was $344.2M in FY2024."),
+        (REVENUE, table(MILLIONS, "| Revenue run-rate | 310.0 | 344.2 |")),
+        (REVENUE, table(MILLIONS, REVENUE_ROW, head="| Metric | FY2023 run-rate | FY2024 run-rate |")),
+        (REVENUE, "Northwind's revenue was $344.2M in FY2024 before restatement."),
+        (REVENUE, "Northwind's revenue was $344.2M in FY2024 prior to the restatement."),
+        (REVENUE, "Northwind's revenue was $344.2M in FY2024, the rumor went, but the actual figure was $290M."),
+        (REVENUE, "Northwind's revenue was $344.2M in FY2024, later restated to $290M."),
+        (REVENUE, "Northwind's revenue was $344.2M in FY2024 on a pro forma basis."),
+        (REVENUE, "Northwind's revenue was $344.2M in FY2024 at constant currency."),
+        (REVENUE, "Northwind's revenue was $344.2M in FY2024 on an annualized basis."),
+    ],
+)
+def test_a_compared_or_qualified_figure_does_not_confirm_the_metric(answer, source):
+    assert found(answer, source) is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "source"),
+    [
+        ("Northwind's revenue was $344.2M.", "Northwind's revenue was $344.2M versus $310M."),
+        ("Northwind's revenue was $344.2M versus $310M.", "Northwind's revenue was $344.2M versus $310M."),
+        ("Northwind's revenue was $310M in FY2023.", "Northwind's revenue was $344.2M in FY2024 versus $310M in FY2023."),
+        ("Northwind's FY2024 revenue was $344.2M versus FY2023 revenue of $310.0M.", "Northwind's revenue was $344.2M in FY2024 versus $310.0M in FY2023."),
+        ("Northwind's run-rate revenue was $344.2M in FY2024.", "Northwind's run-rate revenue was $344.2M in FY2024."),
+        ("Northwind's revenue was $344.2M in FY2024 before restatement.", "Northwind's revenue was $344.2M in FY2024 before restatement."),
+        (REVENUE, "Northwind's revenue was $344.2M in FY2024, but costs rose."),
+    ],
+)
+def test_the_metric_itself_is_still_confirmed(answer, source):
+    assert found(answer, source) == "supported"

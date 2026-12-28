@@ -488,6 +488,7 @@ class _ClaimSubject:
     bound_dates: tuple[DateMention, ...] = ()  # the period this very figure is given for, among the claim's dates
     range_end: int = 0  # 1 for the first figure of a range ("$340M to $350M"), 2 for the second
     bounds: frozenset[str] = frozenset()  # "over", "under", "about": how loosely the claim gives its figure
+    compared: bool = False  # the claim itself gives the figure to compare with: "$344M versus $310M"
 
 
 @dataclass(frozen=True)
@@ -1109,8 +1110,18 @@ def check_by_rule(
     shown_text = claim.text if claim.kind == "cell" else clean_claim_text
     ends = _range_ends(shown_text, _locate_claim_parts(shown_text, claim.figures), [f.kind for f in claim.figures])
     fig_subjects = [
-        (fig, subj and replace(subj, bound_dates=b, range_end=e, bounds=_bounds_said(f"{subj.near} {shown_text if claim.kind == 'cell' else ''}")))
-        for (fig, subj), b, e in zip(fig_subjects, bound, ends, strict=True)
+        (
+            fig,
+            subj
+            and replace(
+                subj,
+                bound_dates=b,
+                range_end=e,
+                bounds=_bounds_said(f"{subj.near} {shown_text if claim.kind == 'cell' else ''}"),
+                compared=bool(_COMPARED_RE.search(shown_text[: max(0, sp[0])])),
+            ),
+        )
+        for (fig, subj), b, e, sp in zip(fig_subjects, bound, ends, fig_spans, strict=True)
     ]
     date_subjects = [
         (d, _claim_subject(claim, d, span=sp, all_spans=date_spans, clean_text=clean_claim_text))
@@ -4643,6 +4654,7 @@ def _find_figure(
                 _subjects_match(subj, hit_info)
                 and _same_period(subj, p, hit, hit_info)
                 and _same_looseness(subj, p, hit)
+                and _stands_for_itself(subj, p, hit)
                 and _same_thing(subj, about, p, hit, hit_info)
                 and not _part_of_the_year(subj, p, hit, hit_info, deadline=deadline)
             ):
@@ -9349,6 +9361,40 @@ def _same_looseness(subj: _ClaimSubject, p: ReadySource, hit: Figure) -> bool:
     if _LOW_END_RE.search(subj.near) or _HIGH_END_RE.search(subj.near):
         return bool((_LOW_END_RE if end == 1 else _HIGH_END_RE).search(subj.near))
     return bool(subj.close_mine & _TARGET_ROLES)  # "Target leverage is 3.0x", of "3.0 to 3.5x"
+
+
+_VERSUS_RE = re.compile(r"\b(?:versus|vs\.?|v\.?)\s+(?:(?:a|an|the|only|just)\s+)?$", re.IGNORECASE)
+_NAMED_NEXT_RE = re.compile(r"\s+(?!(?:in|at|for|on|as|a|the|and|or|but|by|of|last|prior|previously|FY|Q|H)\b)[A-Za-z]{3}")
+# What a source says further on to take its figure back, or to say on what basis it holds.
+_TAKEN_BACK_RE = re.compile(
+    r"\b(?:(?:before|prior\s+to|pending|subject\s+to)\s+(?:(?:the|any|its|an?)\s+)?(?:restat|adjust|revis|correct|audit|reclassif|tax)\w*"
+    r"|but\s+(?:the\s+)?(?:actual|real|true|correct|final|restated|revised|audited)\b|rumou?r\w*|alleged\w*|erroneous\w*|incorrect\w*|mistaken\w*"
+    r"|(?:later|since|subsequently|then|was|been)\s+(?:restated|revised|corrected|withdrawn)"
+    r"|(?:on|at|in)\s+(?:an?\s+)?(?:constant[\s-]+currency|pro[\s-]forma|annuali[sz]ed|run[\s-]rate))",
+    re.IGNORECASE,
+)
+
+
+def _stands_for_itself(subj: _ClaimSubject, p: ReadySource, hit: Figure) -> bool:
+    """Not the figure another one is compared with ("$344M versus $310M"), unless it has a date of its own that the
+    claim gives too, and not one the rest of its sentence takes back ("before restatement", "but the actual figure")."""
+    if _in_table(p, hit):
+        return True
+    text = p.source.text
+    set_against = (
+        not subj.compared
+        and _VERSUS_RE.search(text[max(0, hit.start - 20) : hit.start])
+        and not _NAMED_NEXT_RE.match(text, hit.end)  # "versus the $25.0M floor" says what it is
+    )
+    if set_against and not (subj.bound_dates and _sentence_dates(p, hit)[0]):
+        return False
+    stop = _SENT_STOP_RE.search(text, hit.end, hit.end + 300)
+    line_end = text.find("\n", hit.end)
+    end = min(stop.start() if stop else hit.end + 300, len(text) if line_end < 0 else line_end)
+    nxt = bisect_left(p.other_fig_starts, hit.end)
+    if nxt < len(p.other_fig_starts):
+        end = min(end, p.other_fig_starts[nxt])
+    return all(m[0].casefold() in subj.near.casefold() for m in _TAKEN_BACK_RE.finditer(text, hit.end, max(hit.end, end)))
 
 
 def _same_thing(
