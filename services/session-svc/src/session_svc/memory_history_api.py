@@ -16,11 +16,12 @@ from pydantic import BaseModel, Field
 from .compliance import expire_wall_crossings
 from .config_api import check_tool_policy_allowed
 from .epochs import epoch_info
-from .helpers import _AgentsOrCoreCaller, _context_label_set, _principal, _space, _task
+from .helpers import _AgentsOrCoreCaller, _context_label_set, _principal, _space, _task, rooms_behind
 from .house_calculators import text_with_notes
 from .live import hub
 from .permissions import can
 from .questions import question_turn
+from .room_files import log_reads
 from .uploads import _division_upload_labels, _room_file_min_epoch
 from .viewer_access import message_visible_in_scope, room_scope, thread_root_visible
 
@@ -680,6 +681,9 @@ def build_memory_history_router(db: Database) -> APIRouter:
                         chosen.append((root_row, root_clipped))
 
             chosen.reverse()
+            # The rules of a room go with what came out of it. Noted now, since these messages may be deleted later.
+            rooms = set(rooms_behind(conn, things=[r["message_id"] for r, _ in chosen])) - {space["space_id"]}
+            log_reads(conn, task, "history", [(f"room:{x}", [], {"kind": "history", "from_space": x}) for x in sorted(rooms)])
             turns: list[dict[str, Any]] = []
             for r, clipped in chosen:
                 body = r["body"] if isinstance(r["body"], dict) else {}

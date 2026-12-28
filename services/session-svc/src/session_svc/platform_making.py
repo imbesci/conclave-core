@@ -33,7 +33,7 @@ from .grid_questions import AnswerType, Question
 from .grid_read import MAX_COLUMNS, MAX_ROWS
 from .grid_runs import readable_by_space
 from .grids_api import grid_room, make_grid
-from .helpers import _context_label_set, _principal
+from .helpers import _context_label_set, _principal, rooms_behind
 from .live import hub
 from .messages_api import share_answer, shareable_answer
 from .platform_tools import SERVER, check_person, is_alone
@@ -166,11 +166,11 @@ class Proposal:
 
 @dataclass(frozen=True)
 class Maker:
-    """How one tool works. ``find`` turns names into a plan, ``card`` checks the plan and words it (or only checks, where
-    nobody is asked), ``make`` does it and returns the kind and id of what it made."""
+    """How one tool works. ``find`` turns names into a plan, ``card`` checks the plan and words it, ``make`` does it and
+    returns the kind and id of what it made."""
 
     args: type[Input]
-    card: Callable[[Any, Ask, dict], Proposal | None]
+    card: Callable[[Any, Ask, dict], Proposal]
     make: Callable[[Any, Ask, dict], tuple[str, str]]
     find: Callable[[Any, Ask], dict] = lambda _conn, _ask: {}
 
@@ -284,29 +284,15 @@ def _carry_reads(conn, source: dict, room: dict, run: dict) -> None:
         (source["root_task_id"],),
     ).fetchone()["u"]
     read = conn.execute(
-        """select label_id, array_agg(distinct evidence ->> 'from_space') filter (where evidence ? 'from_space') as rooms
-           from read_log where root_task_id = %s group by label_id""",
-        (source["root_task_id"],),
+        "select distinct label_id from read_log where root_task_id = %s", (source["root_task_id"],)
     ).fetchall()
     labels = sorted(r["label_id"] for r in read)
-    rooms = {room["space_id"], *(s for r in read for s in r["rooms"] or [])}
+    rooms = {room["space_id"], *rooms_behind(conn, runs=[source["root_task_id"]])}
     # As 'history', which is never shown as a source of an answer.
     log_reads(conn, run, "history", [(f"brief:{r}", labels, {"from_space": r, "untrusted": outside}) for r in sorted(rooms)])
 
 
 # ------------------------------------------------------------------------------------------------ a copy elsewhere
-def _read_rooms(conn, task: dict) -> list[str]:
-    """The other rooms that what the run has read came from, as far as they still exist."""
-    return [
-        r["space_id"]
-        for r in conn.execute(
-            """select space_id from space where space_id in (
-                 select evidence ->> 'from_space' from read_log where root_task_id = %s and evidence ? 'from_space')""",
-            (task["root_task_id"],),
-        ).fetchall()
-    ]
-
-
 # What each is called, its path, and the feature it belongs to.
 _COPIES = {SCENARIO_KIND: ("calculator", "scenarios", "calculators"), DIAGRAM_KIND: ("diagram", "diagrams", "diagrams")}
 
@@ -353,7 +339,8 @@ def _copy_card(conn, ask: Ask, plan: dict) -> Proposal:
     return Proposal(
         [("Room", room["name"]), ("Who can see it", seen_by), ("What", f"{art['title']} ({what}, version {art['version']})"),
          ("From", source["name"])],
-        stays, plan, labels=labels, rooms=(source["space_id"],), link=(f"Open this {what}", f"/{path}/{art['artifact_id']}"),
+        stays, plan, labels=labels, rooms=(source["space_id"], *rooms_behind(conn, things=[art["artifact_id"]])),
+        link=(f"Open this {what}", f"/{path}/{art['artifact_id']}"),
     )  # fmt: skip
 
 
@@ -534,14 +521,15 @@ def _post_card(conn, ask: Ask, plan: dict) -> Proposal:
         src, source, _target_room, labels, _needs = shareable_answer(
             conn, plan["message_id"], ask.who.principal_id, plan["space_id"]
         )
-        text, what, along, came_from = message_text(src), "An answer an agent gave earlier", _goes_along(src["body"]), []
+        text, what, along = message_text(src), "An answer an agent gave earlier", _goes_along(src["body"])
+        came_from = rooms_behind(conn, things=[src["message_id"]])
         if notes := src["body"].get("figure_notes"):
             text += f"\n\n{notes}"
     else:
         from .send_gate import room_modes
 
         text, what, labels, source, along = ask.args.text, "A text an agent wrote", ask.labels, ask.space, ""
-        came_from = _read_rooms(conn, ask.task)
+        came_from = rooms_behind(conn, runs=[ask.task["root_task_id"]])
         if any(room_modes(conn, s)["effective"] == "required" for s in (plan["space_id"], source["space_id"])):
             raise HTTPException(409, CHECKED_ONLY)
         if hit := _scan_inline_dlp(conn, text):
@@ -583,7 +571,8 @@ def _post(conn, ask: Ask, plan: dict) -> tuple[str, str]:
 
 
 # ------------------------------------------------------------------------------------------------ a draft
-def _draft_check(conn, ask: Ask, _plan: dict) -> None:
+def _draft_card(conn, ask: Ask, plan: dict) -> Proposal:
+    """Nobody is asked unless a rule says so. Then others in the room hear no more than of anything else done elsewhere."""
     a = ask.args
     if not is_feature_enabled(conn, f"automations.{a.kind}s", ask.who.principal_id, space_id=ask.space["space_id"]):
         raise HTTPException(403, f"{a.kind}s are turned off for this person")
@@ -599,6 +588,13 @@ def _draft_check(conn, ask: Ask, _plan: dict) -> None:
         raise HTTPException(422, f"list these in inputs, or they stay empty: {', '.join(sorted(unknown))}")
     if hit := _scan_inline_dlp(conn, "\n".join([a.name, a.description, a.instructions, *(i.label for i in a.inputs)])):
         raise HTTPException(400, f"text blocked by data loss prevention policy ({hit})")
+    more = [("What it is for", a.description), ("Asks for", ", ".join(i.label or i.name for i in a.inputs)),
+            ("Schedule", f"{a.schedule} ({a.timezone or 'America/New_York'})" if a.schedule else "")]  # fmt: skip
+    return Proposal(
+        [("Draft", a.kind), ("Name", a.name), *((k, v) for k, v in more if v), ("Who can see it", "Only the person"),
+         ("What happens", "It is saved turned off")],
+        a.instructions, plan, labels=ask.labels, rooms=tuple(rooms_behind(conn, runs=[ask.task["root_task_id"]])),
+    )  # fmt: skip
 
 
 def _draft(conn, ask: Ask, _plan: dict) -> tuple[str, str]:
@@ -606,6 +602,8 @@ def _draft(conn, ask: Ask, _plan: dict) -> tuple[str, str]:
     a, person = ask.args, ask.who.principal_id
     same = {"actor": person, "name": a.name, "description": a.description, "instructions": a.instructions, "enabled": False}
     if a.kind == "skill":
+        # Two saved at the same time, from two sessions, would otherwise pick the same slash command.
+        conn.execute("select pg_advisory_xact_lock(hashtext(%s))", (f"conclave.skill_slug:{person}",))
         inputs = [SkillParamDef(name=i.name, label=i.label or i.name, required=i.required) for i in a.inputs]
         skill = SkillCreateIn(**same, scope="personal", slug=free_slug(conn, a.name, person), parameters=inputs)
         return a.kind, make_skill(conn, skill, label_ids=ask.labels)["skill_id"]
@@ -620,7 +618,7 @@ MAKERS: dict[str, Maker] = {
     COPY: Maker(CopyIn, _copy_card, _copy, _copy_find),
     GRID: Maker(GridIn, _grid_card, _grid, _grid_find),
     POST: Maker(PostIn, _post_card, _post, _post_find),
-    DRAFT: Maker(DraftIn, _draft_check, _draft),
+    DRAFT: Maker(DraftIn, _draft_card, _draft),
 }
 
 
@@ -699,16 +697,18 @@ def carry_out(conn, task_id: str, tool: str, args: dict, call_id: str) -> dict:
     ).fetchone()
     if made:
         return _reply(conn, task, made["object_kind"], made["object_id"])
-    asks = tool in CONFIRM_TOOLS
-    ok = asks and conn.execute(
-        """select approval_id, approver, summary from approval where task_id = %s and tool = %s and args_digest = %s
-             and status = 'approved' and stages -> 0 ->> 'decided_by' = approver""",
+    asked = conn.execute(
+        "select approval_id, approver, summary, status, stages from approval where task_id = %s and tool = %s and args_digest = %s",
         (task_id, tool, call_digest(args, call_id)),
     ).fetchone()
+    ok = asked if asked and asked["status"] == "approved" else None
+    if ok and tool in CONFIRM_TOOLS and ok["stages"][0].get("decided_by") != ok["approver"]:
+        ok = None
     plan = (ok["summary"].get("plan") or {}) if ok else {}
     ask = _asked(conn, task, tool, args, call_id, hold=plan.get("space_id"))
     person = ask.who.principal_id
-    if asks and (not ok or ok["approver"] != person):
+    # Where nobody always has to confirm, a rule may still have asked for an approval.
+    if (tool in CONFIRM_TOOLS or asked) and (not ok or ok["approver"] != person):
         raise HTTPException(403, "this hasn't been confirmed")
     MAKERS[tool].card(conn, ask, plan)
     conn.execute("select set_config('conclave.actor', %s, true)", (f"{person} (through an agent)",))

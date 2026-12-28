@@ -120,6 +120,12 @@ def may_read_draft(conn, item: dict, viewer: str) -> bool:
     return not labels or label_set_readable(labels, viewer_permitted(conn, viewer))
 
 
+def log_skill(conn, task: dict, sk: dict) -> None:
+    """Note that a run works from this skill, and so has read what it was written from."""
+    ev = {"kind": "skill", "skill_id": sk["skill_id"], "slug": sk["slug"], "scope": sk["scope"], "title": sk["name"]}
+    log_reads(conn, task, "skills", [(sk["skill_id"], sk["label_ids"], ev)])
+
+
 def _can_read_skill(conn, sk: dict, viewer: str, viewer_divs: set[str] | None = None) -> bool:
     scope = sk["scope"]
     if scope == "global":
@@ -625,7 +631,10 @@ def build_skills_router(db, _space_fn) -> APIRouter:
             task, space, _min_ep, permitted = active_task(conn, task_id)
             if check_tool_policy_allowed(conn, task, space, "skills.load") is not None:
                 return []
-            skills = _task_visible_skills(conn, task, space, permitted)
+            # Every run sees this list, and it isn't logged as read. A name or description can come from what an agent had
+            # read, so such a skill is left out unless anybody may read that. The person can still start it themselves.
+            anybody = {r["label_id"] for r in conn.execute("select label_id from label where any_of = '{}' and all_of = '{}'").fetchall()}
+            skills = [s for s in _task_visible_skills(conn, task, space, permitted) if set(s["label_ids"]) <= anybody]
             return [
                 {
                     "skill_id": s["skill_id"],
@@ -663,14 +672,7 @@ def build_skills_router(db, _space_fn) -> APIRouter:
             if not match:
                 raise HTTPException(404, "skill not available in this space")
             # Record skill load in read_log (marks task as having loaded procedural context & preserves audit trail — H5).
-            ev = {
-                "kind": "skill",
-                "skill_id": match["skill_id"],
-                "slug": match["slug"],
-                "scope": match["scope"],
-                "title": match["name"],
-            }
-            log_reads(conn, task, "skills", [(match["skill_id"], match["label_ids"], ev)])
+            log_skill(conn, task, match)
             return {
                 "skill_id": match["skill_id"],
                 "slug": match["slug"],

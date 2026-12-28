@@ -43,7 +43,7 @@ from conclave_service import EdgeOrCoreCaller, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from .approval_engine import CONFIRM_TOOLS, step_by
+from .approval_engine import FOR_THE_PERSON, step_by
 from .compliance import expire_wall_crossings
 from .config_api import _require_active, latest_platform_config
 from .live import hub
@@ -674,8 +674,8 @@ def publish_approval_to_bridges(
     """Emit an interactive Adaptive Card / Slack Block Kit approval card to every enabled bridge on `space`."""
     from .features import is_firm_feature_enabled
 
-    if approval["tool"] in CONFIRM_TOOLS or not is_firm_feature_enabled(conn, "chat_bridges"):
-        return []  # a confirmation is between the person and the agent
+    if approval["tool"] in FOR_THE_PERSON or not is_firm_feature_enabled(conn, "chat_bridges"):
+        return []  # this is between the person and the agent
     bindings = conn.execute(
         """select * from channel_binding
            where space_id = %s and enabled = true and deleted_at is null and post_approvals = true

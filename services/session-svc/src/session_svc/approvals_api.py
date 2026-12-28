@@ -14,7 +14,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .approval_engine import (
-    CONFIRM_TOOLS,
+    FOR_THE_PERSON,
     expire_pending_approvals,
     new_stages,
     nobody_for,
@@ -196,8 +196,8 @@ def build_approvals_router(db: Database) -> APIRouter:
         Also evaluates declarative `approval_policy` rules server-side so direct MCP calls can never downgrade a
         multi-stage policy to single-stage. Full draft body stays strictly on the approval row (C1).
         """
-        if body.tool in CONFIRM_TOOLS:
-            raise HTTPException(400, "this tool is confirmed through its own check")
+        if body.tool in FOR_THE_PERSON:
+            raise HTTPException(400, "this tool is approved through its own check")
         with db.tx() as conn:
             task = _task(conn, body.task_id)
             if task["status"] != "running":

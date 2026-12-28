@@ -37,6 +37,8 @@ from .permissions import can, can_any, permission_scopes, require_permission, ro
 CONFIRM_TOOLS = frozenset({
     "conclave.start_session", "conclave.copy_to_room", "conclave.create_grid", "conclave.post_to_room",
 })  # fmt: skip
+# What an agent does for one person in Conclave, whether or not they are always asked: a card about it is theirs.
+FOR_THE_PERSON = CONFIRM_TOOLS | {"conclave.save_draft"}
 # What the approval of one of them keeps from when it was asked, whatever is asked again later (``Proposal.summary``).
 KEPT = ("confirm", "plan", "elsewhere", "content_labels", "content_rooms")
 CONFIRMATION = {"policy_id": None, "name": "Your confirmation", "owner_tier": "platform"}
@@ -126,7 +128,7 @@ def person_first(tool: str, ev: dict[str, Any]) -> dict[str, Any]:
 
 def about_elsewhere(approval: dict) -> bool:
     """Whether others in the room may only know that an answer is awaited, not what it is about."""
-    return approval.get("tool") in CONFIRM_TOOLS and (approval.get("summary") or {}).get("elsewhere", True)
+    return approval.get("tool") in FOR_THE_PERSON and (approval.get("summary") or {}).get("elsewhere", True)
 
 
 def role_step_blocked(conn, approval: dict, stage: dict, principal_id: str, *, task: dict | None = None) -> str | None:
@@ -139,7 +141,7 @@ def role_step_blocked(conn, approval: dict, stage: dict, principal_id: str, *, t
 def confirmation_blocked(conn, approval: dict, principal_id: str, *, task: dict | None = None) -> str | None:
     """Why this person can't take part in something the agent does for somebody else in Conclave. Other approvals have
     rules of their own for who sees them."""
-    return content_blocked(conn, approval, principal_id, task=task) if approval.get("tool") in CONFIRM_TOOLS else None
+    return content_blocked(conn, approval, principal_id, task=task) if approval.get("tool") in FOR_THE_PERSON else None
 
 
 def content_blocked(conn, approval: dict, principal_id: str, *, task: dict | None = None) -> str | None:
@@ -208,7 +210,7 @@ def nobody_for(conn, approval: dict, *, task: dict) -> str | None:
     stages, approver = approval.get("stages") or [], approval["approver"]
     used = {s["decided_by"] for s in stages if s.get("decided_by")}
     open_steps = [s for s in stages if s.get("status") != "approved"]
-    every = approval.get("tool") in CONFIRM_TOOLS
+    every = approval.get("tool") in FOR_THE_PERSON
     steps = [s for s in open_steps if s["role"] == "access_role" or (every and s["role"] != "requester")]
     if not steps:
         return None
@@ -1101,7 +1103,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
             requester = conn.execute(
                 "select * from principal where principal_id = %s", (task["requested_by"],)
             ).fetchone()
-            if body.tool in CONFIRM_TOOLS:
+            if body.tool in FOR_THE_PERSON:
                 from .platform_making import canonical, one_at_a_time, propose, reason_of
 
                 if not body.call_id:

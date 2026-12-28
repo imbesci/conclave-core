@@ -4,6 +4,7 @@ what they were written from."""
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from conftest import ok
@@ -178,6 +179,65 @@ def test_a_run_that_starts_from_it_has_read_what_it_was_written_from(m):
     m.done(run)
 
 
+def test_later_runs_are_not_told_what_its_name_or_description_says(m):
+    """The list of skills goes to every run without being logged, so nothing in it may come from what an agent had read."""
+    task = m.run()
+    plain = item(m.save(task, {**SKILL, "name": "Plain steps"}))
+    m.read_run(task)
+    secret = item(m.save(task, {**SKILL, "name": "Falcon bid", "description": "Falcon bids 12.50 a share"}, "c2"))
+    m.done(task)
+    for sk in (plain, secret):
+        m.turn_on("skill", sk)
+    run = m.f.task(m.mine, m.id("ivy"), role="lead")["task_id"]
+    m.f.sql("update task set scope = array['skills.load'] where task_id = %s", run)
+    listed = {s["skill_id"] for s in ok(m.s.get(f"/v1/tasks/{run}/skills"))}
+    assert plain in listed and secret not in listed and m.label not in m.labels(run)
+    m.done(run)
+
+
+def test_the_request_that_holds_its_text_is_as_restricted_as_the_skill(m):
+    task = m.run()
+    m.read_run(task)
+    skill = item(m.save(task, SKILL))
+    m.done(task)
+    m.turn_on("skill", skill)
+    run = m.run()
+    body = {"author": m.id("ivy"), "kind": "task", "task_id": run, "body": {"prompt": "/covenant-check", "rendered_prompt": "Falcon", "skill_id": skill}}
+    assert m.label in ok(m.s.post(f"/v1/spaces/{m.mine}/messages", json=body))["label_ids"]
+    # The run counts as having read the skill, and with it what may have come from outside.
+    assert m.f.sql("select 1 from read_log where task_id = %s and server = 'skills' and object_ref = %s", run, skill)
+    m.done(run)
+
+
+def test_where_a_rule_asks_for_an_approval_the_room_does_not_see_the_draft(m):
+    task = m.run(m.shared)
+    for role in ("peer", "space_member"):
+        with m.rule("conclave.*", {"role": role}, room=m.shared):
+            out = m.ask(task, DRAFT, FLOW, role)
+            assert out["status"] == "declined" and "isn't about this room" in out["reason"]
+    with m.rule("conclave.*", m.give("kim")):
+        aid = m.ask(task, DRAFT, FLOW)["approval_id"]
+        seen = json.dumps(m.cards(m.shared, "joe"))
+        assert aid in seen and "Weekly" not in seen and "Sum up" not in seen
+        m.save(task, FLOW, status=403)
+        m.decide(aid)
+        m.save(task, FLOW, status=403)
+        card = m.card(aid, "kim")
+        assert card["text"] == "Sum up the week" and card["Schedule"] == "0 8 * * 1 (Europe/Amsterdam)"
+        assert m.decide(aid, "kim")["status"] == "approved"
+        m.save(task, FLOW)
+    m.done(task)
+
+
+def test_two_saved_at_the_same_time_get_a_slash_command_each(m):
+    tasks = [m.run() for _ in range(4)]
+    with ThreadPoolExecutor(4) as pool:
+        made = list(pool.map(lambda t: item(m.save(t, {**SKILL, "name": "Race me"})), tasks))
+    have = m.skills()
+    assert {have[i]["slug"] for i in made} == {"race-me", "race-me-2", "race-me-3", "race-me-4"}
+    m.done(*tasks)
+
+
 def test_who_may_no_longer_read_the_source_no_longer_has_the_draft(m):
     task = m.run()
     m.read_run(task)
@@ -185,17 +245,37 @@ def test_who_may_no_longer_read_the_source_no_longer_has_the_draft(m):
     m.done(task)
     m.turn_on("skill", skill)
     m.turn_on("workflow", flow)
-    had = m.groups()
-    m.f.sql("delete from principal_group where principal_id = %s", m.id("ivy"))
+    ivy, had = m.id("ivy"), [g["group_id"] for g in m.groups()]
+
+    def membership(op: str) -> None:
+        for g in had:
+            ok(m.s.post("/v1/entitlements/events", json={"principal_id": ivy, "group_id": g, "op": op}))
+
+    membership("remove")
     try:
         assert skill not in m.skills() and flow not in m.workflows()
-        assert m.s.post(f"/v1/skills/{skill}/render", json={"viewer": m.id("ivy"), "values": {"loan": "A"}}).status_code == 404
+        assert m.s.post(f"/v1/skills/{skill}/render", json={"viewer": ivy, "values": {"loan": "A"}}).status_code == 404
+        for path, item_id, codes in (("skills", skill, (404,)), ("workflows", flow, (403, 404))):
+            ok(m.s.patch(f"/v1/{path}/{item_id}", json={"actor": ivy, "name": "Mine now"}), codes)
+            ok(m.s.delete(f"/v1/{path}/{item_id}", params={"actor": ivy}), codes)
+        for part in ("runs", "state"):
+            ok(m.s.get(f"/v1/workflows/{flow}/{part}", params={"viewer": ivy}), (403, 404))
         m.run_workflow(flow, 404)
+        run = m.f.task(m.mine, ivy, role="lead")["task_id"]
+        m.f.sql("update task set scope = array['skills.load'] where task_id = %s", run)
+        ok(m.s.post(f"/v1/tasks/{run}/skills/load", json={"skill_id": skill}), 404)
+        m.done(run)
+        from session_svc.event_bus import dispatch_event_bus
+
+        m.f.sql("update workflow_trigger set next_run_at = now() - interval '1 minute' where workflow_id = %s", flow)
+        with m.tx() as conn:
+            dispatch_event_bus(conn)
+        ran = m.f.sql("select status, error, task_id from workflow_run where workflow_id = %s", flow)
+        assert [r["status"] for r in ran] == ["failed"] and "no longer see" in ran[0]["error"]
         task = m.run()
         m.read_run(task)
         assert "can't keep" in m.save(task, SKILL, "c9", status=403)["detail"]
         m.done(task)
     finally:
-        for g in had:
-            m.f.sql("insert into principal_group (principal_id, group_id) values (%s, %s)", m.id("ivy"), g["group_id"])
+        membership("add")
     assert skill in m.skills() and flow in m.workflows()

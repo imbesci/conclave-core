@@ -303,6 +303,22 @@ def share_answer(conn, message_id: str, shared_by: str, target_space_id: str, ab
     return {"message_id": new_msg_id, "space_id": target["space_id"], "epoch": target["current_epoch"]}
 
 
+def _started_from_skill(conn, task_id: str, space_id: str, skill_id: str) -> set[int]:
+    """The labels of a request that holds the text of a skill an agent wrote. Its run counts as having read the skill."""
+    from .skills import log_skill
+
+    sk = conn.execute(
+        """select * from skill s where skill_id = %s
+             and (label_ids <> '{}' or exists (select 1 from agent_made where object_id = s.skill_id))""",
+        (skill_id,),
+    ).fetchone()
+    task = conn.execute("select * from task where task_id = %s and space_id = %s", (task_id, space_id)).fetchone()
+    if not sk or not task:
+        return set()
+    log_skill(conn, task, sk)
+    return set(sk["label_ids"])
+
+
 def build_messages_router(db: Database) -> APIRouter:
     router = APIRouter()
 
@@ -350,6 +366,8 @@ def build_messages_router(db: Database) -> APIRouter:
                             msg_epoch = min(msg_epoch, int(art["epoch"]))
                     if attached:
                         msg_body["attachments"] = attached
+            if body.kind == "task" and body.task_id and msg_body.get("skill_id"):
+                msg_labels |= _started_from_skill(conn, body.task_id, space_id, str(msg_body["skill_id"]))
             msg_epoch, label_ids_sorted, _rid = effective_thread_visibility(
                 conn, space, epoch=msg_epoch, label_ids=msg_labels, thread_root_id=body.thread_root_id
             )

@@ -426,6 +426,50 @@ def test_the_rules_of_the_room_it_comes_from_hold_too(m):
         m.done(task)
 
 
+def test_a_rooms_rules_go_with_what_came_from_it_through_later_runs(m):
+    """An answer, a later question about it, a calculator made from it, and an answer shared in from there."""
+    head, target = m.give("kim"), m.make_room("Goal", "ivy", "kim")
+    source, other = m.make_room("Origin", "ivy", "kim"), m.make_room("No part in it", "ivy", "kim")
+
+    def asks(task: str, tool: str, args: dict, call: str) -> list[str]:
+        with m.rule(tool, head, room=source):
+            out = [s["role"] for s in m.ask(task, tool, args, call)["stages"]]
+        with m.rule(tool, head, room=other):
+            assert [s["role"] for s in m.ask(task, tool, args, f"{call}-o")["stages"]] == ["requester"], call
+        return out
+
+    both = ["requester", "access_role"]
+    here = m.f.space(m.id("ivy"), name="Private session", kind="personal")
+    first = m.run(here)
+    seen = {"server": "conclave", "items": [{"object_ref": "x", "evidence": {"title": "Falcon", "from_space": source}}]}
+    ok(m.s.post(f"/v1/tasks/{first}/reads", json=seen))
+    calc = m.calculator(here)
+    m.f.sql("update artifact set task_id = %s where artifact_id = %s", first, calc)
+    answer = ok(m.s.post(f"/v1/tasks/{first}/deliver", json={"body": {"text": "Falcon is at 4.4x"}}))["message_id"]
+    m.done(first)
+    for turn in ("second", "third"):  # each knows only what the one before it said
+        task = m.run(here)
+        turns = ok(m.s.get(f"/v1/tasks/{task}/history"))["turns"]
+        assert any("4.4x" in t["text"] for t in turns), turn
+        assert asks(task, POST, {"room": target, "text": "Falcon is at 4.4x"}, f"{turn}-text") == both
+        last = ok(m.s.post(f"/v1/tasks/{task}/deliver", json={"body": {"text": "It is still 4.4x"}}))["message_id"]
+        m.f.sql("delete from message where message_id = %s", answer)
+        m.done(task)
+        answer = last
+    for tool, args in ((POST, {"room": target}), (POST, {"room": target, "answer": answer}), (COPY, {"item": calc, "room": target})):
+        task = m.run(here)
+        assert asks(task, tool, args, "c") == both, args
+        m.done(task)
+    shared = f"msg_{uuid.uuid4().hex}"
+    m.f.sql(
+        "insert into message (message_id, space_id, epoch, author, kind, body) values (%s, %s, 1, 'agent:lead', 'agent', %s)",
+        shared, here, json.dumps({"text": "Shared in", "shared_from_space_id": source}),
+    )  # fmt: skip
+    task = m.run()
+    assert asks(task, POST, {"room": target, "answer": shared}, "shared") == both
+    m.done(task)
+
+
 def test_somebody_senior_has_to_be_allowed_to_read_what_is_moved(m):
     """The run hasn't read the calculator, so its labels have to count by themselves."""
     tag = uuid.uuid4().hex[:6]
