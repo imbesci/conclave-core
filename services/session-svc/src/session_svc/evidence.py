@@ -28,10 +28,16 @@ _HEADER_SCALES = {
 }
 _UNIT = r"""%|percent(?:age\spoints?)?\b|per\s?cent\b|ppts?\b|pp\b|bps\b|basis\spoints?\b|x\b|times\b|turns?\b
             |(?:thousand|million|billion|trillion|mm|mn|bn|tn|[kmbt])\b"""
-_CURRENCY_CODES = r"USD|EUR|GBP|CHF|JPY|CAD|AUD|SGD|HKD|NZD|SEK|NOK|DKK"
+_CURRENCY_CODES = (
+    r"USD|EUR|GBP|CHF|JPY|CAD|AUD|SGD|HKD|NZD|SEK|NOK|DKK"
+    r"|(?-i:INR|CNY|RMB|CNH|BRL|KRW|MXN|ZAR|PLN|TWD|AED|SAR|ILS|RUB|TRY|THB|IDR|MYR|PHP|VND|CZK|HUF|CLP|COP|ARS|NGN|KWD|QAR)"
+)
+# Every other currency sign (₹, ₩, ₺ ...), so that an amount in one is never taken for a plain number.
+_CURRENCY_SIGNS = r"£¥฿৳\u20a0-\u20cf"
+# Any capitals right before "$" name somebody's dollar or peso (R$, MX$, NT$), known here or not: never plain "$".
 _CURRENCY = (
-    rf"(?:(?<![A-Za-z])(?:USD|CAD|AUD|HKD|NZD|SGD|US|CA|AU|HK|NZ|SG|[CAS]))?\$"
-    rf"|[€£¥]|(?<![A-Za-z])(?:{_CURRENCY_CODES})(?![A-Za-z])"
+    rf"(?:(?<![A-Za-z])(?:USD|CAD|AUD|HKD|NZD|SGD|US|CA|AU|HK|NZ|SG|[CAS]|Mex|(?-i:[A-Z]{{1,3}})))?\$"
+    rf"|[{_CURRENCY_SIGNS}]|(?<![A-Za-z])(?:{_CURRENCY_CODES}|(?-i:[Kk]r|z[łl]|Rs)\.?)(?![A-Za-z])"
 )
 _CURRENCY_MAP = {
     "$": "USD", "US$": "USD", "USD$": "USD", "USD": "USD",
@@ -45,7 +51,25 @@ _CURRENCY_MAP = {
     "NZ$": "NZD", "NZD$": "NZD", "NZD": "NZD",
     "S$": "SGD", "SG$": "SGD", "SGD$": "SGD", "SGD": "SGD",
     "SEK": "SEK", "NOK": "NOK", "DKK": "DKK",
+    "R$": "BRL", "MX$": "MXN", "MEX$": "MXN", "NT$": "TWD", "RMB": "CNY", "CNH": "CNY",
+    "₹": "INR", "₨": "INR", "RS": "INR", "₩": "KRW", "₽": "RUB", "₺": "TRY", "₪": "ILS", "₫": "VND", "₱": "PHP", "฿": "THB",
+    "ZŁ": "PLN", "ZL": "PLN",
 }
+# Currencies written out in a header: "in millions of euros", "Canadian dollars in thousands". Bare "dollars" says
+# only that it is some dollar, so it is left out.
+_CURRENCY_WORDS = {
+    "EUR": r"euros?", "GBP": r"(?:british\s+)?pounds?(?:\s+sterling)?|sterling", "JPY": r"yen", "INR": r"rupees?",
+    "BRL": r"reais", "CNY": r"yuan|renminbi", "KRW": r"(?:korean|of|in)\s+won", "CHF": r"swiss\s+francs?",
+    "USD": r"(?:u\.?\s?s\.?|united\s+states|american)\s+dollars?", "CAD": r"canadian\s+dollars?", "AUD": r"australian\s+dollars?",
+    "HKD": r"hong\s+kong\s+dollars?", "SGD": r"singapore\s+dollars?", "NZD": r"new\s+zealand\s+dollars?",
+    "TWD": r"(?:new\s+)?taiwan\s+dollars?", "KR": r"kron(?:a|or|er?)", "MXN": r"(?:mexican\s+)?pesos?", "ZAR": r"rand",
+    "RUB": r"rou?bles?", "TRY": r"(?:turkish\s+)?lira", "PLN": r"zlot(?:y|ys|ych)", "ILS": r"shekels?", "AED": r"dirhams?",
+    "SAR": r"riyals?", "THB": r"baht",
+}
+_CURRENCY_WORD_RE = re.compile(
+    r"(?<![A-Za-z])(?:" + "|".join(f"(?P<{code}>{words})" for code, words in _CURRENCY_WORDS.items()) + r")(?![A-Za-z])",
+    re.IGNORECASE,
+)
 _GAP1 = r"[ \t]*(?:\n[ \t]*)?"
 _NUMBER_RE = re.compile(
     rf"""(?<![\w.])
@@ -55,7 +79,8 @@ _NUMBER_RE = re.compile(
     (?P<num>\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)
     (?:{_GAP1}(?P<unit>{_UNIT}))?
     (?:(?P<close>\))(?:{_GAP1}(?P<unit2>{_UNIT}))?)?
-    (?:(?:[ \t]+|[ \t]*\n[ \t]*)(?P<cur2>{_CURRENCY_CODES})\b)?
+    (?:(?:[ \t]+|[ \t]*\n[ \t]*)(?P<cur2>{_CURRENCY_CODES})\b
+        |[ ]?(?P<cur3>[${_CURRENCY_SIGNS}]|(?-i:kr|zł)\b)(?![A-Za-z]|[ \t]*[(-]?\.?\d))?
     """,
     re.IGNORECASE | re.VERBOSE,
 )
@@ -90,6 +115,16 @@ _HEADER_PAREN_UNIT_RE = re.compile(
     r"\(\s*(?P<unit>%|percent|pct|bps|basis\s+points?|x|times|turns?)\s*\)",
     re.IGNORECASE,
 )
+
+# A currency on its own: "(€)", "(in euros)", "(amounts in EUR)", or closing a row's label: "Revenue, EUR".
+_CURRENCY_NAMED = rf"(?:{_CURRENCY}|{'|'.join(_CURRENCY_WORDS.values())})"
+_HEADER_PAREN_CUR_RE = re.compile(
+    rf"\(\s*(?:(?:all|amounts?|figures?|values?|stated|expressed|reported|in)\s+){{0,4}}(?P<cur>{_CURRENCY_NAMED})\s*\)",
+    re.IGNORECASE,
+)
+_LABEL_END_CUR_RE = re.compile(rf"(?:,\s*|\bin\s+)(?P<cur>{_CURRENCY_NAMED})\s*$", re.IGNORECASE)
+_CURRENCY_RE = re.compile(_CURRENCY)
+_HEADER_BREAK_RE = re.compile(r"[();:|\t\n]|\.\s+(?=[A-Z])")
 
 # Parenthetical figures: distinguish accounting losses ("Net Income: ($50M)", "Free cash flow was ($12.5M)",
 # "| Net Income | (50.0) |") from positive prose appositives ("Revolving Credit Facility ($150M)", "fee (50 bps)").
@@ -147,9 +182,15 @@ class TableRowContext:
     row_label: str = ""
     cells: tuple[str, ...] = ()
     col_index: int | None = None
+    row_currencies: frozenset[str] = frozenset()  # named by the row's own label: "Revenue (€)"
 
     def cell_header(self, col_index: int) -> HeaderContext:
-        """Effective HeaderContext for column ``col_index``: an explicit column unit/scale overrides the table banner."""
+        """Effective HeaderContext for column ``col_index``: an explicit column unit/scale overrides the table banner,
+        and a currency in the row's label overrides both."""
+        hdr = self._column_header(col_index)
+        return replace(hdr, currencies=self.row_currencies) if self.row_currencies else hdr
+
+    def _column_header(self, col_index: int) -> HeaderContext:
         col_h = self.col_headers[col_index] if 0 <= col_index < len(self.col_headers) else HeaderContext()
         if col_h.kinds and not col_h.scales:
             return col_h
@@ -163,7 +204,22 @@ class TableRowContext:
 def _currency_code(raw: str | None) -> str:
     if not raw:
         return ""
-    return _CURRENCY_MAP.get(raw.strip().upper(), "")
+    code = raw.strip().upper().rstrip(".")
+    return _CURRENCY_MAP.get(code, code)
+
+
+def _currencies_named(text: str) -> set[str]:
+    """Every currency ``text`` names by sign, code or word."""
+    found = {_currency_code(m[0]) for m in _CURRENCY_RE.finditer(text)}
+    return found | {m.lastgroup for m in _CURRENCY_WORD_RE.finditer(text) if m.lastgroup}
+
+
+def _currencies_beside(text: str, m: re.Match[str]) -> set[str]:
+    """The currencies named with a header's scale: "in millions of euros", "(rupees in thousands)", "(in millions, EUR)"."""
+    before = _HEADER_BREAK_RE.split(text[max(0, m.start() - 30) : m.start()])[-1]
+    after = _HEADER_BREAK_RE.split(text[m.end() : m.end() + 40], maxsplit=1)[0]
+    found = _currencies_named(m[0])
+    return found or _currencies_named(f"{before} {after}")
 
 
 def header_context(text: str) -> HeaderContext:
@@ -186,8 +242,7 @@ def header_context(text: str) -> HeaderContext:
             if len(raw_scale) == 1 and not cur and not (m["in1"] or m["in2"]) and raw_scale.islower():
                 continue
             scales.add(_HEADER_SCALES[raw_scale.casefold()])
-            if cur:
-                currencies.add(cur)
+            currencies |= {cur} if cur else _currencies_beside(folded, m)
     if "in" in folded.casefold():
         for m in _HEADER_IN_SCALE_RE.finditer(folded):
             raw_scale = m["scale"]
@@ -196,8 +251,7 @@ def header_context(text: str) -> HeaderContext:
             if raw_scale.casefold() in ("k", "m", "b", "t", "mm", "mn", "bn", "tn") and not cur:
                 continue
             scales.add(_HEADER_SCALES[raw_scale.casefold()])
-            if cur:
-                currencies.add(cur)
+            currencies |= {cur} if cur else _currencies_beside(folded, m)
     for m in _HEADER_CUR_SCALE_RE.finditer(folded):
         # Match standalone "$M", "$000s", "€bn" only when not immediately preceded by a digit (which is a figure, not a header).
         if m.start() > 0 and folded[m.start() - 1].isdigit():
@@ -208,6 +262,8 @@ def header_context(text: str) -> HeaderContext:
         if cur:
             currencies.add(cur)
     if has_paren:
+        for m in _HEADER_PAREN_CUR_RE.finditer(folded):
+            currencies |= _currencies_named(m["cur"])
         for m in _HEADER_PAREN_UNIT_RE.finditer(folded):
             u = m["unit"].casefold()
             if u.startswith(("bps", "basis")):
@@ -407,12 +463,15 @@ def _parse_tables(text: str, extra_header: str = "") -> tuple[HeaderContext, lis
             row_label = next((c for c in c_texts if c and re.search(r"[A-Za-z]", c)), c_texts[0] if c_texts else "")
             row_label_hdr = header_context(row_label)
             eff_banner = table_banner.merge(row_label_hdr) if row_label_hdr else table_banner
+            row_cur = row_label_hdr.currencies
+            if not row_cur and (ends := _LABEL_END_CUR_RE.search(row_label)):
+                row_cur = frozenset(_currencies_named(ends["cur"]))
             rows.append(
                 _ParsedRow(
                     r_start,
                     r_end,
                     tuple(spans),
-                    TableRowContext(eff_banner, cols, col_hdrs, row_label, c_texts),
+                    TableRowContext(eff_banner, cols, col_hdrs, row_label, c_texts, row_currencies=row_cur),
                     table_idx=t_idx,
                     table_start=t_start,
                 )
@@ -607,7 +666,7 @@ def figures_in(text: str, *, context: HeaderContext | None = None, tables: Table
         is_ratio = m.start("num") in ratios
         unit_text = "x" if is_ratio else m["unit"] or (m["unit2"] if bracketed else None)
         kind, value, step, has_unit = _with_unit(value, step, unit_text)
-        cur_code = _currency_code(m["cur"] or m["cur2"])
+        cur_code = _currency_code(m["cur"] or m["cur2"] or m["cur3"])
         has_cur = bool(cur_code)
         # A dash immediately following the previous figure ("14%–16%", "$340M–$350M") is a range separator, not a minus sign.
         is_range_dash = (
@@ -624,6 +683,8 @@ def figures_in(text: str, *, context: HeaderContext | None = None, tables: Table
             end = ratio_end
         elif m["cur2"]:
             end = m.end("cur2")
+        elif m["cur3"]:
+            end = m.end("cur3")
         elif bracketed:
             end = m.end("unit2") if m["unit2"] else m.end("close")
         else:
@@ -696,7 +757,7 @@ def matching_figures(claim: Figure, figures: Iterable[Figure]) -> list[Figure]:
     def same(f: Figure) -> bool:
         if claim.currency and f.currency and claim.currency != f.currency:
             return False
-        if claim.currency and not f.currency and not f.has_unit and f.header_currencies and claim.currency not in f.header_currencies:
+        if claim.currency and not f.currency and f.header_currencies and claim.currency not in f.header_currencies:
             return False
         if f.currency and not claim.currency and not claim.has_unit and claim.header_currencies and f.currency not in claim.header_currencies:
             return False

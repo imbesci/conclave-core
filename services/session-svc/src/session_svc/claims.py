@@ -288,7 +288,9 @@ def _blocks(text: str, *, include_fenced: bool = False) -> Iterable[tuple[int, i
                         lbl_hdr = row_hdr
                     col_hdr = head_hdrs[c] if c < len(head_hdrs) else HeaderContext()
                     # Column header unit/scale takes priority, then explicit header unit in row label, then table banner.
-                    eff_hdr = col_hdr if col_hdr else (lbl_hdr if lbl_hdr else banner_hdr)
+                    eff_hdr = next((h for h in (col_hdr, lbl_hdr, banner_hdr) if h.scales or h.kinds), HeaderContext())
+                    if own_cur := lbl_hdr.currencies or col_hdr.currencies:
+                        eff_hdr = replace(eff_hdr, currencies=own_cur)
                     yield a, b, "cell", ctx, eff_hdr
                 i += 1
             banner_hdr = HeaderContext()
@@ -446,6 +448,8 @@ def _with_header_unit(f: Figure, hdr: HeaderContext) -> Figure:
         return replace(f, kind="percent", has_unit=True)
     if "multiple" in hdr.kinds:
         return replace(f, kind="multiple", has_unit=True)
+    if len(hdr.currencies) == 1:  # "FY2024 (€)" over figures written out in full
+        return replace(f, has_currency=True, currency=next(iter(hdr.currencies)))
     return f
 
 
