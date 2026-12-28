@@ -303,3 +303,58 @@ def test_earnings_in_pence_beside_amounts_in_millions():
     assert found("Northwind's revenue was £344.2M in FY2024.", source) == "supported"
     assert found("Northwind's EPS was £42.0 in FY2024.", source) is None
     assert found("Northwind's EPS was £42.0M in FY2024.", source) is None
+
+
+# ---------------------------------------------------------------- ranges and limits
+
+
+@pytest.mark.parametrize(
+    ("answer", "source"),
+    [
+        ("leverage was 4.5x", "leverage was 3.5-4.5x"),
+        ("leverage was 3.5x", "leverage was 3.5-4.5x"),
+        ("leverage was 3.5x", "leverage was 3.5x to 4.5x"),
+        ("margin was 12%", "margin was 10-12%"),
+        ("margin was 10%", "margin was 10-12%"),
+        ("margin was 10%", "margin ranged from 10% to 12%"),
+        ("margin was 10% to 12%", "margin was 12% to 10%"),
+        ("revenue was $340M", "revenue was $340-350M"),
+        ("revenue was $340M", "revenue was $340M–$350M"),
+        ("leverage was 4.5x", "leverage was >4.5x"),
+        ("leverage was 4.5x", "leverage was ≥ 4.5x"),
+        ("leverage was 4.5x", "leverage was <4.5x"),
+        ("leverage was 4.5x", "leverage was ~4.5x"),
+        ("leverage was 4.5x", "leverage was 4.5x+"),
+        ("revenue was $344M", "revenue was up to $344M"),
+        ("revenue was $344M", "revenue was as much as $344M"),
+        ("leverage was >4.5x", "leverage was <4.5x"),
+    ],
+)
+def test_a_range_or_a_limit_does_not_confirm_a_plain_figure(answer, source):
+    assert found(f"Northwind's {answer}.", f"Northwind's {source}.") is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "source"),
+    [
+        ("leverage was 3.5-4.5x", "leverage was 3.5-4.5x"),
+        ("leverage was 3.5x to 4.5x", "leverage was 3.5-4.5x"),
+        ("guidance is $340-350M", "guidance is $340-350M"),
+        ("guidance is $340M to $350M", "guidance is $340–350M"),
+        ("leverage was >4.5x", "leverage was >4.5x"),
+        ("leverage was ~4.5x", "leverage was ~4.5x"),
+        ("leverage was 4.5x+", "leverage was 4.5x+"),
+        ("revenue was up to $344M", "revenue was up to $344M"),
+        ("margin was 10%", "margin fell from 12% to 10%"),
+        ("margin was 12%", "margin improved 200 bps to 12%"),
+        ("margin was 12%", "margin rose 2% to 12%"),
+        ("leverage was 4.5x", "leverage was 4.5x"),
+        ("margin was 12%", "margin was 12% - the best in five years"),
+    ],
+)
+def test_the_same_range_limit_or_level_is_still_confirmed(answer, source):
+    assert found(f"Northwind's {answer}.", f"Northwind's {source}.") == "supported"
+
+
+def test_a_quoted_line_is_not_a_limit():
+    assert found("Northwind's cash was $50.0M.", "Northwind's cash:\n> $50.0M") == found("Northwind's cash was $50.0M.", "Northwind's cash:\n$50.0M")
