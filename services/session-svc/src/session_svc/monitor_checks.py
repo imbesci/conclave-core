@@ -21,7 +21,7 @@ from .epochs import epoch_info, members
 from .jobs import periodic
 from .launches import Outcome, cancel_runs, enqueue_run, on_result
 from .live import hub
-from .monitor_readings import READING_SCHEMA, Found, confirm, names_subject
+from .monitor_readings import READING_SCHEMA, Found, column_unit, confirm, names_subject
 from .monitor_schedule import next_check
 from .monitor_store import applies, first_values, last_values, newest_member_epoch, owner_gone, reading_floor
 from .notify import notify
@@ -341,6 +341,58 @@ def suspicious(found: Found, last: dict | None, *, show_prior: bool = True) -> s
     return ""
 
 
+def _correct_fractions(conn, m: dict, subject_id: str, figure_id: str, found: Found) -> bool:
+    """Earlier readings kept 0.95 from a fraction as "0.95%". Once the figure is known to be one, store them as 95%.
+
+    Each is judged by the result it came from, so one that really was in percent stays. Returns whether any changed.
+    """
+    how, changed = found.how, False
+    for r in conn.execute(
+        """select r.*, (select l.evidence from read_log l
+                        where l.root_task_id = r.evidence->>'task_id' and l.server = 'store1'
+                          and l.object_ref = r.evidence->>'object_ref' and l.evidence <> '{}'::jsonb
+                        order by l.id limit 1) as source
+           from monitor_reading r
+           where r.monitor_id = %s and r.subject_id = %s and r.figure_id = %s and r.status = 'value'
+             and r.value is not null and r.kind = any(%s) and r.how->>'server' = 'store1' and r.how ? 'field'
+             and not coalesce((r.how->>'fraction')::boolean, false)""",
+        (m["monitor_id"], subject_id, figure_id, list(rules.NUMERIC)),
+    ).fetchall():
+        field, unit = r["how"]["field"], r["how"].get("unit") or ""
+        same_field = field == how.get("field")
+        same_result = same_field and (r["evidence"] or {}).get("object_ref") == (found.evidence or {}).get("object_ref")
+        # Without a word from the source, only a number that was kept without any unit can be the same fraction.
+        said_now = rules.is_fraction(how.get("unit", "")) and same_field and not unit
+        if not said_now and column_unit(r["source"] or {}, field) != "fraction" and not (same_result and how["unit"] == "%"):
+            continue
+        value = rules.to_row(rules.read_again_as_fraction(rules.from_row(r), unit))
+        conn.execute(
+            """update monitor_reading set kind = %s, value = %s, step = %s, currency = %s, shown = %s,
+                      how = how || %s::jsonb where reading_id = %s""",
+            (
+                value["kind"], value["value"], value["step"], value["currency"], value["shown"],
+                json.dumps({"unit": how["unit"], "fraction": True}), r["reading_id"],
+            ),
+        )  # fmt: skip
+        changed = True
+    return changed
+
+
+def _state_after_correction(m: dict, tripped: dict, key: tuple[str, str], last: dict | None) -> None:
+    """Forget what limits remembered from misread values, so one that is really passed is told."""
+    value = rules.from_row(last) if last else None
+    for c in m["conditions"]:
+        if not applies(c, *key) or c["type"] == "change":  # a change was judged between values misread alike
+            continue
+        name = f"{key[0]}|{key[1]}|{c['id']}"
+        tripped.pop(name, None)
+        if c["type"] == "crosses" and value:
+            try:
+                tripped[name] = {**rules.evaluate(c, value).state, "labels": list(last["label_ids"])}
+            except rules.ValueProblem:
+                pass  # said when the new value is compared
+
+
 def take_readings(
     conn,
     m: dict,
@@ -361,10 +413,15 @@ def take_readings(
     space = conn.execute("select * from space where space_id = %s", (m["space_id"],)).fetchone()
     permitted = epoch_info(conn, m["space_id"], epoch)["permitted_label_ids"]
     floor = reading_floor(conn, m, space["kind"])
+    corrected = [
+        k for k, f in found.items() if f.status == "value" and f.how.get("fraction") and _correct_fractions(conn, m, *k, f)
+    ]
     last = last_values(conn, m["monitor_id"], floor, permitted)
     starts = first_values(conn, m, floor, permitted)
     names = {x["id"]: x["name"] for x in (*m["subjects"], *m["figures"])}
     tripped = dict(m["tripped"])
+    for k in corrected:
+        _state_after_correction(m, tripped, k, last.get(k))
     alerts: list[dict] = []
     problems: list[str] = []
     base_labels = set(labels)
@@ -551,13 +608,21 @@ def _on_check(conn, o: Outcome) -> None:
                 found[key] = Found("unavailable", problem="The check didn't report this figure.")
                 continue
             how = (before[key]["how"] or {}) if key in before else {}
+            said_unit, as_number = entry.get("unit") or "", False
             if how.get("field") and how["field"] == entry.get("field") and how.get("server") == entry.get("server"):
                 inherited_unit = how.get("unit", "")
-                if inherited_unit != (entry.get("unit") or ""):
+                as_number = before[key]["kind"] == "number" and any(
+                    applies(c, *key) and rules.without_unit(c) for c in m["conditions"]
+                )
+                # A column that had no unit until now may be called a fraction, unless its limits are plain numbers.
+                keep = inherited_unit or as_number or not rules.is_fraction(said_unit)
+                if inherited_unit != said_unit and keep:
                     entry = {**entry, "unit": inherited_unit}  # the same column keeps its unit from check to check
                     if before[key]["label_ids"]:
                         prior_labels[key] = list(before[key]["label_ids"])
-            found[key] = confirm(conn, o.task_id, s["name"], entry)
+            found[key] = confirm(conn, o.task_id, s["name"], entry, said_unit=said_unit, as_number=as_number)
+            if found[key].how.get("fraction") is False and before[key]["label_ids"]:
+                prior_labels[key] = list(before[key]["label_ids"])  # kept as a number because the earlier reading was one
     alerts, problems = take_readings(
         conn, m, found, check_id=check["check_id"], epoch=o.epoch, labels=labels, prior_labels=prior_labels
     )

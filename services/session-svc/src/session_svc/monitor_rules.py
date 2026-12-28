@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import calendar
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
@@ -47,6 +47,8 @@ _SCALE_WORDS = {
     "k": 3, "thousand": 3, "thousands": 3, "000s": 3, "m": 6, "mm": 6, "mn": 6, "million": 6, "millions": 6,
     "b": 9, "bn": 9, "billion": 9, "billions": 9, "t": 12, "tn": 12, "trillion": 12,
 }  # fmt: skip
+_PERCENT_WORDS = ("%", "percent", "per cent", "pct", "percentage", "percentage points")
+_MULTIPLE_WORDS = ("x", "multiple", "times", "turns")
 _MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 _MONTHS = {name.casefold(): i for i, name in enumerate(_MONTH_NAMES, 1)}
 _MONTHS |= {name.casefold(): i for i, name in enumerate(calendar.month_name) if name}
@@ -62,6 +64,7 @@ class Typed:
     step: Decimal = Decimal(0)
     currency: str | None = None
     text: str = ""
+    fraction: bool = False  # the source writes 0.95 for 95%; ``value`` is the 95
 
     @property
     def shown(self) -> str:
@@ -100,17 +103,32 @@ def _month_end(year: int, month: int) -> date:
     return date.fromordinal(first_of_next.toordinal() - 1)
 
 
+def is_fraction(unit: str) -> bool:
+    """The unit of a source that writes 0.18 for 18%."""
+    return (unit or "").strip().strip("()").strip().casefold() in ("fraction", "fractions", "decimal fraction")
+
+
+def is_percent(unit: str) -> bool:
+    return (unit or "").strip().strip("()").strip().casefold() in _PERCENT_WORDS
+
+
+def is_multiple(unit: str) -> bool:
+    return (unit or "").strip().strip("()").strip().casefold() in _MULTIPLE_WORDS
+
+
 def _unit(unit: str) -> tuple[Kind | None, str | None, int]:
     """Read a unit written apart from its number ("$M", "USD bn", "%", "bps", "x"): (kind, currency, power of ten)."""
     u = (unit or "").strip().strip("()").strip()
     low = u.casefold()
     if low in ("", "none", "n/a", "number", "count"):
         return None, None, 0
-    if low in ("%", "percent", "per cent", "pct", "percentage", "percentage points"):
+    if low in _PERCENT_WORDS:
         return "percent", None, 0
     if low in ("bp", "bps", "basis points", "basis point"):
         return "percent", None, -2
-    if low in ("x", "multiple", "times", "turns"):
+    if is_fraction(low):
+        return "percent", None, 2
+    if low in _MULTIPLE_WORDS:
         return "multiple", None, 0
     currency, rest = None, u
     for sym, code in sorted(_CURRENCIES.items(), key=lambda kv: -len(kv[0])):
@@ -171,6 +189,7 @@ def parse_value(text: Any, unit: str = "") -> Typed:
     f = found[0]
     currency = currency or f.currency or None
     value, step, kind = f.value, f.step, f.kind
+    fraction = is_fraction(unit) and kind == "amount"  # "18%" is already in percent
     if kind == "amount" and not f.has_unit and not f.has_currency and currency is None and unit_kind is None:
         return Typed("number", value, step, text=raw)
     if unit_kind is not None:
@@ -185,7 +204,25 @@ def parse_value(text: Any, unit: str = "") -> Typed:
             if not f.has_unit:  # "$344M" with unit "$M" is already scaled
                 value, step = value.scaleb(power), step.scaleb(power)
         currency = currency or unit_currency
-    return Typed(kind, value, step, currency if kind == "amount" else None, raw)
+    return Typed(kind, value, step, currency if kind == "amount" else None, raw, fraction)
+
+
+# A calculated fraction has many digits (0.9533333333333333): a ten-thousandth of a percent is kept, and shown.
+_FRACTION_STEP = Decimal("0.0001")
+
+
+def parse_fraction(raw: str) -> Typed:
+    """A warehouse number that is written 0.95 for 95%."""
+    v = parse_value(raw, "fraction")
+    if not v.fraction or v.value is None:
+        return v
+    return replace(v, value=v.value.quantize(_FRACTION_STEP), step=_FRACTION_STEP)
+
+
+def read_again_as_fraction(v: Typed, unit: str) -> Typed:
+    """A number that was read with ``unit`` although its source writes 0.95 for 95%, read again."""
+    assert v.value is not None
+    return parse_fraction(format(v.value.scaleb(-_unit(unit)[2]), "f"))
 
 
 def show(v: Typed) -> str:
@@ -196,7 +233,8 @@ def show(v: Typed) -> str:
     if v.kind in ("rating", "text") or v.value is None:
         return v.text
     if v.kind == "percent":
-        return f"{_plain(v.value, v.step)}%"
+        text = _plain(v.value, v.step)
+        return f"{text.rstrip('0').rstrip('.') if v.fraction and '.' in text else text}%"
     if v.kind == "multiple":
         return f"{_plain(v.value, v.step)}x"
     sign, n, step = ("-" if v.value < 0 else ""), abs(v.value), v.step
@@ -264,6 +302,9 @@ def differs(a: Typed, b: Typed) -> bool:
 
 def adopt(limit: Typed, value: Typed) -> Typed:
     """A limit typed without a unit takes the figure's own when that can only mean one thing ("10" for headroom in %)."""
+    if limit.kind == "number" and value.fraction:
+        # "0.9" was meant as the source writes it and "90" as people do; guessing wrong would alert for nothing, or never.
+        raise ValueProblem(f"the limit “{limit.text}” needs a unit, such as 90%, because the figure is {show(value)}")
     if limit.kind == "number" and value.kind in ("percent", "multiple"):
         return Typed(value.kind, limit.value, limit.step, None, limit.text)
     if limit.kind == "number" and value.kind == "amount" and limit.value is not None and value.value is not None:
@@ -312,6 +353,14 @@ def clean_condition(raw: dict[str, Any]) -> dict[str, Any]:
         out["since"] = "baseline" if raw.get("since") == "baseline" else "last"
         out["direction"] = raw.get("direction") if raw.get("direction") in ("up", "down") else "either"
     return out
+
+
+def without_unit(cond: dict[str, Any]) -> bool:
+    """Whether the condition compares with a plain number ("0.9"), so the figure must be one too."""
+    if cond["type"] == "change" and cond.get("relative"):
+        return False
+    text = cond.get("limit") or cond.get("by") or cond.get("value")
+    return bool(text) and parse_value(text).kind == "number"
 
 
 def margin_of(cond: dict[str, Any], limit: Typed) -> Decimal:
@@ -480,4 +529,5 @@ def from_row(row: dict[str, Any]) -> Typed | None:
         value = None if row["value"] is None else Decimal(row["value"])
     except InvalidOperation:
         return None
-    return Typed(row["kind"], value, Decimal(row["step"] or 0), row.get("currency"), row.get("shown") or "")
+    fraction = bool((row.get("how") or {}).get("fraction"))
+    return Typed(row["kind"], value, Decimal(row["step"] or 0), row.get("currency"), row.get("shown") or "", fraction)

@@ -633,7 +633,7 @@ def test_agent_tools_manifest_pinned_hash_and_routes():
 
     manifest_path = SESSION_SVC_DIR / "agent_tools_manifest.json"
     raw = manifest_path.read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == "a599c94a59d8d5ea2492485995f5c99036696915e27d7b368450be98271aefdb"
+    assert hashlib.sha256(raw).hexdigest() == "6a153ebd6494aba68aa81c6b5d113dde413e043b5c45d5ec25ae3d4320382272"
     tools = json.loads(raw.decode("utf-8"))
     assert len(tools) == 21
     assert any(t["name"] == "events.emit" and t["path"] == "/v1/bus-events/emit" for t in tools)

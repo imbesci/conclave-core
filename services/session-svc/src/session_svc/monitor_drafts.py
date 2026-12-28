@@ -195,14 +195,14 @@ def pack(found: Found) -> dict[str, Any]:
     return {
         **{k: v for k, v in asdict(found).items() if k != "typed"}, "as_of": found.as_of.isoformat() if found.as_of else None,
         "typed": t and {"kind": t.kind, "value": str(t.value) if t.value is not None else None, "step": str(t.step),
-                        "currency": t.currency, "text": t.text},
+                        "currency": t.currency, "text": t.text, "fraction": t.fraction},
         "shown": t.shown if t else "",
     }  # fmt: skip
 
 
 def unpack(raw: dict[str, Any]) -> Found:
     t = raw.get("typed")
-    typed = t and Typed(t["kind"], Decimal(t["value"]) if t["value"] is not None else None, Decimal(t["step"]), t["currency"], t["text"])
+    typed = t and Typed(t["kind"], Decimal(t["value"]) if t["value"] is not None else None, Decimal(t["step"]), t["currency"], t["text"], t.get("fraction", False))
     return Found(
         raw["status"], typed or None, raw["evidence"], raw["how"], date.fromisoformat(raw["as_of"]) if raw["as_of"] else None,
         raw["as_of_text"], raw["problem"],

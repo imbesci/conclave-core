@@ -29,7 +29,17 @@ from .evidence import (
     source_words,
     table_context_for,
 )
-from .monitor_rules import Typed, ValueProblem, parse_date, parse_value, show
+from .monitor_rules import (
+    Typed,
+    ValueProblem,
+    is_fraction,
+    is_multiple,
+    is_percent,
+    parse_date,
+    parse_fraction,
+    parse_value,
+    show,
+)
 
 READABLE = ("store1", "docs", "room_files", "crm")
 
@@ -48,7 +58,7 @@ READING_SCHEMA: dict[str, Any] = {
         "figure": {"type": "string", "maxLength": 120, "description": "The figure's id, as given"},
         "status": {"type": "string", "enum": ["found", "not_available"]},
         "value": {"type": "string", "maxLength": 200, "description": "Exactly as the source writes it"},
-        "unit": {"type": "string", "maxLength": 20, "description": "%, bps, x, USD, $M ... when the value leaves it out"},
+        "unit": {"type": "string", "maxLength": 20, "description": "%, bps, x, USD, $M ... when the value leaves it out; fraction when the source writes 0.18 for 18%"},
         "as_of": {"type": "string", "maxLength": 60, "description": "The date it applies to, as the source writes it"},
         "server": {"type": "string", "enum": list(READABLE)},
         "source_id": {"type": "string", "maxLength": 300, "description": "The id of the record, passage or file read; leave out for a total"},
@@ -206,6 +216,32 @@ def _match_aggregate(r: dict, wanted: str, field: str) -> tuple[str, Any, str] |
     return group_val, val, key
 
 
+_COUNT = r"\bcount\((?:(?!\) as \"|row_count|having|select).)*\) as \"{}\""
+
+
+def column_unit(ev: dict[str, Any], key: str) -> str:
+    """What the warehouse says a total's column is: "fraction" (0.95 for 95%), "percent", or "" when it doesn't say.
+
+    store1 marks its columns. Results it gave before it did are told by the SQL they came with.
+    """
+    col = next((c for c in ev.get("columns") or [] if isinstance(c, dict) and c.get("key") == key), {})
+    if col.get("unit"):
+        return str(col["unit"])
+    if str(col.get("label") or "").endswith(" % change"):
+        return "fraction"
+    sql = str(ev.get("sql") or "")
+
+    def ratio(name: str) -> bool:
+        m = re.search(rf'\("(\w+)"::numeric / nullif\("(\w+)"::numeric, 0\)\) as "{re.escape(name)}"', sql)
+        # Money by money or records by records; money by records is an average, not a fraction.
+        return bool(m) and len({bool(re.search(_COUNT.format(n), sql, re.DOTALL)) for n in m.groups()}) == 1
+
+    if ratio(key) or re.search(rf' over \([^()]*\), 0\)\) as "{re.escape(key)}"', sql):
+        return "fraction"
+    base = re.sub(r"_(?:prior|change)$", "", key)  # a ratio next to its earlier value
+    return "fraction" if base != key and f'p."{base}"' in sql and ratio(base) else ""
+
+
 def _totals(conn, root_task_id: str, entry: dict[str, Any]) -> list[dict]:
     """The one total this run asked for that has the named group. The warehouse gives totals no id the run can see."""
     name, group = str(entry.get("field") or "").strip(), str(entry["group"])
@@ -272,8 +308,14 @@ def _about_another(subject: str, value: Typed, quote: str, text: str, row: Table
     return False
 
 
-def confirm(conn, root_task_id: str, subject: str, entry: dict[str, Any]) -> Found:
-    """Check one reported figure against the run's own reads."""
+def confirm(
+    conn, root_task_id: str, subject: str, entry: dict[str, Any], *, said_unit: str = "", as_number: bool = False
+) -> Found:
+    """Check one reported figure against the run's own reads.
+
+    ``said_unit`` is the run's own word when the entry carries the unit of an earlier check instead. ``as_number`` keeps
+    a fraction without a unit as the plain number it was, for a monitor whose limits are plain numbers too.
+    """
     if entry.get("status") != "found":
         why = re.sub(r"\s+", " ", str(entry.get("why") or "")).strip()[:240]
         return Found("unavailable", problem="Not found in the sources this space can read." + (f" {why}" if why else ""))
@@ -287,7 +329,7 @@ def confirm(conn, root_task_id: str, subject: str, entry: dict[str, Any]) -> Fou
     how = {"server": server, "source_id": ref, "query": str(entry.get("query") or "")[:200]}
     unit = str(entry.get("unit") or "")
     try:
-        structured = _from_record(rows, subject, entry, unit)
+        structured = _from_record(rows, subject, entry, unit, said_unit, as_number)
         if structured is not None:
             row, value, label, extra = structured
             if isinstance(value, Found):
@@ -340,6 +382,8 @@ def confirm(conn, root_task_id: str, subject: str, entry: dict[str, Any]) -> Fou
         return _unconfirmed(f"The value couldn't be read: {exc}.")
     as_of, as_of_text = _as_of(str(entry.get("as_of") or ""), about)
     how["title"] = str(ev.get("title") or "")[:200]
+    if value.fraction:
+        how["fraction"] = True
     if server == "docs" and ev.get("doc_id"):
         how["document"] = str(ev["doc_id"])
     if server == "room_files" and ev.get("artifact_id"):
@@ -354,7 +398,7 @@ def confirm(conn, root_task_id: str, subject: str, entry: dict[str, Any]) -> Fou
 
 
 def _from_record(
-    rows: list[dict], subject: str, entry: dict[str, Any], unit: str
+    rows: list[dict], subject: str, entry: dict[str, Any], unit: str, said_unit: str = "", as_number: bool = False
 ) -> tuple[dict, Typed | Found, str, dict[str, Any]] | None:
     """A warehouse value straight from the record or total, or ``None`` when the figure is only in its text."""
     name = str(entry.get("field") or "").strip()
@@ -366,7 +410,8 @@ def _from_record(
                 continue  # a paragraph such as "summary" is text, to be quoted from
             if not names_subject(subject, _flatten(ev) + "\n" + r["object_ref"]):
                 return r, _unconfirmed(f"The record doesn't mention {subject}."), "", {}
-            return r, parse_value(_plain(raw), unit), f"{name}: {raw}", {"field": name, "unit": unit}
+            value, read_as = _number(raw, unit, "", said_unit, as_number)
+            return r, value, f"{name}: {raw}", {"field": name, **read_as}
         if ev.get("kind") == "sql_aggregate" and isinstance(ev.get("rows"), list):
             wanted = str(entry.get("group") or subject)
             matched = _match_aggregate(r, wanted, name)
@@ -376,8 +421,31 @@ def _from_record(
             if not _same_entity(subject, group_val):
                 return r, _unconfirmed(f"The total isn't for {subject}."), "", {}
             label = f"{group_val}: {_plain(val)}"
-            return r, parse_value(_plain(val), unit), label, {"field": resolved, "group": group_val, "unit": unit}
+            value, read_as = _number(val, unit, column_unit(ev, resolved), said_unit, as_number)
+            return r, value, label, {"field": resolved, "group": group_val, **read_as}
     return None
+
+
+def _number(
+    raw: Any, unit: str, column: str, said_unit: str, as_number: bool
+) -> tuple[Typed | Found, dict[str, Any]]:
+    """A warehouse value and how it was read. What the column says it is goes before what the run calls it."""
+    if column == "fraction" and as_number:
+        return parse_value(_plain(raw), unit), {"unit": unit, "fraction": False}
+    if column == "fraction" and not is_multiple(unit):
+        return parse_fraction(_plain(raw)), {"unit": "%", "fraction": True}
+    if column == "percent" and is_fraction(unit):
+        unit = "%"
+    elif column != "percent" and is_fraction(said_unit) and is_percent(unit):
+        # Either check may be the mistaken one, and the wrong choice is a hundred times off.
+        return _unconfirmed(
+            "Earlier checks read this field as a percentage and this one says it is a fraction (0.95 for 95%). "
+            "If it is a fraction, set up a new monitor for it."
+        ), {}
+    if is_fraction(unit):
+        value = parse_fraction(_plain(raw))
+        return value, {"unit": unit, **({"fraction": True} if value.fraction else {})}
+    return parse_value(_plain(raw), unit), {"unit": unit}
 
 
 def _plain(raw: Any) -> str:
