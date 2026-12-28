@@ -833,7 +833,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 raw_doc["description"] = body.description.strip()
 
             try:
-                doc, warnings = sm.normalise(raw_doc)
+                doc, warnings = sm.normalise(raw_doc, saved=body.document is None)
             except sm.ScenarioProblems as exc:
                 raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
 
@@ -1330,7 +1330,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             )
             if body.title and body.title.strip():
                 raw_doc["title"] = body.title.strip()
-            doc, warnings = sm.normalise(raw_doc)
+            doc, warnings = sm.normalise(raw_doc, saved=True)
             model = sm.load(doc)
             _scan_doc_dlp(conn, doc)
             # M3: Propagate any carried IFC label_ids from copied calculators and enforce room epoch eligibility!

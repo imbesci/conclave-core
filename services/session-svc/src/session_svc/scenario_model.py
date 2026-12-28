@@ -4,7 +4,8 @@ The document is plain JSON that an agent wrote or a person changed. ``normalise`
 and says what to fix in words the author can act on. ``Model`` runs a checked document.
 
 Outside a formula every value is written the way a person would say it: 5 means 5%, 250 means 250 bps, a date is
-"2026-12-31". Inside a formula a percent or bps input is a fraction, so ``debt * rate`` needs no dividing by 100.
+"2026-12-31". Inside a formula a percent or bps input is a fraction, so ``debt * rate`` needs no dividing by 100. The
+number keys of a table are compared inside formulas, so they are written that way too: 0.5 for 50%.
 """
 
 from __future__ import annotations
@@ -818,10 +819,75 @@ def _chart(c: _Check, raw: Any, where: str, model: Model) -> dict[str, Any] | No
     return {**out, "over": over, "show": show}
 
 
-def normalise(raw: Any) -> tuple[dict[str, Any], list[str]]:
+def _shares(node: lang.Node, model: Model) -> set[str]:
+    """The percent and bps names whose value, a fraction, this part of a formula passes on: ``min(ltv, 1)`` but not ``ltv * 100``."""
+    if node[0] == "name":
+        of = model.inputs.get(node[1]) or model.formulas.get(node[1]) or {}
+        return {node[1]} if of.get("type", of.get("format")) in SCALE else set()
+    if node[0] == "neg":
+        return _shares(node[1], model)
+    if node[0] == "op" and node[1] in "+-":
+        left, right = _shares(node[2], model), _shares(node[3], model)
+        return left | right if left and right else set()
+    if node[0] == "call" and node[1] in ("min", "max", "abs", "round", "prev", "at", "first", "last", "if"):
+        args = node[2][1:] if node[1] == "if" else node[2] if node[1] in ("min", "max") else node[2][:1]
+        return set().union(*(_shares(a, model) for a in args))
+    return set()
+
+
+def _lookups(node: Any) -> list[tuple[str, lang.Node]]:
+    """Every table a formula reads, with the key it is read by."""
+    if not isinstance(node, tuple):
+        return []
+    own = [(node[2][0][1], node[2][1])] if node[:2] == ("call", "lookup") else []
+    return own + [found for part in node for found in _lookups(part)]
+
+
+def _table_keys(c: _Check, model: Model, saved: bool) -> None:
+    """Point out number keys written like 50 for 50%. The key they are compared with is 0.5, so only the first row is ever used."""
+    values = model.run().values
+    told = set()
+    for table, key in (found for tree in model.trees.values() for found in _lookups(tree)):
+        keys = model.tables[table]["keys"]
+        names = () if isinstance(keys[0], str) or table in told else sorted(_shares(key, model))
+        if not names:
+            continue
+        reach = {}
+        for n in names:
+            if n in model.inputs:
+                i = model.inputs[n]
+                reach[n] = max(abs(to_inner(i["type"], i[end])) for end in ("min", "max")), i["type"]
+            else:
+                # A formula has no range: up to 100% or 1,000 bps is usual, or further when it starts out further. One that
+                # starts out far beyond that isn't worked out as a fraction, so its keys aren't meant as fractions either.
+                fmt, now = model.formulas[n]["format"], values[n]
+                usual = 1.0 if fmt == "percent" else 0.1
+                size = max((abs(v) for v in (now if isinstance(now, list) else [now]) if not isinstance(v, Failure)), default=0.0)
+                reach[n] = math.inf if size >= usual * math.sqrt(SCALE[fmt]) else max(usual, size), fmt
+        name = max(names, key=lambda n: reach[n][0])
+        (top, kind), row = reach[name], max(keys, key=abs)
+        if abs(row) <= top * (1 + 1e-9):
+            continue
+        told.add(table)
+        meant = f"{_plain(row)}{'%' if kind == 'percent' else ' bps'}"
+        why = (f"{_plain(row)} means {_plain(shown_number(row, kind))}{'%' if kind == 'percent' else ' bps'}, more than `{name}` "
+               f"is expected to be, because keys are written as fractions; write {_plain(to_inner(kind, row))} for {meant}")  # fmt: skip
+        # Refused only when the keys fit the name far better as whole percents or bps than as the fractions they are read as.
+        if abs(row) > 1 and abs(row) >= top * math.sqrt(SCALE[kind]) and not saved:
+            c.no(f"tables.{table}.keys", why)
+        else:
+            c.warnings.append(f"tables.{table}.keys: {why}")
+
+
+def _plain(x: float) -> str:
+    return f"{x:.10f}".rstrip("0").rstrip(".")
+
+
+def normalise(raw: Any, *, saved: bool = False) -> tuple[dict[str, Any], list[str]]:
     """Check a document and fill in what it leaves out. Returns it with warnings, or raises ``ScenarioProblems``.
 
-    Normalising a normalised document changes nothing.
+    Normalising a normalised document changes nothing. ``saved`` is for a stored calculator whose tables and formulas are
+    used again as they are: table keys that look wrong are then a warning, so that it can still be used.
     """
     c = _Check()
     f = c.fields(raw, "", _TOP)
@@ -888,6 +954,8 @@ def normalise(raw: Any) -> tuple[dict[str, Any], list[str]]:
         doc["cases"] = cases
     c.stop_if_wrong()
     _check_size(c, model)
+    c.stop_if_wrong()
+    _table_keys(c, model, saved)
     c.stop_if_wrong()
     read = {n for u in model.uses.values() for n in u.all | u.tables}
     c.warnings += [f"inputs.{n}: no formula uses it" for n in model.inputs if n not in read]

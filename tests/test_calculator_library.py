@@ -410,3 +410,29 @@ def test_fable_audit_security_regressions(env):
     sql("delete from calculator_def where calc_id = %s", cid)
     kept = sql("select request_id, source_calc_id, status from calculator_promotion_request where request_id = %s", req2_id)
     assert len(kept) == 1 and kept[0]["status"] == "applied" and kept[0]["source_calc_id"] is None
+
+
+def test_calculators_saved_with_whole_percent_table_keys_can_still_be_used_but_new_ones_are_refused(env, monkeypatch):
+    s = env["s"]
+    doc = _fund_doc("Tiered carry")
+    doc["tables"] = [{"name": "tiers", "type": "percent", "keys": [0, 8, 15], "values": [0, 10, 20]}]
+    doc["formulas"][1]["formula"] = "max(after_fee - hurdle, 0) * lookup(tiers, gross_return)"
+    refused = _create_calc(s, "ana", "tiered-carry", doc)
+    assert refused.status_code == 422 and "write 0.15 for 15%" in refused.text
+    checked = ok(s.post("/v1/calculators/validate", json={"actor": P + "ana", "document": doc}))
+    assert not checked["valid"] and "write 0.15 for 15%" in checked["problems"][0]
+
+    # One stored before this was checked: copied into a room, saved with a new case, and copied in the library.
+    with monkeypatch.context() as before:
+        before.setattr("session_svc.scenario_model._table_keys", lambda *_: None)
+        cid = ok(_create_calc(s, "ana", "tiered-carry", doc), 201)["calc_id"]
+    room = ok(s.post(f"/v1/calculators/{cid}/instantiate", json={"actor": P + "ana", "space_id": env["ana_personal"]}), 201)
+    ok(s.get(f"/v1/scenarios/{room['scenario_id']}", params={"viewer": P + "ana"}))
+    case = {"saved_by": P + "ana", "cases": [{"name": "Low", "values": {"gross_return": 5}}]}
+    saved = ok(s.post(f"/v1/scenarios/{room['scenario_id']}/versions", json=case), 201)
+    fork = ok(s.post("/v1/calculators", json={"actor": P + "ana", "slug": "tiered-carry-3", "from_calc_id": cid}), 201)
+    for got in (room, saved, fork):
+        assert got["document"]["tables"][0]["keys"] == [0, 8, 15]
+        assert any("write 0.15 for 15%" in w for w in got["warnings"])
+    changed = s.post(f"/v1/scenarios/{room['scenario_id']}/versions", json={"saved_by": P + "ana", "document": saved["document"]})
+    assert changed.status_code == 422 and "write 0.15 for 15%" in changed.text

@@ -933,7 +933,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
             parent_doc = json.loads(parent["inline_content"])
             candidate = _prepare_human_candidate(parent_doc, body)
             try:
-                doc, warnings = sm.normalise(candidate)
+                doc, warnings = sm.normalise(candidate, saved=body.document is None)
             except sm.ScenarioProblems as exc:
                 raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
             _reconcile_human_stamps_and_sources(doc, parent_doc, actor)
@@ -1149,7 +1149,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 raise HTTPException(400, "provide either document, from_slug, or from_calc_id")
             _strip_client_stamps(raw_doc, strip_sources=False)
             try:
-                doc, warnings = sm.normalise(raw_doc)
+                doc, warnings = sm.normalise(raw_doc, saved=body.document is None)
             except sm.ScenarioProblems as exc:
                 raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
             extra_labels, src_problems, src_warnings = _check_and_enrich_agent_sources(

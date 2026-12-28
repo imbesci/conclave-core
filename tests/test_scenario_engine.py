@@ -282,3 +282,79 @@ def test_solve_accepts_unique_root_at_grid_point():
     val_x = sum(v * math.exp(-u0 * (k - origin)) for k, v in enumerate(cfs_x))
     cfs_x[0] -= val_x * math.exp(-u0 * origin)
     assert math.isclose(scenario_lang.xirr(cfs_x, days), math.exp(u0) - 1.0, rel_tol=1e-9)
+
+
+def _grid(keys: list, key: str = "ltv", *, formulas: tuple[dict, ...] = (), **ltv) -> dict:
+    return {
+        "title": "Spread by LTV",
+        "inputs": [
+            {"name": "ltv", "type": "percent", "default": 60, "min": 0, "max": 100, **ltv},
+            {"name": "move", "type": "bps", "default": 250, "min": 0, "max": 500},
+            {"name": "debt", "default": 60},
+            {"name": "value", "default": 100},
+        ],
+        "tables": [{"name": "spread", "type": "bps", "keys": keys, "values": [150 + 50 * k for k in range(len(keys))]}],
+        "formulas": [*formulas, {"name": "s", "formula": f"lookup(spread, {key})", "format": "bps"}],
+        "outputs": ["s"],
+    }
+
+
+_LTV = {"name": "drawn", "formula": "debt / value", "format": "percent"}
+
+
+@pytest.mark.parametrize(
+    ("doc", "mentions"),
+    [
+        (_grid([0, 50, 75]), ["tables.spread.keys", "`ltv`", "75 means 7500%", "write 0.75 for 75%"]),
+        (_grid([0, 1, 50]), ["write 0.5 for 50%"]),
+        (_grid([0, 100, 250], "move"), ["`move`", "write 0.025 for 250 bps"]),
+        (_grid([0, 50, 75], "min(ltv, 1)"), ["`ltv`"]),
+        (_grid([0, 50, 75], "ltv + move"), ["`ltv`"]),
+        (_grid([0, 50, 75], "drawn", formulas=(_LTV,)), ["`drawn`", "write 0.75 for 75%"]),
+    ],
+)
+def test_table_keys_written_as_whole_percents_are_refused_with_the_fix(doc, mentions):
+    said = _problems(doc)
+    assert all(m in said for m in mentions), said
+
+
+@pytest.mark.parametrize(
+    ("doc", "answer"),
+    [
+        (_grid([0, 0.5, 0.75]), 0.02),
+        (_grid([0, 0.5, 0.6, 1]), 0.025),
+        (_grid([0, 0.01, 0.025], "move"), 0.025),
+        (_grid([0, 50, 75], "ltv * 100"), 0.02),
+        (_grid([1, 1.5, 1.75], "1 + ltv", max=10, default=5), 0.015),
+        (_grid([0, 0.5, 0.75], "drawn", formulas=(_LTV,)), 0.02),
+        (_grid([0, 50, 75], "drawn", formulas=({**_LTV, "formula": "100 * debt / value"},)), 0.02),
+        (_grid([0, 50, 75], "debt"), 0.02),
+    ],
+)
+def test_table_keys_written_the_way_formulas_see_them_are_kept_as_they_are(doc, answer):
+    done, warnings = normalise(doc)
+    assert not [w for w in warnings if w.startswith("tables.")]
+    assert done["tables"][0]["keys"] == doc["tables"][0]["keys"]
+    assert math.isclose(load(done).run().values["s"], answer)
+
+
+@pytest.mark.parametrize(
+    ("doc", "mentions"),
+    [
+        (_grid([0, 0.5, 0.9], max=80), "0.9 means 90%"),
+        (_grid([0, 0.01, 0.05, 0.1], default=0.5, max=1), "0.1 means 10%"),
+        (_grid([0, 0.5, 1], default=0.75, max=2), "write 0.01 for 1%"),
+        (_grid([0, 2, 5]), "write 0.05 for 5%"),
+    ],
+)
+def test_table_rows_that_could_be_right_are_kept_and_pointed_out(doc, mentions):
+    done, warnings = normalise(doc)
+    assert done["tables"][0]["keys"] == doc["tables"][0]["keys"]
+    assert [w for w in warnings if mentions in w]
+
+
+def test_a_saved_calculator_with_whole_percent_keys_still_opens_and_says_what_is_wrong():
+    doc, warnings = normalise(_grid([0, 50, 75]), saved=True)
+    assert doc["tables"][0]["keys"] == [0, 50, 75]
+    assert [w for w in warnings if "write 0.75 for 75%" in w]
+    assert math.isclose(load(doc).run().values["s"], 0.015)
