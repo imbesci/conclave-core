@@ -40,7 +40,7 @@ For anyone who chats with an agent. Example, in a private session:
 | R12 | A confirmation covers one exact action, given by the person the run works for | Changed content needs a new card. Nobody else can confirm in their place. No answer means nothing happens | Must |
 | R13 | A card is addressed to one person and belongs to the place it was raised in | It appears in the session or room where the agent asked, and in that person's own inbox, nowhere else. Raised in a private session: only that person sees it. Raised in a shared room about that room only: everyone there who may read it sees it, and only the named person can confirm. Raised in a shared room about anywhere else: others see only that a confirmation is waiting for that person, without the action, the place or the content | Must |
 | R17 | **Escalated approval**: a highly secure action also needs somebody more senior, chosen by role | An admin picks the role, per division and kind of action, from the firm's own roles. After the person confirms, only somebody else who holds that role for the division can approve. The person can never approve their own, even if they hold the role. If nobody eligible holds it, nothing happens and the person is told | Must |
-| R19 | A rule holds wherever the action is asked from | Putting something into a division room follows that division's rules as well as those of the room it was asked in | Must |
+| R19 | A rule holds wherever the action is asked from | Copying or posting follows the rules of the room it was asked in, the room it goes to and the room it comes from. The same goes for a new text by a run that read something in another room | Must |
 | R18 | An escalated card goes to the people who hold the role, and no further | It appears in their own inbox, even if they aren't in the room, with what they need to decide. Somebody who may not read the content can't be the approver. Others in the room see only that it waits for that role | Must |
 | R14 | Limits stop runaway use | At most 3 sessions per request. A session started this way can't start another. A retry never makes a duplicate | Must |
 | R15 | Everything made is attributable and can be switched off | Shows "made by an agent for <person>", is in the audit log, and admins can turn off each tool or all of them in Features | Must |
@@ -71,6 +71,8 @@ Various internal systems would call the same tools through MCP. Before that, it 
 - **2026-12-28** (Kevin) An approval card can go to an individual, from a private session or a shared room, and is scoped to where it was raised (R13).
 - **2026-12-28** (Kevin) For highly secure actions in a division, the same person may not approve. Somebody more senior does, targeted by a role that admins configure (R17, R18).
 - **2026-12-28** (Kevin) Both steps: the person confirms first, then somebody else with the chosen role approves.
+- **2026-12-28** (Kevin) The rules of the room that something comes from apply too (R19).
+- **2026-12-28** (Kevin) Which actions need somebody senior is for admins to set under Approval rules. Conclave comes with none set.
 
 ## Assumptions
 - **A1** Creating a calculator or diagram in the *current* room stays as it is today, without a card.
@@ -85,11 +87,14 @@ Various internal systems would call the same tools through MCP. Before that, it 
 - **A13** Where a rule asks for another member's approval, that works only for something about that room itself, such as a grid there. Anything about another room is refused, since the approver would have to see it. It is also refused at once when nobody else could give an approval that a rule asks for.
 - **A14** Everybody who approves after the person, Compliance and division administrators included, must be allowed to read what the card includes, and no information barrier may stand between them and any of the rooms involved. Compliance's oversight of a division room doesn't extend to cards about other rooms.
 - **A15** A tool has to be on in the room it is asked in and in the room it is for. What is copied must also belong to a feature that is on in the room it comes from.
+- **A16** A draft keeps the data labels of what the agent had read. A run that starts from it counts as having read that too, and somebody who may no longer read it no longer sees the draft and can't run it. Rewriting the text by hand doesn't take the labels away.
+- **A17** A draft never takes a slash command that a company-wide skill or another of the person's own already has.
+- **A18** At most 3 drafts per request. A drafted workflow runs in the person's private session and asks before it writes anything, like one made by hand.
+- **A19** Each time an agent is asked to change a draft it saves a new one. Only the person edits or deletes drafts.
 - **A6** In a division room, Find my work covers that room and division rooms with the same or easier entry, because people who join later can read back. A room with members on one side of an information barrier is left out unless this room is set to the same side.
 - **A7** In a room linked to a Slack or Teams channel, it covers only that room, because Conclave doesn't know everyone who reads the channel.
 
 ## Open questions
 - **Q1** Should existing approvals, such as sending an email, also be able to hide their details from the rest of a shared room? v1 leaves them as they are — resolved by Kevin
-- **Q4** Which actions count as highly secure from the start, and which role approves them in each division? No rule is set until this is decided: admins add one under Approval rules — resolved by Kevin
 - **Q2** Should the grid card also estimate the cost in money? — resolved by checking whether past grids give a reliable estimate
 - **Q3** Which internal systems come first, and what may each read? — resolved by Kevin when the public connection leaves the backlog

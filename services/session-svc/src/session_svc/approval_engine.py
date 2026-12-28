@@ -84,6 +84,9 @@ RULE_ASKS_MEMBER = (
     "A rule of that room asks for the approval of another of its members, which can only be given there. "
     "The person can do this in that room themselves."
 )
+RULE_ASKS_SOURCE = (
+    "A rule of a room that this comes from asks for the approval of another of its members, which can only be given there."
+)
 RULE_ASKS_HERE = (
     "A rule of this room asks for the approval of another of its members, and this isn't about this room, so nobody else "
     "here may see what they would approve. The person can do it themselves."
@@ -92,8 +95,8 @@ IN_ROOM = ("peer", "space_member")  # steps that any other member of the room ca
 
 
 def _both_rules(here: dict[str, Any], there: dict[str, Any]) -> dict[str, Any]:
-    """What the rules of the room it is asked in and of the room it is for ask together, so that neither can be avoided by
-    asking somewhere else."""
+    """What the rules of two of the rooms involved (the one it is asked in, is for, or comes from) ask together, so that none
+    can be avoided by asking somewhere else."""
     known = {stage_key(s) for s in here["stages"]}
     ids = {p["policy_id"] for p in here["matched_policies"]}
     ttl = [e["ttl_minutes"] for e in (here, there) if e.get("ttl_minutes")]
@@ -1175,13 +1178,15 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 args=canon,
             )
             target_id = proposal["plan"].get("space_id") if proposal else None
-            if target_id and target_id != space["space_id"]:
-                target = conn.execute("select * from space where space_id = %s", (target_id,)).fetchone()
+            for room_id in proposal["content_rooms"] if proposal else []:
+                if room_id == space["space_id"]:
+                    continue
+                room = conn.execute("select * from space where space_id = %s", (room_id,)).fetchone()
                 there = evaluate_approval_policies(
-                    conn, space=target, tool=body.tool, label_ids=about, untrusted_data_read=untrusted, args=canon
+                    conn, space=room, tool=body.tool, label_ids=about, untrusted_data_read=untrusted, args=canon
                 )
                 if any(s["role"] in IN_ROOM for s in there["stages"]):
-                    return {"status": "declined", "reason": RULE_ASKS_MEMBER}
+                    return {"status": "declined", "reason": RULE_ASKS_MEMBER if room_id == target_id else RULE_ASKS_SOURCE}
                 ev = _both_rules(ev, there)
             if proposal and proposal["elsewhere"] and any(s["role"] in IN_ROOM for s in ev["stages"]):
                 return {"status": "declined", "reason": RULE_ASKS_HERE}
@@ -1273,6 +1278,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 "conclave.copy_to_room": "Copy to another room",
                 "conclave.create_grid": "Set up a review grid",
                 "conclave.post_to_room": "Post to another room",
+                "conclave.save_draft": "Save a draft",
             }
             human_action = _tool_actions.get(body.tool)
             if not human_action:

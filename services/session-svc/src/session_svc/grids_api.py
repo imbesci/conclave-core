@@ -45,7 +45,7 @@ from .grid_runs import (
     stop,
 )
 from .grid_tools import build_grid_tools_router
-from .helpers import _space, act_as
+from .helpers import _space, act_as, made_for_whom
 from .live import hub
 from .question_sets_api import build_question_sets_router, set_labels
 from .uploads import _division_upload_labels, _room_file_min_epoch
@@ -230,15 +230,6 @@ def _one_cell(conn, grid_id: str, row_id: str, column_id: str, reader: Reader) -
     return row, column, cell
 
 
-def _agent_made_for(conn, grid_id: str) -> str | None:
-    row = conn.execute(
-        """select p.display_name from agent_made m join principal p on p.principal_id = m.made_for
-           where m.object_id = %s and m.object_kind = 'grid'""",
-        (grid_id,),
-    ).fetchone()
-    return row["display_name"] if row else None
-
-
 def grid_room(conn, space_id: str, person: str, label_ids: list[int]) -> tuple[dict, Reader, list[int]]:
     """``(room, what the person may read there, the labels of a new grid)`` where they may make one; 4xx otherwise.
     ``label_ids`` are those of what the grid itself is made from, such as an agent's questions."""
@@ -345,7 +336,7 @@ def build_grids_router(db: Database) -> APIRouter:
                 "can_save_export": not export_save_reason,
                 "export_save_reason": export_save_reason,
                 "notice": "" if working else AGENTS_LOCKED_OUT,
-                "agent_made_for": _agent_made_for(conn, grid_id),
+                "agent_made_for": made_for_whom(conn, "grid", [grid_id]).get(grid_id),
                 "limits": {"files": MAX_ROWS, "questions": MAX_COLUMNS},
             }
 

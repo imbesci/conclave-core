@@ -46,6 +46,7 @@ from .jobs import periodic
 from .live import hub, utc_iso
 from .messages_api import latest_versions
 from .notify import notify
+from .room_files import log_reads
 from .scheduler import finalize_playbook_run, service_principal_id
 from .spend import require_budget
 from .threads import require_thread
@@ -316,7 +317,11 @@ def _create_task_in_tx(
     if extra_taint_lids and parent_task_id:
         raise HTTPException(422, "source_taint_label_ids is only valid on root tasks")
     if extra_taint_lids and not valid_source_aids:
-        raise HTTPException(422, "source_taint_label_ids requires at least one valid source_artifact_id")
+        # What it starts with doesn't come from a file, such as a skill that an agent wrote.
+        start = epoch_info(conn, space_id, int(epoch))
+        if not start or not label_set_readable(extra_taint_lids, set(start["permitted_label_ids"])):
+            raise HTTPException(403, "what this starts from includes information that this room may not see")
+        log_reads(conn, {"task_id": task_id, "root_task_id": task_id}, "history", [("start", extra_taint_lids, {})])
     if valid_source_aids and not parent_task_id:
         from .uploads import _room_file_min_epoch
 

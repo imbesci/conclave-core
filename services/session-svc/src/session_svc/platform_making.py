@@ -1,7 +1,8 @@
 """Tools with which an agent makes something in Conclave for a person: a new session, a copy of a calculator or diagram in
-another of their rooms, a review grid, or a post.
+another of their rooms, a review grid, a post, or a draft of a skill or workflow.
 
-Each always needs the person's confirmation of exactly that (``CONFIRM_TOOLS`` in ``approval_engine``). Before they are
+A draft is theirs alone and turned off, so it needs no confirmation. Each of the others always needs the person's
+confirmation of exactly that (``CONFIRM_TOOLS`` in ``approval_engine``). Before they are
 asked, ``propose`` works out the ``plan`` (which room, files or answer is meant) and the card. The plan is kept with the
 approval and is what is carried out, so that a name that means something else by then changes nothing. The same checks run
 both times, and what is made goes through the functions the web app uses.
@@ -14,7 +15,7 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from conclave_contracts import tool_matches
 from conclave_db import Database
@@ -23,7 +24,7 @@ from conclave_service import new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, ValidationError
 
-from .approval_engine import call_digest
+from .approval_engine import CONFIRM_TOOLS, call_digest
 from .artifacts_api import _scan_inline_dlp
 from .diagrams_api import DIAGRAM_KIND, copy_diagram, room_for_diagram_copy
 from .epochs import epoch_info
@@ -39,21 +40,25 @@ from .platform_tools import SERVER, check_person, is_alone
 from .room_files import AgentsOrCoreCaller, log_reads
 from .scenarios_api import SCENARIO_KIND, copy_calculator, room_for_calculator_copy
 from .search_sources import Viewer
+from .skills import _PLACEHOLDER_RE, SkillCreateIn, SkillParamDef, free_slug, make_skill
 from .spaces_api import open_personal_session
 from .tasks_api import start_chat_run
 from .uploads import _room_file_min_epoch
 from .verification import message_text
 from .viewer_access import visible_artifact_scope
+from .workflows_api import TriggerSpecIn, WorkflowIn, make_workflow
 
 START, COPY = f"{SERVER}.start_session", f"{SERVER}.copy_to_room"
 GRID, POST = f"{SERVER}.create_grid", f"{SERVER}.post_to_room"
+DRAFT = f"{SERVER}.save_draft"
 MAX_EACH = 3  # of each kind, from one request
-MAX_TITLE, MAX_BRIEF, MAX_POST = 120, 8000, 8000
+MAX_TITLE, MAX_BRIEF, MAX_POST, MAX_INSTRUCTIONS = 120, 8000, 8000, 16_000
 NAMES_SHOWN = 6
 MAX_PATTERNS = 20  # each is held against every file of the room
 
 NO_ROOM = "none of this person's open rooms has that name or link"
 NOT_THERE = "this includes information that this person can't take into a session of their own"
+NOT_TO_KEEP = "this includes information that this person can't keep in a draft of their own"
 NOT_FOR_ALL = "this includes information that not everyone in that room may see"
 JOINED = "somebody joined that room after this was confirmed, so ask the person again"
 
@@ -106,6 +111,22 @@ class PostIn(Input):
     answer: Named = ""
 
 
+class DraftInput(Input):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^[a-zA-Z][a-zA-Z0-9_]{0,31}$")]
+    label: Annotated[str, BeforeValidator(one_line), StringConstraints(max_length=80)] = ""
+    required: bool = True
+
+
+class DraftIn(Input):
+    kind: Literal["skill", "workflow"]
+    name: Annotated[str, BeforeValidator(one_line), StringConstraints(min_length=2, max_length=MAX_TITLE)]
+    description: Annotated[str, BeforeValidator(one_line), StringConstraints(max_length=400)] = ""
+    instructions: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_INSTRUCTIONS)]
+    inputs: list[DraftInput] = Field(default_factory=list, max_length=12)
+    schedule: Annotated[str, BeforeValidator(one_line), StringConstraints(max_length=120)] = ""
+    timezone: Annotated[str, StringConstraints(strip_whitespace=True, max_length=64)] = ""
+
+
 @dataclass(frozen=True)
 class Ask:
     """One call of one of these tools: whom it is for, where it was asked, and what the run has read."""
@@ -145,11 +166,11 @@ class Proposal:
 
 @dataclass(frozen=True)
 class Maker:
-    """How one tool works. ``find`` turns names into a plan, ``card`` checks the plan and words it, ``make`` does it and
-    returns the kind and id of what it made."""
+    """How one tool works. ``find`` turns names into a plan, ``card`` checks the plan and words it (or only checks, where
+    nobody is asked), ``make`` does it and returns the kind and id of what it made."""
 
     args: type[Input]
-    card: Callable[[Any, Ask, dict], Proposal]
+    card: Callable[[Any, Ask, dict], Proposal | None]
     make: Callable[[Any, Ask, dict], tuple[str, str]]
     find: Callable[[Any, Ask], dict] = lambda _conn, _ask: {}
 
@@ -274,6 +295,18 @@ def _carry_reads(conn, source: dict, room: dict, run: dict) -> None:
 
 
 # ------------------------------------------------------------------------------------------------ a copy elsewhere
+def _read_rooms(conn, task: dict) -> list[str]:
+    """The other rooms that what the run has read came from, as far as they still exist."""
+    return [
+        r["space_id"]
+        for r in conn.execute(
+            """select space_id from space where space_id in (
+                 select evidence ->> 'from_space' from read_log where root_task_id = %s and evidence ? 'from_space')""",
+            (task["root_task_id"],),
+        ).fetchall()
+    ]
+
+
 # What each is called, its path, and the feature it belongs to.
 _COPIES = {SCENARIO_KIND: ("calculator", "scenarios", "calculators"), DIAGRAM_KIND: ("diagram", "diagrams", "diagrams")}
 
@@ -501,13 +534,14 @@ def _post_card(conn, ask: Ask, plan: dict) -> Proposal:
         src, source, _target_room, labels, _needs = shareable_answer(
             conn, plan["message_id"], ask.who.principal_id, plan["space_id"]
         )
-        text, what, along = message_text(src), "An answer an agent gave earlier", _goes_along(src["body"])
+        text, what, along, came_from = message_text(src), "An answer an agent gave earlier", _goes_along(src["body"]), []
         if notes := src["body"].get("figure_notes"):
             text += f"\n\n{notes}"
     else:
         from .send_gate import room_modes
 
         text, what, labels, source, along = ask.args.text, "A text an agent wrote", ask.labels, ask.space, ""
+        came_from = _read_rooms(conn, ask.task)
         if any(room_modes(conn, s)["effective"] == "required" for s in (plan["space_id"], source["space_id"])):
             raise HTTPException(409, CHECKED_ONLY)
         if hit := _scan_inline_dlp(conn, text):
@@ -519,7 +553,7 @@ def _post_card(conn, ask: Ask, plan: dict) -> Proposal:
     return Proposal(
         [("Room", room["name"]), ("Who can see it", seen_by), ("What", what), *([("Goes along", along)] if along else []),
          ("Shown as", f"Shared by you from {origin}")],
-        text, plan, labels=labels, rooms=(source["space_id"],),
+        text, plan, labels=labels, rooms=(source["space_id"], *came_from),
     )  # fmt: skip
 
 
@@ -548,12 +582,45 @@ def _post(conn, ask: Ask, plan: dict) -> tuple[str, str]:
     return "message", message_id
 
 
+# ------------------------------------------------------------------------------------------------ a draft
+def _draft_check(conn, ask: Ask, _plan: dict) -> None:
+    a = ask.args
+    if not is_feature_enabled(conn, f"automations.{a.kind}s", ask.who.principal_id, space_id=ask.space["space_id"]):
+        raise HTTPException(403, f"{a.kind}s are turned off for this person")
+    if not label_set_readable(ask.labels, ask.who.labels):
+        raise HTTPException(403, NOT_TO_KEEP)
+    if a.kind == "skill" and (a.schedule or a.timezone):
+        raise HTTPException(422, "only a workflow has a schedule")
+    if a.kind == "workflow" and a.inputs:
+        raise HTTPException(422, "only a skill has inputs: nobody is there to fill them in when a workflow runs")
+    if a.kind == "workflow" and a.timezone and not a.schedule:
+        raise HTTPException(422, "a time zone needs a schedule")
+    if a.kind == "skill" and (unknown := set(_PLACEHOLDER_RE.findall(a.instructions)) - {i.name for i in a.inputs}):
+        raise HTTPException(422, f"list these in inputs, or they stay empty: {', '.join(sorted(unknown))}")
+    if hit := _scan_inline_dlp(conn, "\n".join([a.name, a.description, a.instructions, *(i.label for i in a.inputs)])):
+        raise HTTPException(400, f"text blocked by data loss prevention policy ({hit})")
+
+
+def _draft(conn, ask: Ask, _plan: dict) -> tuple[str, str]:
+    """Always the person's own and turned off. It keeps the labels of what the run has read."""
+    a, person = ask.args, ask.who.principal_id
+    same = {"actor": person, "name": a.name, "description": a.description, "instructions": a.instructions, "enabled": False}
+    if a.kind == "skill":
+        inputs = [SkillParamDef(name=i.name, label=i.label or i.name, required=i.required) for i in a.inputs]
+        skill = SkillCreateIn(**same, scope="personal", slug=free_slug(conn, a.name, person), parameters=inputs)
+        return a.kind, make_skill(conn, skill, label_ids=ask.labels)["skill_id"]
+    zone = {"timezone": a.timezone} if a.timezone else {}
+    triggers = [TriggerSpecIn(kind="cron", cron_expr=a.schedule, **zone)] if a.schedule else []
+    return a.kind, make_workflow(conn, WorkflowIn(**same, scope="user", triggers=triggers), label_ids=ask.labels)["workflow_id"]
+
+
 # ------------------------------------------------------------------------------------------------ asking and doing
 MAKERS: dict[str, Maker] = {
     START: Maker(StartIn, _start_card, _start),
     COPY: Maker(CopyIn, _copy_card, _copy, _copy_find),
     GRID: Maker(GridIn, _grid_card, _grid, _grid_find),
     POST: Maker(PostIn, _post_card, _post, _post_find),
+    DRAFT: Maker(DraftIn, _draft_check, _draft),
 }
 
 
@@ -595,12 +662,17 @@ def _asked(conn, task: dict, tool: str, args: dict, call_id: str, *, hold: str |
     space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
     # Unlike a search it reads nothing here, so it may go on after somebody joined the room.
     who = check_person(conn, task, space, tool)
-    others = conn.execute(
-        """select count(*) as n from approval a join task t using (task_id)
-           where t.root_task_id = %s and a.tool = %s and a.args_digest <> %s
-             and (a.status = 'approved' or (a.status = 'pending' and coalesce(a.expires_at > now(), true)))""",
-        (task["root_task_id"], tool, call_digest(args, call_id)),
-    ).fetchone()["n"]
+    if tool in CONFIRM_TOOLS:
+        others = conn.execute(
+            """select count(*) as n from approval a join task t using (task_id)
+               where t.root_task_id = %s and a.tool = %s and a.args_digest <> %s
+                 and (a.status = 'approved' or (a.status = 'pending' and coalesce(a.expires_at > now(), true)))""",
+            (task["root_task_id"], tool, call_digest(args, call_id)),
+        ).fetchone()["n"]
+    else:
+        others = conn.execute(
+            "select count(*) as n from agent_made where root_task_id = %s and tool = %s", (task["root_task_id"], tool)
+        ).fetchone()["n"]
     if others >= MAX_EACH:
         raise HTTPException(429, f"at most {MAX_EACH} of these from one request")
     return Ask(tool, task, space, who, MAKERS[tool].args(**args), _context_label_set(conn, task), is_alone(conn, space))
@@ -627,7 +699,8 @@ def carry_out(conn, task_id: str, tool: str, args: dict, call_id: str) -> dict:
     ).fetchone()
     if made:
         return _reply(conn, task, made["object_kind"], made["object_id"])
-    ok = conn.execute(
+    asks = tool in CONFIRM_TOOLS
+    ok = asks and conn.execute(
         """select approval_id, approver, summary from approval where task_id = %s and tool = %s and args_digest = %s
              and status = 'approved' and stages -> 0 ->> 'decided_by' = approver""",
         (task_id, tool, call_digest(args, call_id)),
@@ -635,7 +708,7 @@ def carry_out(conn, task_id: str, tool: str, args: dict, call_id: str) -> dict:
     plan = (ok["summary"].get("plan") or {}) if ok else {}
     ask = _asked(conn, task, tool, args, call_id, hold=plan.get("space_id"))
     person = ask.who.principal_id
-    if not ok or ok["approver"] != person:
+    if asks and (not ok or ok["approver"] != person):
         raise HTTPException(403, "this hasn't been confirmed")
     MAKERS[tool].card(conn, ask, plan)
     conn.execute("select set_config('conclave.actor', %s, true)", (f"{person} (through an agent)",))
@@ -643,17 +716,26 @@ def carry_out(conn, task_id: str, tool: str, args: dict, call_id: str) -> dict:
     conn.execute(
         """insert into agent_made (made_id, tool, made_for, task_id, root_task_id, call_id, approval_id, object_kind, object_id)
            values (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-        (new_id("mad"), tool, person, task_id, task["root_task_id"], call_id, ok["approval_id"], kind, object_id),
+        (new_id("mad"), tool, person, task_id, task["root_task_id"], call_id, ok["approval_id"] if ok else "", kind, object_id),
     )
     return _reply(conn, task, kind, object_id)
 
 
-# What each kind is called, its link, whether an agent goes on working there, and where its name and room are.
+# What the agent should know about it.
+_NOW = {
+    "space": "An agent is working on it there. ",
+    "grid": "Its answers are being worked out. ",
+    **dict.fromkeys(("skill", "workflow"), "It is turned off. Say that, and that only they can turn it on, on that page. "),
+}
+# What each kind is called, its link, and where its name and room are.
 _MADE = {
     "space": ("new session", "/spaces/{id}", "select name as title, space_id from space where space_id = %s"),
     SCENARIO_KIND: ("copy", "/scenarios/{id}", "select title, space_id from artifact where artifact_id = %s"),
     DIAGRAM_KIND: ("copy", "/diagrams/{id}", "select title, space_id from artifact where artifact_id = %s"),
     "grid": ("review grid", "/grids/{id}", "select title, space_id from grid where grid_id = %s"),
+    # In no room: only the person themselves sees them.
+    "skill": ("draft", "/skills/{id}", "select name as title, null as space_id from skill where skill_id = %s"),
+    "workflow": ("draft", "/workflows/{id}", "select name as title, null as space_id from workflow_agent where workflow_id = %s"),
     "message": ("post", "/spaces/{space}/messages/{id}", "select '' as title, space_id from message where message_id = %s"),
 }
 
@@ -666,7 +748,7 @@ def _reply(conn, task: dict, kind: str, object_id: str) -> dict:
         raise HTTPException(404, "this was made, and has been deleted since")
     out = {"link": link.format(id=object_id, space=row["space_id"])}
     asked_in = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
-    working = "An agent is working on it there. " if kind == "space" else "Its answers are being worked out. " if kind == "grid" else ""
+    working = _NOW.get(kind, "")
     if row["space_id"] != task["space_id"] and not is_alone(conn, asked_in):
         return {**out, "note": (
             f"Done. {working}Others read this room: say only that it is ready, with the link as [your {called}](link), and "
@@ -705,5 +787,9 @@ def build_platform_making_router(db: Database) -> APIRouter:
     @router.post("/v1/tasks/{task_id}/conclave/post-to-room")
     def post_to_room_for_task(task_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
         return answer(task_id, POST, body)
+
+    @router.post("/v1/tasks/{task_id}/conclave/save-draft")
+    def save_draft_for_task(task_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
+        return answer(task_id, DRAFT, body)
 
     return router

@@ -35,6 +35,7 @@ _ACTIONS = {
     "conclave.copy_to_room": "copy something to another room",
     "conclave.create_grid": "set up a review grid",
     "conclave.post_to_room": "post to another room",
+    "conclave.save_draft": "save a draft",
 }
 
 

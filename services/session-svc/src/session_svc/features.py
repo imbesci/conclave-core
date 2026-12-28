@@ -323,6 +323,14 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         tool_patterns=("conclave.post_to_room",),
     ),
     FeatureSpec(
+        "platform_tools.save_draft",
+        "ai_controls",
+        "Save a draft skill or workflow",
+        "Save a skill or workflow for a person, private to them and turned off until they turn it on themselves.",
+        parent_key="platform_tools",
+        tool_patterns=("conclave.save_draft",),
+    ),
+    FeatureSpec(
         "platform_tools.needs_me",
         "ai_controls",
         "What needs me",

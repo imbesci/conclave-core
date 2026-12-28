@@ -612,7 +612,7 @@ def test_audit_c4_revise_check_preflight_taint_survives_live_reset_and_rejects_e
     ls = s.get(f"/v1/tasks/{tid}/label-set").json()
     assert world["lbl_secret"] in ls["label_ids"]
 
-    # source_taint_label_ids without any valid source_artifact_ids is refused with 422 (Low 7).
+    # source_taint_label_ids without any valid source_artifact_ids still mark the run: they are never dropped (Low 7).
     no_art = s.post(
         "/v1/tasks",
         json={
@@ -623,7 +623,9 @@ def test_audit_c4_revise_check_preflight_taint_survives_live_reset_and_rejects_e
             "source_taint_label_ids": preflight["taint_label_ids"],
         },
     )
-    assert no_art.status_code == 422, no_art.text
+    assert no_art.status_code == 200, no_art.text
+    ls = s.get(f"/v1/tasks/{no_art.json()['task_id']}/label-set").json()
+    assert world["lbl_secret"] in ls["label_ids"]
 
     # source_taint_label_ids on a child task is rejected with 422 rather than silently dropped (L2).
     child_taint = s.post(

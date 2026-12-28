@@ -25,11 +25,12 @@ from .config_common import (
 )
 from .epochs import epoch_info
 from .event_bus import MAX_CHAIN_DEPTH, next_cron_time
-from .helpers import _context_label_set, _ensure_personal_space, _task
+from .helpers import _context_label_set, _ensure_personal_space, _task, made_for_whom
 from .launches import cancel_runs, enqueue_workflow_run
 from .model_pool import require_enabled_model
 from .permissions import can, can_any, require_permission
 from .scheduler import ensure_scheduler_principal
+from .skills import may_read_draft
 from .uploads import _room_file_min_epoch
 from .viewer_access import require_active_principal, room_scope
 
@@ -213,7 +214,7 @@ def _can_view_workflow(conn, wf: dict, viewer: str) -> bool:
         }
         return bool(set(div["group_ids"] or []) & user_groups)
     if wf["scope"] == "user":
-        return wf.get("owner_principal_id") == viewer
+        return wf.get("owner_principal_id") == viewer and may_read_draft(conn, wf, viewer)
     if wf["scope"] == "space":
         # Live room membership is required even for the workflow owner (H4).
         if not wf.get("space_id"):
@@ -239,7 +240,7 @@ def _can_view_workflow(conn, wf: dict, viewer: str) -> bool:
 
 def _can_manage_workflow(conn, wf: dict, actor: str) -> bool:
     if wf["scope"] == "user":
-        return wf.get("owner_principal_id") == actor
+        return wf.get("owner_principal_id") == actor and may_read_draft(conn, wf, actor)
     if wf["scope"] == "space":
         return wf.get("owner_principal_id") == actor and bool(
             wf.get("space_id")
@@ -374,6 +375,8 @@ def launch_workflow_run(
         ).fetchone()
         if not mem:
             raise HTTPException(403, "workflow owner is no longer a member of the target space")
+        if not may_read_draft(conn, wf, owner):
+            raise HTTPException(403, "this workflow was written from information that its owner may no longer see")
         requested_by = owner
 
     event_label_ids: list[int] = []
@@ -382,7 +385,9 @@ def launch_workflow_run(
             "select distinct unnest(label_ids) as lid from bus_event where bus_event_id = any(%s)",
             (event_ids,),
         ).fetchall()
-        event_label_ids = sorted({int(r["lid"]) for r in lrows if r.get("lid") is not None})
+        event_label_ids = [int(r["lid"]) for r in lrows if r.get("lid") is not None]
+    # An agent that wrote it from labelled information counts for the run as if it had read that itself.
+    event_label_ids = sorted({*event_label_ids, *wf["label_ids"]})
 
     run_id = new_id("wfr")
     conn.execute(
@@ -537,14 +542,105 @@ def _hydrate_workflows(conn, rows: list[dict], *, viewer: str) -> list[dict]:
         (ids,),
     ).fetchall()
     last_by_wf = {r["workflow_id"]: r for r in raw_runs}
+    by_agent = made_for_whom(conn, "workflow", ids)
     out: list[dict] = []
     for r in rows:
         lr = last_by_wf.get(r["workflow_id"])
         if lr is not None:
             is_mem, sp_kind, min_ep = _viewer_space_floor(conn, r.get("space_id"), viewer)
             lr = _filter_run_for_viewer(lr, is_member=is_mem, space_kind=sp_kind, min_epoch=min_ep, mine=mine)
-        out.append({**r, "triggers": trigs_by_wf.get(r["workflow_id"], []), "last_run": lr})
+        out.append(
+            {**r, "triggers": trigs_by_wf.get(r["workflow_id"], []), "last_run": lr, "agent_made_for": by_agent.get(r["workflow_id"])}
+        )
     return out
+
+
+def make_workflow(conn, body: WorkflowIn, *, label_ids: list[int] | None = None) -> dict:
+    """Save a new workflow, where ``body.actor`` may. ``label_ids`` are those of what it was written from."""
+    trig_specs = _validate_triggers(body.triggers)
+    slug = (body.slug or "").strip().lower() or _slugify(body.name)
+    if not _SLUG_RE.fullmatch(slug):
+        raise HTTPException(400, f"invalid workflow slug {slug!r}")
+    require_active_principal(conn, body.actor)
+    require_enabled_model(latest_platform_config(conn), body.model_id)
+    owner_id: str | None = None
+    div_id = body.division_id
+    space_id = body.space_id
+    run_as = "owner"
+    approver_mode = body.approver_mode or "owner"
+
+    if body.scope == "template":
+        require_permission(conn, body.actor, "automations.manage", division_id=div_id)
+        space_id = None
+        run_as = "owner"
+    elif body.scope == "user":
+        owner_id = body.actor
+        div_id = None
+        run_as = "owner"
+        approver_mode = "owner"
+        if space_id:
+            sp, _min_ep, _mine = room_scope(conn, space_id, body.actor)
+            if sp["kind"] != "personal":
+                raise HTTPException(400, "user-scoped workflow must target your personal space")
+        else:
+            space_id = _ensure_personal_space(conn, body.actor)
+    elif body.scope == "space":
+        if not space_id:
+            raise HTTPException(400, "space-scoped workflow requires space_id")
+        sp, _min_ep, _mine = room_scope(conn, space_id, body.actor)
+        owner_id = body.actor
+        div_id = sp.get("division_id")
+        run_as = "owner"
+        approver_mode = "owner"
+    elif body.scope == "division":
+        if not space_id:
+            raise HTTPException(400, "division workflow requires space_id")
+        sp = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
+        if not sp or sp["kind"] != "division":
+            raise HTTPException(400, "division workflow must target a division space")
+        div_id = div_id or sp.get("division_id")
+        if not div_id or sp.get("division_id") != div_id:
+            raise HTTPException(400, "space does not belong to specified division")
+        require_permission(conn, body.actor, "automations.manage", division_id=div_id)
+        run_as = "space_service"
+        approver_mode = body.approver_mode if body.approver_mode in ("division_admin", "space_member") else "division_admin"
+
+    wid = new_id("wf")
+    row = conn.execute(
+        """
+        insert into workflow_agent (
+          workflow_id, slug, name, description, scope, owner_principal_id, division_id, space_id,
+          run_as, instructions, allowed_tools, write_policy, approver_mode, output_mode,
+          model_id, thinking_level, token_budget, enabled, created_by, label_ids
+        )
+        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        returning *
+        """,
+        (
+            wid,
+            slug,
+            body.name.strip(),
+            body.description.strip(),
+            body.scope,
+            owner_id,
+            div_id,
+            space_id,
+            run_as,
+            body.instructions,
+            body.allowed_tools,
+            body.write_policy,
+            approver_mode,
+            body.output_mode,
+            body.model_id.strip(),
+            body.thinking_level,
+            body.token_budget,
+            body.enabled,
+            body.actor,
+            label_ids or [],
+        ),
+    ).fetchone()
+    trigs = _replace_triggers(conn, wid, trig_specs)
+    return {**row, "triggers": trigs, "last_run": None}
 
 
 def build_workflows_router(db: Database) -> APIRouter:
@@ -577,90 +673,8 @@ def build_workflows_router(db: Database) -> APIRouter:
 
     @router.post("/v1/workflows")
     def create_workflow(body: WorkflowIn, _=EdgeOrCoreCaller) -> dict:
-        trig_specs = _validate_triggers(body.triggers)
-        slug = (body.slug or "").strip().lower() or _slugify(body.name)
-        if not _SLUG_RE.fullmatch(slug):
-            raise HTTPException(400, f"invalid workflow slug {slug!r}")
         with db.tx() as conn:
-            require_active_principal(conn, body.actor)
-            require_enabled_model(latest_platform_config(conn), body.model_id)
-            owner_id: str | None = None
-            div_id = body.division_id
-            space_id = body.space_id
-            run_as = "owner"
-            approver_mode = body.approver_mode or "owner"
-
-            if body.scope == "template":
-                require_permission(conn, body.actor, "automations.manage", division_id=div_id)
-                space_id = None
-                run_as = "owner"
-            elif body.scope == "user":
-                owner_id = body.actor
-                div_id = None
-                run_as = "owner"
-                approver_mode = "owner"
-                if space_id:
-                    sp, _min_ep, _mine = room_scope(conn, space_id, body.actor)
-                    if sp["kind"] != "personal":
-                        raise HTTPException(400, "user-scoped workflow must target your personal space")
-                else:
-                    space_id = _ensure_personal_space(conn, body.actor)
-            elif body.scope == "space":
-                if not space_id:
-                    raise HTTPException(400, "space-scoped workflow requires space_id")
-                sp, _min_ep, _mine = room_scope(conn, space_id, body.actor)
-                owner_id = body.actor
-                div_id = sp.get("division_id")
-                run_as = "owner"
-                approver_mode = "owner"
-            elif body.scope == "division":
-                if not space_id:
-                    raise HTTPException(400, "division workflow requires space_id")
-                sp = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
-                if not sp or sp["kind"] != "division":
-                    raise HTTPException(400, "division workflow must target a division space")
-                div_id = div_id or sp.get("division_id")
-                if not div_id or sp.get("division_id") != div_id:
-                    raise HTTPException(400, "space does not belong to specified division")
-                require_permission(conn, body.actor, "automations.manage", division_id=div_id)
-                run_as = "space_service"
-                approver_mode = body.approver_mode if body.approver_mode in ("division_admin", "space_member") else "division_admin"
-
-            wid = new_id("wf")
-            row = conn.execute(
-                """
-                insert into workflow_agent (
-                  workflow_id, slug, name, description, scope, owner_principal_id, division_id, space_id,
-                  run_as, instructions, allowed_tools, write_policy, approver_mode, output_mode,
-                  model_id, thinking_level, token_budget, enabled, created_by
-                )
-                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                returning *
-                """,
-                (
-                    wid,
-                    slug,
-                    body.name.strip(),
-                    body.description.strip(),
-                    body.scope,
-                    owner_id,
-                    div_id,
-                    space_id,
-                    run_as,
-                    body.instructions,
-                    body.allowed_tools,
-                    body.write_policy,
-                    approver_mode,
-                    body.output_mode,
-                    body.model_id.strip(),
-                    body.thinking_level,
-                    body.token_budget,
-                    body.enabled,
-                    body.actor,
-                ),
-            ).fetchone()
-            trigs = _replace_triggers(conn, wid, trig_specs)
-        return {**row, "triggers": trigs, "last_run": None}
+            return make_workflow(conn, body)
 
     @router.patch("/v1/workflows/{workflow_id}")
     def patch_workflow(workflow_id: str, body: WorkflowPatchIn, _=EdgeOrCoreCaller) -> dict:

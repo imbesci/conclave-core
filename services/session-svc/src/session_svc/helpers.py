@@ -281,6 +281,18 @@ def act_as(conn, principal_id: str) -> None:
     )
 
 
+def made_for_whom(conn, kind: str, ids: list[str]) -> dict[str, str]:
+    """The name of the person an agent made each of these for. What people made themselves is left out."""
+    return {
+        r["object_id"]: r["display_name"]
+        for r in conn.execute(
+            """select m.object_id, p.display_name from agent_made m join principal p on p.principal_id = m.made_for
+               where m.object_id = any(%s) and m.object_kind = %s""",
+            (ids, kind),
+        ).fetchall()
+    }
+
+
 def _event(conn, space_id: str, epoch: int, text: str, **extra: Any) -> None:
     conn.execute(
         "insert into message (message_id, space_id, epoch, author, kind, body) values (%s, %s, %s, 'system', 'event', %s)",

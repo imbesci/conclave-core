@@ -396,6 +396,36 @@ def test_a_divisions_rule_also_holds_for_what_is_put_there_from_elsewhere(m, sen
     m.done(task)
 
 
+def test_the_rules_of_the_room_it_comes_from_hold_too(m):
+    """Whether it is a copy, an earlier answer, or a text by a run that read something there."""
+    head, target = m.give("kim"), m.make_room("Goal", "ivy", "kim")
+    source = m.make_room("Origin", "ivy", "kim")
+    calc = m.calculator(source)
+    answer = f"msg_{uuid.uuid4().hex}"
+    m.f.sql(
+        "insert into message (message_id, space_id, epoch, author, kind, body) values (%s, %s, 1, 'agent:lead', 'agent', %s)",
+        answer, source, json.dumps({"text": "Falcon is at 4.4x"}),
+    )  # fmt: skip
+    reader = m.run()
+    seen = {"server": "history", "items": [{"object_ref": "x", "evidence": {"title": "Falcon", "from_space": source}}]}
+    ok(m.s.post(f"/v1/tasks/{reader}/reads", json=seen))
+    asks = [(m.run(), COPY, {"item": calc, "room": target}), (m.run(source), POST, {"room": target, "answer": answer}),
+            (reader, POST, {"room": target, "text": "Falcon is at 4.4x"})]  # fmt: skip
+    for task, tool, args in asks:
+        assert [s["role"] for s in m.ask(task, tool, args)["stages"]] == ["requester"]
+        with m.rule(tool, head, room=source):
+            out = m.ask(task, tool, args, "c2")
+            assert [s["role"] for s in out["stages"]] == ["requester", "access_role"], tool
+            m.decide(out["approval_id"])
+            m.make(task, tool, args, "c2", status=403)
+            assert m.decide(out["approval_id"], "kim")["status"] == "approved"
+            m.make(task, tool, args, "c2")
+        with m.rule(tool, {"role": "peer"}, room=source):
+            out = m.ask(task, tool, args, "c3")
+            assert out["status"] == "declined" and "another of its members" in out["reason"], tool
+        m.done(task)
+
+
 def test_somebody_senior_has_to_be_allowed_to_read_what_is_moved(m):
     """The run hasn't read the calculator, so its labels have to count by themselves."""
     tag = uuid.uuid4().hex[:6]
