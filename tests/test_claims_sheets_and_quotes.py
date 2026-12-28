@@ -7,7 +7,7 @@ import time
 
 import pytest
 from session_svc.claims import check_by_rule, ready, split_claims
-from session_svc.evidence import Source
+from session_svc.evidence import Source, match_quote
 
 REVENUE = "Northwind's revenue was $250M in FY2024."
 
@@ -121,3 +121,82 @@ def test_large_workbooks_are_compared_quickly():
     start = time.monotonic()
     assert check_by_rule(split_claims(REVENUE)[0], known).verdict == "supported"
     assert time.monotonic() - start < 3
+
+
+# ---------------------------------------------------------------- quotes
+
+CLAUSE = (
+    "The Borrower is entitled to terminate the facility upon a change of control of the group in each case as determined in "
+    "accordance with the terms of the senior facilities agreement dated as of the closing date among the parties"
+)
+RESULTS = (
+    "Management confirmed that revenue increased during the year and margins improved across the group because pricing rose in "
+    "every region while the board approved the dividend and the lenders waived the leverage test for the period then ended"
+)
+
+
+@pytest.mark.parametrize(
+    ("text", "word", "swapped"),
+    [
+        (CLAUSE, "Borrower", "Lender"),
+        (CLAUSE, "terminate", "extend"),
+        (CLAUSE, "senior", "junior"),
+        (CLAUSE, "parties", "lenders"),
+        (RESULTS, "increased", "decreased"),
+        (RESULTS, "improved", "worsened"),
+        (RESULTS, "rose", "fell"),
+        (RESULTS, "approved", "rejected"),
+        (RESULTS, "confirmed", "denied"),
+        (RESULTS, "waived", "refused"),
+        (RESULTS, "Management", "Nobody"),
+    ],
+)
+def test_a_long_quote_with_one_word_swapped_is_not_in_the_source(text, word, swapped):
+    assert word in text
+    wrong = text.replace(word, swapped, 1)
+    assert match_quote(wrong, f"Terms. {text}. Other terms follow.") == "missing"
+    source = sheet("", text=f"Terms. {text}. Other terms follow.")
+    assert found(f'The agreement states that "{wrong}".', source) is None
+    assert found(f'The agreement states that "{text}".', source) == "supported"
+
+
+def test_a_long_quote_with_the_parties_swapped_is_not_in_the_source():
+    text = CLAUSE.replace("the facility", "the facility of the Lender")
+    swapped = text.replace("Borrower", "X").replace("Lender", "Borrower").replace("X", "Lender")
+    assert match_quote(swapped, text) == "missing"
+    assert match_quote(text, text) == "exact"
+
+
+@pytest.mark.parametrize(
+    ("quote", "source"),
+    [
+        (CLAUSE, CLAUSE.replace(" ", "\n ")),
+        (CLAUSE, CLAUSE.replace("facilities", "facil-\nities")),
+        (CLAUSE, CLAUSE.replace("facilities", "facil- ities")),
+        (CLAUSE.replace("each case", "each non-cash case"), CLAUSE.replace("each case", "each non-\ncash case")),
+        (CLAUSE, CLAUSE.replace("facility", "facility²")),
+        (CLAUSE, CLAUSE.replace("facility", "facility (2)")),
+        (CLAUSE, CLAUSE.replace("agreement", "“agreement”")),
+        (CLAUSE.replace("group in", "group — in"), CLAUSE.replace("group in", "group - in")),
+        (CLAUSE.replace("The B", "the B"), CLAUSE),
+        (CLAUSE.replace("The B", "[t]he B"), CLAUSE),
+        (CLAUSE + "...", CLAUSE + " hereto"),
+        ("…" + CLAUSE, "Accordingly, " + CLAUSE),
+        (CLAUSE.replace("in each case ", "… "), CLAUSE),
+        (CLAUSE.replace("in each case ", "[...] "), CLAUSE),
+        (CLAUSE.replace("of the closing", "of closing"), CLAUSE),
+        ("The Borrower is entitled ...", CLAUSE),
+    ],
+)  # fmt: skip
+def test_a_quote_that_differs_only_in_typography_is_still_found(quote, source):
+    assert match_quote(quote, source) in ("exact", "close")
+
+
+def test_an_ellipsis_does_not_hide_a_not():
+    assert match_quote("The Borrower shall … permit Liquidity to fall", "The Borrower shall not permit Liquidity to fall") == "missing"
+
+
+def test_another_tranche_is_another_word():
+    a = CLAUSE.replace("the facility", "the Term Loan A facility")
+    b = CLAUSE.replace("the facility", "the Term Loan B facility")
+    assert match_quote(a, b) == match_quote(b, a) == "missing"
