@@ -8,7 +8,7 @@ import pytest
 from conftest import ok
 from test_search import World
 
-TOOLS = ["conclave.find_work", "conclave.needs_me", "scenarios.read"]
+TOOLS = ["conclave.find_work", "conclave.needs_me", "room_files.search", "scenarios.read", "diagrams.read", "grids.read"]
 
 
 class Desk(World):
@@ -22,7 +22,11 @@ class Desk(World):
         return self.f.task(room, self.id(who), role=self.role, **kw)["task_id"]
 
     def call(self, tool: str, room: str, who: str = "ivy", *, task: str | None = None, status: int = 200, **body):
-        return ok(self.s.post(f"/v1/tasks/{task or self.run(room, who)}/conclave/{tool}", json=body), status)
+        ran = task or self.run(room, who)
+        reply = self.s.post(f"/v1/tasks/{ran}/conclave/{tool}", json=body)
+        if not task:  # a room runs only so many at once
+            self.f.sql("update task set status = 'done' where task_id = %s", ran)
+        return ok(reply, status)
 
     def find(self, query: str, room: str | None = None, who: str = "ivy", **kw) -> dict:
         return self.call("find-work", room or self.mine, who, query=query, **kw)
@@ -132,7 +136,9 @@ def test_a_linked_channel_gets_this_room_only(d):
 
 def test_a_division_room_hears_only_from_rooms_its_later_members_could_join(d):
     def division_room(name: str, admission: list) -> str:
-        return d.f.space(d.id("ivy"), [d.id("kim")], name=name, kind="division", admission=admission)
+        sid = d.f.space(d.id("ivy"), [d.id("kim")], name=name, kind="division", admission=admission)
+        d.f.sql("update space set barriers = '{public}' where space_id = %s", sid)
+        return sid
 
     extra = d.f.group("xg", "Extra")
     for p in ("ivy", "kim"):
@@ -146,6 +152,32 @@ def test_a_division_room_hears_only_from_rooms_its_later_members_could_join(d):
     d.say("tapir private", room=private)
     assert d.found("tapir", here) == {a, b}
     assert d.found("tapir", tight) >= {a, b}  # who can join the tight one can join the open ones
+
+
+def test_a_division_room_hears_nothing_from_behind_a_wall_a_later_member_may_be_on_the_other_side_of(d):
+    for who, side in (("nia", "neutral"), ("pat", "public"), ("pia", "private")):
+        d.f.principal(who, f"{who.title()} {d.tag}", groups=[d.group], barrier=side)
+    here = d.f.space(d.id("nia"), [], name="Neutral", kind="division", admission=[[d.group]])
+    walled = d.f.space(d.id("nia"), [d.id("pat")], name="Public side", kind="division", admission=[[d.group]])
+    open_ = d.f.space(d.id("nia"), [], name="Also neutral", kind="division", admission=[[d.group]])
+    d.say("okapi terms", "pat", walled)
+    fine = d.say("okapi neutral", "nia", open_)
+    assert d.found("okapi", here, "nia") == {fine}
+    d.add_member(here, "pia", by="nia")
+    refused = d.s.post(f"/v1/spaces/{walled}/members", json={"principal_id": d.id("pia"), "added_by": d.id("nia")})
+    assert refused.status_code == 403
+
+
+def test_a_kind_is_found_only_where_agents_may_read_it(d):
+    div = "dv" + uuid.uuid4().hex[:6]
+    ok(d.s.post("/v1/divisions", json={"division_id": div, "display_name": div, "group_ids": [d.group],
+                                       "enabled_tools": ["conclave.*", "grids.*"]}))
+    room = d.f.space(d.id("ivy"), [d.id("kim")], name="Listed", kind="division", admission=[[d.group]], division_id=div)
+    d.upload("zebra.pdf", ["Zebra terms"], room=room)
+    said = d.say("zebra said", room=room)
+    assert d.found("zebra", room) == {said}
+    d.f.sql("update division set enabled_tools = array_append(enabled_tools, 'room_files.*') where division_id = %s", div)
+    assert len(d.found("zebra", room)) == 2
 
 
 def test_what_was_found_marks_the_run(d):
@@ -187,6 +219,19 @@ def test_what_needs_me_is_private_and_only_reads(d):
     refused = d.call("needs-me", room, status=403)
     assert refused == d.call("needs-me", d.make_room("Nothing here", "lee", "joe"), "lee", status=403)
     assert "private" in refused["detail"]
+
+
+def test_it_says_so_when_something_could_not_be_checked(d, monkeypatch):
+    from session_svc import brief
+
+    def broken(conn, reader):
+        raise RuntimeError("no database")
+
+    assert d.call("needs-me", d.mine)["incomplete"] is False
+    order, title, _ = brief._SECTIONS["waiting"]
+    monkeypatch.setitem(brief._SECTIONS, "waiting", (order, title, broken))
+    out = d.call("needs-me", d.mine)
+    assert out["incomplete"] is True and "couldn't be checked" in out["note"]
 
 
 # ---------------------------------------------------------------- who may use them

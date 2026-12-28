@@ -76,7 +76,7 @@ Various internal systems would call the same tools through MCP. Before that, it 
 - **A3** Saving a draft skill or workflow needs no card, since it is private and off.
 - **A4** What needs me stays out of shared rooms, because the list itself is private.
 - **A5** Escalation comes on top of the person's own confirmation: they confirm first, then the senior person approves.
-- **A6** In a division room, Find my work covers that room and division rooms with the same or easier entry, because people who join later can read back.
+- **A6** In a division room, Find my work covers that room and division rooms with the same or easier entry, because people who join later can read back. A room with members on one side of an information barrier is left out unless this room is set to the same side.
 - **A7** In a room linked to a Slack or Teams channel, it covers only that room, because Conclave doesn't know everyone who reads the channel.
 
 ## Open questions

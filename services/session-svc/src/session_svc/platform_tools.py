@@ -13,14 +13,13 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Any
 
-from conclave_contracts import tool_matches
 from conclave_db import Database
+from conclave_policy import barrier_conflicts
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .brief import MAX_LINES, brief_lines
 from .config_common import check_tool_policy_allowed
-from .features import disabled_tools_for_task
 from .room_files import AgentsOrCoreCaller, active_task, log_reads
 from .search_api import SearchIn, run_search
 from .search_query import MAX_QUERY_CHARS
@@ -28,7 +27,7 @@ from .search_sources import AGENT, Room, Viewer, load_viewer
 
 SERVER = "conclave"
 EXCERPT_CHARS = 450
-# What counts as work, what to call it, and the tool that reads it: turned off there, it isn't found here either.
+# What counts as work, what to call it, and the tool that reads it: a run that may not use that doesn't find it here either.
 KINDS = {
     "message": ("message", None),
     "answer": ("answer", None),
@@ -46,6 +45,7 @@ SHARED_SCOPE = (
     "to search everything they can open themselves."
 )
 SHARED_PROBLEM = "One of the filters doesn't match a room, person, kind or date that everyone in this room shares."
+UNCHECKED = "Some of what may be waiting couldn't be checked just now. Say so, and that their inbox has the full list."
 NOT_PRIVATE = "What is waiting for a person is private. Suggest that they ask in a private session or open their inbox."
 
 Read = tuple[str, list[int], dict[str, Any]]
@@ -70,14 +70,22 @@ class FindIn(BaseModel):
 def _joinable_rooms(conn, space: dict, rooms: dict[str, Room]) -> set[str]:
     """Division rooms that whoever may join ``space`` later, and read back in it, could join as well."""
     ways_in = [set(a) for a in space["admission"] or []]
+    pairs = barrier_conflicts(conn)
+    walled_off = {b: {x for p in pairs if b in p for x in p if x != b} for b in {b for p in pairs for b in p}}
+    # Who can never join here. Only the room's own setting counts: the members who keep somebody out today may leave.
+    kept_out = {c for b in space["barriers"] or [] for c in walled_off.get(b.strip().lower(), ())}
     return {
         r["space_id"]
         for r in conn.execute(
-            "select space_id, admission, barriers from space where space_id = any(%s) and kind = 'division'", (list(rooms),)
+            """select s.space_id, s.admission, s.barriers || array(
+                        select distinct p.barrier from space_member m join principal p using (principal_id)
+                        where m.space_id = s.space_id and p.barrier is not null) as barriers
+               from space s where s.space_id = any(%s) and s.kind = 'division'""",
+            (list(rooms),),
         ).fetchall()
         if ways_in
         and all(any(set(alt) <= way for alt in r["admission"] or []) for way in ways_in)
-        and set(r["barriers"] or []) <= set(space["barriers"] or [])
+        and all(walled_off.get(b.strip().lower(), set()) <= kept_out for b in r["barriers"])
     }
 
 
@@ -139,14 +147,19 @@ def acting_for_task(conn, task_id: str, tool: str) -> tuple[dict, Acting]:
     who = replace(who, labels=who.labels & permitted)
     members = conn.execute("select count(*) as n from space_member where space_id = %s", (space["space_id"],)).fetchone()["n"]
     alone = space["kind"] == "personal" and members == 1
-    off = disabled_tools_for_task(conn, task, space)
     asked = conn.execute(
-        """select m.message_id from message m join task t using (task_id) where t.root_task_id = %s""", (task["root_task_id"],)
+        """select m.message_id from message m join task t using (task_id)
+           where t.root_task_id = %s and m.kind = 'task'""",  # the index on message.task_id has only these
+        (task["root_task_id"],),
     ).fetchall()
     return task, Acting(
         reach=who if alone else _shared_reach(conn, space, who, min_epoch),
         alone=alone,
-        kinds=frozenset(k for k, (_, reads) in KINDS.items() if not reads or not any(tool_matches(p, reads) for p in off)),
+        kinds=frozenset(
+            k for k, (_, reads) in KINDS.items()
+            # A conversation gets the room's notes whatever its agent's tools are, as in ``memory_history_api``.
+            if not reads or check_tool_policy_allowed(conn, task, space, reads, check_scope=k != "note") is None
+        ),
         skip=frozenset(r["message_id"] for r in asked),
     )
 
@@ -157,14 +170,15 @@ def find_work(conn, acting: Acting, body: FindIn) -> tuple[dict, list[Read]]:
         acting.reach,
         SearchIn(
             q=body.query, kinds=sorted(acting.kinds), sort="newest" if body.newest else "best",
-            limit=min(50, body.limit + len(acting.skip)),
+            limit=min(50, body.limit + 1 + len(acting.skip)),
         ),
     )  # fmt: skip
     items, reads, more = [], [], False
     for source, found in out.groups:
         # Without its labels a hit can't be followed to where it is written next, so it isn't given out.
         hits = [h for h in found.hits if h.labels is not None and h.id not in acting.skip]
-        more = more or len(hits) > body.limit or found.next_offset is not None or found.next_key is not None
+        # A place to go on from can come from rows that were then left out, which a shared room mustn't hear of.
+        more = more or len(hits) > body.limit or (acting.alone and found.next_key is not None)
         for h in hits[: body.limit]:
             excerpt = out.ask.query.snippet(h.text, EXCERPT_CHARS)[0] if h.text else ""
             title = h.title or f"{KINDS[source.kind][0].capitalize()} from {'an agent' if h.author_id == AGENT else h.author_name}"
@@ -180,7 +194,7 @@ def find_work(conn, acting: Acting, body: FindIn) -> tuple[dict, list[Read]]:
                     "link": h.link,
                 }
             )
-            reads.append((h.id, sorted(h.labels), {"kind": "passage", "title": title, "text": excerpt or title}))
+            reads.append((h.id, sorted(h.labels), {"kind": "passage", "title": title, "text": excerpt or title, "from_space": h.space_id}))
     problems = out.problems if acting.alone else [SHARED_PROBLEM] * bool(out.problems)
     return {
         "items": items,
@@ -194,7 +208,7 @@ def find_work(conn, acting: Acting, body: FindIn) -> tuple[dict, list[Read]]:
 def needs_me(conn, acting: Acting) -> tuple[dict, list[Read]]:
     if not acting.alone:
         raise HTTPException(403, NOT_PRIVATE)
-    since, found = brief_lines(conn, acting.reach.principal_id, only=NEEDS)
+    since, found, failed = brief_lines(conn, acting.reach.principal_id, only=NEEDS)
     sections, labels = [], set()
     for _, title, lines in found:
         items = []
@@ -205,9 +219,10 @@ def needs_me(conn, acting: Acting) -> tuple[dict, list[Read]]:
                 labels |= x.labels
             items.append({"text": x.text if open_text else x.safe or x.text, "link": x.link, "at": x.at})
         sections.append({"title": title, "total": len(lines), "items": items})
-    text = "\n".join(f"{s['title']}: {i['text']}" for s in sections for i in s["items"]) or "Nothing is waiting."
+    text = "\n".join(f"{s['title']}: {i['text']}" for s in sections for i in s["items"]) or ("" if failed else "Nothing is waiting.")
     evidence = {"kind": "passage", "title": "What is waiting", "text": text[:4000]}
-    return {"sections": sections, "since": since}, [("needs_me", sorted(labels), evidence)]
+    reply = {"sections": sections, "since": since, "incomplete": failed, **({"note": UNCHECKED} if failed else {})}
+    return reply, [("needs_me", sorted(labels), evidence)]
 
 
 def build_platform_tools_router(db: Database) -> APIRouter:

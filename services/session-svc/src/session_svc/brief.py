@@ -316,7 +316,8 @@ def _today(conn, r: Reader) -> list[Line]:
     return sorted(out, key=lambda x: x.at or r.now)
 
 
-def _gather(conn, principal_id: str, now: datetime, only: tuple[str, ...] | None) -> tuple[Reader, list[tuple[str, str, list[Line]]]]:
+def _gather(conn, principal_id: str, now: datetime, only: tuple[str, ...] | None) -> tuple[Reader, list[tuple[str, str, list[Line]]], bool]:
+    """Who reads, (section, title, lines), and whether a section failed and is missing."""
     expire_wall_crossings(conn, principal_id=principal_id)
     expire_pending_approvals(conn)
     pref = preferences(conn, principal_id)
@@ -327,7 +328,7 @@ def _gather(conn, principal_id: str, now: datetime, only: tuple[str, ...] | None
     # Since the last brief, so Monday's covers the weekend; a day when there was none lately.
     since = last if last and last > now - timedelta(days=4) else now - timedelta(days=1)
     reader = Reader(principal_id, viewer_permitted(conn, principal_id), now, since, zone(pref))
-    sections = []
+    sections, failed = [], False
     for name, (_, title, fn) in sorted(_SECTIONS.items(), key=lambda kv: kv[1][0]):
         if only is not None and name not in only:
             continue
@@ -336,21 +337,22 @@ def _gather(conn, principal_id: str, now: datetime, only: tuple[str, ...] | None
                 lines = fn(conn, reader)
         except Exception:
             log.exception("brief section %s failed", name)
+            failed = True
             continue
         if lines:
             sections.append((name, title, lines))
-    return reader, sections
+    return reader, sections, failed
 
 
-def brief_lines(conn, principal_id: str, *, only: tuple[str, ...]) -> tuple[datetime, list[tuple[str, str, list[Line]]]]:
-    """Since when, and (section, title, lines) of the sections in ``only``: the brief before it is laid out."""
-    reader, sections = _gather(conn, principal_id, datetime.now(UTC), only)
-    return reader.since, sections
+def brief_lines(conn, principal_id: str, *, only: tuple[str, ...]) -> tuple[datetime, list[tuple[str, str, list[Line]]], bool]:
+    """Since when, and (section, title, lines) of the sections in ``only``, and whether one is missing."""
+    reader, sections, failed = _gather(conn, principal_id, datetime.now(UTC), only)
+    return reader.since, sections, failed
 
 
 def build_brief(conn, principal_id: str, *, now: datetime | None = None) -> dict[str, Any]:
     now = now or datetime.now(UTC)
-    reader, found = _gather(conn, principal_id, now, None)
+    reader, found, _ = _gather(conn, principal_id, now, None)
     sections = [
         {
             "id": name, "title": title, "total": len(lines),
