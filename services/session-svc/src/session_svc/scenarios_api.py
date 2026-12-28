@@ -773,9 +773,9 @@ class AgentScenarioUpdateIn(BaseModel):
 
 
 def room_for_new_calculator(
-    conn, space_id: str, person: str, *, own_document: bool, label_ids: Iterable[int] = ()
+    conn, space_id: str, person: str, doc: dict[str, Any], *, own_document: bool, label_ids: Iterable[int] = ()
 ) -> tuple[dict, dict, set[int], list[int]]:
-    """``(room, membership, labels they may read, the new calculator's labels)`` where ``person`` may make one, or 4xx.
+    """``(room, membership, labels they may read, the new calculator's labels)`` where ``person`` may make this one, or 4xx.
     ``own_document`` is one that doesn't come from an approved template, ``label_ids`` what it is itself based on."""
     from .calculator_library import require_calculators_enabled, require_user_authoring_enabled
 
@@ -785,25 +785,37 @@ def room_for_new_calculator(
         raise HTTPException(409, "this session is archived")
     if own_document:
         require_user_authoring_enabled(conn, person, space_id=space_id)
+    _scan_doc_dlp(conn, doc)
     lids = sorted({*_division_upload_labels(conn, space), *label_ids})
     if not label_set_readable(lids, mine):
         raise HTTPException(403, "you can't create a calculator in this space with your current access")
     return space, mem, mine, lids
 
 
-def copy_calculator(conn, art: dict, space_id: str, person: str, *, saved_by_name: str) -> dict:
-    """A copy of one saved version in another room, as the person's own new calculator. Its figures' sources belong to the
-    room it comes from and stay behind."""
-    space, _mem, _mine, lids = room_for_new_calculator(conn, space_id, person, own_document=True, label_ids=art["label_ids"] or [])
+def room_for_calculator_copy(conn, art: dict, space_id: str, person: str) -> tuple[dict, list[int], dict[str, Any]]:
+    """``(room, labels, document)`` of a copy of one saved version, or 4xx when it can't be made there. Its figures'
+    sources belong to the room it comes from and stay behind."""
     raw = json.loads(art["inline_content"])
     _strip_client_stamps(raw, strip_sources=True)
-    doc, _warnings = sm.normalise(raw, saved=True)
+    try:
+        doc, _warnings = sm.normalise(raw, saved=True)
+        sm.load(doc)
+    except sm.ScenarioProblems:  # which are, is for those who can open it to see
+        raise HTTPException(422, "this calculator has problems, so it can't be copied until it is opened and corrected") from None
+    space, _mem, _mine, lids = room_for_new_calculator(
+        conn, space_id, person, doc, own_document=True, label_ids=art["label_ids"] or []
+    )
+    return space, lids, doc
+
+
+def copy_calculator(conn, art: dict, space_id: str, person: str, *, saved_by_name: str) -> dict:
+    """A copy of one saved version in another room, as the person's own new calculator."""
+    space, lids, doc = room_for_calculator_copy(conn, art, space_id, person)
     stamp = _server_stamp(_principal(conn, person))
     for inp in doc.get("inputs") or []:
         inp["set_by"] = dict(stamp)
     for case in doc.get("cases") or []:
         case["by"] = dict(stamp)
-    _scan_doc_dlp(conn, doc)
     return _insert_scenario_version(
         conn, space=space, epoch=int(space["current_epoch"]), doc=doc, model=sm.load(doc), label_ids=lids,
         actor_id=person, actor_name=saved_by_name, uploaded_by=person,
@@ -909,7 +921,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
 
         with db.tx() as conn:
             space, mem, mine, lids = room_for_new_calculator(
-                conn, space_id, body.created_by, own_document=body.document is not None
+                conn, space_id, body.created_by, doc, own_document=body.document is not None
             )
             actor = _principal(conn, body.created_by)
             if body.document is not None:
@@ -919,7 +931,6 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 for case in doc.get("cases") or []:
                     case["by"] = dict(stamp)
             model = sm.load(doc)
-            _scan_doc_dlp(conn, doc)
             art = _insert_scenario_version(
                 conn,
                 space=space,

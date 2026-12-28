@@ -15,12 +15,11 @@ from conclave_labels import label_set_readable
 from conclave_policy import viewer_permitted
 
 from . import events
-from .approval_engine import can_decide_approval_stage
+from .approval_engine import can_decide_approval_stage, people_for
 from .helpers import _context_label_set
 from .jobs import periodic
 from .live import hub
 from .notify import notify, user_channel
-from .permissions import role_holders
 
 log = logging.getLogger("conclave.notifications")
 
@@ -232,30 +231,7 @@ def deciders(conn, a: dict) -> list[str]:
     """Everyone who may decide the approval's current stage."""
     stages, i = a["stages"] or [], int(a["current_stage"] or 0)
     stage = stages[i] if i < len(stages) else {}
-    role = stage.get("role", "requester")
-    if role == "requester":
-        ids = [a["approver"]]
-    elif role in ("peer", "space_member"):
-        ids = [
-            r["principal_id"]
-            for r in conn.execute(
-                "select principal_id from space_member where space_id = %s order by principal_id", (a["space_id"],)
-            ).fetchall()
-        ]
-    elif role == "access_role":
-        ids = role_holders(conn, stage["role_id"], stage.get("division_id"))
-    else:
-        ids = [
-            r["principal_id"]
-            for r in conn.execute(
-                """select distinct principal_id from principal_permission
-                   where permission = %s and scope_id in ('*', %s) order by 1""",
-                (
-                    "approvals.compliance" if role == "compliance" else "approvals.division",
-                    str(stage.get("division_id") or "*"),
-                ),
-            ).fetchall()
-        ]
+    ids = [a["approver"]] if stage.get("role", "requester") == "requester" else people_for(conn, stage, a["space_id"])
     return [p for p in ids if can_decide_approval_stage(conn, a, p)[0]][:MAX_DECIDERS]
 
 

@@ -45,7 +45,7 @@ from .grid_runs import (
     stop,
 )
 from .grid_tools import build_grid_tools_router
-from .helpers import _space
+from .helpers import _space, act_as
 from .live import hub
 from .question_sets_api import build_question_sets_router, set_labels
 from .uploads import _division_upload_labels, _room_file_min_epoch
@@ -261,7 +261,7 @@ def make_grid(
     set_ids: list[str] | None = None, label_ids: list[int] | None = None,
 ) -> dict:  # fmt: skip
     space, reader, labels = grid_room(conn, space_id, person, label_ids or [])
-    conn.execute("select set_config('conclave.actor', %s, true)", (person,))
+    act_as(conn, person)
     grid = conn.execute(
         """insert into grid (grid_id, space_id, epoch, label_ids, title, created_by)
            values (%s, %s, %s, %s, %s, %s) returning *""",

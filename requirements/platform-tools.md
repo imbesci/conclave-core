@@ -82,6 +82,9 @@ Various internal systems would call the same tools through MCP. Before that, it 
 - **A10** An agent makes a calculator or diagram here first and then copies it, so that the person can open exactly what will be copied. Sources of figures, comments and earlier versions stay in the original room.
 - **A11** If somebody joins a private room after the person confirmed, nothing is put there until they confirm again, since the card named who could see it.
 - **A12** At most 3 copies, 3 grids and 3 posts per request, like sessions.
+- **A13** Where a rule asks for another member's approval, that works only for something about that room itself, such as a grid there. Anything about another room is refused, since the approver would have to see it. It is also refused at once when nobody else could give an approval that a rule asks for.
+- **A14** Everybody who approves after the person, Compliance and division administrators included, must be allowed to read what the card includes, and no information barrier may stand between them and any of the rooms involved. Compliance's oversight of a division room doesn't extend to cards about other rooms.
+- **A15** A tool has to be on in the room it is asked in and in the room it is for. What is copied must also belong to a feature that is on in the room it comes from.
 - **A6** In a division room, Find my work covers that room and division rooms with the same or easier entry, because people who join later can read back. A room with members on one side of an information barrier is left out unless this room is set to the same side.
 - **A7** In a room linked to a Slack or Teams channel, it covers only that room, because Conclave doesn't know everyone who reads the channel.
 

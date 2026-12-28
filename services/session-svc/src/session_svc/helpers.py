@@ -272,6 +272,15 @@ def _admit(conn, space: dict, principal_id: str) -> None:
         )
 
 
+def act_as(conn, principal_id: str) -> None:
+    """Name who does this in the audit log. One that already says how they did it, such as through an agent, stays."""
+    conn.execute(
+        """select set_config('conclave.actor', %s, true)
+           where not starts_with(coalesce(current_setting('conclave.actor', true), ''), %s)""",
+        (principal_id, f"{principal_id} ("),
+    )
+
+
 def _event(conn, space_id: str, epoch: int, text: str, **extra: Any) -> None:
     conn.execute(
         "insert into message (message_id, space_id, epoch, author, kind, body) values (%s, %s, %s, 'system', 'event', %s)",

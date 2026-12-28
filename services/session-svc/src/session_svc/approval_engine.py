@@ -38,7 +38,7 @@ CONFIRM_TOOLS = frozenset({
     "conclave.start_session", "conclave.copy_to_room", "conclave.create_grid", "conclave.post_to_room",
 })  # fmt: skip
 # What the approval of one of them keeps from when it was asked, whatever is asked again later (``Proposal.summary``).
-KEPT = ("confirm", "plan", "elsewhere", "content_labels")
+KEPT = ("confirm", "plan", "elsewhere", "content_labels", "content_rooms")
 CONFIRMATION = {"policy_id": None, "name": "Your confirmation", "owner_tier": "platform"}
 
 
@@ -84,6 +84,11 @@ RULE_ASKS_MEMBER = (
     "A rule of that room asks for the approval of another of its members, which can only be given there. "
     "The person can do this in that room themselves."
 )
+RULE_ASKS_HERE = (
+    "A rule of this room asks for the approval of another of its members, and this isn't about this room, so nobody else "
+    "here may see what they would approve. The person can do it themselves."
+)
+IN_ROOM = ("peer", "space_member")  # steps that any other member of the room can take
 
 
 def _both_rules(here: dict[str, Any], there: dict[str, Any]) -> dict[str, Any]:
@@ -118,33 +123,58 @@ def person_first(tool: str, ev: dict[str, Any]) -> dict[str, Any]:
 
 def about_elsewhere(approval: dict) -> bool:
     """Whether others in the room may only know that an answer is awaited, not what it is about."""
-    return approval["tool"] in CONFIRM_TOOLS and (approval.get("summary") or {}).get("elsewhere", True)
+    return approval.get("tool") in CONFIRM_TOOLS and (approval.get("summary") or {}).get("elsewhere", True)
 
 
 def role_step_blocked(conn, approval: dict, stage: dict, principal_id: str, *, task: dict | None = None) -> str | None:
     """Why this person can't decide a step meant for a role: they must hold it there, and be allowed to read what it is about."""
     if principal_id not in role_holders(conn, str(stage.get("role_id") or ""), stage.get("division_id")):
         return f"stage requires the role {stage.get('role_name') or 'that was chosen for it'}"
-    from .helpers import _context_label_set, _space_barriers
-    from .viewer_access import visible_task
+    return content_blocked(conn, approval, principal_id, task=task)
+
+
+def confirmation_blocked(conn, approval: dict, principal_id: str, *, task: dict | None = None) -> str | None:
+    """Why this person can't take part in something the agent does for somebody else in Conclave. Other approvals have
+    rules of their own for who sees them."""
+    return content_blocked(conn, approval, principal_id, task=task) if approval.get("tool") in CONFIRM_TOOLS else None
+
+
+def content_blocked(conn, approval: dict, principal_id: str, *, task: dict | None = None) -> str | None:
+    """Why this person may not read what an approval is about: its labels, or an information barrier to the room it was
+    asked in, the room it is for, or a room that its content comes from."""
+    from .helpers import _context_label_set
+    from .viewer_access import room_scope, visible_task
 
     task = task or conn.execute("select * from task where task_id = %s", (approval["task_id"],)).fetchone()
-    shown = (approval.get("summary") or {}).get("content_labels") or []
+    summary = approval.get("summary") or {}
+    shown = summary.get("content_labels") or []
     if not label_set_readable({*_context_label_set(conn, task), *shown}, viewer_permitted(conn, principal_id)):
         return "this includes information you may not read"
-    try:
-        visible_task(conn, task["task_id"], principal_id)
-        return None  # already in the room, by whichever way in
-    except HTTPException:
-        pass
+    rooms = {task["space_id"], *(summary.get("content_rooms") or [])}
+    for space_id in sorted(rooms):
+        try:  # already in the room, by whichever way in
+            if space_id == task["space_id"]:
+                visible_task(conn, task["task_id"], principal_id)
+            else:
+                room_scope(conn, space_id, principal_id)
+        except HTTPException:
+            if _walled_off(conn, space_id, principal_id):
+                return "ethical barrier conflict prevents deciding this approval"
+    return None
+
+
+def _walled_off(conn, space_id: str, principal_id: str) -> bool:
+    """Whether an information barrier stands between this person and a room they aren't in."""
+    from .helpers import _space_barriers
+
+    space = conn.execute("select barriers from space where space_id = %s", (space_id,)).fetchone()
+    if not space:
+        return False
     person = conn.execute("select barrier from principal where principal_id = %s", (principal_id,)).fetchone()
     mine = (person["barrier"] or "").strip().lower()
-    declared = conn.execute("select barriers from space where space_id = %s", (task["space_id"],)).fetchone()["barriers"]
-    room = {str(b).strip().lower() for b in [*(declared or []), *_space_barriers(conn, task["space_id"])] if b}
+    room = {str(b).strip().lower() for b in [*(space["barriers"] or []), *_space_barriers(conn, space_id)] if b}
     pairs = barrier_conflicts(conn)
-    if any((mine, b) in pairs or (b, mine) in pairs for b in room):
-        return "ethical barrier conflict prevents deciding this approval"
-    return None
+    return any((mine, b) in pairs or (b, mine) in pairs for b in room)
 
 
 def _may_act(conn, principal_id: str) -> bool:
@@ -152,28 +182,56 @@ def _may_act(conn, principal_id: str) -> bool:
     return bool(row and row["can_act"])
 
 
+def people_for(conn, stage: dict, space_id: str) -> list[str]:
+    """Whoever a step is meant for by its kind alone; whether each may decide it is for ``can_decide_approval_stage``."""
+    role, scope = stage.get("role"), str(stage.get("division_id") or "*")
+    if role == "access_role":
+        return role_holders(conn, stage["role_id"], stage.get("division_id"))
+    if role in IN_ROOM:
+        rows = conn.execute("select principal_id from space_member where space_id = %s order by principal_id", (space_id,))
+    else:
+        rows = conn.execute(
+            "select distinct principal_id from principal_permission where permission = %s and scope_id in ('*', %s) order by 1",
+            ("approvals.compliance" if role == "compliance" else "approvals.division", scope),
+        )
+    return [r["principal_id"] for r in rows.fetchall()]
+
+
 def nobody_for(conn, approval: dict, *, task: dict) -> str | None:
-    """What to tell the person when the open steps meant for a role can't all be decided by different people."""
+    """What to tell the person when the open steps after theirs can't all be decided by different people.
+
+    Looks at the steps meant for a role, and at every step of what an agent does for somebody in Conclave.
+    """
     stages, approver = approval.get("stages") or [], approval["approver"]
     used = {s["decided_by"] for s in stages if s.get("decided_by")}
     open_steps = [s for s in stages if s.get("status") != "approved"]
-    steps = [s for s in open_steps if s["role"] == "access_role"]
+    every = approval.get("tool") in CONFIRM_TOOLS
+    steps = [s for s in open_steps if s["role"] == "access_role" or (every and s["role"] != "requester")]
     if not steps:
         return None
     # A run without a person needs somebody who may authorize actions: whoever decides its first step that isn't Compliance's.
     service = conn.execute("select is_service from principal where principal_id = %s", (task["requested_by"],)).fetchone()
-    first = next(s for s in open_steps if s["role"] != "compliance")
+    first = next((s for s in open_steps if s["role"] != "compliance"), None)
     able: list[set[str]] = []
     for s in steps:
         must_act = service["is_service"] and not approval.get("authorized_by") and s is first
         people: set[str] = set()
-        for p in role_holders(conn, s["role_id"], s.get("division_id")):
-            if must_act and not _may_act(conn, p):
+        for p in people_for(conn, s, task["space_id"]):
+            if p == approver or p in used or (must_act and not _may_act(conn, p)):
                 continue
-            if p != approver and p not in used and role_step_blocked(conn, approval, s, p, task=task) is None:
+            if s["role"] == "access_role":
+                able_to = role_step_blocked(conn, approval, s, p, task=task) is None
+            else:
+                able_to = can_decide_approval_stage(conn, {**approval, "stages": [s], "current_stage": 0}, p)[0]
+            if able_to:
                 people.add(p)
                 if len(people) == len(steps):  # enough, whoever takes the other steps
                     break
+        if not people and s["role"] != "access_role":
+            return (
+                f"This also needs approval from {step_by(s)}, and there is nobody else who can give it and may read it. "
+                "Nothing was done."
+            )
         if not people:
             return (
                 f"This also needs approval from somebody else with the role {s['role_name']}, and nobody who may read it "
@@ -181,7 +239,7 @@ def nobody_for(conn, approval: dict, *, task: dict) -> str | None:
             )
         able.append(people)
     if any(len(set().union(*some)) < n for n in range(2, len(able) + 1) for some in combinations(able, n)):
-        return "This needs approval from more people than hold the roles it asks for. Nothing was done."
+        return "This needs approval from more people than can give the approvals it asks for. Nothing was done."
     return None
 
 
@@ -651,6 +709,10 @@ def can_decide_approval_stage(conn, approval: dict, principal_id: str) -> tuple[
             False,
             "separation of duties: second-stage approver must differ from requester and prior approvers",
         )
+    if role in IN_ROOM and about_elsewhere(approval):
+        return False, "this isn't about this space, so its members can't decide it"
+    if role != "access_role" and (blocked := confirmation_blocked(conn, approval, principal_id)):
+        return False, blocked
     if role == "space_member":
         if not p.get("can_act", False):
             return False, "your account does not have permission to authorize actions"
@@ -1118,9 +1180,11 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 there = evaluate_approval_policies(
                     conn, space=target, tool=body.tool, label_ids=about, untrusted_data_read=untrusted, args=canon
                 )
-                if any(s["role"] in ("peer", "space_member") for s in there["stages"]):
+                if any(s["role"] in IN_ROOM for s in there["stages"]):
                     return {"status": "declined", "reason": RULE_ASKS_MEMBER}
                 ev = _both_rules(ev, there)
+            if proposal and proposal["elsewhere"] and any(s["role"] in IN_ROOM for s in ev["stages"]):
+                return {"status": "declined", "reason": RULE_ASKS_HERE}
             if requester.get("is_service"):
                 if not wf:
                     if not ev["required"]:

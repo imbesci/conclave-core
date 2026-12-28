@@ -4,7 +4,10 @@ make it themselves, only as shown on the card, and never where somebody may not 
 from __future__ import annotations
 
 import json
+import threading
+import time
 import uuid
+from contextlib import contextmanager
 
 import pytest
 from conftest import ok
@@ -48,6 +51,57 @@ class Maker(Desk):
     def calculator(self, room: str, title: str = "Falcon model") -> str:
         body = {"created_by": self.id("ivy"), "document": _simple_doc(title)}
         return ok(self.s.post(f"/v1/spaces/{room}/scenarios", json=body), 201)["scenario_id"]
+
+    @contextmanager
+    def rule(self, tool: str, *stages: dict, room: str | None = None):
+        """A rule of the firm that asks for these steps, everywhere or in one room, while it lasts."""
+        body = {"actor": "system", "name": f"Rule {uuid.uuid4().hex[:6]}", "owner_tier": "platform", "tool_pattern": tool, "stages": list(stages)}
+        made = ok(self.s.post("/v1/approval-policies", json=body))["policy_id"]
+        self.f.sql("update approval_policy set space_id = %s where policy_id = %s", room, made)
+        try:
+            yield
+        finally:
+            self.f.sql("delete from approval_policy where policy_id = %s", made)
+
+    @contextmanager
+    def off(self, feature: str, room: str):
+        """A feature that is off in one room only."""
+        from session_svc.features import ensure_feature_catalog
+
+        with self.tx() as conn:
+            ensure_feature_catalog(conn)
+        rid = f"ffr_{uuid.uuid4().hex[:8]}"
+        self.f.sql(
+            "insert into feature_flag_rule (rule_id, feature_key, scope_kind, scope_id, effect) values (%s, %s, 'space', %s, 'deny')",
+            rid, feature, room,
+        )
+        try:
+            yield
+        finally:
+            self.f.sql("delete from feature_flag_rule where rule_id = %s", rid)
+
+    def give(self, who: str) -> dict:
+        """A role of the firm's own for one person, as an approval step."""
+        role = f"r{uuid.uuid4().hex[:6]}"
+        self.f.sql("insert into access_role (role_id, name) values (%s, %s)", role, f"Head {role}")
+        self.f.sql("insert into access_role_member values (%s, %s, '*', 'system')", self.id(who), role)
+        return {"role": "access_role", "role_id": role}
+
+    def decide_as_if_first_step_done(self, approval: str, role: str) -> None:
+        """An approval as it stood before such a step was refused: the person confirmed, and ``role`` is next."""
+        self.f.sql(
+            """update approval set current_stage = 1, stages = jsonb_set(stages, '{0,status}', '"approved"')
+                 || jsonb_build_array(jsonb_build_object('stage', 2, 'role', %s::text, 'status', 'pending'))
+               where approval_id = %s""",
+            role, approval,
+        )
+
+    def told(self, approval: str) -> set[str]:
+        """Who is notified that an approval waits."""
+        from session_svc.notify_events import deciders, load_approval
+
+        with self.tx() as conn:
+            return set(deciders(conn, load_approval(conn, approval)))
 
     def grids(self, room: str, who: str) -> list[dict]:
         return ok(self.s.get("/v1/grids", params={"viewer": self.id(who), "space_id": room}))
@@ -217,7 +271,7 @@ def test_a_grid_that_cannot_be_made_is_refused_with_the_reason(m):
     base = {"title": "T", "questions": [LAW]}
     for n, (args, why) in enumerate((
         ({**base, "room": empty}, "no files"), ({**base, "room": room}, "no files"),
-        ({**base, "room": room, "files": ["Old.pdf"]}, "upload it again"), ({**base, "room": room, "files": ["Gone.pdf"]}, "Gone.pdf"),
+        ({**base, "room": room, "files": ["Old.pdf"]}, "can't read Old.pdf, uploaded before"), ({**base, "room": room, "files": ["Gone.pdf"]}, "Gone.pdf"),
         ({"title": "T", "questions": [], "room": room}, "questions"),
         ({"title": "T", "questions": [{**LAW, "answer_type": "choice"}], "room": room}, "at least two choices"),
     )):  # fmt: skip
@@ -367,3 +421,296 @@ def test_somebody_senior_has_to_be_allowed_to_read_what_is_moved(m):
         m.done(task)
     finally:
         m.f.sql("delete from approval_policy where policy_id = %s", rule["policy_id"])
+
+
+# ---------------------------------------------------------------- who else sees or decides
+def test_members_of_the_room_it_was_asked_in_never_approve_what_is_elsewhere(m):
+    deal = m.make_room("Elsewhere", "ivy", "kim")
+    task, args = m.run(m.shared), {"room": deal, "text": "Leopard terms"}
+    for role in ("peer", "space_member"):
+        with m.rule(POST, {"role": role}, room=m.shared):
+            out = m.ask(task, POST, args, role)
+            assert out["status"] == "declined" and "isn't about this room" in out["reason"], role
+    # One that was asked before this was refused is shown to nobody there either.
+    aid = m.ask(task, POST, args)["approval_id"]
+    m.decide_as_if_first_step_done(aid, "peer")
+    assert m.told(aid) == set() and aid not in m.inbox("joe")
+    assert m.read(aid, "joe").status_code == 403
+    m.decide(aid, "joe", status=403)
+    m.done(task)
+
+
+def test_a_member_may_approve_a_grid_here_that_they_may_read(m):
+    room = m.make_room("Peers", "ivy", "joe")
+    m.f.upload(room, m.id("ivy"), "Lease.pdf")
+    task, args = m.run(room), {"title": "Lease terms", "questions": [LAW]}
+    with m.rule(GRID, {"role": "peer"}, room=room):
+        aid = m.ask(task, GRID, args)["approval_id"]
+        m.decide(aid)
+        assert m.told(aid) == {m.id("joe")} and m.read(aid, "joe").status_code == 200
+        labels = "update approval set summary = jsonb_set(summary, '{content_labels}', %s::jsonb) where approval_id = %s"
+        m.f.sql(labels, json.dumps([m.label]), aid)
+        assert m.told(aid) == set() and m.read(aid, "joe").status_code == 403
+        m.decide(aid, "joe", status=403)
+        m.f.sql(labels, "[]", aid)
+        assert m.decide(aid, "joe")["status"] == "approved"
+        m.make(task, GRID, args)
+    m.done(task)
+
+
+def test_a_step_that_nobody_else_can_take_is_refused_at_once(m):
+    room = m.make_room("Only Ivy", "ivy")
+    m.f.upload(room, m.id("ivy"), "Lease.pdf")
+    task, args = m.run(room), {"title": "Lease terms", "questions": [LAW]}
+    for role in ("peer", "space_member"):
+        with m.rule(GRID, {"role": role}, room=room):
+            out = m.ask(task, GRID, args, role)
+            assert out["status"] == "declined" and "another member of the room" in out["reason"] and "Nothing was done" in out["reason"]
+    assert m.f.sql("select 1 from approval where task_id = %s", task) == []
+    with m.rule("conclave.start_session", {"role": "peer"}, room=room):
+        assert m.ask(task, "conclave.start_session", {"title": "T", "brief": "b"}, "s")["status"] == "declined"
+    m.done(task)
+
+
+def test_a_barrier_to_any_room_involved_keeps_an_approver_out(m):
+    source, target = m.make_room("Barrier source", "ivy", "kim"), m.make_room("Barrier target", "ivy", "kim")
+    calc, answer = m.calculator(source), m.say("Zebra closes on Friday", room=source, kind="agent")
+    task = m.run()
+    asks = ((COPY, {"item": calc, "room": target}), (POST, {"room": target, "answer": answer}))
+    with m.rule("conclave.*", m.give("lee")):
+        for tool, args in asks:
+            for n, walled in enumerate((source, target)):
+                wall = "update space set barriers = %s where space_id = %s"
+                m.f.sql(wall, ["private"], walled)
+                assert "holds that role" in m.ask(task, tool, args, f"no{n}")["reason"], (tool, walled)
+                m.f.sql(wall, [], walled)
+                aid = m.ask(task, tool, args, f"yes{n}")["approval_id"]
+                m.decide(aid)
+                assert m.read(aid, "lee").status_code == 200 and m.told(aid) == {m.id("lee")}
+                m.f.sql(wall, ["private"], walled)
+                assert m.read(aid, "lee").status_code == 403 and m.told(aid) == set()
+                m.decide(aid, "lee", status=403)
+                m.f.sql(wall, [], walled)
+                m.decide(aid, "lee", allow=False)
+    m.done(task)
+
+
+def test_oversight_of_a_division_ends_at_what_is_about_another_room(m, senior_room):
+    room, *_ = senior_room
+    private = m.make_room("Private deal", "ivy", "kim")
+    task = m.run(room)
+    away = m.ask(task, "conclave.start_session", {"title": "Zebra", "brief": "Leopard"}, "s")["approval_id"]
+    m.f.upload(room, m.id("ivy"), "Lease.pdf")
+    here = m.ask(task, GRID, {"title": "Lease terms", "questions": [LAW]})["approval_id"]
+    assert m.read(here, "eve").status_code == 200, "Compliance oversees the division room itself"
+    assert m.read(away, "eve").status_code == 403
+    run = ok(m.s.get(f"/v1/tasks/{task}/details", params={"viewer": m.id("kim")}))
+    assert "leopard" not in json.dumps(run, default=str).lower()
+    # Asked to approve, Compliance and a division's administrators see it if they may read what it includes.
+    calc = m.calculator(private)
+    div = m.f.sql("select division_id from space where space_id = %s", room)[0]["division_id"]
+    m.f.role(m.id("lee"), "division_admin", div)
+    for who, step in (("eve", {"role": "compliance"}), ("lee", {"role": "division_admin", "division_id": div})):
+        with m.rule(COPY, step):
+            args = {"item": calc, "room": room}
+            aid = m.ask(task, COPY, args, who)["approval_id"]
+            m.decide(aid)
+            assert m.read(aid, who).status_code == 200 and m.id(who) in m.told(aid)
+            labels = "update approval set summary = jsonb_set(summary, '{content_labels}', %s::jsonb) where approval_id = %s"
+            wall = "update space set barriers = %s where space_id = %s"
+            for change, there, back, where in ((labels, f"[{m.label}]", "[]", aid), (wall, ["private"], [], private)):
+                m.f.sql(change, there, where)
+                assert m.read(aid, who).status_code == 403 and m.id(who) not in m.told(aid) and aid not in m.inbox(who), (who, change)
+                m.decide(aid, who, status=403)
+                m.f.sql(change, back, where)
+            m.decide(aid, who, allow=False)
+    m.done(task)
+
+
+# ---------------------------------------------------------------- switches of the rooms involved
+def test_what_is_off_in_the_room_it_is_for_or_comes_from_is_refused(m):
+    source, target = m.make_room("Switch source", "ivy", "joe"), m.make_room("Switch target", "ivy", "joe")
+    calc = m.calculator(source)
+    diagram = ok(m.s.post(f"/v1/spaces/{source}/diagrams", json={"created_by": m.id("ivy"), "title": "Structure"}), 201)["diagram_id"]
+    m.f.upload(target, m.id("ivy"), "Lease.pdf")
+    task = m.run()
+    copy_calc, copy_diagram = {"item": calc, "room": target}, {"item": diagram, "room": target}
+    grid, post = {"title": "T", "questions": [LAW], "room": target}, {"room": target, "text": "x"}
+    for n, (feature, room, tool, args) in enumerate((
+        ("calculators", source, COPY, copy_calc), ("calculators", target, COPY, copy_calc),
+        ("diagrams", source, COPY, copy_diagram), ("diagrams", target, COPY, copy_diagram),
+        ("platform_tools.copy_to_room", target, COPY, copy_calc), ("platform_tools.create_grid", target, GRID, grid),
+        ("platform_tools.post_to_room", target, POST, post), ("platform_tools", target, POST, post), ("data_rooms", target, GRID, grid),
+    )):  # fmt: skip
+        with m.off(feature, room):
+            out = m.ask(task, tool, args, f"off{n}")
+            assert out["status"] == "declined" and ("turned off" in out["reason"] or "disabled" in out["reason"]), (feature, room, out)
+    # Turned off after it was confirmed.
+    m.decide(m.ask(task, COPY, copy_diagram)["approval_id"])
+    with m.off("diagrams", target):
+        m.make(task, COPY, copy_diagram, status=403)
+        made = m.s.post(f"/v1/spaces/{target}/diagrams", json={"created_by": m.id("ivy"), "title": "By hand"})
+        assert made.status_code == 403
+    m.make(task, COPY, copy_diagram)
+    m.done(task)
+
+
+# ---------------------------------------------------------------- what the agent and the card say
+def test_a_refusal_names_no_files_that_people_here_may_not_know(m):
+    deal = m.make_room("Old files", "ivy", "joe")
+    for name in ("Zebra one.pdf", "Zebra two.pdf"):
+        m.f.upload(deal, m.id("ivy"), name)
+    m.add_member(deal, "kim")
+    base = {"title": "T", "questions": [LAW], "room": deal}
+    task, private, there = m.run(m.shared), m.run(), m.run(deal)
+    assert "can't read 2 of those files" in m.ask(task, GRID, {**base, "files": ["*"]})["reason"]
+    some = m.ask(task, GRID, {**base, "files": ["*", "zebra ONE.pdf"]}, "c2")["reason"]
+    assert "Zebra one.pdf and 1 more of those files" in some and "two" not in some
+    for run in (private, there):
+        assert "Zebra one.pdf" in m.ask(run, GRID, {**base, "files": ["*"]})["reason"]
+    m.f.sql("update artifact set label_ids = %s where space_id = %s and name = 'Zebra two.pdf'", [m.label], deal)
+    assert "two" not in m.ask(there, GRID, {**base, "files": ["*"]}, "c2")["reason"], "Joe may not read that one"
+    m.done(task, private, there)
+
+
+def test_only_a_star_stands_for_other_characters(m):
+    room = m.make_room("Patterns", "ivy")
+    for name in ("Terms [v2].pdf", "Terms v.pdf", "Why?.pdf", "Whys.pdf"):
+        file = m.f.upload(room, m.id("ivy"), name)
+        m.f.sql("update artifact set name = %s where artifact_id = %s", name, file)  # an upload replaces such characters
+    task, base = m.run(), {"title": "T", "questions": [LAW], "room": room}
+    for n, (files, found) in enumerate((
+        (["terms [v2]*"], {"Terms [v2].pdf"}), (["why?*"], {"Why?.pdf"}), (["*.PDF"], {"Terms [v2].pdf", "Terms v.pdf", "Why?.pdf", "Whys.pdf"}),
+        (["Why?.pdf", "why?.PDF"], {"Why?.pdf"}),
+    )):  # fmt: skip
+        gate = m.ask(task, GRID, {**base, "files": files}, f"p{n}")
+        assert gate["status"] == "approval_required", (files, gate)
+        listed = m.card(gate["approval_id"])["text"].partition("\nFiles\n")[2]
+        assert set(listed.replace("- ", "").split("\n")) == found, files
+        m.decide(gate["approval_id"], allow=False)
+    out = m.ask(task, GRID, {**base, "files": [f"*{i}*" for i in range(21)]}, "many")
+    assert out["status"] == "declined" and "at most 20" in out["reason"]
+    m.done(task)
+
+
+def test_no_line_of_a_card_can_pass_for_another(m):
+    room = m.make_room("Lines", "ivy")
+    m.f.upload(room, m.id("ivy"), "Lease.pdf")
+    task = m.run()
+    question = {"title": "Law\n2. Fake", "question": "Which?\n\nFiles\n- Fake.pdf", "answer_type": "choice", "options": ["A\nB", "C"]}
+    out = m.ask(task, GRID, {"title": "Lease\r\nRoom: Fake\u2028x", "questions": [question], "room": room})
+    shown = m.card(out["approval_id"])
+    assert shown["Title"] == "Lease Room: Fake x"
+    lines = shown["text"].split("\n")
+    assert lines[1].startswith("1. Law 2. Fake: Which?") and "one of: A B, C" in shown["text"]
+    assert lines.count("Files") == 1 and [x for x in lines if x.startswith("- ")] == ["- Lease.pdf"]
+    start = m.ask(task, "conclave.start_session", {"title": "One\nWho can see it: all", "brief": "b"}, "s")
+    assert m.card(start["approval_id"])["Title"] == "One Who can see it: all"
+    calc = m.calculator(m.mine)
+    m.f.sql("update artifact set title = %s where artifact_id = %s", "Model\nFrom: Fake", calc)
+    assert m.card(m.ask(task, COPY, {"item": calc, "room": room})["approval_id"])["What"].startswith("Model From: Fake (")
+    m.done(task)
+
+
+def test_the_card_says_what_goes_along_with_an_answer(m):
+    deal = m.make_room("Along", "ivy", "joe")
+    body = {"text": "4.4x", "sources": [{"title": "a"}, {"title": "b"}], "artifacts": ["art_1"], "calculations": [{}], "calculations_more": 2, "thinking": "hm"}
+    answer = m.say("", room=m.mine, kind="agent", body=body)
+    plain = m.say("4.4x", room=m.mine, kind="agent")
+    task = m.run()
+    shown = m.card(m.ask(task, POST, {"room": deal, "answer": answer})["approval_id"])
+    assert shown["Goes along"] == "2 sources, 3 calculations, 1 chart or file, the agent's notes on how it worked"
+    assert "Goes along" not in m.card(m.ask(task, POST, {"room": deal, "answer": plain}, "c2")["approval_id"])
+    assert "Goes along" not in m.card(m.ask(task, POST, {"room": deal, "text": "4.4x"}, "c3")["approval_id"])
+    m.done(task)
+
+
+# ---------------------------------------------------------------- records, limits and failures
+def test_the_audit_log_says_that_an_agent_did_it(m):
+    room = m.make_room("Audited", "ivy")
+    m.f.upload(room, m.id("ivy"), "Lease.pdf")
+    task = m.run()
+    grid = m.confirmed(task, GRID, {"title": "T", "questions": [LAW], "room": room})["link"].rpartition("/")[2]
+    copy = m.confirmed(task, COPY, {"item": m.calculator(m.mine), "room": room}, "c2")["link"].rpartition("/")[2]
+    for made in (grid, copy):
+        logged = m.f.sql("select record from audit_event where record_id = %s and op ilike 'insert'", made)
+        assert logged and f"{m.id('ivy')} (through an agent)" in json.dumps(logged[0]["record"]), made
+    by_hand = m.calculator(room)
+    assert "through an agent" not in json.dumps(m.f.sql("select record from audit_event where record_id = %s", by_hand), default=str)
+    m.done(task)
+
+
+def test_shared_on_by_hand_it_no_longer_says_through_an_agent(m):
+    deal = m.make_room("Handed", "ivy", "joe")
+    task = m.run()
+    post = m.confirmed(task, POST, {"room": deal, "text": "4.4x"})["link"].rpartition("/")[2]
+    again = ok(m.s.post(f"/v1/messages/{post}/share", json={"target_space_id": m.shared, "shared_by": m.id("joe")}))["message_id"]
+    bodies = {r["message_id"]: r["body"] for r in m.f.sql("select message_id, body from message where message_id = any(%s)", [post, again])}
+    assert bodies[post]["by_agent"] is True and "by_agent" not in bodies[again]
+    m.done(task)
+
+
+def test_cards_that_ran_out_of_time_do_not_count(m):
+    deal = m.make_room("Lapsed", "ivy")
+    task = m.run()
+    for i in range(3):
+        m.ask(task, POST, {"room": deal, "text": "x"}, f"c{i}")
+    assert m.ask(task, POST, {"room": deal, "text": "x"}, "c3")["status"] == "declined"
+    m.f.sql("update approval set expires_at = now() - interval '1 minute' where task_id = %s", task)
+    assert m.ask(task, POST, {"room": deal, "text": "x"}, "c3")["status"] == "approval_required"
+    m.done(task)
+
+
+def test_an_item_with_problems_is_refused_before_anybody_is_asked(m):
+    deal = m.make_room("Broken", "ivy")
+    calc = m.calculator(m.mine)
+    diagram = ok(m.s.post(f"/v1/spaces/{m.mine}/diagrams", json={"created_by": m.id("ivy"), "title": "D"}), 201)["diagram_id"]
+    task = m.run()
+    for item, broken in ((calc, {"title": "Zebra", "inputs": [], "formulas": [{"id": "x", "expr": "leopard +"}]}), (diagram, {"elements": "x"})):
+        args = {"item": item, "room": deal}
+        m.decide(m.ask(task, COPY, args, item)["approval_id"])
+        m.f.sql("update artifact set inline_content = %s where artifact_id = %s", json.dumps(broken), item)
+        assert "has problems" in m.make(task, COPY, args, item, status=422)["detail"]
+        out = m.ask(task, COPY, args, f"{item}2")
+        assert out["status"] == "declined" and "has problems" in out["reason"] and "leopard" not in out["reason"].lower()
+    m.done(task)
+
+
+def test_one_call_makes_one_thing(m):
+    deal = m.make_room("One call", "ivy")
+    calc, task = m.calculator(m.mine), m.run()
+    post, copy = {"room": deal, "text": "x"}, {"item": calc, "room": deal}
+    for tool, args in ((POST, post), (COPY, copy)):
+        m.decide(m.ask(task, tool, args)["approval_id"])
+    m.make(task, POST, post)
+    assert "call_id" in m.make(task, COPY, copy, status=409)["detail"]
+    m.done(task)
+
+
+@pytest.mark.parametrize(("path", "doc"), [("scenarios", _simple_doc("AKIAIOSFODNN7EXAMPLE")), ("diagrams", {"title": "AKIAIOSFODNN7EXAMPLE", "elements": []})])
+def test_making_one_by_hand_scans_it_before_looking_at_access(m, monkeypatch, path, doc):
+    from session_svc import diagrams_api, scenarios_api
+
+    api = scenarios_api if path == "scenarios" else diagrams_api
+    monkeypatch.setattr(api, "_division_upload_labels", lambda _conn, _space: [m.label])
+    body = {"created_by": m.id("joe"), "document": doc}
+    assert m.s.post(f"/v1/spaces/{m.shared}/{path}", json=body).status_code == 400
+    body["document"] = {**doc, "title": "Fine"}
+    assert m.s.post(f"/v1/spaces/{m.shared}/{path}", json=body).status_code == 403
+
+
+def test_somebody_joining_just_then_is_waited_for_and_noticed(m):
+    room = m.make_room("Race", "ivy")
+    task, args = m.run(), {"room": room, "text": "Leopard"}
+    m.decide(m.ask(task, POST, args)["approval_id"])
+    out = {}
+    with m.tx() as conn:  # Kim is being added, which holds the room
+        conn.execute("select 1 from space where space_id = %s for update", (room,))
+        conn.execute("insert into space_member (space_id, principal_id, joined_epoch) values (%s, %s, 2)", (room, m.id("kim")))
+        posting = threading.Thread(target=lambda: out.update(m.make(task, POST, args, status=409)))
+        posting.start()
+        time.sleep(0.5)
+        assert posting.is_alive()
+    posting.join(20)
+    assert "somebody joined" in out["detail"]
+    m.done(task)

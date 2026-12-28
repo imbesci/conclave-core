@@ -759,25 +759,39 @@ class AgentDiagramUpdateIn(BaseModel):
 
 
 def room_for_new_diagram(
-    conn, space_id: str, person: str, *, label_ids: Iterable[int] = ()
-) -> tuple[dict, dict, set[int], list[int]]:
-    """``(room, membership, labels they may read, the new diagram's labels)`` where ``person`` may make one, or 4xx."""
+    conn, space_id: str, person: str, doc: dict[str, Any], *, label_ids: Iterable[int] = (), raw_input: Any = None,
+    extra: tuple[str, ...] = (),
+) -> tuple[dict, dict, set[int], list[int]]:  # fmt: skip
+    """``(room, membership, labels they may read, the new diagram's labels)`` where ``person`` may make this one, or 4xx."""
+    from .features import is_feature_enabled
+
     space, mem, mine = _require_viewer_space(conn, space_id, person)
+    if not is_feature_enabled(conn, "diagrams", person, space_id=space_id):
+        raise HTTPException(403, "Diagrams are disabled by feature flag policy.")
     if space.get("archived_at") is not None:
         raise HTTPException(409, "this session is archived")
+    _scan_diagram_dlp(conn, raw_input=raw_input, doc=doc, extra=extra)
     lids = sorted({*_division_upload_labels(conn, space), *label_ids})
     if not label_set_readable(lids, mine):
         raise HTTPException(403, "you can't create a diagram in this space with your current access")
     return space, mem, mine, lids
 
 
+def room_for_diagram_copy(conn, art: dict, space_id: str, person: str) -> tuple[dict, list[int], dict[str, Any]]:
+    """``(room, labels, document)`` of a copy of one saved version, or 4xx when it can't be made there."""
+    try:
+        doc, _warnings = dm.normalize_document(
+            json.loads(art["inline_content"]), fallback_title=art["title"] or "Untitled diagram", strip_deleted=True
+        )
+    except dm.DiagramProblems:  # which are, is for those who can open it to see
+        raise HTTPException(422, "this diagram has problems, so it can't be copied until it is opened and corrected") from None
+    space, _mem, _mine, lids = room_for_new_diagram(conn, space_id, person, doc, label_ids=art["label_ids"] or [])
+    return space, lids, doc
+
+
 def copy_diagram(conn, art: dict, space_id: str, person: str, *, saved_by_name: str) -> dict:
     """A copy of one saved version in another room, as the person's own new diagram, without its comments."""
-    space, _mem, _mine, lids = room_for_new_diagram(conn, space_id, person, label_ids=art["label_ids"] or [])
-    doc, _warnings = dm.normalize_document(
-        json.loads(art["inline_content"]), fallback_title=art["title"] or "Untitled diagram", strip_deleted=True
-    )
-    _scan_diagram_dlp(conn, raw_input=None, doc=doc, extra=())
+    space, lids, doc = room_for_diagram_copy(conn, art, space_id, person)
     return _insert_diagram_version(
         conn, space=space, epoch=int(space["current_epoch"]), doc=doc, label_ids=lids, actor_id=person,
         actor_name=saved_by_name, uploaded_by=person,
@@ -880,14 +894,11 @@ def build_diagrams_router(db: Database) -> APIRouter:
             raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
 
         with db.tx() as conn:
-            space, mem, mine, lids = room_for_new_diagram(conn, space_id, body.created_by)
-            actor = _principal(conn, body.created_by)
-            _scan_diagram_dlp(
-                conn,
-                raw_input=body.document,
-                doc=doc,
+            space, mem, mine, lids = room_for_new_diagram(
+                conn, space_id, body.created_by, doc, raw_input=body.document,
                 extra=(body.title or "", body.description or ""),
-            )
+            )  # fmt: skip
+            actor = _principal(conn, body.created_by)
             art = _insert_diagram_version(
                 conn,
                 space=space,

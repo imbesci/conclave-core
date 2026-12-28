@@ -270,6 +270,7 @@ def share_answer(conn, message_id: str, shared_by: str, target_space_id: str, ab
             "playbook_name",
             "playbook_diff",
             "material_change",
+            "by_agent",  # how that message came there, not this copy
         }
     }
     new_body = {

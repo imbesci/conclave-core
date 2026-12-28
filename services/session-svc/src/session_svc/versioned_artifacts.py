@@ -15,6 +15,7 @@ from conclave_labels import label_set_readable
 from conclave_service import new_id
 from fastapi import HTTPException
 
+from .helpers import act_as
 from .live import hub
 from .stored_files import MAX_CHUNK_CHARS, clean_name
 from .viewer_access import own_rooms_scope
@@ -212,7 +213,7 @@ def insert_inline_artifact_row(
     chunks_text: str,
 ) -> dict[str, Any]:
     uri = f"inline://{space_id}/e{epoch}/{artifact_id}"
-    conn.execute("select set_config('conclave.actor', %s, true)", (actor_id,))
+    act_as(conn, actor_id)
     row = conn.execute(
         """
         insert into artifact (

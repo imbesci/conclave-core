@@ -16,16 +16,18 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Annotated, Any
 
+from conclave_contracts import tool_matches
 from conclave_db import Database
 from conclave_labels import label_set_readable
 from conclave_service import new_id
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, ValidationError
 
 from .approval_engine import call_digest
 from .artifacts_api import _scan_inline_dlp
-from .diagrams_api import DIAGRAM_KIND, copy_diagram, room_for_new_diagram
+from .diagrams_api import DIAGRAM_KIND, copy_diagram, room_for_diagram_copy
 from .epochs import epoch_info
+from .features import disabled_tools_for_task, is_feature_enabled
 from .grid_questions import AnswerType, Question
 from .grid_read import MAX_COLUMNS, MAX_ROWS
 from .grid_runs import readable_by_space
@@ -35,7 +37,7 @@ from .live import hub
 from .messages_api import share_answer, shareable_answer
 from .platform_tools import SERVER, check_person, is_alone
 from .room_files import AgentsOrCoreCaller, log_reads
-from .scenarios_api import SCENARIO_KIND, copy_calculator, room_for_new_calculator
+from .scenarios_api import SCENARIO_KIND, copy_calculator, room_for_calculator_copy
 from .search_sources import Viewer
 from .spaces_api import open_personal_session
 from .tasks_api import start_chat_run
@@ -48,13 +50,21 @@ GRID, POST = f"{SERVER}.create_grid", f"{SERVER}.post_to_room"
 MAX_EACH = 3  # of each kind, from one request
 MAX_TITLE, MAX_BRIEF, MAX_POST = 120, 8000, 8000
 NAMES_SHOWN = 6
+MAX_PATTERNS = 20  # each is held against every file of the room
 
 NO_ROOM = "none of this person's open rooms has that name or link"
 NOT_THERE = "this includes information that this person can't take into a session of their own"
 NOT_FOR_ALL = "this includes information that not everyone in that room may see"
 JOINED = "somebody joined that room after this was confirmed, so ask the person again"
 
-ONE_LINE = StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_TITLE)
+
+
+def one_line(value: Any) -> Any:
+    """Without line breaks, which could pass for another line of the card."""
+    return " ".join(value.split()) if isinstance(value, str) else value
+
+
+OneLine = Annotated[str, BeforeValidator(one_line), StringConstraints(min_length=1, max_length=MAX_TITLE)]
 Named = Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)]
 
 
@@ -63,7 +73,7 @@ class Input(BaseModel):
 
 
 class StartIn(Input):
-    title: Annotated[str, ONE_LINE]
+    title: OneLine
     brief: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_BRIEF)]
 
 
@@ -73,16 +83,16 @@ class CopyIn(Input):
 
 
 class GridQuestion(Input):
-    title: Annotated[str, ONE_LINE]
+    title: OneLine
     question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
     answer_type: AnswerType = "text"
-    unit: Annotated[str, StringConstraints(strip_whitespace=True, max_length=20)] = ""
-    options: list[Annotated[str, ONE_LINE]] = Field(default_factory=list, max_length=20)
+    unit: Annotated[str, BeforeValidator(one_line), StringConstraints(max_length=20)] = ""
+    options: list[OneLine] = Field(default_factory=list, max_length=20)
     guidance: Annotated[str, StringConstraints(strip_whitespace=True, max_length=600)] = ""
 
 
 class GridIn(Input):
-    title: Annotated[str, ONE_LINE]
+    title: OneLine
     questions: list[GridQuestion] = Field(min_length=1, max_length=MAX_COLUMNS)
     files: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]] = Field(
         default_factory=list, max_length=MAX_ROWS
@@ -100,6 +110,7 @@ class PostIn(Input):
 class Ask:
     """One call of one of these tools: whom it is for, where it was asked, and what the run has read."""
 
+    tool: str
     task: dict
     space: dict
     who: Viewer
@@ -117,14 +128,19 @@ class Proposal:
     plan: dict[str, Any]
     elsewhere: bool = True  # not about the room it was asked in, or not for everybody there to see
     labels: list[int] = field(default_factory=list)  # what somebody has to be allowed to read to see the card
+    rooms: tuple[str, ...] = ()  # where the content comes from, besides the room it was asked in and the one it is for
     link: tuple[str, str] | None = None
 
     def summary(self) -> dict[str, Any]:
         """What the approval keeps. ``KEPT`` in ``approval_engine`` names the same keys."""
-        confirm = {"fields": [list(f) for f in self.fields], "text": self.text}
+        confirm = {"fields": [[name, one_line(value)] for name, value in self.fields], "text": self.text}
         if self.link:
             confirm["link"] = {"label": self.link[0], "href": self.link[1]}
-        return {"confirm": confirm, "plan": self.plan, "elsewhere": self.elsewhere, "content_labels": sorted(self.labels)}
+        rooms = {*self.rooms, *([self.plan["space_id"]] if "space_id" in self.plan else [])}
+        return {
+            "confirm": confirm, "plan": self.plan, "elsewhere": self.elsewhere, "content_labels": sorted(self.labels),
+            "content_rooms": sorted(rooms),
+        }  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -204,6 +220,10 @@ def _nobody_new(conn, room: dict, plan: dict) -> None:
 def _in_room(conn, ask: Ask, plan: dict, labels: list[int]) -> tuple[dict, str]:
     """The planned room and who can see it, once everybody there may read this."""
     room = _planned(conn, ask, plan)
+    # What is off here was refused already; the room it is for has its own switches.
+    off = disabled_tools_for_task(conn, {"requested_by": ask.who.principal_id}, room)
+    if any(tool_matches(pattern, ask.tool) for pattern in off):
+        raise HTTPException(403, "this is turned off for that room")
     if "people" in plan:
         _nobody_new(conn, room, plan)
     seen_by, plan["people"] = _audience(conn, ask, room)
@@ -254,7 +274,8 @@ def _carry_reads(conn, source: dict, room: dict, run: dict) -> None:
 
 
 # ------------------------------------------------------------------------------------------------ a copy elsewhere
-_COPIES = {SCENARIO_KIND: ("calculator", "scenarios"), DIAGRAM_KIND: ("diagram", "diagrams")}
+# What each is called, its path, and the feature it belongs to.
+_COPIES = {SCENARIO_KIND: ("calculator", "scenarios", "calculators"), DIAGRAM_KIND: ("diagram", "diagrams", "diagrams")}
 
 
 def _item(conn, ask: Ask, artifact_id: str) -> tuple[dict, dict]:
@@ -267,6 +288,9 @@ def _item(conn, ask: Ask, artifact_id: str) -> tuple[dict, dict]:
         art = None
     if not art or art["kind"] not in _COPIES:
         raise HTTPException(404, "no calculator or diagram of this person has that id")
+    what, _path, feature = _COPIES[art["kind"]]
+    if not is_feature_enabled(conn, feature, ask.who.principal_id, space_id=room["space_id"]):
+        raise HTTPException(403, f"{what}s are turned off in the room that it is in")
     return art, room
 
 
@@ -285,18 +309,18 @@ def _copy_card(conn, ask: Ask, plan: dict) -> Proposal:
     art, source = _item(conn, ask, plan["artifact_id"])
     labels = sorted(art["label_ids"] or [])
     room, seen_by = _in_room(conn, ask, plan, labels)
-    what, path = _COPIES[art["kind"]]
+    what, path, _feature = _COPIES[art["kind"]]
     person = ask.who.principal_id
     if art["kind"] == SCENARIO_KIND:
-        room_for_new_calculator(conn, room["space_id"], person, own_document=True, label_ids=labels)
+        room_for_calculator_copy(conn, art, room["space_id"], person)
         stays = "Its saved cases go with it. Its sources, comments and earlier versions don't."
     else:
-        room_for_new_diagram(conn, room["space_id"], person, label_ids=labels)
+        room_for_diagram_copy(conn, art, room["space_id"], person)
         stays = "Its comments, earlier versions and unsaved changes don't go with it."
     return Proposal(
         [("Room", room["name"]), ("Who can see it", seen_by), ("What", f"{art['title']} ({what}, version {art['version']})"),
          ("From", source["name"])],
-        stays, plan, labels=labels, link=(f"Open this {what}", f"/{path}/{art['artifact_id']}"),
+        stays, plan, labels=labels, rooms=(source["space_id"],), link=(f"Open this {what}", f"/{path}/{art['artifact_id']}"),
     )  # fmt: skip
 
 
@@ -309,15 +333,54 @@ def _copy(conn, ask: Ask, plan: dict) -> tuple[str, str]:
 
 
 # ------------------------------------------------------------------------------------------------ a review grid
-def _room_files(conn, ask: Ask, room: dict) -> list[dict]:
-    """The uploaded files of a room that the person may read, newest first, and whether agents there can."""
+def _room_files(conn, ask: Ask, room: dict, only: list[str] | None = None) -> list[dict]:
+    """The uploaded files of a room that the person may read, newest first, and whether agents there can. ``only`` these."""
     floor = _room_file_min_epoch(conn, room)
     rows = conn.execute(
         """select artifact_id, name, label_ids, epoch from artifact
-           where space_id = %s and uploaded_by is not null and inline_content is null order by created_at desc, artifact_id""",
-        (room["space_id"],),
+           where space_id = %s and uploaded_by is not null and inline_content is null
+             and (%s::text[] is null or artifact_id = any(%s)) order by created_at desc, artifact_id""",
+        (room["space_id"], only, only),
     ).fetchall()
     return [{**f, "usable": f["epoch"] >= floor} for f in rows if ask.who.can_read(room["space_id"], f["epoch"], f["label_ids"])]
+
+
+def _named_files(files: list[dict], wanted: list[str]) -> tuple[list[dict], list[str]]:
+    """The files meant by ids, links, names or names with * in them, and what matches none."""
+    by_id = {f["artifact_id"]: f for f in files}
+    by_name: dict[str, list[dict]] = {}
+    for f in files:
+        by_name.setdefault(f["name"].casefold(), []).append(f)
+    names = dict.fromkeys(wanted)
+    if sum("*" in n for n in names) > MAX_PATTERNS:
+        raise HTTPException(422, f"at most {MAX_PATTERNS} of the files can be given with a *")
+    chosen, missing = [], []
+    for named in names:
+        linked, want = re.search(r"\bart_\w+", named), named.casefold()
+        if linked and linked[0] in by_id:
+            some = [by_id[linked[0]]]
+        elif "*" in want:  # the only wildcard: ? and [ are taken as written
+            fits = re.compile(fnmatch.translate(re.sub(r"[\[?]", r"[\g<0>]", want))).match
+            some = [f for name, same in by_name.items() if fits(name) for f in same]
+        else:
+            some = by_name.get(want, [])
+        chosen += some
+        missing += [] if some else [named]
+    return chosen, missing
+
+
+def _old_files(conn, ask: Ask, room: dict, old: list[dict]) -> str:
+    """Files for a refusal. The agent repeats it where it was asked, so it gives no name that people there may not know."""
+    here = room["space_id"] == ask.space["space_id"]
+    given = {n.casefold() for n in ask.args.files}
+    known = {
+        f["artifact_id"]: f["name"] for f in old
+        if ask.alone or f["name"].casefold() in given or (here and readable_by_space(conn, room, f["label_ids"] or []))
+    }  # fmt: skip
+    names, more = list(known.values())[:5], len({f["artifact_id"] for f in old}) - min(len(known), 5)
+    if not names:
+        return f"{more:,} of those files"
+    return ", ".join(names) + (f" and {more:,} more of those files" if more else "")
 
 
 def _grid_find(conn, ask: Ask) -> dict:
@@ -326,21 +389,14 @@ def _grid_find(conn, ask: Ask) -> dict:
     if not ask.args.files:
         chosen = [f for f in files if f["usable"]]
     else:
-        chosen, missing = [], []
-        for named in ask.args.files:
-            by_id = re.search(r"\bart_\w+", named)
-            want = named.casefold()
-            some = [f for f in files if by_id and f["artifact_id"] == by_id[0]] or [
-                f for f in files if (fnmatch.fnmatchcase(f["name"].casefold(), want) if "*" in want else f["name"].casefold() == want)
-            ]
-            chosen += some
-            missing += [] if some else [named]
+        chosen, missing = _named_files(files, ask.args.files)
         if missing:
             raise HTTPException(404, f"that room has no file that this person can open called {', '.join(missing[:5])}")
-        if old := [f["name"] for f in chosen if not f["usable"]]:
+        if old := [f for f in chosen if not f["usable"]]:
             raise HTTPException(
-                409, f"agents can't read {', '.join(old[:5])}, uploaded before the newest member joined: upload it again to include it"
-            )
+                409, f"agents can't read {_old_files(conn, ask, room, old)}, uploaded before the newest member joined: "
+                "upload again what should be included",
+            )  # fmt: skip
     ids = list(dict.fromkeys(f["artifact_id"] for f in chosen))
     if not ids:
         raise HTTPException(409, "that room has no files that agents can read for this person")
@@ -362,24 +418,24 @@ _KINDS = {"number": "a number", "date": "a date", "yes_no": "yes or no", "list":
 def _question_words(n: int, q: Question) -> str:
     kind = f"one of: {', '.join(q.options)}" if q.answer_type == "choice" else _KINDS.get(q.answer_type, "")
     kind += f" in {q.unit}" if q.unit else ""
-    return f"{n}. {q.title}: {q.question}" + (f" ({kind})" if kind else "") + (f"\n   {q.guidance}" if q.guidance else "")
+    words = f"{q.title}: {q.question}" + (f" ({kind})" if kind else "") + (f"\n{q.guidance}" if q.guidance else "")
+    # Set in, so that a line break in a question can't pass for the next question or the list of files.
+    return f"{n}. " + "\n   ".join(words.splitlines())
 
 
 def _grid_card(conn, ask: Ask, plan: dict) -> Proposal:
-    from .features import is_feature_enabled
-
     room, seen_by = _in_room(conn, ask, plan, ask.labels)
     person, here = ask.who.principal_id, room["space_id"] == ask.space["space_id"]
     if not is_feature_enabled(conn, "data_rooms", person, space_id=room["space_id"]):
         raise HTTPException(403, "review grids are turned off for this person")
     grid_room(conn, room["space_id"], person, ask.labels)
-    known = {f["artifact_id"]: f for f in _room_files(conn, ask, room) if f["usable"]}
+    known = {f["artifact_id"]: f for f in _room_files(conn, ask, room, plan["artifact_ids"]) if f["usable"]}
     files = [known[a] for a in plan["artifact_ids"] if a in known]
     if len(files) != len(plan["artifact_ids"]):
         raise HTTPException(409, "some of those files are gone, or can't be read any more")
     questions = _questions(ask)
     asked = "\n".join(_question_words(i, q) for i, q in enumerate(questions, 1))
-    names = "\n".join(f"- {f['name']}" for f in files)
+    names = "\n".join(f"- {one_line(f['name'])}" for f in files)
     labels = sorted({*ask.labels, *(x for f in files for x in f["label_ids"] or [])})
     return Proposal(
         [("Title", ask.args.title), ("Room", room["name"]), ("Who can see it", seen_by), ("Files", f"{len(files):,}"),
@@ -426,18 +482,32 @@ def _post_find(conn, ask: Ask) -> dict:
     return {"space_id": room["space_id"], "message_id": last["message_id"]}
 
 
+def _goes_along(body: dict) -> str:
+    """What an answer takes with it besides its text and the notes on its figures."""
+    def size(key: str) -> int:
+        return len(body[key]) if isinstance(body.get(key), list) else 0
+
+    counted = (
+        (size("sources"), "source", "sources"),
+        (size("calculations") + int(body.get("calculations_more") or 0), "calculation", "calculations"),
+        (size("artifacts"), "chart or file", "charts or files"),
+    )  # fmt: skip
+    parts = [f"{n:,} {one if n == 1 else many}" for n, one, many in counted if n]
+    return ", ".join([*parts, *(["the agent's notes on how it worked"] if body.get("thinking") else [])])
+
+
 def _post_card(conn, ask: Ask, plan: dict) -> Proposal:
     if "message_id" in plan:
         src, source, _target_room, labels, _needs = shareable_answer(
             conn, plan["message_id"], ask.who.principal_id, plan["space_id"]
         )
-        text, what = message_text(src), "An answer an agent gave earlier"
+        text, what, along = message_text(src), "An answer an agent gave earlier", _goes_along(src["body"])
         if notes := src["body"].get("figure_notes"):
             text += f"\n\n{notes}"
     else:
         from .send_gate import room_modes
 
-        text, what, labels, source = ask.args.text, "A text an agent wrote", ask.labels, ask.space
+        text, what, labels, source, along = ask.args.text, "A text an agent wrote", ask.labels, ask.space, ""
         if any(room_modes(conn, s)["effective"] == "required" for s in (plan["space_id"], source["space_id"])):
             raise HTTPException(409, CHECKED_ONLY)
         if hit := _scan_inline_dlp(conn, text):
@@ -447,8 +517,9 @@ def _post_card(conn, ask: Ask, plan: dict) -> Proposal:
         raise HTTPException(404, NO_ROOM)
     origin = "your workspace" if source["kind"] == "personal" else source["name"]
     return Proposal(
-        [("Room", room["name"]), ("Who can see it", seen_by), ("What", what), ("Shown as", f"Shared by you from {origin}")],
-        text, plan, labels=labels,
+        [("Room", room["name"]), ("Who can see it", seen_by), ("What", what), *([("Goes along", along)] if along else []),
+         ("Shown as", f"Shared by you from {origin}")],
+        text, plan, labels=labels, rooms=(source["space_id"],),
     )  # fmt: skip
 
 
@@ -505,8 +576,9 @@ def one_at_a_time(conn, root_task_id: str) -> None:
     conn.execute("select pg_advisory_xact_lock(hashtext(%s))", (f"conclave.agent_made:{root_task_id}",))
 
 
-def _asked(conn, task: dict, tool: str, args: dict, call_id: str) -> Ask:
-    """Whom a call is for, if it may be made at all. 4xx otherwise."""
+def _asked(conn, task: dict, tool: str, args: dict, call_id: str, *, hold: str | None = None) -> Ask:
+    """Whom a call is for, if it may be made at all. 4xx otherwise. Nobody joins or leaves the room ``hold`` until this
+    transaction ends, and everything checked from here on is as it is then."""
     from .compliance import expire_wall_crossings
 
     expire_wall_crossings(conn, space_id=task["space_id"])
@@ -514,17 +586,24 @@ def _asked(conn, task: dict, tool: str, args: dict, call_id: str) -> Ask:
     task = conn.execute("select * from task where task_id = %s", (task["task_id"],)).fetchone()
     if task["status"] != "running":
         raise HTTPException(409, f"task is {task['status']}")
+    if hold:
+        conn.execute("select 1 from space where space_id = %s for update", (hold,))
+    if conn.execute(
+        "select 1 from agent_made where task_id = %s and call_id = %s and tool <> %s", (task["task_id"], call_id, tool)
+    ).fetchone():
+        raise HTTPException(409, "that call_id was used for something else already")
     space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
     # Unlike a search it reads nothing here, so it may go on after somebody joined the room.
     who = check_person(conn, task, space, tool)
     others = conn.execute(
         """select count(*) as n from approval a join task t using (task_id)
-           where t.root_task_id = %s and a.tool = %s and a.status in ('pending', 'approved') and a.args_digest <> %s""",
+           where t.root_task_id = %s and a.tool = %s and a.args_digest <> %s
+             and (a.status = 'approved' or (a.status = 'pending' and coalesce(a.expires_at > now(), true)))""",
         (task["root_task_id"], tool, call_digest(args, call_id)),
     ).fetchone()["n"]
     if others >= MAX_EACH:
         raise HTTPException(429, f"at most {MAX_EACH} of these from one request")
-    return Ask(task, space, who, MAKERS[tool].args(**args), _context_label_set(conn, task), is_alone(conn, space))
+    return Ask(tool, task, space, who, MAKERS[tool].args(**args), _context_label_set(conn, task), is_alone(conn, space))
 
 
 def propose(conn, task: dict, tool: str, args: dict, call_id: str) -> dict:
@@ -548,16 +627,16 @@ def carry_out(conn, task_id: str, tool: str, args: dict, call_id: str) -> dict:
     ).fetchone()
     if made:
         return _reply(conn, task, made["object_kind"], made["object_id"])
-    ask = _asked(conn, task, tool, args, call_id)
-    person = ask.who.principal_id
     ok = conn.execute(
-        """select approval_id, summary from approval where task_id = %s and tool = %s and args_digest = %s
-             and status = 'approved' and approver = %s and stages -> 0 ->> 'decided_by' = approver""",
-        (task_id, tool, call_digest(args, call_id), person),
+        """select approval_id, approver, summary from approval where task_id = %s and tool = %s and args_digest = %s
+             and status = 'approved' and stages -> 0 ->> 'decided_by' = approver""",
+        (task_id, tool, call_digest(args, call_id)),
     ).fetchone()
-    if not ok:
+    plan = (ok["summary"].get("plan") or {}) if ok else {}
+    ask = _asked(conn, task, tool, args, call_id, hold=plan.get("space_id"))
+    person = ask.who.principal_id
+    if not ok or ok["approver"] != person:
         raise HTTPException(403, "this hasn't been confirmed")
-    plan = ok["summary"].get("plan") or {}
     MAKERS[tool].card(conn, ask, plan)
     conn.execute("select set_config('conclave.actor', %s, true)", (f"{person} (through an agent)",))
     kind, object_id = MAKERS[tool].make(conn, ask, plan)

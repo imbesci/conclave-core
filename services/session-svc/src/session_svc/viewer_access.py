@@ -446,8 +446,15 @@ def viewer_may_read_approval(
     - Compliance access follows ``compliance_may_see_space_item`` (or strictly ``approval_has_compliance_stage``
       when ``allow_division_compliance=False``).
     - Division-admin access requires a ``division_admin`` stage matching the viewer's division scope.
+    - What an agent does for somebody in Conclave may be about another, private room. Then neither the room it was asked
+      in nor its division's oversight gives access, and those who decide a step must be allowed to read the content.
     """
-    from .approval_engine import can_decide_approval_stage, role_step_blocked
+    from .approval_engine import (
+        about_elsewhere,
+        can_decide_approval_stage,
+        confirmation_blocked,
+        role_step_blocked,
+    )
 
     if person is None:
         try:
@@ -489,10 +496,11 @@ def viewer_may_read_approval(
     ):
         return True
 
-    if allow_division_compliance:
-        if compliance_may_see_space_item(conn, space, viewer, person=person, approval=approval):
-            return True
-    elif can(conn, viewer, "approvals.compliance") and approval_has_compliance_stage(approval):
+    elsewhere = about_elsewhere(approval)
+    if allow_division_compliance and not elsewhere and space["kind"] == "division" and can(conn, viewer, "oversight.read"):
+        return True
+    readable = confirmation_blocked(conn, approval, viewer, task=task) is None
+    if readable and approval_has_compliance_stage(approval) and can(conn, viewer, "approvals.compliance"):
         return True
 
     for st in stages:
@@ -502,13 +510,11 @@ def viewer_may_read_approval(
         decided_by_me = st.get("decided_by") == viewer
         if not decided_by_me and not include_future_stages:
             continue
-        if role in ("requester", "peer", "space_member") and member_visible:
-            return True
-        if role == "compliance" and can(conn, viewer, "approvals.compliance"):
+        if role in ("requester", "peer", "space_member") and member_visible and not elsewhere:
             return True
         if role == "access_role" and role_step_blocked(conn, approval, st, viewer, task=task) is None:
             return True
-        if role == "division_admin" and can(conn, viewer, "approvals.division", str(st.get("division_id") or "*")):
+        if role == "division_admin" and readable and can(conn, viewer, "approvals.division", str(st.get("division_id") or "*")):
             return True
     return False
 
