@@ -4631,6 +4631,7 @@ def _find_figure(
                 _subjects_match(subj, hit_info)
                 and _same_period(subj, p, hit, hit_info)
                 and _same_thing(subj, about, p, hit, hit_info)
+                and not _part_of_the_year(subj, p, hit, hit_info, deadline=deadline)
             ):
                 cell_ctx = p.tables.cell_context(hit.start, hit.end) if p.tables is not None else None
                 dates = hit_info.col_dates
@@ -9204,29 +9205,65 @@ def _may_be_same_period(a: DateMention, b: DateMention) -> bool:
     return all(x is None or y is None or x == y for x, y in pairs)
 
 
+def _sentence_dates(p: ReadySource, hit: Figure) -> tuple[tuple[DateMention, ...], int]:
+    """The dates the source's own sentence gives ``hit`` for, and where that sentence starts."""
+    text = p.source.text
+    lo = text.rfind("\n", 0, hit.start) + 1
+    hi = text.find("\n", hit.end)
+    hi = len(text) if hi < 0 else hi
+    lo = max((m.end() for m in _SENT_BREAK_RE.finditer(text, lo, hit.start)), default=lo)
+    stop = _SENT_STOP_RE.search(text, hit.end, hi)
+    hi = stop.end() if stop else hi
+    figs = p.other_figs[bisect_left(p.other_fig_starts, lo) : bisect_left(p.other_fig_starts, hi)]
+    dates = p.dates[bisect_left(p.other_date_starts, lo) : bisect_left(p.other_date_starts, hi)]
+    if not dates or (hit.start, hit.end) not in figs:
+        return (), lo
+    spans = [(a - lo, b - lo) for a, b in figs]
+    bound = _bind_dates(text[lo:hi], spans, [(d, (d.start - lo, d.end - lo)) for d in dates])
+    return bound[figs.index((hit.start, hit.end))], lo
+
+
+def _in_table(p: ReadySource, hit: Figure) -> TableRowContext | None:
+    return p.tables.cell_context(hit.start, hit.end) if p.tables is not None else None
+
+
 def _same_period(subj: _ClaimSubject, p: ReadySource, hit: Figure, info: _HitSubject) -> bool:
     """Whether the source gives its figure for the period the claim gives its own, when both name one. A date found
     elsewhere in the sentence or the row belongs to another figure."""
     if not subj.bound_dates:
         return True
-    if p.tables is not None and p.tables.cell_context(hit.start, hit.end) is not None:
-        theirs = info.col_dates or info.hit_dates
-    else:
-        text = p.source.text
-        lo = text.rfind("\n", 0, hit.start) + 1
-        hi = text.find("\n", hit.end)
-        hi = len(text) if hi < 0 else hi
-        lo = max((m.end() for m in _SENT_BREAK_RE.finditer(text, lo, hit.start)), default=lo)
-        stop = _SENT_STOP_RE.search(text, hit.end, hi)
-        hi = stop.end() if stop else hi
-        figs = [x for x in p.other_figs[bisect_left(p.other_fig_starts, lo) : bisect_left(p.other_fig_starts, hi)]]
-        dates = p.dates[bisect_left(p.other_date_starts, lo) : bisect_left(p.other_date_starts, hi)]
-        if (hit.start, hit.end) not in figs or not dates:
-            return True
-        at = figs.index((hit.start, hit.end))
-        spans = [(a - lo, b - lo) for a, b in figs]
-        theirs = _bind_dates(text[lo:hi], spans, [(d, (d.start - lo, d.end - lo)) for d in dates])[at]
+    theirs = (info.col_dates or info.hit_dates) if _in_table(p, hit) else _sentence_dates(p, hit)[0]
     return not theirs or any(_may_be_same_period(a, b) for a in subj.bound_dates for b in theirs)
+
+
+def _part_of_the_year(
+    subj: _ClaimSubject, p: ReadySource, hit: Figure, info: _HitSubject, *, deadline: float | None = None
+) -> bool:
+    """Whether the claim gives its figure for a year and the source only for a part of it: a quarter, a half, a month, the
+    year so far. "Q2 2027" is in 2027, but the revenue of one is not the revenue of the other."""
+    if not subj.bound_dates or any(_date_granularity(d) != "year" for d in subj.bound_dates) or _text_has_non_annual_period(subj.near):
+        return False
+    cell = _in_table(p, hit)
+    if cell is not None:
+        col = cell.columns[cell.col_index] if cell.col_index is not None and cell.col_index < len(cell.columns) else ""
+        above = () if _FULL_YEAR_POS_RE.search(col) else p.table_block_info(hit.start, cell.row_label, deadline=deadline)[3]
+        return any(_text_has_non_annual_period(x, is_scope_header=True) for x in (col, cell.row_label) if x) or any(
+            _INLINE_SUBANNUAL_WORD_RE.search(x) or (_DURATION_UNIT_RE.search(x) and _text_has_non_annual_period(x)) for x in above
+        )
+    theirs, lo = _sentence_dates(p, hit)
+    text = p.source.text
+    said = info.near
+    if not any(e <= hit.start for _, e in p.other_figs[bisect_left(p.other_fig_starts, lo) : bisect_left(p.other_fig_starts, hit.start)]):
+        said = f"{text[lo : hit.start]} {said}"  # what the sentence opens with: "For the quarter ended June 30, 2024, ..."
+    whole_year = any(_date_granularity(d) == "year" for d in theirs)
+    for d in theirs:
+        if d.raw not in said:
+            said = f"{said} {text[max(lo, d.start - 30) : d.end]}"
+    if whole_year:  # "On March 3, 2025, Northwind reported FY2024 revenue of $344M": the day is that of the report
+        for d in dates_in(said):
+            if d.day is not None:
+                said = said.replace(d.raw, " ")
+    return _text_has_non_annual_period(said)
 
 
 def _same_thing(

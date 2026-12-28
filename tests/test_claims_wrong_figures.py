@@ -204,3 +204,46 @@ def test_figures_for_their_own_years_are_still_confirmed(answer):
 )  # fmt: skip
 def test_figures_and_dates_in_prose_are_still_confirmed(answer, source):
     assert found(answer, source) == "supported"
+
+
+# ---------------------------------------------------------------- a part of the year
+
+
+@pytest.mark.parametrize(
+    "when",
+    ["in H1 FY2024", "in FY2024 YTD", "in 2Q24", "in 1H24", "in the fourth quarter of fiscal 2024", "in the week ended June 30, 2024",
+     "in FY2024 Q2", "in 2024 Q2", "in Q2 2024", "in June 2024", "for the month ended June 30, 2024", "for the quarter ended June 30, 2024",
+     "in the six months ended June 30, 2024", "in the first half of 2024"],
+)  # fmt: skip
+def test_a_part_of_the_year_does_not_confirm_the_year(when):
+    source = f"Northwind's revenue was $344.2M {when}."
+    for year in ("FY2024", "2024"):
+        assert found(f"Northwind's revenue was $344.2M in {year}.", source) is None
+    opening = f"{when[0].upper()}{when[1:]}, Northwind's revenue was $344.2M."
+    assert found("Northwind's revenue was $344.2M in 2024.", opening) is None
+
+
+def test_a_quarterly_figure_does_not_confirm_the_year():
+    assert found(REVENUE, "Northwind's revenue per quarter was $344.2M in FY2024.") is None
+    in_2024 = "Northwind's revenue was $344.2M in 2024."
+    for head in ("| Metric | Q4 2023 | Q4 2024 |", "| Metric | 2023 YTD | 2024 YTD |"):
+        assert found(in_2024, table("($ in millions)", REVENUE_ROW, head=head)) is None
+    assert found(in_2024, table("($ in millions)\nThree months ended June 30", REVENUE_ROW, head="| Metric | 2023 | 2024 |")) is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "source"),
+    [
+        (REVENUE, "On March 3, 2025, Northwind reported FY2024 revenue of $344.2M."),
+        (REVENUE, "Northwind's revenue was $344.2M for the fiscal year ended December 31, 2024."),
+        ("Northwind's revenue was $344.2M in 2024.", "Northwind's revenue was $344.2M in FY2024."),
+        ("Northwind's revenue was $344.2M in 2024.", table("($ in millions)", REVENUE_ROW, head="| Metric | 2023 | 2024 |")),
+        ("Northwind's cash was $50.0M in 2024.", "At December 31, 2024, Northwind's cash was $50.0M."),
+        ("Northwind's notes mature in 2026.", "Northwind's notes mature on April 3, 2026."),
+        ("Northwind's notes of $50.0M mature in 2026.", "Northwind's notes of $50.0M mature on April 3, 2026."),
+        ("Northwind's Q2 2024 revenue was $344.2M.", "Northwind's revenue was $344.2M in Q2 2024."),
+        ("Northwind's revenue was $344.2M in the second quarter of 2024.", "Northwind's revenue was $344.2M in the second quarter of 2024."),
+    ],
+)
+def test_the_whole_year_is_still_confirmed(answer, source):
+    assert found(answer, source) == "supported"
