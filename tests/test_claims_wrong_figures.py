@@ -405,3 +405,38 @@ def test_a_compared_or_qualified_figure_does_not_confirm_the_metric(answer, sour
 )
 def test_the_metric_itself_is_still_confirmed(answer, source):
     assert found(answer, source) == "supported"
+
+
+# ---------------------------------------------------------------- rounding
+
+
+@pytest.mark.parametrize(
+    ("answer", "source"),
+    [
+        ("revenue was $1B", "revenue was $1.49B"),
+        ("revenue was $1B", "revenue was $0.5B"),
+        ("leverage was 4x", "leverage was 3.5x"),
+        ("leverage was 4x", "leverage was 4.4x"),
+    ],
+)
+def test_a_coarse_rounding_is_left_to_the_checker(answer, source):
+    assert found(f"Northwind's {answer}.", f"Northwind's {source}.") is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "source"),
+    [
+        ("leverage was 4.1x", "leverage was 4.08x"),
+        ("leverage was 4x", "leverage was 4.1x"),
+        ("leverage was 4x", "leverage was 4x"),
+        ("leverage was about 4x", "leverage was 4.4x"),
+        ("revenue was $1.2B", "revenue was $1.249B"),
+        ("revenue was $1.0B", "revenue was $951M"),
+        ("revenue was $344M", "revenue was $344.2M"),
+        ("margin was 20%", "margin was 19.6%"),
+        ("margin was 0.5%", "margin was 0.5%"),
+        ("margin was 0%", "margin was 0%"),
+    ],
+)
+def test_ordinary_rounding_is_still_confirmed(answer, source):
+    assert found(f"Northwind's {answer}.", f"Northwind's {source}.") == "supported"

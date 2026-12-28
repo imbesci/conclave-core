@@ -4636,6 +4636,10 @@ def _find_figure(
     about: frozenset[str] = frozenset(),
     deadline: float | None = None,
 ) -> tuple[EvidenceRef | None, tuple[DateMention, ...], _HitRef]:
+    # "$1B" is $1.49B rounded, but nobody should be told that as confirmed: beyond 5% the checker looks at the rounding,
+    # unless the claim itself says "about".
+    if "about" not in subj.bounds:
+        part = replace(part, step=min(part.step, abs(part.value) / 10))
     for src_idx, p in enumerate(passages):
         if deadline is not None and time.monotonic() >= deadline:
             return None, (), _HitRef()
