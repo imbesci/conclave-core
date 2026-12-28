@@ -143,3 +143,64 @@ def test_pence_and_cents_are_still_confirmed(answer, source):
 
 def test_a_tranche_letter_is_not_a_number_of_cents():
     assert [f.raw for f in split_claims("Northwind's Tranche 2c carries a spread of 250 bps.")[0].figures] == ["250 bps"]
+
+
+# ---------------------------------------------------------------- which period a figure is for
+
+BY_YEAR = table("($ in millions)", REVENUE_ROW, "| EBITDA | 50.0 | 61.0 |")
+BY_YEAR_PROSE = "Northwind's revenue was $310.0M in FY2023 and $344.2M in FY2024."
+
+
+@pytest.mark.parametrize(
+    ("answer", "source"),
+    [
+        ("Northwind's revenue rose to $344.2M in FY2023 from $310.0M in FY2024.", BY_YEAR_PROSE),
+        ("Northwind's revenue rose to $344.2M in FY2023 from $310.0M in FY2024.", BY_YEAR),
+        ("Northwind's revenue fell from $344.2M in FY2023 to $310.0M in FY2024.", BY_YEAR),
+        ("Northwind's revenue was $344.2M in FY2023 and $310.0M in FY2024.", BY_YEAR),
+        ("In FY2023 Northwind's revenue was $344.2M and in FY2024 it was $310.0M.", BY_YEAR),
+        ("Northwind's revenue was $344.2M and $310.0M in FY2023 and FY2024, respectively.", BY_YEAR),
+        ("Northwind's FY2024 revenue was $344.2M and EBITDA was $50.0M.", BY_YEAR),
+        ("Northwind's FY2024 revenue was $344.2M with EBITDA of $50.0M.", BY_YEAR),
+        ("Northwind's EBITDA was $50.0M and revenue was $344.2M in FY2024.", BY_YEAR),
+        ("Northwind's FY2024 revenue was $310.0M, up from FY2023 revenue of $344.2M.", BY_YEAR),
+        ("| Metric | FY2023 |\n|---|---|\n| Northwind revenue | $344.2M |", BY_YEAR),
+    ],
+)
+def test_a_figure_for_another_year_is_not_confirmed(answer, source):
+    assert found(answer, source) is None
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Northwind's revenue was $310.0M in FY2023 and $344.2M in FY2024.",
+        "Northwind's revenue rose to $344.2M in FY2024 from $310.0M in FY2023.",
+        "Northwind's revenue rose from $310.0M in FY2023 to $344.2M in FY2024.",
+        "Northwind's FY2024 revenue was $344.2M, up from $310.0M in FY2023.",
+        "Northwind's FY2024 revenue was $344.2M versus FY2023 revenue of $310.0M.",
+        "Northwind's revenue was $344.2M in FY2024, compared with $310.0M in FY2023.",
+        "In FY2024, Northwind's revenue was $344.2M and EBITDA was $61.0M.",
+        "Northwind's FY2024 revenue was $344.2M and EBITDA was $61.0M.",
+        "Northwind's revenue was $344.2M and EBITDA was $61.0M in FY2024.",
+        "Northwind's revenue was $310.0M and $344.2M in FY2023 and FY2024.",
+        "Northwind's revenue was $344.2M in 2024.",
+        "| Metric | FY2024 |\n|---|---|\n| Northwind revenue | $344.2M |",
+    ],
+)
+def test_figures_for_their_own_years_are_still_confirmed(answer):
+    assert found(answer, BY_YEAR) == "supported"
+
+
+@pytest.mark.parametrize(
+    ("answer", "source"),
+    [
+        ("Northwind's revenue was $344.2M in FY2024 and $310.0M in FY2023.", BY_YEAR_PROSE),
+        ("Northwind's FY2024 revenue was $344.2M and EBITDA was $61.0M.", "Northwind's revenue was $344.2M in FY2024. Northwind's EBITDA was $61.0M."),
+        ("Northwind's FY2024 revenue was $344.2M and its notes of $50.0M mature in 2027.",
+         "Northwind's FY2024 revenue was $344.2M. Northwind's notes of $50.0M mature in 2027."),
+        ("Northwind's leverage was 4.1x at December 31, 2024.", "At December 31, 2024, Northwind's leverage was 4.1x."),
+    ],
+)  # fmt: skip
+def test_figures_and_dates_in_prose_are_still_confirmed(answer, source):
+    assert found(answer, source) == "supported"

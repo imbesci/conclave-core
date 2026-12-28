@@ -480,6 +480,7 @@ class _ClaimSubject:
     claim_span: tuple[int, int] = (-1, -1)
     trailing_gap: str = ""
     is_directional_delta: bool = False
+    bound_dates: tuple[DateMention, ...] = ()  # the period this very figure is given for, among the claim's dates
 
 
 @dataclass(frozen=True)
@@ -1094,6 +1095,11 @@ def check_by_rule(
     ]
     if any(subj is None and idx not in bare_expr_idxs for idx, (_, subj) in enumerate(fig_subjects)):
         return None
+    if claim.kind == "cell":
+        bound = [tuple(periods)] * len(fig_subjects)
+    else:
+        bound = _bind_dates(clean_claim_text, fig_spans, [(d, sp) for d, sp in zip(claim.dates, date_spans, strict=True) if sp[0] >= 0])
+    fig_subjects = [(fig, subj and replace(subj, bound_dates=b)) for (fig, subj), b in zip(fig_subjects, bound, strict=True)]
     date_subjects = [
         (d, _claim_subject(claim, d, span=sp, all_spans=date_spans, clean_text=clean_claim_text))
         for d, sp in zip(claim.dates, date_spans, strict=True)
@@ -4621,7 +4627,11 @@ def _find_figure(
             continue
         for hit in hits:
             hit_info = p.hit_subject(hit, is_figure=True)
-            if _subjects_match(subj, hit_info) and _same_thing(subj, about, p, hit, hit_info):
+            if (
+                _subjects_match(subj, hit_info)
+                and _same_period(subj, p, hit, hit_info)
+                and _same_thing(subj, about, p, hit, hit_info)
+            ):
                 cell_ctx = p.tables.cell_context(hit.start, hit.end) if p.tables is not None else None
                 dates = hit_info.col_dates
                 if cell_ctx is not None:
@@ -9118,6 +9128,105 @@ def _subjects_match(subj: _ClaimSubject, hit: _HitSubject) -> bool:
                 if subj.close_mine & a and not subj.close_mine & b and hit.close_hit & b and not hit.close_hit & a:
                     return False
     return True
+
+
+# What parts a figure from a date that belongs to another one: "$344M in FY2024 from $310M in FY2023".
+_DATE_SEP_RE = re.compile(rf"{_CLAUSE_SEP_RE.pattern}|\(|\b(?:from|to|up|down)\b", re.IGNORECASE)
+# A figure given only to compare with, whose period need not be the sentence's: "up from $310M", "$310M a year earlier".
+_COMPARED_RE = re.compile(
+    r"\b(?:from|versus|vs|against|compared|than|prior|previous|previously|earlier|last|ago|year-ago|preceding|respectively)\b", re.IGNORECASE
+)
+# A date that places an event rather than a figure: "after the Q3 acquisition", "matures in 2027", "by 2027".
+_EVENT_DATE_RE = re.compile(
+    r"\b(?:after|following|since|before|until|through|by|ahead\s+of|due|matur\w*|expir\w*|dated|signed|clos\w*|effective)"
+    r"(?:\s+(?:in|on|at|of|the|end|mid)){0,3}\s*$",
+    re.IGNORECASE,
+)
+
+
+def _bind_dates(
+    text: str, fig_spans: Sequence[tuple[int, int]], dates: Sequence[tuple[DateMention, tuple[int, int]]]
+) -> list[tuple[DateMention, ...]]:
+    """The date each figure of one sentence is given for: the one standing next to it, or else the one the sentence
+    opened with. Empty when there is none, or the figure is only there to compare with. Several mean any of them."""
+    placed = [(d, sp) for d, sp in dates if not _EVENT_DATE_RE.search(text[max(0, sp[0] - 40) : sp[0]])]
+    if not placed:
+        return [()] * len(fig_spans)
+    # Figures and runs of dates in reading order.
+    marks = sorted([(*sp, i, None) for i, sp in enumerate(fig_spans) if sp[0] >= 0] + [(*sp, -1, d) for d, sp in placed], key=lambda m: m[:2])
+    runs: list[list[tuple[int, int, int, DateMention | None]]] = []
+    for m in marks:
+        if runs and (runs[-1][-1][3] is None) == (m[3] is None):
+            runs[-1].append(m)
+        else:
+            runs.append([m])
+    out: list[tuple[DateMention, ...]] = [()] * len(fig_spans)
+    for r, run in enumerate(runs):
+        if run[0][3] is not None:
+            continue
+        before, after = runs[r - 1] if r else [], runs[r + 1] if r + 1 < len(runs) else []
+        for near in (before, after):  # "$310M and $344M in FY2023 and FY2024": one date each, in order
+            if len(near) == len(run) > 1 and not (before and after):
+                for m, d in zip(run, near, strict=True):
+                    out[m[2]] = (d[3],)
+                break
+        else:
+            prev, nxt = tuple(d[3] for d in before), tuple(d[3] for d in after)
+            for k, m in enumerate(run):
+                gap = text[run[k - 1][1] if k else (before[-1][1] if before else 0) : m[0]]
+                tail = text[m[1] : run[k + 1][0] if k + 1 < len(run) else (after[0][0] if after else len(text))]
+                ends_clean = k == len(run) - 1 and bool(nxt) and not _DATE_SEP_RE.search(tail)
+                starts_clean = k == 0 and bool(prev) and not _DATE_SEP_RE.search(gap)
+                if ends_clean and not starts_clean:
+                    out[m[2]] = nxt
+                elif starts_clean and not ends_clean:
+                    out[m[2]] = prev
+                elif starts_clean:
+                    out[m[2]] = prev + nxt
+                elif not _COMPARED_RE.search(gap) and not _COMPARED_RE.search(_CLAUSE_SEP_RE.split(tail, maxsplit=1)[0]):
+                    out[m[2]] = prev or nxt
+    return out
+
+
+def _may_be_same_period(a: DateMention, b: DateMention) -> bool:
+    """Whether two dates can mean one period, as far as both say: "FY2024" and "December 31, 2024", never two years."""
+
+    def quarter(d: DateMention) -> int | None:
+        return d.quarter or ((d.month + 2) // 3 if d.month else None)
+
+    def half(d: DateMention) -> int | None:
+        q = quarter(d)
+        return d.half or ((q + 1) // 2 if q else None)
+
+    if a.either_order or b.either_order:
+        return a.year is None or b.year is None or a.year == b.year
+    pairs = ((a.year, b.year), (half(a), half(b)), (quarter(a), quarter(b)), (a.month, b.month), (a.day, b.day))
+    return all(x is None or y is None or x == y for x, y in pairs)
+
+
+def _same_period(subj: _ClaimSubject, p: ReadySource, hit: Figure, info: _HitSubject) -> bool:
+    """Whether the source gives its figure for the period the claim gives its own, when both name one. A date found
+    elsewhere in the sentence or the row belongs to another figure."""
+    if not subj.bound_dates:
+        return True
+    if p.tables is not None and p.tables.cell_context(hit.start, hit.end) is not None:
+        theirs = info.col_dates or info.hit_dates
+    else:
+        text = p.source.text
+        lo = text.rfind("\n", 0, hit.start) + 1
+        hi = text.find("\n", hit.end)
+        hi = len(text) if hi < 0 else hi
+        lo = max((m.end() for m in _SENT_BREAK_RE.finditer(text, lo, hit.start)), default=lo)
+        stop = _SENT_STOP_RE.search(text, hit.end, hi)
+        hi = stop.end() if stop else hi
+        figs = [x for x in p.other_figs[bisect_left(p.other_fig_starts, lo) : bisect_left(p.other_fig_starts, hi)]]
+        dates = p.dates[bisect_left(p.other_date_starts, lo) : bisect_left(p.other_date_starts, hi)]
+        if (hit.start, hit.end) not in figs or not dates:
+            return True
+        at = figs.index((hit.start, hit.end))
+        spans = [(a - lo, b - lo) for a, b in figs]
+        theirs = _bind_dates(text[lo:hi], spans, [(d, (d.start - lo, d.end - lo)) for d in dates])[at]
+    return not theirs or any(_may_be_same_period(a, b) for a in subj.bound_dates for b in theirs)
 
 
 def _same_thing(
