@@ -278,7 +278,8 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         "platform_tools",
         "ai_controls",
         "Agents use Conclave for people",
-        "Let an agent find a person's work across their rooms and say what is waiting for them, with that person's access.",
+        "Let an agent find a person's work across their rooms, say what is waiting for them, and make things in their rooms "
+        "once they confirm, with that person's access.",
         tool_patterns=("conclave.*",),
     ),
     FeatureSpec(
@@ -296,6 +297,30 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         "Open a private session for a person and start an agent on a brief, each time after they confirm it.",
         parent_key="platform_tools",
         tool_patterns=("conclave.start_session",),
+    ),
+    FeatureSpec(
+        "platform_tools.copy_to_room",
+        "ai_controls",
+        "Copy to another room",
+        "Copy a calculator or diagram to another of the person's rooms, each time after they confirm it.",
+        parent_key="platform_tools",
+        tool_patterns=("conclave.copy_to_room",),
+    ),
+    FeatureSpec(
+        "platform_tools.create_grid",
+        "ai_controls",
+        "Set up a review grid",
+        "Make a review grid in one of the person's rooms and start working out its answers, each time after they confirm it.",
+        parent_key="platform_tools",
+        tool_patterns=("conclave.create_grid",),
+    ),
+    FeatureSpec(
+        "platform_tools.post_to_room",
+        "ai_controls",
+        "Post to another room",
+        "Post an agent's answer or text to another of the person's rooms, each time after they confirm the exact text.",
+        parent_key="platform_tools",
+        tool_patterns=("conclave.post_to_room",),
     ),
     FeatureSpec(
         "platform_tools.needs_me",

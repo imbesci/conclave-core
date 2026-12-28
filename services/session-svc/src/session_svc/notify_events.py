@@ -33,6 +33,9 @@ _ACTIONS = {
     "store1.export": "export records",
     "docs.export": "export a document",
     "conclave.start_session": "start a private session",
+    "conclave.copy_to_room": "copy something to another room",
+    "conclave.create_grid": "set up a review grid",
+    "conclave.post_to_room": "post to another room",
 }
 
 

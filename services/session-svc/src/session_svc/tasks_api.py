@@ -22,7 +22,7 @@ from conclave_service import (
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from .approval_engine import CONFIRM_TOOLS, without_details
+from .approval_engine import about_elsewhere, without_details
 from .bridge import publish_space_answer_to_bridges
 from .citations_api import _task_sources
 from .compliance import expire_wall_crossings
@@ -801,7 +801,7 @@ def build_tasks_router(db: Database) -> APIRouter:
                     continue
                 summary = dict(ap["summary"]) if isinstance(ap["summary"], dict) else {}
                 if not viewer_may_read_approval(conn, ap, viewer):
-                    if ap["tool"] in CONFIRM_TOOLS:
+                    if about_elsewhere(ap):
                         approvals.append(without_details(conn, ap))
                         continue
                     summary.pop("body", None)

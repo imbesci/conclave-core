@@ -42,6 +42,7 @@ from .memory_history_api import build_memory_history_router
 from .messages_api import build_messages_router
 from .monitors_api import build_monitors_router
 from .notifications_api import build_notifications_router
+from .platform_making import build_platform_making_router
 from .platform_tools import build_platform_tools_router
 from .preferences_api import build_preferences_router
 from .principals_api import build_principals_router
@@ -117,6 +118,7 @@ app.include_router(build_grids_router(db))
 app.include_router(build_verification_router(db))
 app.include_router(build_search_router(db))
 app.include_router(build_platform_tools_router(db))
+app.include_router(build_platform_making_router(db))
 app.include_router(build_monitors_router(db))
 app.include_router(build_notifications_router(db))
 app.include_router(build_reviews_router(db))

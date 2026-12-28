@@ -310,6 +310,9 @@ EXEMPT_ROUTES: dict[tuple[str, str], str] = {
     ("POST", "/v1/tasks/{task_id}/conclave/find-work"): "agent task search tool, for the person the run is for",
     ("POST", "/v1/tasks/{task_id}/conclave/needs-me"): "agent task inbox tool, for the person the run is for",
     ("POST", "/v1/tasks/{task_id}/conclave/start-session"): "agent task tool, only for what that person has confirmed",
+    ("POST", "/v1/tasks/{task_id}/conclave/copy-to-room"): "agent task tool, only for what that person has confirmed",
+    ("POST", "/v1/tasks/{task_id}/conclave/create-grid"): "agent task tool, only for what that person has confirmed",
+    ("POST", "/v1/tasks/{task_id}/conclave/post-to-room"): "agent task tool, only for what that person has confirmed",
     ("POST", "/v1/tasks/{task_id}/grids/list"): "agent task grid list tool",
     ("POST", "/v1/tasks/{task_id}/grids/read"): "agent task grid read tool",
     ("GET", "/v1/tasks/{task_id}/history"): "agent task chat history read",
@@ -640,7 +643,7 @@ def test_agent_tools_manifest_pinned_hash_and_routes():
 
     manifest_path = SESSION_SVC_DIR / "agent_tools_manifest.json"
     raw = manifest_path.read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == "a215d1a8e8c6ed8c3651907a4cd66d0e04ec2c9ce4e93b3d9994f992c3a9326d"
+    assert hashlib.sha256(raw).hexdigest() == "d5ec3405a2ebd71c00ef5adc99aead546fd4cd1c3fbf6a05b40fea089dcedfe4"
     tools = json.loads(raw.decode("utf-8"))
-    assert len(tools) == 24
+    assert len(tools) == 27
     assert any(t["name"] == "events.emit" and t["path"] == "/v1/bus-events/emit" for t in tools)

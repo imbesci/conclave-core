@@ -18,6 +18,7 @@ import asyncio
 import json
 import math
 import time
+from collections.abc import Iterable
 from copy import deepcopy
 from typing import Any, Literal
 
@@ -757,6 +758,32 @@ class AgentDiagramUpdateIn(BaseModel):
     note: str = Field(default="", max_length=500)
 
 
+def room_for_new_diagram(
+    conn, space_id: str, person: str, *, label_ids: Iterable[int] = ()
+) -> tuple[dict, dict, set[int], list[int]]:
+    """``(room, membership, labels they may read, the new diagram's labels)`` where ``person`` may make one, or 4xx."""
+    space, mem, mine = _require_viewer_space(conn, space_id, person)
+    if space.get("archived_at") is not None:
+        raise HTTPException(409, "this session is archived")
+    lids = sorted({*_division_upload_labels(conn, space), *label_ids})
+    if not label_set_readable(lids, mine):
+        raise HTTPException(403, "you can't create a diagram in this space with your current access")
+    return space, mem, mine, lids
+
+
+def copy_diagram(conn, art: dict, space_id: str, person: str, *, saved_by_name: str) -> dict:
+    """A copy of one saved version in another room, as the person's own new diagram, without its comments."""
+    space, _mem, _mine, lids = room_for_new_diagram(conn, space_id, person, label_ids=art["label_ids"] or [])
+    doc, _warnings = dm.normalize_document(
+        json.loads(art["inline_content"]), fallback_title=art["title"] or "Untitled diagram", strip_deleted=True
+    )
+    _scan_diagram_dlp(conn, raw_input=None, doc=doc, extra=())
+    return _insert_diagram_version(
+        conn, space=space, epoch=int(space["current_epoch"]), doc=doc, label_ids=lids, actor_id=person,
+        actor_name=saved_by_name, uploaded_by=person,
+    )  # fmt: skip
+
+
 def build_diagrams_router(db: Database) -> APIRouter:
     router = APIRouter()
 
@@ -853,9 +880,7 @@ def build_diagrams_router(db: Database) -> APIRouter:
             raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
 
         with db.tx() as conn:
-            space, mem, mine = _require_viewer_space(conn, space_id, body.created_by)
-            if space.get("archived_at") is not None:
-                raise HTTPException(409, "this session is archived")
+            space, mem, mine, lids = room_for_new_diagram(conn, space_id, body.created_by)
             actor = _principal(conn, body.created_by)
             _scan_diagram_dlp(
                 conn,
@@ -863,9 +888,6 @@ def build_diagrams_router(db: Database) -> APIRouter:
                 doc=doc,
                 extra=(body.title or "", body.description or ""),
             )
-            lids = _division_upload_labels(conn, space)
-            if not label_set_readable(lids, mine):
-                raise HTTPException(403, "you can't create a diagram in this space with your current access")
             art = _insert_diagram_version(
                 conn,
                 space=space,

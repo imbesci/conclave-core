@@ -29,10 +29,10 @@ For anyone who chats with an agent. Example, in a private session:
 | R1 | **Find my work** searches messages, answers, files, calculators and notes across the person's rooms | From a private session, returns only what that person's own search would return, with links | Must |
 | R2 | **What needs me** lists waiting approvals and questions, mentions and finished runs | Matches the person's own inbox and brief. Offers no way to decide or answer. Private sessions only | Must |
 | R3 | **Start a session** opens a private session with a brief and starts an agent in it | Always asks first; the card shows the full brief. On confirming, a link appears in the chat | Must |
-| R4 | **Create in another room** makes a calculator or diagram in a room the person belongs to | Card names the room and who can see it. Refused if the person couldn't create it there themselves | Must |
-| R5 | **Create a review grid** in the current room or another of theirs | Card shows files, questions and files × questions. Existing grid limits apply | Must |
+| R4 | **Create in another room** puts a calculator or diagram in a room the person belongs to, as a copy of a saved one | Card names the room and who can see it, and links to the item. Refused if the person couldn't create it there themselves | Must |
+| R5 | **Create a review grid** in the current room or another of theirs | Card shows files, questions and files × questions. Exactly those files are used, also when more are uploaded before the person confirms. Existing grid limits apply | Must |
 | R6 | **Save as a skill or workflow** saves a personal draft | Saved turned off. Only the person can turn it on, on its own page | Must |
-| R7 | **Post or hand off** posts an agent's answer to another of the person's rooms | Card shows the exact text, room and audience. Existing sharing, checking and release rules still apply | Must |
+| R7 | **Post or hand off** posts an agent's answer to another of the person's rooms | Card shows the exact text, room and audience. Existing sharing, checking and release rules still apply: where answers have to be checked, only a checked answer can be posted, not a new text | Must |
 | R8 | The person is taken from the run, never from the tool's input | A call naming somebody else has no effect on whose access is used. Runs without a person behind them can't use these tools | Must |
 | R9 | Access is checked again when the action happens, not only when it is proposed | Someone removed from a room between proposal and confirmation gets a refusal | Must |
 | R10 | In a room with others, Find my work returns only what everyone there may read, and always offers a private search | The reply is the same whether or not hidden matches exist | Must |
@@ -40,6 +40,7 @@ For anyone who chats with an agent. Example, in a private session:
 | R12 | A confirmation covers one exact action, given by the person the run works for | Changed content needs a new card. Nobody else can confirm in their place. No answer means nothing happens | Must |
 | R13 | A card is addressed to one person and belongs to the place it was raised in | It appears in the session or room where the agent asked, and in that person's own inbox, nowhere else. Raised in a private session: only that person sees it. Raised in a shared room about that room only: everyone there who may read it sees it, and only the named person can confirm. Raised in a shared room about anywhere else: others see only that a confirmation is waiting for that person, without the action, the place or the content | Must |
 | R17 | **Escalated approval**: a highly secure action also needs somebody more senior, chosen by role | An admin picks the role, per division and kind of action, from the firm's own roles. After the person confirms, only somebody else who holds that role for the division can approve. The person can never approve their own, even if they hold the role. If nobody eligible holds it, nothing happens and the person is told | Must |
+| R19 | A rule holds wherever the action is asked from | Putting something into a division room follows that division's rules as well as those of the room it was asked in | Must |
 | R18 | An escalated card goes to the people who hold the role, and no further | It appears in their own inbox, even if they aren't in the room, with what they need to decide. Somebody who may not read the content can't be the approver. Others in the room see only that it waits for that role | Must |
 | R14 | Limits stop runaway use | At most 3 sessions per request. A session started this way can't start another. A retry never makes a duplicate | Must |
 | R15 | Everything made is attributable and can be switched off | Shows "made by an agent for <person>", is in the audit log, and admins can turn off each tool or all of them in Features | Must |
@@ -78,6 +79,9 @@ Various internal systems would call the same tools through MCP. Before that, it 
 - **A4** What needs me stays out of shared rooms, because the list itself is private.
 - **A8** A session an agent started never lets an agent start another, also not when the person asks for it there. Starting one from any other session works.
 - **A9** A senior approver may be outside the room. They see what is asked and the exact text, not the conversation around it.
+- **A10** An agent makes a calculator or diagram here first and then copies it, so that the person can open exactly what will be copied. Sources of figures, comments and earlier versions stay in the original room.
+- **A11** If somebody joins a private room after the person confirmed, nothing is put there until they confirm again, since the card named who could see it.
+- **A12** At most 3 copies, 3 grids and 3 posts per request, like sessions.
 - **A6** In a division room, Find my work covers that room and division rooms with the same or easier entry, because people who join later can read back. A room with members on one side of an information barrier is left out unless this room is set to the same side.
 - **A7** In a room linked to a Slack or Teams channel, it covers only that room, because Conclave doesn't know everyone who reads the channel.
 

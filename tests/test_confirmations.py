@@ -366,7 +366,8 @@ def test_a_run_without_a_person_needs_a_role_holder_who_may_authorize_actions(d,
             role = {"role": "access_role", "role_id": senior.role, "division_id": senior.div}
 
             def nobody(*stages, authorized_by=None):
-                return nobody_for(conn, new_stages(conn, list(stages)), task=task, approver=bot, authorized_by=authorized_by)
+                asked = {"stages": new_stages(conn, list(stages)), "approver": bot, "authorized_by": authorized_by}
+                return nobody_for(conn, asked, task=task)
 
             assert senior.name in nobody(role) and senior.name in nobody({"role": "compliance"}, role)
             # Once somebody who may authorize actions has decided, or will before them, the role is enough.

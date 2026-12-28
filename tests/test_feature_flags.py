@@ -95,7 +95,8 @@ def test_defaults_on_and_catalog_rbac(core):
 
 def test_catalog_lists_features_that_have_no_row_yet(core):
     # An upgrade can bring features that no migration added a row for: the page lists them without an admin saving first.
-    new = ["platform_tools", "platform_tools.find_work", "platform_tools.start_session", "platform_tools.needs_me"]
+    new = ["platform_tools", "platform_tools.find_work", "platform_tools.start_session", "platform_tools.needs_me",
+           "platform_tools.copy_to_room", "platform_tools.create_grid", "platform_tools.post_to_room"]
     _sql("delete from feature_flag where feature_key = any(%s)", new)
     cat = core.get("/v1/features/catalog", params={"viewer": P + "super"}).json()
     listed = {f["feature_key"]: f for f in cat["features"]}

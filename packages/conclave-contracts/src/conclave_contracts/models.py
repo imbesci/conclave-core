@@ -28,7 +28,10 @@ def tool_matches(pattern: str, tool: str) -> bool:
     return pattern == tool
 
 
-CHILD_DENIED_TOOLS = frozenset({"sandbox.reset", "sandbox.release", "conclave.start_session"})
+CHILD_DENIED_TOOLS = frozenset({
+    "sandbox.reset", "sandbox.release", "conclave.start_session", "conclave.copy_to_room", "conclave.create_grid",
+    "conclave.post_to_room",
+})  # fmt: skip
 """Tools a delegated task may never use, whatever its scope says: they wipe a session, or start more work."""
 
 

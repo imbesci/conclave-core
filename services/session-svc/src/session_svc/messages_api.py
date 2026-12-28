@@ -203,6 +203,105 @@ def _feed(
     return rows if side == ">" else rows[::-1]
 
 
+def shareable_answer(conn, message_id: str, shared_by: str, target_space_id: str) -> tuple[dict, dict, dict, list[int], bool]:
+    """``(message, its room, the target room, the copy's labels, needs a check there too)`` for an answer that may be copied
+    into another room; 4xx otherwise. When blocked, never names who or which source caused the block."""
+    src, src_space, _mine = visible_message(conn, message_id, shared_by)
+    if src["kind"] != "agent":
+        raise HTTPException(404, "unknown message")
+    if src["body"].get("released") or src["body"].get("no_reshare"):
+        raise HTTPException(
+            403,
+            {
+                "error": "share_blocked",
+                "reason": "Compliance-released items cannot be re-shared outside their approved room.",
+            },
+        )
+    room_scope(conn, target_space_id, shared_by)
+    require_verified_message(conn, src, target_space_id=target_space_id)
+    from .send_gate import message_provenance_details
+
+    _eff_epoch, eff_labels, _rid = effective_thread_visibility(
+        conn,
+        src_space,
+        epoch=int(src["epoch"]),
+        label_ids=src["label_ids"] or [],
+        source_message=src,
+    )
+    needs_ver, _check_labels, inherited_labels = message_provenance_details(conn, src)
+    copy_labels = sorted(set(eff_labels) | inherited_labels)
+    target = _space(conn, target_space_id, for_update=True)
+    target_epoch = epoch_info(conn, target["space_id"], target["current_epoch"])
+    permitted = set(target_epoch["permitted_label_ids"]) if target_epoch else set()
+    if not label_set_readable(copy_labels, permitted):
+        prompt = None
+        if src["task_id"]:
+            prow = conn.execute(
+                """select coalesce(nullif(body->>'rendered_prompt', ''), body->>'prompt') as prompt
+                   from message where task_id = %s and kind = 'task' order by created_at limit 1""",
+                (src["task_id"],),
+            ).fetchone()
+            prompt = prow["prompt"] if prow else None
+        raise HTTPException(
+            403,
+            {
+                "error": "share_blocked",
+                "reason": "Not everyone in this room can access everything this answer used.",
+                "prompt": prompt,
+            },
+        )
+    return src, src_space, target, copy_labels, needs_ver
+
+
+def share_answer(conn, message_id: str, shared_by: str, target_space_id: str, about: dict[str, Any] | None = None) -> dict:
+    """Copy an agent's answer into another room. ``about`` adds to what the copy says of itself."""
+    src, src_space, target, copy_labels, needs_ver = shareable_answer(conn, message_id, shared_by, target_space_id)
+    sharer = _principal(conn, shared_by)["display_name"]
+    origin = "their workspace" if src_space["kind"] == "personal" else src_space["name"]
+    copied_body = {
+        k: v
+        for k, v in (src["body"] or {}).items()
+        if k
+        not in {
+            "playbook_id",
+            "playbook_run_id",
+            "previous_run_id",
+            "playbook_slug",
+            "playbook_name",
+            "playbook_diff",
+            "material_change",
+        }
+    }
+    new_body = {
+        **copied_body,
+        **(about or {}),
+        "shared_by": shared_by,
+        "shared_by_name": sharer,
+        "shared_from": origin,
+        "shared_from_space_id": src["space_id"],
+        "shared_from_message_id": message_id,
+    }
+    if needs_ver:
+        new_body["verification_required"] = True
+    new_msg_id = new_id("msg")
+    conn.execute(
+        """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id)
+           values (%s, %s, %s, %s, %s, %s, %s, %s)""",
+        (
+            new_msg_id,
+            target["space_id"],
+            target["current_epoch"],
+            src["author"],
+            src["kind"],
+            json.dumps(new_body),
+            copy_labels,
+            src["task_id"],
+        ),
+    )
+    hub.publish_space_event(target["space_id"], "message", epoch=int(target["current_epoch"]), conn=conn)
+    return {"message_id": new_msg_id, "space_id": target["space_id"], "epoch": target["current_epoch"]}
+
+
 def build_messages_router(db: Database) -> APIRouter:
     router = APIRouter()
 
@@ -408,93 +507,7 @@ def build_messages_router(db: Database) -> APIRouter:
         * When blocked, never names who or which source caused the block.
         """
         with db.tx() as conn:
-            src, src_space, _mine = visible_message(conn, message_id, body.shared_by)
-            if src["kind"] != "agent":
-                raise HTTPException(404, "unknown message")
-            if src["body"].get("released") or src["body"].get("no_reshare"):
-                raise HTTPException(
-                    403,
-                    {
-                        "error": "share_blocked",
-                        "reason": "Compliance-released items cannot be re-shared outside their approved room.",
-                    },
-                )
-            room_scope(conn, body.target_space_id, body.shared_by)
-            require_verified_message(conn, src, target_space_id=body.target_space_id)
-            from .send_gate import message_provenance_details
-
-            _eff_epoch, eff_labels, _rid = effective_thread_visibility(
-                conn,
-                src_space,
-                epoch=int(src["epoch"]),
-                label_ids=src["label_ids"] or [],
-                source_message=src,
-            )
-            needs_ver, _check_labels, inherited_labels = message_provenance_details(conn, src)
-            copy_labels = sorted(set(eff_labels) | inherited_labels)
-            target = _space(conn, body.target_space_id, for_update=True)
-            target_epoch = epoch_info(conn, target["space_id"], target["current_epoch"])
-            permitted = set(target_epoch["permitted_label_ids"]) if target_epoch else set()
-            if not label_set_readable(copy_labels, permitted):
-                prompt = None
-                if src["task_id"]:
-                    prow = conn.execute(
-                        """select coalesce(nullif(body->>'rendered_prompt', ''), body->>'prompt') as prompt
-                           from message where task_id = %s and kind = 'task' order by created_at limit 1""",
-                        (src["task_id"],),
-                    ).fetchone()
-                    prompt = prow["prompt"] if prow else None
-                raise HTTPException(
-                    403,
-                    {
-                        "error": "share_blocked",
-                        "reason": "Not everyone in this room can access everything this answer used.",
-                        "prompt": prompt,
-                    },
-                )
-            sharer = _principal(conn, body.shared_by)["display_name"]
-            origin = "their workspace" if src_space["kind"] == "personal" else src_space["name"]
-            copied_body = {
-                k: v
-                for k, v in (src["body"] or {}).items()
-                if k
-                not in {
-                    "playbook_id",
-                    "playbook_run_id",
-                    "previous_run_id",
-                    "playbook_slug",
-                    "playbook_name",
-                    "playbook_diff",
-                    "material_change",
-                }
-            }
-            new_body = {
-                **copied_body,
-                "shared_by": body.shared_by,
-                "shared_by_name": sharer,
-                "shared_from": origin,
-                "shared_from_space_id": src["space_id"],
-                "shared_from_message_id": message_id,
-            }
-            if needs_ver:
-                new_body["verification_required"] = True
-            new_msg_id = new_id("msg")
-            conn.execute(
-                """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id)
-                   values (%s, %s, %s, %s, %s, %s, %s, %s)""",
-                (
-                    new_msg_id,
-                    target["space_id"],
-                    target["current_epoch"],
-                    src["author"],
-                    src["kind"],
-                    json.dumps(new_body),
-                    copy_labels,
-                    src["task_id"],
-                ),
-            )
-            hub.publish_space_event(target["space_id"], "message", epoch=int(target["current_epoch"]), conn=conn)
-        return {"message_id": new_msg_id, "space_id": target["space_id"], "epoch": target["current_epoch"]}
+            return share_answer(conn, message_id, body.shared_by, body.target_space_id)
 
     @router.post("/v1/artifacts")
     def create_artifact(body: ArtifactIn, _=ServiceCaller) -> dict:

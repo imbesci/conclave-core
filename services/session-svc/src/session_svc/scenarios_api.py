@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable
 from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Any
@@ -771,6 +772,44 @@ class AgentScenarioUpdateIn(BaseModel):
     note: str = Field(default="", max_length=500)
 
 
+def room_for_new_calculator(
+    conn, space_id: str, person: str, *, own_document: bool, label_ids: Iterable[int] = ()
+) -> tuple[dict, dict, set[int], list[int]]:
+    """``(room, membership, labels they may read, the new calculator's labels)`` where ``person`` may make one, or 4xx.
+    ``own_document`` is one that doesn't come from an approved template, ``label_ids`` what it is itself based on."""
+    from .calculator_library import require_calculators_enabled, require_user_authoring_enabled
+
+    space, mem, mine = _require_viewer_space(conn, space_id, person)
+    require_calculators_enabled(conn, person, space_id=space_id)
+    if space.get("archived_at") is not None:
+        raise HTTPException(409, "this session is archived")
+    if own_document:
+        require_user_authoring_enabled(conn, person, space_id=space_id)
+    lids = sorted({*_division_upload_labels(conn, space), *label_ids})
+    if not label_set_readable(lids, mine):
+        raise HTTPException(403, "you can't create a calculator in this space with your current access")
+    return space, mem, mine, lids
+
+
+def copy_calculator(conn, art: dict, space_id: str, person: str, *, saved_by_name: str) -> dict:
+    """A copy of one saved version in another room, as the person's own new calculator. Its figures' sources belong to the
+    room it comes from and stay behind."""
+    space, _mem, _mine, lids = room_for_new_calculator(conn, space_id, person, own_document=True, label_ids=art["label_ids"] or [])
+    raw = json.loads(art["inline_content"])
+    _strip_client_stamps(raw, strip_sources=True)
+    doc, _warnings = sm.normalise(raw, saved=True)
+    stamp = _server_stamp(_principal(conn, person))
+    for inp in doc.get("inputs") or []:
+        inp["set_by"] = dict(stamp)
+    for case in doc.get("cases") or []:
+        case["by"] = dict(stamp)
+    _scan_doc_dlp(conn, doc)
+    return _insert_scenario_version(
+        conn, space=space, epoch=int(space["current_epoch"]), doc=doc, model=sm.load(doc), label_ids=lids,
+        actor_id=person, actor_name=saved_by_name, uploaded_by=person,
+    )  # fmt: skip
+
+
 def build_scenarios_router(db: Database) -> APIRouter:
     router = APIRouter()
 
@@ -869,14 +908,9 @@ def build_scenarios_router(db: Database) -> APIRouter:
             raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
 
         with db.tx() as conn:
-            space, mem, mine = _require_viewer_space(conn, space_id, body.created_by)
-            from .calculator_library import require_calculators_enabled, require_user_authoring_enabled
-
-            require_calculators_enabled(conn, body.created_by, space_id=space_id)
-            if space.get("archived_at") is not None:
-                raise HTTPException(409, "this session is archived")
-            if body.document is not None:
-                require_user_authoring_enabled(conn, body.created_by, space_id=space_id)
+            space, mem, mine, lids = room_for_new_calculator(
+                conn, space_id, body.created_by, own_document=body.document is not None
+            )
             actor = _principal(conn, body.created_by)
             if body.document is not None:
                 stamp = _server_stamp(actor)
@@ -886,9 +920,6 @@ def build_scenarios_router(db: Database) -> APIRouter:
                     case["by"] = dict(stamp)
             model = sm.load(doc)
             _scan_doc_dlp(conn, doc)
-            lids = _division_upload_labels(conn, space)
-            if not label_set_readable(lids, mine):
-                raise HTTPException(403, "you can't create a calculator in this space with your current access")
             art = _insert_scenario_version(
                 conn,
                 space=space,

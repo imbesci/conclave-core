@@ -34,7 +34,11 @@ from .live import hub
 from .permissions import can, can_any, permission_scopes, require_permission, role_holders
 
 # Acting for a person needs that person's own confirmation, always. Rules can add steps after it and never replace it.
-CONFIRM_TOOLS = frozenset({"conclave.start_session"})
+CONFIRM_TOOLS = frozenset({
+    "conclave.start_session", "conclave.copy_to_room", "conclave.create_grid", "conclave.post_to_room",
+})  # fmt: skip
+# What the approval of one of them keeps from when it was asked, whatever is asked again later (``Proposal.summary``).
+KEPT = ("confirm", "plan", "elsewhere", "content_labels")
 CONFIRMATION = {"policy_id": None, "name": "Your confirmation", "owner_tier": "platform"}
 
 
@@ -76,6 +80,27 @@ def new_stages(conn, specs: list[dict[str, Any]], *, after: int = 0) -> list[dic
     ]
 
 
+RULE_ASKS_MEMBER = (
+    "A rule of that room asks for the approval of another of its members, which can only be given there. "
+    "The person can do this in that room themselves."
+)
+
+
+def _both_rules(here: dict[str, Any], there: dict[str, Any]) -> dict[str, Any]:
+    """What the rules of the room it is asked in and of the room it is for ask together, so that neither can be avoided by
+    asking somewhere else."""
+    known = {stage_key(s) for s in here["stages"]}
+    ids = {p["policy_id"] for p in here["matched_policies"]}
+    ttl = [e["ttl_minutes"] for e in (here, there) if e.get("ttl_minutes")]
+    return {
+        **here,
+        "required": here["required"] or there["required"],
+        "stages": [*here["stages"], *(s for s in there["stages"] if stage_key(s) not in known)],
+        "matched_policies": [*here["matched_policies"], *(p for p in there["matched_policies"] if p["policy_id"] not in ids)],
+        "ttl_minutes": min(ttl) if ttl else None,
+    }
+
+
 def person_first(tool: str, ev: dict[str, Any]) -> dict[str, Any]:
     """Put the person's own confirmation first where one is always needed, or where somebody senior decides after them."""
     must = tool in CONFIRM_TOOLS
@@ -91,6 +116,11 @@ def person_first(tool: str, ev: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def about_elsewhere(approval: dict) -> bool:
+    """Whether others in the room may only know that an answer is awaited, not what it is about."""
+    return approval["tool"] in CONFIRM_TOOLS and (approval.get("summary") or {}).get("elsewhere", True)
+
+
 def role_step_blocked(conn, approval: dict, stage: dict, principal_id: str, *, task: dict | None = None) -> str | None:
     """Why this person can't decide a step meant for a role: they must hold it there, and be allowed to read what it is about."""
     if principal_id not in role_holders(conn, str(stage.get("role_id") or ""), stage.get("division_id")):
@@ -99,7 +129,8 @@ def role_step_blocked(conn, approval: dict, stage: dict, principal_id: str, *, t
     from .viewer_access import visible_task
 
     task = task or conn.execute("select * from task where task_id = %s", (approval["task_id"],)).fetchone()
-    if not label_set_readable(_context_label_set(conn, task), viewer_permitted(conn, principal_id)):
+    shown = (approval.get("summary") or {}).get("content_labels") or []
+    if not label_set_readable({*_context_label_set(conn, task), *shown}, viewer_permitted(conn, principal_id)):
         return "this includes information you may not read"
     try:
         visible_task(conn, task["task_id"], principal_id)
@@ -121,11 +152,10 @@ def _may_act(conn, principal_id: str) -> bool:
     return bool(row and row["can_act"])
 
 
-def nobody_for(
-    conn, stages: list[dict[str, Any]], *, task: dict, approver: str, authorized_by: str | None,
-    used: frozenset[str] = frozenset(),
-) -> str | None:  # fmt: skip
+def nobody_for(conn, approval: dict, *, task: dict) -> str | None:
     """What to tell the person when the open steps meant for a role can't all be decided by different people."""
+    stages, approver = approval.get("stages") or [], approval["approver"]
+    used = {s["decided_by"] for s in stages if s.get("decided_by")}
     open_steps = [s for s in stages if s.get("status") != "approved"]
     steps = [s for s in open_steps if s["role"] == "access_role"]
     if not steps:
@@ -135,12 +165,12 @@ def nobody_for(
     first = next(s for s in open_steps if s["role"] != "compliance")
     able: list[set[str]] = []
     for s in steps:
-        must_act = service["is_service"] and not authorized_by and s is first
+        must_act = service["is_service"] and not approval.get("authorized_by") and s is first
         people: set[str] = set()
         for p in role_holders(conn, s["role_id"], s.get("division_id")):
             if must_act and not _may_act(conn, p):
                 continue
-            if p != approver and p not in used and role_step_blocked(conn, {}, s, p, task=task) is None:
+            if p != approver and p not in used and role_step_blocked(conn, approval, s, p, task=task) is None:
                 people.add(p)
                 if len(people) == len(steps):  # enough, whoever takes the other steps
                     break
@@ -212,7 +242,7 @@ def post_card(conn, *, space: dict, task: dict, approval: dict, card: dict[str, 
     eff_epoch, eff_labels, root_id = effective_thread_visibility(
         conn, space, epoch=int(task["epoch"]), label_ids=label_ids, task=task
     )
-    scoped = approval["tool"] in CONFIRM_TOOLS
+    scoped = about_elsewhere(approval)
     body = json.dumps(bare_card(conn, approval) if scoped else card)
     existing = conn.execute(
         "select message_id from message where task_id = %s and kind = 'approval' and body->>'approval_id' = %s",
@@ -242,7 +272,7 @@ def post_card(conn, *, space: dict, task: dict, approval: dict, card: dict[str, 
 def update_bare_card(conn, approval: dict) -> None:
     """After a decision: the room hears whom it waits for now. That it no longer waits, however that came about, is written
     by a trigger on ``approval`` (migration 0049)."""
-    if approval["tool"] in CONFIRM_TOOLS:
+    if about_elsewhere(approval):
         conn.execute(
             "update message set body = %s where task_id = %s and kind = 'approval' and body->>'approval_id' = %s",
             (json.dumps(bare_card(conn, approval)), approval["task_id"], approval["approval_id"]),
@@ -1007,16 +1037,17 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 "select * from principal where principal_id = %s", (task["requested_by"],)
             ).fetchone()
             if body.tool in CONFIRM_TOOLS:
-                from .platform_tools import check_proposal, one_at_a_time
+                from .platform_making import canonical, one_at_a_time, propose, reason_of
 
                 if not body.call_id:
                     raise HTTPException(400, "this tool needs a call_id")
                 # Calls made side by side would otherwise each miss the others' cards when they are counted.
                 one_at_a_time(conn, task["root_task_id"])
                 try:
-                    proposal = check_proposal(conn, task, body.tool, canon, body.call_id)
+                    canon = canonical(body.tool, body.args)
+                    proposal = propose(conn, task, body.tool, canon, body.call_id)
                 except HTTPException as exc:
-                    return {"status": "declined", "reason": str(exc.detail)}
+                    return {"status": "declined", "reason": reason_of(exc)}
             else:
                 proposal = None
             wf = workflow_for_task(conn, task)
@@ -1072,14 +1103,24 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                         "reason": "This work includes information that can't go to all of these recipients.",
                     }
 
+            about = [*label_ids, *(proposal["content_labels"] if proposal else [])]
             ev = evaluate_approval_policies(
                 conn,
                 space=space,
                 tool=body.tool,
-                label_ids=label_ids,
+                label_ids=about,
                 untrusted_data_read=untrusted,
                 args=canon,
             )
+            target_id = proposal["plan"].get("space_id") if proposal else None
+            if target_id and target_id != space["space_id"]:
+                target = conn.execute("select * from space where space_id = %s", (target_id,)).fetchone()
+                there = evaluate_approval_policies(
+                    conn, space=target, tool=body.tool, label_ids=about, untrusted_data_read=untrusted, args=canon
+                )
+                if any(s["role"] in ("peer", "space_member") for s in there["stages"]):
+                    return {"status": "declined", "reason": RULE_ASKS_MEMBER}
+                ev = _both_rules(ev, there)
             if requester.get("is_service"):
                 if not wf:
                     if not ev["required"]:
@@ -1165,6 +1206,9 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 "artifacts.create": "Create artifact",
                 "artifacts.revise": "Revise artifact",
                 "conclave.start_session": "Start a private session",
+                "conclave.copy_to_room": "Copy to another room",
+                "conclave.create_grid": "Set up a review grid",
+                "conclave.post_to_room": "Post to another room",
             }
             human_action = _tool_actions.get(body.tool)
             if not human_action:
@@ -1198,7 +1242,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
             if canon.get("body"):
                 compact_summary["preview"] = str(canon["body"])[:280]
             # For custom connectors (or tools without built-in card fields), include a bounded, redacted argument preview (F3).
-            if canon and (
+            if canon and not proposal and (
                 server not in _BUILTIN_MCP_SERVERS
                 or not any(k in compact_summary for k in ("to", "subject", "path", "source", "output_path", "artifact_id", "preview"))
             ):
@@ -1208,7 +1252,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                     for k, v in list(canon.items())[:12]
                 }
                 compact_summary["args_preview"] = json.dumps(safe_preview, default=str, separators=(",", ":"))[:360]
-            full_summary = {**compact_summary, "args": canon, **({"confirm": proposal} if proposal else {})}
+            full_summary = {**compact_summary, "args": canon, **(proposal or {})}
             if canon.get("body"):
                 full_summary["body"] = str(canon["body"])
 
@@ -1238,6 +1282,8 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                     expires_at,
                 ),
             ).fetchone()
+            if proposal:  # one that was asked before stands for what was asked then
+                full_summary |= {k: row["summary"][k] for k in KEPT if k in row["summary"]}
             row = ensure_approval_satisfies_stages(
                 conn,
                 row,
@@ -1246,10 +1292,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 summary_doc=full_summary,
             )
             if row["status"] == "pending":
-                done_by = frozenset(s["decided_by"] for s in row["stages"] or [] if s.get("decided_by"))
-                nobody = nobody_for(
-                    conn, row["stages"] or [], task=task, approver=approver, authorized_by=row["authorized_by"], used=done_by
-                )
+                nobody = nobody_for(conn, row, task=task)
                 if nobody:
                     raise _NobodyToApprove(nobody)
             from .send_gate import approval_requested
@@ -1266,6 +1309,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                         "approval_id": row["approval_id"],
                         "approver": approver,
                         **compact_summary,
+                        **({"confirm": row["summary"]["confirm"]} if proposal else {}),
                         "stages": row["stages"],
                         "expires_at": row["expires_at"].isoformat() if row.get("expires_at") else None,
                     },

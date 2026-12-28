@@ -1,0 +1,630 @@
+"""Tools with which an agent makes something in Conclave for a person: a new session, a copy of a calculator or diagram in
+another of their rooms, a review grid, or a post.
+
+Each always needs the person's confirmation of exactly that (``CONFIRM_TOOLS`` in ``approval_engine``). Before they are
+asked, ``propose`` works out the ``plan`` (which room, files or answer is meant) and the card. The plan is kept with the
+approval and is what is carried out, so that a name that means something else by then changes nothing. The same checks run
+both times, and what is made goes through the functions the web app uses.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Annotated, Any
+
+from conclave_db import Database
+from conclave_labels import label_set_readable
+from conclave_service import new_id
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+
+from .approval_engine import call_digest
+from .artifacts_api import _scan_inline_dlp
+from .diagrams_api import DIAGRAM_KIND, copy_diagram, room_for_new_diagram
+from .epochs import epoch_info
+from .grid_questions import AnswerType, Question
+from .grid_read import MAX_COLUMNS, MAX_ROWS
+from .grid_runs import readable_by_space
+from .grids_api import grid_room, make_grid
+from .helpers import _context_label_set, _principal
+from .live import hub
+from .messages_api import share_answer, shareable_answer
+from .platform_tools import SERVER, check_person, is_alone
+from .room_files import AgentsOrCoreCaller, log_reads
+from .scenarios_api import SCENARIO_KIND, copy_calculator, room_for_new_calculator
+from .search_sources import Viewer
+from .spaces_api import open_personal_session
+from .tasks_api import start_chat_run
+from .uploads import _room_file_min_epoch
+from .verification import message_text
+from .viewer_access import visible_artifact_scope
+
+START, COPY = f"{SERVER}.start_session", f"{SERVER}.copy_to_room"
+GRID, POST = f"{SERVER}.create_grid", f"{SERVER}.post_to_room"
+MAX_EACH = 3  # of each kind, from one request
+MAX_TITLE, MAX_BRIEF, MAX_POST = 120, 8000, 8000
+NAMES_SHOWN = 6
+
+NO_ROOM = "none of this person's open rooms has that name or link"
+NOT_THERE = "this includes information that this person can't take into a session of their own"
+NOT_FOR_ALL = "this includes information that not everyone in that room may see"
+JOINED = "somebody joined that room after this was confirmed, so ask the person again"
+
+ONE_LINE = StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_TITLE)
+Named = Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)]
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+
+class StartIn(Input):
+    title: Annotated[str, ONE_LINE]
+    brief: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_BRIEF)]
+
+
+class CopyIn(Input):
+    item: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+    room: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+
+
+class GridQuestion(Input):
+    title: Annotated[str, ONE_LINE]
+    question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+    answer_type: AnswerType = "text"
+    unit: Annotated[str, StringConstraints(strip_whitespace=True, max_length=20)] = ""
+    options: list[Annotated[str, ONE_LINE]] = Field(default_factory=list, max_length=20)
+    guidance: Annotated[str, StringConstraints(strip_whitespace=True, max_length=600)] = ""
+
+
+class GridIn(Input):
+    title: Annotated[str, ONE_LINE]
+    questions: list[GridQuestion] = Field(min_length=1, max_length=MAX_COLUMNS)
+    files: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]] = Field(
+        default_factory=list, max_length=MAX_ROWS
+    )
+    room: Named = ""
+
+
+class PostIn(Input):
+    room: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+    text: Annotated[str, StringConstraints(strip_whitespace=True, max_length=MAX_POST)] = ""
+    answer: Named = ""
+
+
+@dataclass(frozen=True)
+class Ask:
+    """One call of one of these tools: whom it is for, where it was asked, and what the run has read."""
+
+    task: dict
+    space: dict
+    who: Viewer
+    args: Any
+    labels: list[int]
+    alone: bool
+
+
+@dataclass(frozen=True)
+class Proposal:
+    """What the card shows, and the plan it stands for."""
+
+    fields: list[tuple[str, str]]
+    text: str
+    plan: dict[str, Any]
+    elsewhere: bool = True  # not about the room it was asked in, or not for everybody there to see
+    labels: list[int] = field(default_factory=list)  # what somebody has to be allowed to read to see the card
+    link: tuple[str, str] | None = None
+
+    def summary(self) -> dict[str, Any]:
+        """What the approval keeps. ``KEPT`` in ``approval_engine`` names the same keys."""
+        confirm = {"fields": [list(f) for f in self.fields], "text": self.text}
+        if self.link:
+            confirm["link"] = {"label": self.link[0], "href": self.link[1]}
+        return {"confirm": confirm, "plan": self.plan, "elsewhere": self.elsewhere, "content_labels": sorted(self.labels)}
+
+
+@dataclass(frozen=True)
+class Maker:
+    """How one tool works. ``find`` turns names into a plan, ``card`` checks the plan and words it, ``make`` does it and
+    returns the kind and id of what it made."""
+
+    args: type[Input]
+    card: Callable[[Any, Ask, dict], Proposal]
+    make: Callable[[Any, Ask, dict], tuple[str, str]]
+    find: Callable[[Any, Ask], dict] = lambda _conn, _ask: {}
+
+
+def reason_of(exc: HTTPException) -> str:
+    """The reason in a refusal, whichever shape its endpoint gives it."""
+    d = exc.detail
+    return str(d.get("reason") or d.get("message") or "this isn't possible") if isinstance(d, dict) else str(d)
+
+
+# ------------------------------------------------------------------------------------------------ rooms and people
+def _target(conn, ask: Ask, named: str) -> dict:
+    """The person's own open room with this link, id or name; the one the run is in when nothing is named."""
+    if not named:
+        return ask.space
+    linked = re.search(r"/spaces/([\w-]+)", named)
+    want = linked[1] if linked else named
+    rooms = [r for r in ask.who.rooms.values() if not r.archived]
+    found = [r for r in rooms if r.space_id == want] or [r for r in rooms if r.name.strip().casefold() == want.casefold()]
+    if not found:
+        raise HTTPException(404, NO_ROOM)
+    if len(found) > 1:
+        raise HTTPException(409, "more than one of this person's rooms has that name, so give the room's link")
+    return conn.execute("select * from space where space_id = %s", (found[0].space_id,)).fetchone()
+
+
+def _other(conn, ask: Ask, named: str, instead: str) -> dict:
+    room = _target(conn, ask, named)
+    if room["space_id"] == ask.space["space_id"]:
+        raise HTTPException(409, f"that is this room: {instead}")
+    return room
+
+
+def _planned(conn, ask: Ask, plan: dict) -> dict:
+    """The room of a plan, if it is still open and the person still in it."""
+    known = ask.who.rooms.get(plan["space_id"])
+    if not known or known.archived:
+        raise HTTPException(404, NO_ROOM)
+    return conn.execute("select * from space where space_id = %s", (plan["space_id"],)).fetchone()
+
+
+def _members(conn, space_id: str) -> list[dict]:
+    return conn.execute(
+        """select p.principal_id, p.display_name from space_member m join principal p using (principal_id)
+           where m.space_id = %s and p.active and not p.is_service order by p.display_name, p.principal_id""",
+        (space_id,),
+    ).fetchall()
+
+
+def _audience(conn, ask: Ask, room: dict) -> tuple[str, list[str]]:
+    """Who can see what is made in a room, for the card, and the ids that go in the plan."""
+    people = _members(conn, room["space_id"])
+    others = [p["display_name"] for p in people if p["principal_id"] != ask.who.principal_id]
+    ids = [p["principal_id"] for p in people]
+    more = len(others) - NAMES_SHOWN
+    names = ", ".join(others[:NAMES_SHOWN]) + (f" and {more} more" if more > 0 else "")
+    if room["kind"] == "division":
+        return f"Anyone who can open this division room{f', now you, {names}' if others else ''}", ids
+    return (f"You, {names}" if others else "Only you"), ids
+
+
+def _nobody_new(conn, room: dict, plan: dict) -> None:
+    """The card named who can see it. A division room's says that others can come in."""
+    if room["kind"] != "division" and {p["principal_id"] for p in _members(conn, room["space_id"])} - set(plan["people"]):
+        raise HTTPException(409, JOINED)
+
+
+def _in_room(conn, ask: Ask, plan: dict, labels: list[int]) -> tuple[dict, str]:
+    """The planned room and who can see it, once everybody there may read this."""
+    room = _planned(conn, ask, plan)
+    if "people" in plan:
+        _nobody_new(conn, room, plan)
+    seen_by, plan["people"] = _audience(conn, ask, room)
+    if not readable_by_space(conn, room, labels):
+        raise HTTPException(403, NOT_FOR_ALL)
+    return room, seen_by
+
+
+# ------------------------------------------------------------------------------------------------ a new session
+def _start_card(conn, ask: Ask, plan: dict) -> Proposal:
+    if conn.execute("select 1 from agent_made where object_id = %s and tool = %s", (ask.space["space_id"], START)).fetchone():
+        raise HTTPException(403, "a session that an agent started can't start another one")
+    if not label_set_readable(ask.labels, ask.who.labels):
+        raise HTTPException(403, NOT_THERE)
+    return Proposal(
+        [("Title", ask.args.title), ("Who can see it", "Only you"), ("What happens", "An agent starts on this brief")],
+        ask.args.brief, plan, labels=ask.labels,
+    )  # fmt: skip
+
+
+def _start(conn, ask: Ask, _plan: dict) -> tuple[str, str]:
+    person = ask.who.principal_id
+    new = open_personal_session(conn, person, ask.args.title)
+    if not label_set_readable(ask.labels, set(epoch_info(conn, new["space_id"], new["epoch"])["permitted_label_ids"])):
+        raise HTTPException(403, NOT_THERE)
+    run = start_chat_run(conn, new["space_id"], person, ask.args.brief, {"by_agent": True}, label_ids=ask.labels)
+    _carry_reads(conn, ask.task, ask.space, run)
+    return "space", new["space_id"]
+
+
+def _carry_reads(conn, source: dict, room: dict, run: dict) -> None:
+    """The brief comes from what the source run read, so the new run starts out as if it had read that too: with the same
+    labels, the rooms it came from, and outside content still counted as such."""
+    outside = conn.execute(
+        """select exists (select 1 from read_log where root_task_id = %s and (server not in ('memory', 'history')
+             or coalesce((evidence ->> 'untrusted')::boolean, false))) as u""",
+        (source["root_task_id"],),
+    ).fetchone()["u"]
+    read = conn.execute(
+        """select label_id, array_agg(distinct evidence ->> 'from_space') filter (where evidence ? 'from_space') as rooms
+           from read_log where root_task_id = %s group by label_id""",
+        (source["root_task_id"],),
+    ).fetchall()
+    labels = sorted(r["label_id"] for r in read)
+    rooms = {room["space_id"], *(s for r in read for s in r["rooms"] or [])}
+    # As 'history', which is never shown as a source of an answer.
+    log_reads(conn, run, "history", [(f"brief:{r}", labels, {"from_space": r, "untrusted": outside}) for r in sorted(rooms)])
+
+
+# ------------------------------------------------------------------------------------------------ a copy elsewhere
+_COPIES = {SCENARIO_KIND: ("calculator", "scenarios"), DIAGRAM_KIND: ("diagram", "diagrams")}
+
+
+def _item(conn, ask: Ask, artifact_id: str) -> tuple[dict, dict]:
+    """A saved version of a calculator or diagram that the person may open, and its room."""
+    try:
+        art, room, _since, _mine = visible_artifact_scope(conn, artifact_id, ask.who.principal_id)
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+        art = None
+    if not art or art["kind"] not in _COPIES:
+        raise HTTPException(404, "no calculator or diagram of this person has that id")
+    return art, room
+
+
+def _copy_find(conn, ask: Ask) -> dict:
+    found = re.search(r"\bart_\w+", ask.args.item)
+    if not found:
+        raise HTTPException(422, "give the calculator's or diagram's id or link")
+    art, room = _item(conn, ask, found[0])
+    target = _target(conn, ask, ask.args.room)
+    if target["space_id"] == room["space_id"]:
+        raise HTTPException(409, "it is already in that room")
+    return {"space_id": target["space_id"], "artifact_id": art["artifact_id"]}
+
+
+def _copy_card(conn, ask: Ask, plan: dict) -> Proposal:
+    art, source = _item(conn, ask, plan["artifact_id"])
+    labels = sorted(art["label_ids"] or [])
+    room, seen_by = _in_room(conn, ask, plan, labels)
+    what, path = _COPIES[art["kind"]]
+    person = ask.who.principal_id
+    if art["kind"] == SCENARIO_KIND:
+        room_for_new_calculator(conn, room["space_id"], person, own_document=True, label_ids=labels)
+        stays = "Its saved cases go with it. Its sources, comments and earlier versions don't."
+    else:
+        room_for_new_diagram(conn, room["space_id"], person, label_ids=labels)
+        stays = "Its comments, earlier versions and unsaved changes don't go with it."
+    return Proposal(
+        [("Room", room["name"]), ("Who can see it", seen_by), ("What", f"{art['title']} ({what}, version {art['version']})"),
+         ("From", source["name"])],
+        stays, plan, labels=labels, link=(f"Open this {what}", f"/{path}/{art['artifact_id']}"),
+    )  # fmt: skip
+
+
+def _copy(conn, ask: Ask, plan: dict) -> tuple[str, str]:
+    art, _room = _item(conn, ask, plan["artifact_id"])
+    person = ask.who.principal_id
+    by = f"{_principal(conn, person)['display_name']}, through an agent"
+    copy = copy_calculator if art["kind"] == SCENARIO_KIND else copy_diagram
+    return art["kind"], copy(conn, art, plan["space_id"], person, saved_by_name=by)["artifact_id"]
+
+
+# ------------------------------------------------------------------------------------------------ a review grid
+def _room_files(conn, ask: Ask, room: dict) -> list[dict]:
+    """The uploaded files of a room that the person may read, newest first, and whether agents there can."""
+    floor = _room_file_min_epoch(conn, room)
+    rows = conn.execute(
+        """select artifact_id, name, label_ids, epoch from artifact
+           where space_id = %s and uploaded_by is not null and inline_content is null order by created_at desc, artifact_id""",
+        (room["space_id"],),
+    ).fetchall()
+    return [{**f, "usable": f["epoch"] >= floor} for f in rows if ask.who.can_read(room["space_id"], f["epoch"], f["label_ids"])]
+
+
+def _grid_find(conn, ask: Ask) -> dict:
+    room = _target(conn, ask, ask.args.room)
+    files = _room_files(conn, ask, room)
+    if not ask.args.files:
+        chosen = [f for f in files if f["usable"]]
+    else:
+        chosen, missing = [], []
+        for named in ask.args.files:
+            by_id = re.search(r"\bart_\w+", named)
+            want = named.casefold()
+            some = [f for f in files if by_id and f["artifact_id"] == by_id[0]] or [
+                f for f in files if (fnmatch.fnmatchcase(f["name"].casefold(), want) if "*" in want else f["name"].casefold() == want)
+            ]
+            chosen += some
+            missing += [] if some else [named]
+        if missing:
+            raise HTTPException(404, f"that room has no file that this person can open called {', '.join(missing[:5])}")
+        if old := [f["name"] for f in chosen if not f["usable"]]:
+            raise HTTPException(
+                409, f"agents can't read {', '.join(old[:5])}, uploaded before the newest member joined: upload it again to include it"
+            )
+    ids = list(dict.fromkeys(f["artifact_id"] for f in chosen))
+    if not ids:
+        raise HTTPException(409, "that room has no files that agents can read for this person")
+    if len(ids) > MAX_ROWS:
+        raise HTTPException(409, f"a grid can have up to {MAX_ROWS:,} files, and these are {len(ids):,}: name fewer")
+    return {"space_id": room["space_id"], "artifact_ids": ids}
+
+
+def _questions(ask: Ask) -> list[Question]:
+    try:
+        return [Question(**q.model_dump()) for q in ask.args.questions]
+    except ValidationError as exc:
+        raise HTTPException(422, _problem(exc)) from None
+
+
+_KINDS = {"number": "a number", "date": "a date", "yes_no": "yes or no", "list": "a list"}
+
+
+def _question_words(n: int, q: Question) -> str:
+    kind = f"one of: {', '.join(q.options)}" if q.answer_type == "choice" else _KINDS.get(q.answer_type, "")
+    kind += f" in {q.unit}" if q.unit else ""
+    return f"{n}. {q.title}: {q.question}" + (f" ({kind})" if kind else "") + (f"\n   {q.guidance}" if q.guidance else "")
+
+
+def _grid_card(conn, ask: Ask, plan: dict) -> Proposal:
+    from .features import is_feature_enabled
+
+    room, seen_by = _in_room(conn, ask, plan, ask.labels)
+    person, here = ask.who.principal_id, room["space_id"] == ask.space["space_id"]
+    if not is_feature_enabled(conn, "data_rooms", person, space_id=room["space_id"]):
+        raise HTTPException(403, "review grids are turned off for this person")
+    grid_room(conn, room["space_id"], person, ask.labels)
+    known = {f["artifact_id"]: f for f in _room_files(conn, ask, room) if f["usable"]}
+    files = [known[a] for a in plan["artifact_ids"] if a in known]
+    if len(files) != len(plan["artifact_ids"]):
+        raise HTTPException(409, "some of those files are gone, or can't be read any more")
+    questions = _questions(ask)
+    asked = "\n".join(_question_words(i, q) for i, q in enumerate(questions, 1))
+    names = "\n".join(f"- {f['name']}" for f in files)
+    labels = sorted({*ask.labels, *(x for f in files for x in f["label_ids"] or [])})
+    return Proposal(
+        [("Title", ask.args.title), ("Room", room["name"]), ("Who can see it", seen_by), ("Files", f"{len(files):,}"),
+         ("Questions", str(len(questions))), ("What happens", f"Agents work out {len(files) * len(questions):,} answers")],
+        f"Questions\n{asked}\n\nFiles\n{names}", plan, labels=labels,
+        elsewhere=not here or not readable_by_space(conn, room, labels),
+    )  # fmt: skip
+
+
+def _grid(conn, ask: Ask, plan: dict) -> tuple[str, str]:
+    made = make_grid(
+        conn, plan["space_id"], ask.who.principal_id, ask.args.title, _questions(ask),
+        artifact_ids=plan["artifact_ids"], label_ids=ask.labels,
+    )  # fmt: skip
+    return "grid", made["grid_id"]
+
+
+# ------------------------------------------------------------------------------------------------ a post
+CHECKED_ONLY = (
+    "answers have to be checked before they go to another room. Give the answer here first, then post that answer once it "
+    "has been checked"
+)
+
+
+def _post_find(conn, ask: Ask) -> dict:
+    room = _other(conn, ask, ask.args.room, "answer here instead")
+    if ask.args.text and ask.args.answer:
+        raise HTTPException(422, "give either a text or an earlier answer, not both")
+    if ask.args.text:
+        return {"space_id": room["space_id"]}
+    if ask.args.answer:
+        linked = re.search(r"\bmsg_\w+", ask.args.answer)
+        if not linked:
+            raise HTTPException(422, "give the answer's link, or leave it out for the last answer here")
+        return {"space_id": room["space_id"], "message_id": linked[0]}
+    last = conn.execute(
+        """select message_id from message
+           where space_id = %s and kind = 'agent' and thread_root_id is not distinct from %s and label_ids <@ %s::int[]
+             and epoch >= %s order by created_at desc, message_id desc limit 1""",
+        (ask.space["space_id"], ask.task.get("thread_root_id"), sorted(ask.who.labels), ask.who.rooms[ask.space["space_id"]].since),
+    ).fetchone()
+    if not last:
+        raise HTTPException(404, "there is no earlier answer here, so give the text to post")
+    return {"space_id": room["space_id"], "message_id": last["message_id"]}
+
+
+def _post_card(conn, ask: Ask, plan: dict) -> Proposal:
+    if "message_id" in plan:
+        src, source, _target_room, labels, _needs = shareable_answer(
+            conn, plan["message_id"], ask.who.principal_id, plan["space_id"]
+        )
+        text, what = message_text(src), "An answer an agent gave earlier"
+        if notes := src["body"].get("figure_notes"):
+            text += f"\n\n{notes}"
+    else:
+        from .send_gate import room_modes
+
+        text, what, labels, source = ask.args.text, "A text an agent wrote", ask.labels, ask.space
+        if any(room_modes(conn, s)["effective"] == "required" for s in (plan["space_id"], source["space_id"])):
+            raise HTTPException(409, CHECKED_ONLY)
+        if hit := _scan_inline_dlp(conn, text):
+            raise HTTPException(400, f"text blocked by data loss prevention policy ({hit})")
+    room, seen_by = _in_room(conn, ask, plan, labels)
+    if room.get("archived_at") is not None:
+        raise HTTPException(404, NO_ROOM)
+    origin = "your workspace" if source["kind"] == "personal" else source["name"]
+    return Proposal(
+        [("Room", room["name"]), ("Who can see it", seen_by), ("What", what), ("Shown as", f"Shared by you from {origin}")],
+        text, plan, labels=labels,
+    )  # fmt: skip
+
+
+def _post(conn, ask: Ask, plan: dict) -> tuple[str, str]:
+    person = ask.who.principal_id
+    if "message_id" in plan:
+        return "message", share_answer(conn, plan["message_id"], person, plan["space_id"], {"by_agent": True})["message_id"]
+    target = conn.execute("select * from space where space_id = %s for update", (plan["space_id"],)).fetchone()
+    message_id = new_id("msg")
+    body = {
+        "text": ask.args.text, "by_agent": True, "shared_by": person,
+        "shared_by_name": _principal(conn, person)["display_name"],
+        "shared_from": "their workspace" if ask.space["kind"] == "personal" else ask.space["name"],
+        "shared_from_space_id": ask.space["space_id"],
+    }  # fmt: skip
+    # Without a task: that run's own answer is another message, and what belongs to the run stays in its room.
+    conn.execute(
+        """insert into message (message_id, space_id, epoch, author, kind, body, label_ids)
+           values (%s, %s, %s, %s, 'agent', %s, %s)""",
+        (message_id, target["space_id"], target["current_epoch"], f"agent:{ask.task['agent_role']}", json.dumps(body), ask.labels),
+    )
+    hub.publish_space_event(
+        target["space_id"], "message", epoch=int(target["current_epoch"]), vis_epoch=int(target["current_epoch"]),
+        vis_labels=ask.labels, conn=conn,
+    )  # fmt: skip
+    return "message", message_id
+
+
+# ------------------------------------------------------------------------------------------------ asking and doing
+MAKERS: dict[str, Maker] = {
+    START: Maker(StartIn, _start_card, _start),
+    COPY: Maker(CopyIn, _copy_card, _copy, _copy_find),
+    GRID: Maker(GridIn, _grid_card, _grid, _grid_find),
+    POST: Maker(PostIn, _post_card, _post, _post_find),
+}
+
+
+def _problem(exc: ValidationError) -> str:
+    first = exc.errors()[0]
+    where = ".".join(str(x) for x in first["loc"])
+    return f"{where}: {first['msg']}" if where else first["msg"]
+
+
+def canonical(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+    """The arguments as they are used, which is what a confirmation is bound to. 422 when they can't be."""
+    try:
+        return MAKERS[tool].args.model_validate(args).model_dump()
+    except ValidationError as exc:
+        raise HTTPException(422, _problem(exc)) from None
+
+
+def one_at_a_time(conn, root_task_id: str) -> None:
+    """Until this transaction ends, no other call from the same request is checked, counted or carried out."""
+    conn.execute("select pg_advisory_xact_lock(hashtext(%s))", (f"conclave.agent_made:{root_task_id}",))
+
+
+def _asked(conn, task: dict, tool: str, args: dict, call_id: str) -> Ask:
+    """Whom a call is for, if it may be made at all. 4xx otherwise."""
+    from .compliance import expire_wall_crossings
+
+    expire_wall_crossings(conn, space_id=task["space_id"])
+    # Read again: that may have ended the run.
+    task = conn.execute("select * from task where task_id = %s", (task["task_id"],)).fetchone()
+    if task["status"] != "running":
+        raise HTTPException(409, f"task is {task['status']}")
+    space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
+    # Unlike a search it reads nothing here, so it may go on after somebody joined the room.
+    who = check_person(conn, task, space, tool)
+    others = conn.execute(
+        """select count(*) as n from approval a join task t using (task_id)
+           where t.root_task_id = %s and a.tool = %s and a.status in ('pending', 'approved') and a.args_digest <> %s""",
+        (task["root_task_id"], tool, call_digest(args, call_id)),
+    ).fetchone()["n"]
+    if others >= MAX_EACH:
+        raise HTTPException(429, f"at most {MAX_EACH} of these from one request")
+    return Ask(task, space, who, MAKERS[tool].args(**args), _context_label_set(conn, task), is_alone(conn, space))
+
+
+def propose(conn, task: dict, tool: str, args: dict, call_id: str) -> dict:
+    """What the card asks the person to confirm, for the approval to keep. Refuses here what would be refused afterwards."""
+    maker, ask = MAKERS[tool], _asked(conn, task, tool, args, call_id)
+    before = conn.execute(
+        "select summary from approval where task_id = %s and tool = %s and args_digest = %s",
+        (task["task_id"], tool, call_digest(args, call_id)),
+    ).fetchone()
+    plan = before["summary"].get("plan") if before else None
+    return maker.card(conn, ask, maker.find(conn, ask) if plan is None else plan).summary()
+
+
+def carry_out(conn, task_id: str, tool: str, args: dict, call_id: str) -> dict:
+    task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
+    if not task:
+        raise HTTPException(404, "unknown task")
+    one_at_a_time(conn, task["root_task_id"])  # so that a call sent twice finds what the first one made
+    made = conn.execute(
+        "select object_kind, object_id from agent_made where task_id = %s and call_id = %s and tool = %s", (task_id, call_id, tool)
+    ).fetchone()
+    if made:
+        return _reply(conn, task, made["object_kind"], made["object_id"])
+    ask = _asked(conn, task, tool, args, call_id)
+    person = ask.who.principal_id
+    ok = conn.execute(
+        """select approval_id, summary from approval where task_id = %s and tool = %s and args_digest = %s
+             and status = 'approved' and approver = %s and stages -> 0 ->> 'decided_by' = approver""",
+        (task_id, tool, call_digest(args, call_id), person),
+    ).fetchone()
+    if not ok:
+        raise HTTPException(403, "this hasn't been confirmed")
+    plan = ok["summary"].get("plan") or {}
+    MAKERS[tool].card(conn, ask, plan)
+    conn.execute("select set_config('conclave.actor', %s, true)", (f"{person} (through an agent)",))
+    kind, object_id = MAKERS[tool].make(conn, ask, plan)
+    conn.execute(
+        """insert into agent_made (made_id, tool, made_for, task_id, root_task_id, call_id, approval_id, object_kind, object_id)
+           values (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+        (new_id("mad"), tool, person, task_id, task["root_task_id"], call_id, ok["approval_id"], kind, object_id),
+    )
+    return _reply(conn, task, kind, object_id)
+
+
+# What each kind is called, its link, whether an agent goes on working there, and where its name and room are.
+_MADE = {
+    "space": ("new session", "/spaces/{id}", "select name as title, space_id from space where space_id = %s"),
+    SCENARIO_KIND: ("copy", "/scenarios/{id}", "select title, space_id from artifact where artifact_id = %s"),
+    DIAGRAM_KIND: ("copy", "/diagrams/{id}", "select title, space_id from artifact where artifact_id = %s"),
+    "grid": ("review grid", "/grids/{id}", "select title, space_id from grid where grid_id = %s"),
+    "message": ("post", "/spaces/{space}/messages/{id}", "select '' as title, space_id from message where message_id = %s"),
+}
+
+
+def _reply(conn, task: dict, kind: str, object_id: str) -> dict:
+    """What the agent hears. Where others read along it isn't given the name of something in another room to repeat."""
+    called, link, look_up = _MADE[kind]
+    row = conn.execute(look_up, (object_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "this was made, and has been deleted since")
+    out = {"link": link.format(id=object_id, space=row["space_id"])}
+    asked_in = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
+    working = "An agent is working on it there. " if kind == "space" else "Its answers are being worked out. " if kind == "grid" else ""
+    if row["space_id"] != task["space_id"] and not is_alone(conn, asked_in):
+        return {**out, "note": (
+            f"Done. {working}Others read this room: say only that it is ready, with the link as [your {called}](link), and "
+            "name neither the other room nor what it is about."
+        )}  # fmt: skip
+    title = {"title": row["title"]} if row["title"] else {}
+    return {**title, **out, "note": f"Done. {working}Give the person the link as [{'title' if title else f'your {called}'}](link)."}
+
+
+def build_platform_making_router(db: Database) -> APIRouter:
+    router = APIRouter()
+
+    def answer(task_id: str, tool: str, body: dict[str, Any]) -> dict:
+        call_id = str(body.get("call_id") or "")
+        if not 1 <= len(call_id) <= 200:
+            raise HTTPException(422, "this tool needs a call_id")
+        args = canonical(tool, body)
+        with db.tx() as conn:
+            try:
+                return carry_out(conn, task_id, tool, args, call_id)
+            except HTTPException as exc:
+                raise HTTPException(exc.status_code, reason_of(exc)) from exc
+
+    @router.post("/v1/tasks/{task_id}/conclave/start-session")
+    def start_session_for_task(task_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
+        return answer(task_id, START, body)
+
+    @router.post("/v1/tasks/{task_id}/conclave/copy-to-room")
+    def copy_to_room_for_task(task_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
+        return answer(task_id, COPY, body)
+
+    @router.post("/v1/tasks/{task_id}/conclave/create-grid")
+    def create_grid_for_task(task_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
+        return answer(task_id, GRID, body)
+
+    @router.post("/v1/tasks/{task_id}/conclave/post-to-room")
+    def post_to_room_for_task(task_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
+        return answer(task_id, POST, body)
+
+    return router

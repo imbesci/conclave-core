@@ -230,6 +230,53 @@ def _one_cell(conn, grid_id: str, row_id: str, column_id: str, reader: Reader) -
     return row, column, cell
 
 
+def _agent_made_for(conn, grid_id: str) -> str | None:
+    row = conn.execute(
+        """select p.display_name from agent_made m join principal p on p.principal_id = m.made_for
+           where m.object_id = %s and m.object_kind = 'grid'""",
+        (grid_id,),
+    ).fetchone()
+    return row["display_name"] if row else None
+
+
+def grid_room(conn, space_id: str, person: str, label_ids: list[int]) -> tuple[dict, Reader, list[int]]:
+    """``(room, what the person may read there, the labels of a new grid)`` where they may make one; 4xx otherwise.
+    ``label_ids`` are those of what the grid itself is made from, such as an agent's questions."""
+    space = _space(conn, space_id)
+    reader = reader_in(conn, space, person)
+    if not reader:
+        raise HTTPException(404, "unknown space")
+    if space.get("archived_at") is not None:
+        raise HTTPException(409, "This session is archived. Unarchive it to add a grid.")
+    labels = sorted({*_division_upload_labels(conn, space), *label_ids})
+    if not set(labels) <= set(reader.labels):
+        raise HTTPException(403, "You don't have the access this space's files need.")
+    if label_ids and not readable_by_space(conn, space, labels):
+        raise HTTPException(403, "Not everyone in this room can access everything these questions are based on.")
+    return space, reader, labels
+
+
+def make_grid(
+    conn, space_id: str, person: str, title: str, questions: list[Question], *, artifact_ids: list[str],
+    set_ids: list[str] | None = None, label_ids: list[int] | None = None,
+) -> dict:  # fmt: skip
+    space, reader, labels = grid_room(conn, space_id, person, label_ids or [])
+    conn.execute("select set_config('conclave.actor', %s, true)", (person,))
+    grid = conn.execute(
+        """insert into grid (grid_id, space_id, epoch, label_ids, title, created_by)
+           values (%s, %s, %s, %s, %s, %s) returning *""",
+        (new_id("grd"), space_id, space["current_epoch"], labels, title.strip(), person),
+    ).fetchone()
+    columns = add_columns(conn, grid, space, reader, questions, set_ids or [])
+    too_old = 0
+    if artifact_ids:
+        rows, too_old, _already = add_rows(conn, grid, space, reader, artifact_ids)
+        plan(conn, grid["grid_id"], person, add_cells(conn, grid, rows, columns))
+        feed(conn, grid["grid_id"])
+    _changed(conn, grid)
+    return {"grid_id": grid["grid_id"], "space_id": space_id, "title": grid["title"], "files_too_old": too_old}
+
+
 def build_grids_router(db: Database) -> APIRouter:
     router = APIRouter()
     router.include_router(build_question_sets_router(db))
@@ -272,29 +319,10 @@ def build_grids_router(db: Database) -> APIRouter:
     def create_grid(space_id: str, body: GridIn, _=EdgeOrCoreCaller) -> dict:
         _no_nul(body.title, *body.artifact_ids)
         with db.tx() as conn:
-            space = _space(conn, space_id)
-            reader = reader_in(conn, space, body.created_by)
-            if not reader:
-                raise HTTPException(404, "unknown space")
-            if space.get("archived_at") is not None:
-                raise HTTPException(409, "This session is archived. Unarchive it to add a grid.")
-            labels = _division_upload_labels(conn, space)
-            if not set(labels) <= set(reader.labels):
-                raise HTTPException(403, "You don't have the access this space's files need.")
-            conn.execute("select set_config('conclave.actor', %s, true)", (body.created_by,))
-            grid = conn.execute(
-                """insert into grid (grid_id, space_id, epoch, label_ids, title, created_by)
-                   values (%s, %s, %s, %s, %s, %s) returning *""",
-                (new_id("grd"), space_id, space["current_epoch"], labels, body.title.strip(), body.created_by),
-            ).fetchone()
-            columns = add_columns(conn, grid, space, reader, body.questions, body.from_set_ids)
-            too_old = 0
-            if body.artifact_ids:
-                rows, too_old, _already = add_rows(conn, grid, space, reader, body.artifact_ids)
-                plan(conn, grid["grid_id"], body.created_by, add_cells(conn, grid, rows, columns))
-                feed(conn, grid["grid_id"])
-            _changed(conn, grid)
-            return {"grid_id": grid["grid_id"], "space_id": space_id, "title": grid["title"], "files_too_old": too_old}
+            return make_grid(
+                conn, space_id, body.created_by, body.title, body.questions, artifact_ids=body.artifact_ids,
+                set_ids=body.from_set_ids,
+            )  # fmt: skip
 
     @router.get("/v1/grids/{grid_id}")
     def get_grid(grid_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict:
@@ -317,6 +345,7 @@ def build_grids_router(db: Database) -> APIRouter:
                 "can_save_export": not export_save_reason,
                 "export_save_reason": export_save_reason,
                 "notice": "" if working else AGENTS_LOCKED_OUT,
+                "agent_made_for": _agent_made_for(conn, grid_id),
                 "limits": {"files": MAX_ROWS, "questions": MAX_COLUMNS},
             }
 

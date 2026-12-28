@@ -155,10 +155,7 @@ def _decide_approval_in_tx(
                 (json.dumps(stages), clean_reason, approval_id),
             ).fetchone()
         elif idx + 1 < len(stages):
-            done_by = frozenset(s["decided_by"] for s in stages if s.get("decided_by"))
-            nobody = nobody_for(
-                conn, stages, task=task, approver=row["approver"], authorized_by=row["authorized_by"] or auth_by, used=done_by
-            )
+            nobody = nobody_for(conn, {**row, "stages": stages, "authorized_by": row["authorized_by"] or auth_by}, task=task)
             if nobody:
                 raise HTTPException(409, nobody)
             updated = conn.execute(
@@ -269,10 +266,7 @@ def build_approvals_router(db: Database) -> APIRouter:
                 summary_doc=summary_doc,
             )
             if row["status"] == "pending":
-                done_by = frozenset(s["decided_by"] for s in row["stages"] or [] if s.get("decided_by"))
-                nobody = nobody_for(
-                    conn, row["stages"] or [], task=task, approver=approver, authorized_by=row["authorized_by"], used=done_by
-                )
+                nobody = nobody_for(conn, row, task=task)
                 if nobody:
                     raise HTTPException(403, nobody)
             row = approval_requested(conn, row, task)
