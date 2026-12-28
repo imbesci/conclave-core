@@ -34,12 +34,15 @@ LATE_HOURS = 4  # after an outage, a brief this late is skipped rather than sent
 
 @dataclass(frozen=True)
 class Line:
-    """One linked line. ``safe`` is what may leave the app; leave it empty when ``text`` itself is safe."""
+    """One linked line. ``safe`` is what may leave the app; leave it empty when ``text`` itself is safe.
+
+    ``labels`` are those of what ``text`` quotes. An agent gets a line without them in its safe wording only."""
 
     text: str
     link: str
     safe: str = ""
     at: datetime | None = None
+    labels: frozenset[int] | None = None
 
 
 @dataclass(frozen=True)
@@ -121,7 +124,8 @@ def _alerts(conn, r: Reader) -> list[Line]:
         (r.principal_id, r.since),
     ).fetchall()
     out = [
-        Line(n["title"], n["link"] or "/notifications", safe=safe_outside_title(conn, n), at=n["created_at"])
+        Line(n["title"], n["link"] or "/notifications", safe=safe_outside_title(conn, n), at=n["created_at"],
+             labels=frozenset(n["label_ids"] or []))
         for n in rows if r.can_read(n["label_ids"])
     ]
     runs = conn.execute(
@@ -141,6 +145,7 @@ def _alerts(conn, r: Reader) -> list[Line]:
                 f"/spaces/{x['space_id']}/messages/{x['message_id']}",
                 safe=f"A scheduled playbook found a notable change{where}",
                 at=x["completed_at"],
+                labels=frozenset(x["label_ids"] or []),
             )
         )
     return out
@@ -189,7 +194,8 @@ def _finished(conn, r: Reader) -> list[Line]:
         state = "An answer is ready" if x["status"] == "done" else "Work didn’t finish"
         asked = " ".join((x["prompt"] or "").split())
         text = f"{state}{where}: “{asked[:90]}{'…' if len(asked) > 90 else ''}”" if asked else f"{state}{where}"
-        out.append(Line(text, f"/spaces/{x['space_id']}/messages/{x['message_id']}", safe=f"{state}{where}", at=x["created_at"]))
+        out.append(Line(text, f"/spaces/{x['space_id']}/messages/{x['message_id']}", safe=f"{state}{where}", at=x["created_at"],
+                        labels=frozenset(x["label_ids"] or [])))
     # Finished work of other features (a review grid, a check) arrives as notifications.
     more = conn.execute(
         """select * from notification where principal_id = %s and kind not like 'task.%%' and severity = 'info'
@@ -200,7 +206,8 @@ def _finished(conn, r: Reader) -> list[Line]:
     from .notify_delivery import safe_outside_title, visible
 
     return out + [
-        Line(n["title"], n["link"] or "/notifications", safe=safe_outside_title(conn, n), at=n["created_at"])
+        Line(n["title"], n["link"] or "/notifications", safe=safe_outside_title(conn, n), at=n["created_at"],
+             labels=frozenset(n["label_ids"] or []))
         for n in more if visible(conn, n)
     ]
 
@@ -220,7 +227,7 @@ def _monitors(conn, r: Reader, where: str, params: dict[str, Any]) -> list[dict]
 def _monitor_attention(conn, r: Reader) -> list[Line]:
     return [
         Line(f"{x['name']}: {'waiting for you to confirm it' if x['state'] == 'confirm' else 'couldn’t check'}",
-             f"/monitors/{x['monitor_id']}", safe="A monitor needs attention")
+             f"/monitors/{x['monitor_id']}", safe="A monitor needs attention", labels=frozenset(x["label_ids"] or []))
         for x in _monitors(conn, r, "x.state in ('attention', 'confirm')", {})
     ]
 
@@ -309,8 +316,7 @@ def _today(conn, r: Reader) -> list[Line]:
     return sorted(out, key=lambda x: x.at or r.now)
 
 
-def build_brief(conn, principal_id: str, *, now: datetime | None = None) -> dict[str, Any]:
-    now = now or datetime.now(UTC)
+def _gather(conn, principal_id: str, now: datetime, only: tuple[str, ...] | None) -> tuple[Reader, list[tuple[str, str, list[Line]]]]:
     expire_wall_crossings(conn, principal_id=principal_id)
     expire_pending_approvals(conn)
     pref = preferences(conn, principal_id)
@@ -323,6 +329,8 @@ def build_brief(conn, principal_id: str, *, now: datetime | None = None) -> dict
     reader = Reader(principal_id, viewer_permitted(conn, principal_id), now, since, zone(pref))
     sections = []
     for name, (_, title, fn) in sorted(_SECTIONS.items(), key=lambda kv: kv[1][0]):
+        if only is not None and name not in only:
+            continue
         try:
             with conn.transaction():
                 lines = fn(conn, reader)
@@ -330,12 +338,28 @@ def build_brief(conn, principal_id: str, *, now: datetime | None = None) -> dict
             log.exception("brief section %s failed", name)
             continue
         if lines:
-            sections.append({
-                "id": name, "title": title, "total": len(lines),
-                "lines": [{"text": x.text, "safe": x.safe or x.text, "link": x.link, "at": x.at} for x in lines[:MAX_LINES]],
-            })
+            sections.append((name, title, lines))
+    return reader, sections
+
+
+def brief_lines(conn, principal_id: str, *, only: tuple[str, ...]) -> tuple[datetime, list[tuple[str, str, list[Line]]]]:
+    """Since when, and (section, title, lines) of the sections in ``only``: the brief before it is laid out."""
+    reader, sections = _gather(conn, principal_id, datetime.now(UTC), only)
+    return reader.since, sections
+
+
+def build_brief(conn, principal_id: str, *, now: datetime | None = None) -> dict[str, Any]:
+    now = now or datetime.now(UTC)
+    reader, found = _gather(conn, principal_id, now, None)
+    sections = [
+        {
+            "id": name, "title": title, "total": len(lines),
+            "lines": [{"text": x.text, "safe": x.safe or x.text, "link": x.link, "at": x.at} for x in lines[:MAX_LINES]],
+        }
+        for name, title, lines in found
+    ]
     local = now.astimezone(reader.tz)
-    return {"date": local.date().isoformat(), "since": since, "sections": sections, "headline": _headline(sections)}
+    return {"date": local.date().isoformat(), "since": reader.since, "sections": sections, "headline": _headline(sections)}
 
 
 def _headline(sections: list[dict]) -> str:

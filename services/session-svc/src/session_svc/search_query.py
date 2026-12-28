@@ -226,18 +226,18 @@ class Query:
                 break
         return best
 
-    def snippet(self, text: str) -> tuple[str, list[tuple[int, int]]]:
+    def snippet(self, text: str, chars: int = SNIPPET_CHARS) -> tuple[str, list[tuple[int, int]]]:
         """A short piece of ``text`` around the best match, and which characters in it to mark (counted in code points)."""
         text = re.sub(r"\s+", " ", text).strip()
-        span = self._best(text, SNIPPET_CHARS - 40)
+        span = self._best(text, chars - 40)
         start = 0
-        if span and span[1] > SNIPPET_CHARS - 20:
+        if span and span[1] > chars - 20:
             start = max(0, span[0] - 45)
             cut = text.find(" ", start, span[0]) if start else -1
             start = cut + 1 if cut >= 0 else start
-        end = min(len(text), start + SNIPPET_CHARS)
+        end = min(len(text), start + chars)
         if end < len(text):
-            cut = text.rfind(" ", start + SNIPPET_CHARS // 2, end)
+            cut = text.rfind(" ", start + chars // 2, end)
             end = cut if cut > (span[1] if span else 0) else end
         piece = f"{'…' if start else ''}{text[start:end]}{'…' if end < len(text) else ''}"
         return piece, self.ranges(piece)

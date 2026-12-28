@@ -132,6 +132,8 @@ class Hit:
     key: Key | None = None
     mark: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
+    # The labels of everything in ``title`` and ``text``. Never sent to the web. None: unknown, so agents don't get it.
+    labels: frozenset[int] | None = None
 
 
 @dataclass
@@ -326,6 +328,7 @@ def _load_messages(conn, ask: Ask, rows: list[dict]) -> list[Hit]:
                 rank=ask.query.rank("", text),
                 key=(r["created_at"], "", r["message_id"]),
                 extra={"reply": bool(r["thread_root_id"]), "to_agent": r["kind"] == "task"},
+                labels=frozenset([*(r["label_ids"] or []), *(r["root_labels"] or [])]),
             )
         )
     return out
@@ -363,6 +366,7 @@ def _load_notes(conn, ask: Ask, rows: list[dict]) -> list[Hit]:
                 created_at=r["created_at"],
                 rank=ask.query.rank(title, text),
                 key=(r["created_at"], "", r["memory_id"]),
+                labels=frozenset(r["label_ids"] or []),
             )
         )
     return out
@@ -390,6 +394,7 @@ def _file_hit(ask: Ask, a: dict, *, rank: float, text: str = "", section: dict |
         rank=rank,
         key=(a["created_at"], a["artifact_id"], ""),
         mark=ask.query.mark(text) if section else "",
+        labels=frozenset(a["label_ids"] or []),
         extra={
             "series_id": a["series_id"],
             "version": a["version"],
@@ -694,6 +699,7 @@ def room_records(kind: str, label: str, link: str, rows_sql: str) -> Source:
                             created_at=r["created_at"],
                             rank=ask.query.rank(r["title"], r["text"] or ""),
                             key=(r["created_at"], "", r["id"]),
+                            labels=frozenset(r["label_ids"] or []),
                         )
                     )
             if len(rows) < batch_size:
@@ -782,6 +788,7 @@ def _find_scenarios(conn, ask: Ask) -> Found:
                 rank=ask.query.rank(title, text) if ask.query else 0.0,
                 key=(a["created_at"], "", a["artifact_id"]),
                 extra={"series_id": a["series_id"], "version": a["version"]},
+                labels=frozenset(a["label_ids"] or []),
             )
             old = best.get(a["series_id"])
             if old is None or a["version"] > old.extra["version"]:
@@ -855,6 +862,7 @@ def _find_grids(conn, ask: Ask) -> Found:
         readable_grids = [g for g in grids if ask.viewer.can_read(g["space_id"], g["epoch"], g["label_ids"])]
         if readable_grids:
             gids = [g["grid_id"] for g in readable_grids]
+            labels_by_grid = {g["grid_id"]: set(g["label_ids"] or []) for g in readable_grids}
             cols_by_grid: dict[str, list[str]] = {}
             for c in conn.execute(
                 """select grid_id, space_id, epoch, label_ids, title, question
@@ -863,6 +871,7 @@ def _find_grids(conn, ask: Ask) -> Found:
             ).fetchall():
                 if ask.viewer.can_read(c["space_id"], c["epoch"], c["label_ids"]):
                     cols_by_grid.setdefault(c["grid_id"], []).append(f"{c['title']}: {c['question']}")
+                    labels_by_grid[c["grid_id"]].update(c["label_ids"] or [])
             ans_by_grid: dict[str, list[str]] = {}
             # With words to look for, only the answers that have one of them, wherever they are in the grid.
             # Those with an unwanted word come first, because one is enough to leave the grid out.
@@ -870,8 +879,8 @@ def _find_grids(conn, ask: Ask) -> Found:
             words = [p for g in ask.query.name_patterns() for p in g] + unwanted
             first = "conclave_search_name(ans.display) like any(%(unwanted)s) desc, " if unwanted else ""
             for a in conn.execute(
-                f"""select grid_id, display from (
-                     select c.grid_id, ans.display,
+                f"""select grid_id, display, label_ids from (
+                     select c.grid_id, ans.display, r.label_ids || ans.label_ids as label_ids,
                             row_number() over (partition by c.grid_id order by {first}r.position, c.column_id) as n
                      from grid_cell c
                      join grid_row r on r.row_id = c.row_id
@@ -882,6 +891,7 @@ def _find_grids(conn, ask: Ask) -> Found:
                 {**ask.params(), "gids": gids, "words": words, "unwanted": unwanted},
             ).fetchall():
                 ans_by_grid.setdefault(a["grid_id"], []).append(a["display"])
+                labels_by_grid[a["grid_id"]].update(a["label_ids"] or [])
             for g in readable_grids:
                 title = g["title"]
                 parts = [*cols_by_grid.get(g["grid_id"], []), *ans_by_grid.get(g["grid_id"], [])]
@@ -901,6 +911,7 @@ def _find_grids(conn, ask: Ask) -> Found:
                         created_at=g["created_at"],
                         rank=ask.query.rank(title, text) if ask.query else 0.0,
                         key=(g["created_at"], "", g["grid_id"]),
+                        labels=frozenset(labels_by_grid[g["grid_id"]]),
                     )
                 )
         if len(grids) < batch_size:
@@ -977,6 +988,7 @@ def _find_monitors(conn, ask: Ask) -> Found:
                     created_at=r["created_at"],
                     rank=ask.query.rank(title, text) if ask.query else 0.0,
                     key=(r["created_at"], "", r["monitor_id"]),
+                    labels=frozenset(r["label_ids"] or []),
                     extra={"state": r["state"]},
                 )
             )
@@ -1059,6 +1071,7 @@ def _find_diagrams(conn, ask: Ask) -> Found:
                 rank=ask.query.rank(title, text) if ask.query else 0.0,
                 key=(a["created_at"], "", a["artifact_id"]),
                 extra={"series_id": a["series_id"], "version": a["version"]},
+                labels=frozenset(a["label_ids"] or []),
             )
             old = best.get(a["series_id"])
             if old is None or a["version"] > old.extra["version"]:

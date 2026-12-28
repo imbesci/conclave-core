@@ -305,6 +305,8 @@ EXEMPT_ROUTES: dict[tuple[str, str], str] = {
     ("POST", "/v1/tasks/{task_id}/auto-title"): "agents-worker-only solo LLM personal session auto-title",
     ("GET", "/v1/tasks/{task_id}/artifacts/{artifact_id}"): "agent task artifact read",
     ("POST", "/v1/tasks/{task_id}/artifacts/{artifact_id}/revise"): "agent task artifact revision",
+    ("POST", "/v1/tasks/{task_id}/conclave/find-work"): "agent task search tool, for the person the run is for",
+    ("POST", "/v1/tasks/{task_id}/conclave/needs-me"): "agent task inbox tool, for the person the run is for",
     ("POST", "/v1/tasks/{task_id}/grids/list"): "agent task grid list tool",
     ("POST", "/v1/tasks/{task_id}/grids/read"): "agent task grid read tool",
     ("GET", "/v1/tasks/{task_id}/history"): "agent task chat history read",
@@ -635,7 +637,7 @@ def test_agent_tools_manifest_pinned_hash_and_routes():
 
     manifest_path = SESSION_SVC_DIR / "agent_tools_manifest.json"
     raw = manifest_path.read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == "5c1cdd417eec12f60a681e57644d2db11b4d11645beb000cdb6533fede64e0a6"
+    assert hashlib.sha256(raw).hexdigest() == "4269eaa20e9ac779be39489ffe488ef8b75c9820ae9f556b2846ea3c2cf3cd33"
     tools = json.loads(raw.decode("utf-8"))
-    assert len(tools) == 21
+    assert len(tools) == 23
     assert any(t["name"] == "events.emit" and t["path"] == "/v1/bus-events/emit" for t in tools)

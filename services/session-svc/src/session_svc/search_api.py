@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
@@ -27,6 +28,7 @@ from .search_sources import (
     Found,
     Hit,
     Key,
+    Source,
     Viewer,
     load_viewer,
     past_authors,
@@ -206,62 +208,78 @@ def _next(found: Found) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class Results:
+    ask: Ask
+    groups: list[tuple[Source, Found]]
+    applied: list[dict[str, Any]]
+    problems: list[str]
+    incomplete: bool
+
+
+def run_search(conn, who: Viewer, body: SearchIn) -> Results:
+    """The search itself, over exactly what ``who`` holds. Settings made here last until the transaction ends."""
+    if body.cursor and len(body.kinds) != 1:
+        raise HTTPException(400, "choose one kind to page through")
+    # Plans are made for the words at hand: the best one for a rare word is the worst one for a common word.
+    conn.execute(
+        """select set_config('statement_timeout', %s, true), set_config('plan_cache_mode', 'force_custom_plan', true),
+                  set_config('work_mem', '32MB', true), set_config('jit', 'off', true)""",
+        (str(SOURCE_TIMEOUT_MS),),
+    )
+    query = parse(conn, body.q)
+    filters = _Filters(conn, who, body, query)
+    offset, key = _read_cursor(body.cursor) if body.cursor else (0, None)
+    ask = Ask(
+        viewer=who,
+        query=query,
+        room_ids=sorted(who.rooms if filters.rooms is None else filters.rooms),
+        authors=None if filters.authors is None else sorted(filters.authors),
+        after=filters.after,
+        before=filters.before,
+        room_filter=filters.rooms is not None,
+        newest=body.sort == "newest",
+        limit=body.limit,
+        offset=offset,
+        key=key,
+    )
+    groups: list[tuple[Source, Found]] = []
+    incomplete = False
+    wanted = [] if filters.nothing or not (query or ask.filtered or filters.kinds) else SOURCES.values()
+    for source in wanted:
+        if (filters.kinds and source.kind not in filters.kinds) or (ask.filtered and not source.by_room):
+            continue
+        try:
+            with conn.transaction():
+                found = source.find(conn, ask)
+        except psycopg.errors.QueryCanceled:
+            log.warning("search of %s ran out of time", source.kind)
+            incomplete = True
+            continue
+        if found.hits:
+            groups.append((source, found))
+    return Results(ask, groups, filters.applied, filters.problems, incomplete)
+
+
 def build_search_router(db: Database) -> APIRouter:
     router = APIRouter()
 
     @router.post("/v1/search")
     def search(viewer: str, body: SearchIn, _=EdgeOrCoreCaller) -> dict:
         """Find things for ``viewer``, grouped by kind. Give one kind and ``cursor`` to page through it."""
-        if body.cursor and len(body.kinds) != 1:
-            raise HTTPException(400, "choose one kind to page through")
         with db.tx() as conn:
-            # Plans are made for the words at hand: the best one for a rare word is the worst one for a common word.
-            conn.execute(
-                """select set_config('statement_timeout', %s, true), set_config('plan_cache_mode', 'force_custom_plan', true),
-                          set_config('work_mem', '32MB', true), set_config('jit', 'off', true)""",
-                (str(SOURCE_TIMEOUT_MS),),
-            )
-            who = load_viewer(conn, viewer)
-            query = parse(conn, body.q)
-            filters = _Filters(conn, who, body, query)
-            offset, key = _read_cursor(body.cursor) if body.cursor else (0, None)
-            ask = Ask(
-                viewer=who,
-                query=query,
-                room_ids=sorted(who.rooms if filters.rooms is None else filters.rooms),
-                authors=None if filters.authors is None else sorted(filters.authors),
-                after=filters.after,
-                before=filters.before,
-                room_filter=filters.rooms is not None,
-                newest=body.sort == "newest",
-                limit=body.limit,
-                offset=offset,
-                key=key,
-            )
-            groups: list[dict] = []
-            incomplete = False
-            wanted = [] if filters.nothing or not (query or ask.filtered or filters.kinds) else SOURCES.values()
-            for source in wanted:
-                if (filters.kinds and source.kind not in filters.kinds) or (ask.filtered and not source.by_room):
-                    continue
-                try:
-                    with conn.transaction():
-                        found = source.find(conn, ask)
-                except psycopg.errors.QueryCanceled:
-                    log.warning("search of %s ran out of time", source.kind)
-                    incomplete = True
-                    continue
-                if found.hits:
-                    groups.append(
-                        {
-                            "kind": source.kind,
-                            "label": source.label,
-                            "items": [_item(ask, h) for h in found.hits],
-                            "next": _next(found),
-                            "more_by_date": found.more_by_date,
-                        }
-                    )
-        return {"groups": groups, "filters": filters.applied, "problems": filters.problems, "incomplete": incomplete}
+            out = run_search(conn, load_viewer(conn, viewer), body)
+        groups = [
+            {
+                "kind": source.kind,
+                "label": source.label,
+                "items": [_item(out.ask, h) for h in found.hits],
+                "next": _next(found),
+                "more_by_date": found.more_by_date,
+            }
+            for source, found in out.groups
+        ]
+        return {"groups": groups, "filters": out.applied, "problems": out.problems, "incomplete": out.incomplete}
 
     @router.post("/v1/search/people")
     def suggest_people(viewer: str, body: PeopleIn, _=EdgeOrCoreCaller) -> list[dict]:

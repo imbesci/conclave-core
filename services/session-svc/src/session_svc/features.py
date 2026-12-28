@@ -274,6 +274,29 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         "Let an agent stop at a key decision, ask the people in the room, and go on with their answer.",
         tool_patterns=("questions.*",),
     ),
+    FeatureSpec(
+        "platform_tools",
+        "ai_controls",
+        "Agents use Conclave for people",
+        "Let an agent find a person's work across their rooms and say what is waiting for them, with that person's access.",
+        tool_patterns=("conclave.*",),
+    ),
+    FeatureSpec(
+        "platform_tools.find_work",
+        "ai_controls",
+        "Find my work",
+        "Search a person's rooms for them. In a shared room, only what everyone there can open.",
+        parent_key="platform_tools",
+        tool_patterns=("conclave.find_work",),
+    ),
+    FeatureSpec(
+        "platform_tools.needs_me",
+        "ai_controls",
+        "What needs me",
+        "List the approvals, questions, mentions and finished work waiting for a person, in their private sessions only.",
+        parent_key="platform_tools",
+        tool_patterns=("conclave.needs_me",),
+    ),
 )
 
 CATALOG_BY_KEY: dict[str, FeatureSpec] = {spec.key: spec for spec in FEATURE_CATALOG}
