@@ -149,6 +149,7 @@ class TaskIn(BaseModel):
     source_artifact_ids: list[str] = Field(default_factory=list, max_length=MAX_ATTACHED_ARTIFACTS)
     source_taint_label_ids: list[int] = Field(default_factory=list, max_length=200)
     check_answer: bool = Field(default=False, description="Check the answer's figures against its sources when it lands")
+    can_ask: bool = Field(default=False, description="Somebody is in the conversation, in an app that can show a question")
 
 
 def _create_task_in_tx(
@@ -168,6 +169,7 @@ def _create_task_in_tx(
     purpose_ref: str | None = None,
     result_schema: dict[str, Any] | None = None,
     check_answer: bool = False,
+    can_ask: bool = False,
 ) -> dict:
     if title and "\x00" in title:
         raise HTTPException(400, "title can't contain NUL characters")
@@ -281,8 +283,8 @@ def _create_task_in_tx(
     conn.execute(
         """
         insert into task (task_id, space_id, epoch, requested_by, agent_role, agent_version, parent_task_id, root_task_id,
-                          scope, thread_root_id, purpose, purpose_ref, result_schema, check_answer, title)
-        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                          scope, thread_root_id, purpose, purpose_ref, result_schema, check_answer, title, can_ask)
+        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
         (
             task_id,
@@ -300,6 +302,7 @@ def _create_task_in_tx(
             json.dumps(result_schema) if result_schema else None,
             check_answer and not parent_task_id,
             (title or "").strip() or None,
+            can_ask and not parent_task_id and purpose == "chat" and not requester.get("is_service"),
         ),
     )
     # C1 & C2: Atomically validate and record read_log taint for any attached/referenced source artifacts
@@ -581,8 +584,8 @@ LOST_CHAT_SECONDS = 24 * 3600
 @periodic("lost-runs", seconds=60)
 def end_lost_runs(conn) -> int:
     """End runs that can't still be working, so they stop using up the firm's and the rooms' limits. The feature that
-    asked hears of it like any other failed run. A chat run may wait for an approval for days, so it is left alone while
-    one is open and until a day after the last thing it did. Subagents whose run is already over go too."""
+    asked hears of it like any other failed run. A chat run may wait for an approval or an answer for days, so it is left
+    alone while one is open and until a day after the last thing it did. Subagents whose run is already over go too."""
     limit = int(latest_platform_config(conn)["max_task_runtime_seconds"]) * 2 + LOST_MARGIN_SECONDS
     lost = conn.execute(
         """select t.task_id from task t
@@ -593,6 +596,8 @@ def end_lost_runs(conn) -> int:
                                    where c.root_task_id = t.task_id
                                      and ((a.status = 'pending' and coalesce(a.expires_at, now()) >= now() - make_interval(secs => %(chat)s))
                                           or a.decided_at > now() - make_interval(secs => %(chat)s)))
+                   and not exists (select 1 from agent_question q where q.task_id = t.task_id
+                                   and (q.status = 'pending' or q.settled_at > now() - make_interval(secs => %(chat)s)))
                    and not exists (select 1 from task c where c.root_task_id = t.task_id
                                    and greatest(c.created_at, c.ended_at) > now() - make_interval(secs => %(chat)s))
                  end
@@ -656,6 +661,7 @@ def build_tasks_router(db: Database) -> APIRouter:
                 source_artifact_ids=body.source_artifact_ids,
                 source_taint_label_ids=body.source_taint_label_ids,
                 check_answer=body.check_answer,
+                can_ask=body.can_ask,
             )
 
 
@@ -696,7 +702,9 @@ def build_tasks_router(db: Database) -> APIRouter:
                 if wf.get("token_budget") is not None:
                     wf_b = int(wf["token_budget"])
                     token_budget = min(token_budget, wf_b) if token_budget is not None else wf_b
-            return {**t, "token_budget": token_budget, **wf_extra}
+            from .questions_api import questions_allowed
+
+            return {**t, "can_ask": questions_allowed(conn, t), "token_budget": token_budget, **wf_extra}
 
     @router.get("/v1/tasks/{task_id}/details")
     def get_task_details(task_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict:
@@ -758,6 +766,9 @@ def build_tasks_router(db: Database) -> APIRouter:
                    order by occurred_at, source_event_id nulls last, created_at, event_id""",
                 (task["root_task_id"],),
             ).fetchall()
+            from .questions_api import questions_of_run
+
+            questions = questions_of_run(conn, task["root_task_id"]) if can_read_context else []
             if not can_read_context:
                 for ev in sandbox_events:
                     ev.pop("detail", None)
@@ -770,6 +781,7 @@ def build_tasks_router(db: Database) -> APIRouter:
             "sources": sources,
             "artifacts": artifacts,
             "approvals": approvals,
+            "questions": questions,
             "token_mints": token_mints,
             "sandbox_events": sandbox_events,
             "usage": task.get("usage") or {},

@@ -43,6 +43,7 @@ from .monitors_api import build_monitors_router
 from .notifications_api import build_notifications_router
 from .preferences_api import build_preferences_router
 from .principals_api import build_principals_router
+from .questions_api import build_questions_router
 from .realtime_api import build_realtime_router
 from .reviews_api import build_reviews_router
 from .room_closing import build_room_closing_router
@@ -86,6 +87,7 @@ app.include_router(build_tasks_router(db))
 app.include_router(build_messages_router(db))
 app.include_router(build_memory_history_router(db))
 app.include_router(build_approvals_router(db))
+app.include_router(build_questions_router(db))
 app.include_router(build_compliance_router(db))
 app.include_router(build_audit_router(db))
 app.include_router(build_scim_router(db, _ensure_personal_space, _rescope_principal_spaces))

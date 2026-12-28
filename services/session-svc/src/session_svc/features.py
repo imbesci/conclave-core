@@ -267,6 +267,13 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         "Inline charts, Mermaid & HTML frames",
         "Render interactive inline SVG charts, Mermaid diagrams, and sandboxed HTML previews.",
     ),
+    FeatureSpec(
+        "agent_questions",
+        "ai_controls",
+        "Agent questions",
+        "Let an agent stop at a key decision, ask the people in the room, and go on with their answer.",
+        tool_patterns=("questions.*",),
+    ),
 )
 
 CATALOG_BY_KEY: dict[str, FeatureSpec] = {spec.key: spec for spec in FEATURE_CATALOG}

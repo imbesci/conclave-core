@@ -75,6 +75,9 @@ class TaskRecord(BaseModel):
     result_schema: dict[str, Any] | None = Field(
         default=None, description="Set on background runs: the agent must end with a result matching this JSON schema"
     )
+    can_ask: bool = Field(
+        default=False, description="Whether this run may put questions to the people in its room and wait for their answer"
+    )
     workflow_id: str | None = None
     workflow_instructions: str | None = None
     workflow_write_policy: str | None = None

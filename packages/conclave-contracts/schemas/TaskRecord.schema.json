@@ -14,6 +14,12 @@
       "title": "Auto Title",
       "type": "boolean"
     },
+    "can_ask": {
+      "default": false,
+      "description": "Whether this run may put questions to the people in its room and wait for their answer",
+      "title": "Can Ask",
+      "type": "boolean"
+    },
     "created_at": {
       "anyOf": [
         {
