@@ -75,7 +75,7 @@ class EnabledModelIn(BaseModel):
     id: str = Field(min_length=1, max_length=200)
     name: str = Field(min_length=1, max_length=80)
     note: str = Field(default="", max_length=200)
-    # The model behind a Bedrock ARN that doesn't say it, so agents know its limits. Kept only when it is given.
+    # The model behind a Bedrock ARN that doesn't say it, so agents know its limits and its price.
     base_model: str = Field(default="", max_length=200)
 
     @field_validator("id", "name", "note", "base_model", mode="before")
@@ -102,6 +102,8 @@ def _id_problem(provider: str, m: EnabledModelIn) -> str | None:
         return f"invalid Amazon Bedrock model ID {m.id!r}: use a model ID (e.g. 'us.anthropic.claude-sonnet-4-6') or an ARN"
     if m.base_model and not (arn and arn["opaque"]):
         return f"{m.id} already says which model it is: leave its base model blank"
+    if arn and arn["opaque"] and not m.base_model:
+        return f"{m.id} doesn't say which model it runs: give its base model (e.g. 'anthropic.claude-sonnet-4-6')"
     if m.base_model and not _BEDROCK_ID_RE.fullmatch(m.base_model):
         return f"invalid base model {m.base_model!r}: use a Bedrock model ID (e.g. 'anthropic.claude-sonnet-4-6')"
     return None

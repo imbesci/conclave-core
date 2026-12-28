@@ -72,6 +72,7 @@ def test_pool_cap_ids_and_duplicates(on_openrouter):
 
 ACCOUNT = "arn:aws:bedrock:us-east-1:123456789012:"
 OPAQUE = f"{ACCOUNT}application-inference-profile/a1b2c3d4e5f6"
+BASED = model(OPAQUE) | {"base_model": "anthropic.claude-sonnet-4-6"}
 
 
 @pytest.mark.parametrize(
@@ -90,10 +91,12 @@ OPAQUE = f"{ACCOUNT}application-inference-profile/a1b2c3d4e5f6"
     ],
 )
 def test_bedrock_takes_model_ids_and_arns(admin, apps, mid):
-    row = ok(admin(model_provider="bedrock", model_pools={"bedrock": [model(mid)]}, lead_model=mid, specialist_model=mid))
+    hidden = any(kind in mid for kind in ("application-inference-profile", "provisioned-model", "custom-model-deployment"))
+    enabled = model(mid) | ({"base_model": "anthropic.claude-sonnet-4-6"} if hidden else {})
+    row = ok(admin(model_provider="bedrock", model_pools={"bedrock": [enabled]}, lead_model=mid, specialist_model=mid))
     assert (row["lead_model"], row["specialist_model"]) == (mid, mid)
     s = apps["session"]
-    assert ok(s.get("/v1/config/runtime"))["enabled_models"] == [{"provider": "bedrock", **model(mid)}]
+    assert ok(s.get("/v1/config/runtime"))["enabled_models"] == [{"provider": "bedrock", **enabled}]
     wf = ok(s.post("/v1/workflows", json={"actor": admin.who, "name": f"Arn {uuid.uuid4().hex[:6]}", "model_id": mid}))
     assert wf["model_id"] == mid
     assert ok(s.patch(f"/v1/principals/{admin.who}/preferences", json={"default_model": mid}))["default_model"] == mid
@@ -115,12 +118,13 @@ def test_bedrock_refuses_what_it_could_not_call(admin, mid):
 
 
 def test_a_base_model_is_kept_only_for_an_arn_that_does_not_name_one(admin):
-    based = model(OPAQUE) | {"base_model": "anthropic.claude-sonnet-4-6"}
-    pool = [model(BEDROCK_SONNET) | {"base_model": " "}, based]
-    assert ok(admin(model_pools={"bedrock": pool}))["model_pools"]["bedrock"] == [model(BEDROCK_SONNET), based]
+    pool = [model(BEDROCK_SONNET) | {"base_model": " "}, BASED]
+    assert ok(admin(model_pools={"bedrock": pool}))["model_pools"]["bedrock"] == [model(BEDROCK_SONNET), BASED]
     for provider, bad in (
         ("bedrock", model(BEDROCK_SONNET) | {"base_model": "amazon.nova-pro-v1:0"}),
         ("bedrock", model(OPAQUE) | {"base_model": OPAQUE}),
+        ("bedrock", model(OPAQUE)),  # without one, nobody knows its limits or what it costs
+        ("bedrock", model(OPAQUE) | {"base_model": " "}),
         ("openrouter", model(SONNET) | {"base_model": "amazon.nova-pro-v1:0"}),
     ):
         r = admin(model_pools={provider: [bad]})
@@ -128,12 +132,12 @@ def test_a_base_model_is_kept_only_for_an_arn_that_does_not_name_one(admin):
 
 
 def test_there_is_always_a_default_when_a_provider_is_chosen(admin):
-    ok(admin(model_provider="bedrock", model_pools={"bedrock": [model(OPAQUE), model(BEDROCK_SONNET)]}, lead_model=OPAQUE))
+    ok(admin(model_provider="bedrock", model_pools={"bedrock": [BASED, model(BEDROCK_SONNET)]}, lead_model=OPAQUE))
     r = admin(model_pools={"bedrock": [model(BEDROCK_SONNET)]})
     assert r.status_code == 400 and OPAQUE in r.json()["detail"]
     assert admin(lead_model="").status_code == 400
     ok(admin(model_provider="openrouter"))
-    ok(admin(model_pools={"bedrock": [model(OPAQUE)]}))
+    ok(admin(model_pools={"bedrock": [BASED]}))
     assert ok(admin(model_provider="bedrock"))["lead_model"] == OPAQUE
 
 
@@ -287,7 +291,7 @@ def test_moving_from_openrouter_to_bedrock_leaves_saved_models_in_nobodys_way(on
     wf = ok(s.post("/v1/workflows", json={"actor": who, "name": f"Move {uuid.uuid4().hex[:6]}", "model_id": HAIKU, "space_id": room}))
     run = lambda: ok(s.post(f"/v1/workflows/{wf['workflow_id']}/run", json={"actor": who}))["launch_id"]
     queued = run()
-    ok(save(model_provider="bedrock", model_pools={"bedrock": [model(OPAQUE), model(BEDROCK_SONNET)]}, lead_model=OPAQUE))
+    ok(save(model_provider="bedrock", model_pools={"bedrock": [BASED, model(BEDROCK_SONNET)]}, lead_model=OPAQUE))
     later = run()
     rt = ok(s.get("/v1/config/runtime"))
     assert rt["lead_model"] == OPAQUE
