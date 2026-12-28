@@ -440,3 +440,23 @@ def test_a_coarse_rounding_is_left_to_the_checker(answer, source):
 )
 def test_ordinary_rounding_is_still_confirmed(answer, source):
     assert found(f"Northwind's {answer}.", f"Northwind's {source}.") == "supported"
+
+
+# ---------------------------------------------------------------- a change against something else than an earlier period
+
+GROWTH_SOURCE = "Northwind's revenue was $200M in FY2023. Northwind's revenue was $250M in FY2024."
+GROWTH = "Northwind's revenue was $200M in FY2023 and $250M in FY2024, up 25%"
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [" vs. guidance", " vs guidance", " versus budget", " vs. plan", " vs. the street", " against management's plan", " compared with peers",
+     " relative to the sector", " vs. $200M guidance", " vs. the FY2024 budget", " in total vs. budget"],
+)  # fmt: skip
+def test_growth_over_time_does_not_confirm_a_change_against_something_else(tail):
+    assert found(f"{GROWTH}{tail}.", GROWTH_SOURCE) is None
+
+
+@pytest.mark.parametrize("tail", ["", " vs. FY2023", " vs. the same period a year earlier"])
+def test_growth_over_time_is_still_worked_out(tail):
+    assert found(f"{GROWTH}{tail}.", GROWTH_SOURCE) == "calculated"

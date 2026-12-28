@@ -3421,6 +3421,24 @@ _INLINE_BASE_DATE_BEFORE_RE = re.compile(
 )
 
 
+_AGAINST_RE = re.compile(
+    r"^[^.;,()\d]{0,40}?\b(?:vs\.?|versus|against|relative\s+to|compared\s+(?:to|with)|than)\s+(?P<base>[^.;,()]*)", re.IGNORECASE
+)
+_EARLIER_PERIOD_WORDS = frozenset(
+    "a an the same prior previous last year years quarter quarters month months half period earlier ago before in of for its and".split()  # noqa: SIM905
+)
+
+
+def _measured_against_other(text: str, start: int, end: int) -> bool:
+    """Whether a change is given against something other than an earlier period: "up 25% vs. guidance". What it comes to
+    from one period to the next then says nothing about it."""
+    m = _AGAINST_RE.match(text[end:]) if end > 0 else None
+    if m is None:
+        return False
+    known = _EARLIER_PERIOD_WORDS | set(_words(text[:start]))
+    return any(w not in known for w in _words(_strip_clause_literals(m["base"])) if not w.isdigit())
+
+
 def _target_date_is_base_ref(subj: _ClaimSubject, d: DateMention) -> bool:
     """True when a target clause's date names a comparison base (`up 25% vs FY2023`, `from FY2022`) rather than the target period."""
     src_txt = subj.own_near or subj.near
@@ -3842,7 +3860,12 @@ def _try_inline_arithmetic(
                     break
 
         # Strategy B: Unambiguous two-period delta/growth between verified same-metric, same-entity, same-granularity figures.
-        if proved is None and not _has_forecast_annualize_or_bound(subj) and not _has_level_cue_before_target(subj, target):
+        if (
+            proved is None
+            and not _has_forecast_annualize_or_bound(subj)
+            and not _has_level_cue_before_target(subj, target)
+            and not _measured_against_other(text, t_start, t_end)
+        ):
             raw_clean = target.raw.lstrip()
             has_leading_plus = raw_clean.startswith("+") or (t_start > 0 and text[t_start - 1] == "+")
             explicit_sign = 1 if has_leading_plus else (-1 if raw_clean.startswith(("-", "−", "(")) else 0)
