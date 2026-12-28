@@ -41,6 +41,7 @@ from .monitor_rules import (
     show,
 )
 
+Earlier = Literal["", "keep", "ask"]
 READABLE = ("store1", "docs", "room_files", "crm")
 
 _GENERIC_WORDS = frozenset({
@@ -216,30 +217,25 @@ def _match_aggregate(r: dict, wanted: str, field: str) -> tuple[str, Any, str] |
     return group_val, val, key
 
 
-_COUNT = r"\bcount\((?:(?!\) as \"|row_count|having|select).)*\) as \"{}\""
-
-
 def column_unit(ev: dict[str, Any], key: str) -> str:
-    """What the warehouse says a total's column is: "fraction" (0.95 for 95%), "percent", or "" when it doesn't say.
+    """What the warehouse says a total's column is, or "" when it doesn't say.
 
-    store1 marks its columns. Results it gave before it did are told by the SQL they came with.
+    "fraction" is a share or a % change: 0.95 is 95%. "ratio" is one total over another, which may be a share, a price,
+    a multiple or a number of years. "percent" is a ratio times 100. store1 marks its columns; results it gave before
+    it did are told by the SQL they came with.
     """
     col = next((c for c in ev.get("columns") or [] if isinstance(c, dict) and c.get("key") == key), {})
     if col.get("unit"):
         return str(col["unit"])
     if str(col.get("label") or "").endswith(" % change"):
         return "fraction"
-    sql = str(ev.get("sql") or "")
-
-    def ratio(name: str) -> bool:
-        m = re.search(rf'\("(\w+)"::numeric / nullif\("(\w+)"::numeric, 0\)\) as "{re.escape(name)}"', sql)
-        # Money by money or records by records; money by records is an average, not a fraction.
-        return bool(m) and len({bool(re.search(_COUNT.format(n), sql, re.DOTALL)) for n in m.groups()}) == 1
-
-    if ratio(key) or re.search(rf' over \([^()]*\), 0\)\) as "{re.escape(key)}"', sql):
+    sql, name = str(ev.get("sql") or ""), re.escape(key)
+    if re.search(rf' over \([^()]*\), 0\)\) as "{name}"', sql):
         return "fraction"
+    ratio = r'\("\w+"::numeric / nullif\("\w+"::numeric, 0\)\) as "{}"'
     base = re.sub(r"_(?:prior|change)$", "", key)  # a ratio next to its earlier value
-    return "fraction" if base != key and f'p."{base}"' in sql and ratio(base) else ""
+    earlier = base != key and f'p."{base}"' in sql and re.search(ratio.format(re.escape(base)), sql)
+    return "ratio" if earlier or re.search(ratio.format(name), sql) else ""
 
 
 def _totals(conn, root_task_id: str, entry: dict[str, Any]) -> list[dict]:
@@ -309,12 +305,13 @@ def _about_another(subject: str, value: Typed, quote: str, text: str, row: Table
 
 
 def confirm(
-    conn, root_task_id: str, subject: str, entry: dict[str, Any], *, said_unit: str = "", as_number: bool = False
+    conn, root_task_id: str, subject: str, entry: dict[str, Any], *, said_unit: str = "", earlier: Earlier = ""
 ) -> Found:
     """Check one reported figure against the run's own reads.
 
-    ``said_unit`` is the run's own word when the entry carries the unit of an earlier check instead. ``as_number`` keeps
-    a fraction without a unit as the plain number it was, for a monitor whose limits are plain numbers too.
+    ``said_unit`` is the run's own word when the entry carries the unit of an earlier check instead. ``earlier``
+    is what an earlier reading of the same field, kept before fractions were known, asks for: "keep" to go on reading it
+    that way, "ask" when only a person can say what it is.
     """
     if entry.get("status") != "found":
         why = re.sub(r"\s+", " ", str(entry.get("why") or "")).strip()[:240]
@@ -329,7 +326,7 @@ def confirm(
     how = {"server": server, "source_id": ref, "query": str(entry.get("query") or "")[:200]}
     unit = str(entry.get("unit") or "")
     try:
-        structured = _from_record(rows, subject, entry, unit, said_unit, as_number)
+        structured = _from_record(rows, subject, entry, unit, said_unit, earlier)
         if structured is not None:
             row, value, label, extra = structured
             if isinstance(value, Found):
@@ -398,7 +395,7 @@ def confirm(
 
 
 def _from_record(
-    rows: list[dict], subject: str, entry: dict[str, Any], unit: str, said_unit: str = "", as_number: bool = False
+    rows: list[dict], subject: str, entry: dict[str, Any], unit: str, said_unit: str = "", earlier: Earlier = ""
 ) -> tuple[dict, Typed | Found, str, dict[str, Any]] | None:
     """A warehouse value straight from the record or total, or ``None`` when the figure is only in its text."""
     name = str(entry.get("field") or "").strip()
@@ -410,7 +407,7 @@ def _from_record(
                 continue  # a paragraph such as "summary" is text, to be quoted from
             if not names_subject(subject, _flatten(ev) + "\n" + r["object_ref"]):
                 return r, _unconfirmed(f"The record doesn't mention {subject}."), "", {}
-            value, read_as = _number(raw, unit, "", said_unit, as_number)
+            value, read_as = _number(raw, unit, "", said_unit, earlier)
             return r, value, f"{name}: {raw}", {"field": name, **read_as}
         if ev.get("kind") == "sql_aggregate" and isinstance(ev.get("rows"), list):
             wanted = str(entry.get("group") or subject)
@@ -421,17 +418,30 @@ def _from_record(
             if not _same_entity(subject, group_val):
                 return r, _unconfirmed(f"The total isn't for {subject}."), "", {}
             label = f"{group_val}: {_plain(val)}"
-            value, read_as = _number(val, unit, column_unit(ev, resolved), said_unit, as_number)
+            value, read_as = _number(val, unit, column_unit(ev, resolved), said_unit, earlier)
             return r, value, label, {"field": resolved, "group": group_val, **read_as}
     return None
 
 
 def _number(
-    raw: Any, unit: str, column: str, said_unit: str, as_number: bool
+    raw: Any, unit: str, column: str, said_unit: str, earlier: Earlier
 ) -> tuple[Typed | Found, dict[str, Any]]:
-    """A warehouse value and how it was read. What the column says it is goes before what the run calls it."""
-    if column == "fraction" and as_number:
-        return parse_value(_plain(raw), unit), {"unit": unit, "fraction": False}
+    """A warehouse value and how it was read.
+
+    A share or a % change is a fraction whatever the run calls it. Another ratio is one only when the run says percent.
+    """
+    said = unit or said_unit
+    if column == "fraction" and earlier == "keep" and not unit:
+        return parse_value(_plain(raw)), {"unit": unit, "fraction": False}
+    if column == "ratio" and (is_percent(said) or is_fraction(said)):
+        if earlier == "keep":
+            return parse_value(_plain(raw), unit), {"unit": unit, "fraction": False}
+        if earlier == "ask":
+            return _unconfirmed(
+                f"Earlier checks read a ratio such as {_plain(raw)} as {_plain(raw)}%, and it may be a fraction of 1. "
+                "Write the limit with its unit, such as 90%."
+            ), {}
+        return parse_fraction(_plain(raw)), {"unit": "%", "fraction": True}
     if column == "fraction" and not is_multiple(unit):
         return parse_fraction(_plain(raw)), {"unit": "%", "fraction": True}
     if column == "percent" and is_fraction(unit):

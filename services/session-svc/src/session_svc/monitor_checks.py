@@ -21,7 +21,7 @@ from .epochs import epoch_info, members
 from .jobs import periodic
 from .launches import Outcome, cancel_runs, enqueue_run, on_result
 from .live import hub
-from .monitor_readings import READING_SCHEMA, Found, column_unit, confirm, names_subject
+from .monitor_readings import READING_SCHEMA, Earlier, Found, column_unit, confirm, names_subject
 from .monitor_schedule import next_check
 from .monitor_store import applies, first_values, last_values, newest_member_epoch, owner_gone, reading_floor
 from .notify import notify
@@ -341,12 +341,30 @@ def suspicious(found: Found, last: dict | None, *, show_prior: bool = True) -> s
     return ""
 
 
-def _correct_fractions(conn, m: dict, subject_id: str, figure_id: str, found: Found) -> bool:
-    """Earlier readings kept 0.95 from a fraction as "0.95%". Once the figure is known to be one, store them as 95%.
+def _limit_kinds(m: dict, key: tuple[str, str]) -> set[str | None]:
+    return {rules.limit_kind(c) for c in m["conditions"] if applies(c, *key)} - {None}
 
-    Each is judged by the result it came from, so one that really was in percent stays. Returns whether any changed.
+
+def _earlier(m: dict, key: tuple[str, str], before: dict) -> Earlier:
+    """How to go on with a figure whose last reading may be a fraction that was kept as it is written."""
+    kinds, unit = _limit_kinds(m, key), before["how"].get("unit") or ""
+    if before["how"].get("fraction"):
+        return ""
+    if before["kind"] == "number":  # its plain limits, or changes in proportion, have worked until now
+        return "" if "percent" in kinds and "number" not in kinds else "keep"
+    if before["kind"] == "percent" and rules.is_percent(unit) and "percent" not in kinds:
+        return "ask" if "number" in kinds else "keep"
+    return ""
+
+
+def _correct_fractions(conn, m: dict, subject_id: str, figure_id: str, found: Found) -> bool:
+    """Earlier readings kept 0.95 from a fraction as "0.95%". Store them as 95%, but only where that is certain.
+
+    That is a share or a % change, or a ratio that its own run and the monitor's limit both call a percentage. A
+    reading kept as money, a multiple or in any other unit is never touched. Returns whether any changed.
     """
     how, changed = found.how, False
+    percent_limit = "percent" in _limit_kinds(m, (subject_id, figure_id))
     for r in conn.execute(
         """select r.*, (select l.evidence from read_log l
                         where l.root_task_id = r.evidence->>'task_id' and l.server = 'store1'
@@ -354,18 +372,18 @@ def _correct_fractions(conn, m: dict, subject_id: str, figure_id: str, found: Fo
                         order by l.id limit 1) as source
            from monitor_reading r
            where r.monitor_id = %s and r.subject_id = %s and r.figure_id = %s and r.status = 'value'
-             and r.value is not null and r.kind = any(%s) and r.how->>'server' = 'store1' and r.how ? 'field'
+             and r.value is not null and r.kind in ('percent', 'number') and r.how->>'server' = 'store1' and r.how ? 'field'
              and not coalesce((r.how->>'fraction')::boolean, false)""",
-        (m["monitor_id"], subject_id, figure_id, list(rules.NUMERIC)),
+        (m["monitor_id"], subject_id, figure_id),
     ).fetchall():
         field, unit = r["how"]["field"], r["how"].get("unit") or ""
-        same_field = field == how.get("field")
-        same_result = same_field and (r["evidence"] or {}).get("object_ref") == (found.evidence or {}).get("object_ref")
-        # Without a word from the source, only a number that was kept without any unit can be the same fraction.
-        said_now = rules.is_fraction(how.get("unit", "")) and same_field and not unit
-        if not said_now and column_unit(r["source"] or {}, field) != "fraction" and not (same_result and how["unit"] == "%"):
+        column = column_unit(r["source"] or {}, field)
+        # A long result is kept with its SQL cut short; the same query and field still give the same sort of figure.
+        same = how["unit"] == "%" and field == how.get("field") and r["evidence"]["object_ref"] == found.evidence["object_ref"]
+        by_both = rules.is_percent(unit) and percent_limit and (column == "ratio" or (same and not column))
+        if not by_both and not (column == "fraction" and (not unit or rules.is_percent(unit))):
             continue
-        value = rules.to_row(rules.read_again_as_fraction(rules.from_row(r), unit))
+        value = rules.to_row(rules.parse_fraction(format(r["value"], "f")))
         conn.execute(
             """update monitor_reading set kind = %s, value = %s, step = %s, currency = %s, shown = %s,
                       how = how || %s::jsonb where reading_id = %s""",
@@ -608,21 +626,19 @@ def _on_check(conn, o: Outcome) -> None:
                 found[key] = Found("unavailable", problem="The check didn't report this figure.")
                 continue
             how = (before[key]["how"] or {}) if key in before else {}
-            said_unit, as_number = entry.get("unit") or "", False
+            said_unit, earlier = entry.get("unit") or "", ""
             if how.get("field") and how["field"] == entry.get("field") and how.get("server") == entry.get("server"):
                 inherited_unit = how.get("unit", "")
-                as_number = before[key]["kind"] == "number" and any(
-                    applies(c, *key) and rules.without_unit(c) for c in m["conditions"]
-                )
-                # A column that had no unit until now may be called a fraction, unless its limits are plain numbers.
-                keep = inherited_unit or as_number or not rules.is_fraction(said_unit)
+                earlier = _earlier(m, key, before[key])
+                # A field that had no unit until now may be called a fraction, where a limit in percent needs one.
+                keep = inherited_unit or earlier or not rules.is_fraction(said_unit)
                 if inherited_unit != said_unit and keep:
                     entry = {**entry, "unit": inherited_unit}  # the same column keeps its unit from check to check
                     if before[key]["label_ids"]:
                         prior_labels[key] = list(before[key]["label_ids"])
-            found[key] = confirm(conn, o.task_id, s["name"], entry, said_unit=said_unit, as_number=as_number)
+            found[key] = confirm(conn, o.task_id, s["name"], entry, said_unit=said_unit, earlier=earlier)
             if found[key].how.get("fraction") is False and before[key]["label_ids"]:
-                prior_labels[key] = list(before[key]["label_ids"])  # kept as a number because the earlier reading was one
+                prior_labels[key] = list(before[key]["label_ids"])  # read this way because the earlier one was
     alerts, problems = take_readings(
         conn, m, found, check_id=check["check_id"], epoch=o.epoch, labels=labels, prior_labels=prior_labels
     )

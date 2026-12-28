@@ -29,7 +29,7 @@ OLD_SQL = """with base as (select 1), grouped as (
     enriched as (
       select *, ("exp"::numeric / nullif("lim"::numeric, 0)) as "util", (("exp"::numeric / nullif("lim"::numeric, 0)) * %(rm_1)s) as "util_pct", ("exp"::numeric / nullif("n"::numeric, 0)) as "avg_size", ("exp"::numeric / nullif(sum("exp"::numeric) over (), 0)) as "exp_share"
       from grouped) select * from enriched"""
-MARKS = {"util": "fraction", "exp_share": "fraction", "exp_pct_change": "fraction", "util_pct": "percent"}
+MARKS = {"util": "ratio", "exp_share": "fraction", "exp_pct_change": "fraction", "util_pct": "percent"}
 LABELS = {"exp_pct_change": "Exp % change"}
 
 
@@ -75,6 +75,8 @@ def _alerts(w, before):  # noqa: F811
 @pytest.mark.parametrize("unit", ["%", "", "fraction"])
 @pytest.mark.parametrize("field", ["util", "exp_share", "exp_pct_change"])
 def test_a_fraction_from_the_warehouse_is_compared_as_a_percentage(w, field, unit, marked):  # noqa: F811
+    if (field, unit) == ("util", ""):
+        pytest.skip("a plain ratio without a unit may be anything")
     n = len(_told(w, w["ada"]))
     m = _watch(w, {"type": "above", "limit": "90%"})
     assert _run(w, m, {field: 0.8}, field=field, unit=unit, first=True, marked=marked)["latest"][0]["shown"] == "80%"
@@ -159,13 +161,104 @@ def test_a_limit_without_a_unit_is_never_guessed(w):  # noqa: F811
     _saved_before(w, m, ("0.80", ""))
     d = _run(w, m, {"util": 0.95}, unit="fraction")
     assert (d["latest"][0]["shown"], d["last_check"]["status"], len(_alerts(w, n))) == ("0.95", "ok", 1)
-    # With its limit rewritten as a percentage, the figure and what was read before become percentages too.
+    # With its limit rewritten as a percentage the figure becomes one too. What was kept without a unit stays.
+    d = _run(w, _limit(w, m, "90%"), {"util": 0.96}, unit="%")
+    assert [p["shown"] for p in d["history"][0]["points"]] == ["0.80", "0.95", "96%"] and d["breaches"] == 1
+
+
+def _limit(w, m, limit):  # noqa: F811
     ok(w["s"].put(f"/v1/monitors/{m['monitor_id']}", json={
         "actor": w["ada"], "name": m["name"], "subjects": ["Northwind Logistics"], "figures": [{"name": "Utilization"}],
-        "conditions": [{"type": "above", "limit": "90%"}], "schedule": {"every": "weekday", "time": "08:00"},
+        "conditions": [{"type": "above", "limit": limit}], "schedule": {"every": "weekday", "time": "08:00"},
     }))
-    d = _run(w, _get(w, m["monitor_id"]), {"util": 0.96}, unit="")
-    assert [p["shown"] for p in d["history"][0]["points"]] == ["80%", "95%", "96%"] and d["breaches"] == 1
+    return _get(w, m["monitor_id"])
+
+
+def _rows(w, m):  # noqa: F811
+    return w["f"].sql(
+        "select reading_id, kind, value, step, currency, shown, how from monitor_reading where monitor_id = %s and status = 'value' order by created_at",
+        m["monitor_id"],
+    )
+
+
+@pytest.mark.parametrize("marked", [True, False])
+@pytest.mark.parametrize(
+    ("unit", "limit", "old", "now", "shown", "told"),
+    [
+        ("USD", "$105", 101.35, 106.5, ["$101.35", "$106.5"], ["Utilization rose from $101.35 to $106.5 (limit $105)"]),  # a price
+        ("", "5", 4.2, 5.5, ["4.2", "5.5"], ["Utilization rose from 4.2 to 5.5 (limit 5)"]),  # years
+        ("x", "5x", 4.8, 5.1, ["4.8x", "5.1x"], ["Utilization rose from 4.8x to 5.1x (limit 5x)"]),  # leverage
+        ("bps", "2%", 150, 210, ["1.5%", "2.1%"], ["Utilization rose from 1.5% to 2.1% (limit 2%)"]),
+    ],
+)
+def test_a_ratio_that_is_not_a_share_keeps_its_own_unit(w, unit, limit, old, now, shown, told, marked):  # noqa: F811
+    n = len(_told(w, w["ada"]))
+    m = _watch(w, {"type": "above", "limit": limit})
+    _run(w, m, {"util": old}, unit=unit, first=True, marked=False)
+    saved = _rows(w, m)
+    d = _run(w, m, {"util": now}, unit=unit, marked=marked)
+    assert _rows(w, m)[0] == saved[0]
+    assert [p["shown"] for p in d["history"][0]["points"]] == shown and _alerts(w, n) == told
+    # What later runs call it changes nothing.
+    d = _run(w, m, {"util": now}, unit={"": "years"}.get(unit, "%"), marked=marked)
+    assert _rows(w, m)[0] == saved[0] and d["latest"][0]["shown"] == shown[1]
+
+
+@pytest.mark.parametrize("marked", [True, False])
+@pytest.mark.parametrize("unit", ["ratio", "years"])
+def test_a_unit_nobody_can_compare_is_said_and_not_made_a_percentage(w, unit, marked):  # noqa: F811
+    m = _watch(w, {"type": "above", "limit": "5x"})
+    d = _run(w, m, {"util": 4.8}, unit=unit, first=True, marked=marked)
+    assert d["latest"][0]["shown"] == "" and f"“{unit}” isn't a unit this can compare" in d["last_check"]["problem"]
+
+
+@pytest.mark.parametrize("marked", [True, False])
+def test_a_ratio_without_a_unit_stays_a_number_until_a_run_gives_one(w, marked):  # noqa: F811
+    n = len(_told(w, w["ada"]))
+    m = _watch(w, {"type": "above", "limit": "90%"})
+    d = _run(w, m, {"util": 0.8}, unit="", first=True, marked=marked)
+    assert d["latest"][0]["shown"] == "0.8" and "is a plain number but 90% is a percentage" in d["last_check"]["problem"]
+    d = _run(w, m, {"util": 0.95}, unit="%", marked=marked)
+    assert (d["latest"][0]["shown"], d["last_check"]["status"], len(_alerts(w, n))) == ("95%", "ok", 1)
+    assert _rows(w, m)[0]["shown"] == "0.8"
+
+
+@pytest.mark.parametrize("condition", [{"type": "any_change"}, {"type": "change", "by": "10%", "relative": True}])
+def test_a_ratio_is_not_corrected_on_the_runs_word_alone(w, condition):  # noqa: F811
+    """Without a limit in percent the ratio goes on as it was read, so the unit is not told as a change."""
+    m = _watch(w, condition)
+    _run(w, m, {"util": 0.95}, first=True)
+    _saved_before(w, m, ("0.95", "%"))
+    n, saved = len(_told(w, w["ada"])), _rows(w, m)
+    d = _run(w, m, {"util": 0.95})
+    assert _alerts(w, n) == [] and d["latest"][0]["shown"] == "0.95%" and _rows(w, m)[0] == saved[0]
+    _run(w, m, {"util": 0.5})
+    assert len(_alerts(w, n)) == 1
+
+
+def test_a_misread_ratio_with_a_limit_without_a_unit_is_asked_about(w):  # noqa: F811
+    m = _watch(w, {"type": "above", "limit": "90"}, {"type": "any_change"})
+    _run(w, m, {"util": 0.8}, first=True)
+    _saved_before(w, m, ("0.80", "%"))
+    n, saved = len(_told(w, w["ada"])), _rows(w, m)
+    d = _run(w, m, {"util": 0.95})
+    assert _alerts(w, n) == [] and _rows(w, m) == saved and "Write the limit with its unit" in d["last_check"]["problem"]
+    d = _run(w, _limit(w, m, "90%"), {"util": 0.95})
+    assert [p["shown"] for p in d["history"][0]["points"]] == ["80%", "95%"] and len(_alerts(w, n)) == 1
+
+
+def test_only_a_share_kept_as_a_percentage_or_a_bare_number_is_corrected(w):  # noqa: F811
+    m = _watch(w, {"type": "above", "limit": "90%"})
+    for i in range(3):
+        _run(w, m, {"exp_share": 0.5}, field="exp_share", first=not i)
+    ids = [r["reading_id"] for r in _rows(w, m)]
+    for rid, (kind, value, shown, unit) in zip(ids, (("percent", "0.5", "0.5%", "%"), ("number", "0.5", "0.5", ""), ("amount", "0.5", "$0.5", "USD")), strict=True):
+        w["f"].sql(
+            "update monitor_reading set kind = %s, value = %s, shown = %s, how = (how - 'fraction') || %s::jsonb where reading_id = %s",
+            kind, value, shown, json.dumps({"unit": unit}), rid,
+        )
+    _run(w, m, {"exp_share": 0.6}, field="exp_share")
+    assert [r["shown"] for r in _rows(w, m)] == ["50%", "50%", "$0.5", "60%"]
 
 
 def test_a_run_can_say_that_a_record_field_is_a_fraction(w):  # noqa: F811
@@ -189,8 +282,8 @@ def test_a_run_can_say_that_a_record_field_is_a_fraction(w):  # noqa: F811
     d = check(m, 12.1, "fraction")
     assert d["latest"][0]["shown"] == "12.4%" and "says it is a fraction" in d["last_check"]["problem"]
 
-    # A number that had no unit until now may be called a fraction; what was read before goes along.
-    m = _watch(w, {"type": "change", "by": "5%"})
+    # A number that had no unit until now may be called a fraction where a limit needs one; what was kept before stays.
+    m = _watch(w, {"type": "below", "limit": "10%"})
     check(m, 0.12, "", first=True)
     d = check(m, 0.13, "fraction")
-    assert [p["shown"] for p in d["history"][0]["points"]] == ["12%", "13%"] and d["last_check"]["status"] == "ok"
+    assert [p["shown"] for p in d["history"][0]["points"]] == ["0.12", "13%"] and d["last_check"]["status"] == "ok"

@@ -219,12 +219,6 @@ def parse_fraction(raw: str) -> Typed:
     return replace(v, value=v.value.quantize(_FRACTION_STEP), step=_FRACTION_STEP)
 
 
-def read_again_as_fraction(v: Typed, unit: str) -> Typed:
-    """A number that was read with ``unit`` although its source writes 0.95 for 95%, read again."""
-    assert v.value is not None
-    return parse_fraction(format(v.value.scaleb(-_unit(unit)[2]), "f"))
-
-
 def show(v: Typed) -> str:
     """The value as an analyst would write it."""
     if v.kind == "date" and v.value is not None:
@@ -355,12 +349,12 @@ def clean_condition(raw: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def without_unit(cond: dict[str, Any]) -> bool:
-    """Whether the condition compares with a plain number ("0.9"), so the figure must be one too."""
+def limit_kind(cond: dict[str, Any]) -> Kind | None:
+    """What sort of value the condition compares with: "90%" is a percent, "0.9" a number. ``None`` if it has none."""
     if cond["type"] == "change" and cond.get("relative"):
-        return False
+        return None
     text = cond.get("limit") or cond.get("by") or cond.get("value")
-    return bool(text) and parse_value(text).kind == "number"
+    return parse_value(text).kind if text else None
 
 
 def margin_of(cond: dict[str, Any], limit: Typed) -> Decimal:
