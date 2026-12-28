@@ -216,6 +216,7 @@ def build_features_router(db: Database) -> APIRouter:
     def get_feature_catalog(viewer: str, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             _require_active(conn, viewer)
+            ensure_feature_catalog(conn)  # so a feature added since the last write is listed
             settings = get_feature_settings(conn)
             flags = conn.execute("select * from feature_flag order by feature_key").fetchall()
             flags_by_key = {f["feature_key"]: f for f in flags}

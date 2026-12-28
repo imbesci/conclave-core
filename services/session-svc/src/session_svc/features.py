@@ -311,7 +311,7 @@ DEFAULT_APPROVAL_POLICY: dict[str, Any] = {
 
 
 def ensure_feature_catalog(conn) -> None:
-    """Idempotently ensure every catalogued feature exists in ``feature_flag`` (called at startup/writes)."""
+    """Idempotently ensure every catalogued feature exists in ``feature_flag`` (called when they are listed or changed)."""
     existing = {r["feature_key"] for r in conn.execute("select feature_key from feature_flag").fetchall()}
     missing = [spec for spec in FEATURE_CATALOG if spec.key not in existing]
     if not missing:
