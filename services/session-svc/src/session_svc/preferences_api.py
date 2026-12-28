@@ -11,6 +11,8 @@ from conclave_service import EdgeOrCoreCaller
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from .config_common import latest_platform_config
+from .model_pool import require_enabled_model
 from .viewer_access import require_active_principal
 
 ThemePreference = Literal["light", "dark", "system"]
@@ -136,6 +138,12 @@ def build_preferences_router(db: Database) -> APIRouter:
                 if body.default_model is not None
                 else base["default_model"]
             )
+            # Only a new choice is checked: a model turned off since must not stop anyone saving the rest. With no provider
+            # chosen, the agents service's own settings may add a default that core can't see, and it checks every run.
+            if default_model != base["default_model"]:
+                pc = latest_platform_config(conn)
+                if pc.get("model_provider"):
+                    require_enabled_model(pc, default_model)
             default_thinking = (
                 body.default_thinking
                 if body.default_thinking is not None

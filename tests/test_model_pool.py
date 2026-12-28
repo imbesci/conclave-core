@@ -163,6 +163,29 @@ def test_a_workflow_can_only_be_saved_with_an_enabled_model(on_openrouter, apps)
     assert ok(patch(model_id=""))["model_id"] == ""
 
 
+def test_a_preferred_model_must_be_enabled_when_it_is_picked(on_openrouter, apps):
+    s, who = apps["session"], on_openrouter.who
+    patch = lambda **kw: s.patch(f"/v1/principals/{who}/preferences", json=kw)
+    r = patch(default_model="lab/not-enabled", theme="dark")
+    assert r.status_code == 400 and "not enabled" in r.json()["detail"]
+    assert patch(default_model=BEDROCK_SONNET, extras={"default_model_provider": "bedrock"}).status_code == 400
+    assert ok(s.get(f"/v1/principals/{who}/preferences"))["theme"] == "light"  # nothing of a refused change is kept
+    picked = ok(patch(default_model=f" {HAIKU} ", extras={"default_model_provider": "openrouter"}))
+    assert (picked["default_model"], picked["extras"]) == (HAIKU, {"default_model_provider": "openrouter"})
+    # A model turned off later, or of the provider before this one, stays saved and stops nothing else.
+    ok(on_openrouter(model_pools={"openrouter": [model(SONNET)]}))
+    assert ok(patch(theme="dark"))["default_model"] == HAIKU
+    ok(on_openrouter(model_provider="bedrock"))
+    kept = ok(patch(default_model=HAIKU, density="compact"))
+    assert (kept["default_model"], kept["density"]) == (HAIKU, "compact")
+    assert ok(patch(default_model=BEDROCK_SONNET))["default_model"] == BEDROCK_SONNET
+    assert patch(default_model=HAIKU).status_code == 400
+    assert ok(patch(default_model=""))["default_model"] == ""
+    # With no provider chosen, core can't know every model that may run.
+    ok(on_openrouter(model_provider=""))
+    assert ok(patch(default_model="lab/from-the-environment"))["default_model"] == "lab/from-the-environment"
+
+
 @pytest.fixture
 def before_pools(apps):
     """A throwaway database just before migration 0042, and what applies the rest and returns the settings in force."""
