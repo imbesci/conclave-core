@@ -963,8 +963,9 @@ def date_supported(claim: DateMention, source: str) -> bool:
 
 
 def match_quote(quote: str, source: str) -> QuoteMatch:
-    """``exact`` if the source contains the quote apart from spacing and typography, ``close`` if nearly all its words
-    appear together in order (a hyphenated line break, a dropped footnote mark) and every number in it is there."""
+    """``exact`` if the source contains the quote apart from spacing and typography, ``close`` if all its words appear
+    together in order, the source having a few more at most (a hyphenated line break, a dropped footnote mark or small
+    word), and every number in it is there. One word swapped for another ("Lender" for "Borrower") is ``missing``."""
     q, s = normalize(quote), normalize(source)
     if not s:
         return "no_source"
@@ -972,27 +973,49 @@ def match_quote(quote: str, source: str) -> QuoteMatch:
         return "missing"
     if q in s:
         return "exact"
-    words = re.findall(r"[\w.%$]+", q)
+    words = _quote_words(re.sub(r"\[(\w)\]", r"\1", q))  # "[t]he Borrower"
     if len(words) < 4:
         return "missing"
-    hay = re.findall(r"[\w.%$]+", s)
     span = len(words) + max(2, len(words) // 6)
-    best, best_window = 0, []
-    for i, w in enumerate(hay):
-        if w not in words[:2]:
+    words = [w for w in words if w not in _ARTICLES]
+    hay = [w for w in _quote_words(s) if w not in _ARTICLES]
+    turns = _turning_words(words)
+    for i in range(len(hay) if words else 0):
+        if _same_word(words, 0, hay, i) is None:
             continue
-        window, cursor, hits = hay[i : i + span], 0, 0
-        for word in words:
-            if word in window[cursor:]:
-                cursor = window.index(word, cursor) + 1
-                hits += 1
-        if hits > best:
-            best, best_window = hits, window[:cursor]
-    if best / len(words) < 0.9:
-        return "missing"
-    if _turning_words(best_window) != _turning_words(words):
-        return "missing"  # "shall permit" for "shall not permit" is one word off and the opposite
-    return "close" if all(figure_supported(f, source) for f in figures_in(quote)) else "missing"
+        window, at, n = hay[i : i + span], 0, 0
+        while n < len(words):
+            step = next(((j, m) for j in range(at, len(window)) if (m := _same_word(words, n, window, j))), None)
+            if step is None:
+                break
+            at, n = step[0] + step[1][1], n + step[1][0]
+        # "shall permit" for "shall not permit" is one word off and the opposite
+        if n >= len(words) and _turning_words(window[:at]) == turns:
+            return "close" if all(figure_supported(f, source) for f in figures_in(quote)) else "missing"
+    return "missing"
+
+
+# Not "a": that is also the A of "Term Loan A".
+_ARTICLES = frozenset({"the", "an", "this", "that", "these", "those"})
+
+
+def _quote_words(text: str) -> list[str]:
+    return [w for x in re.findall(r"[\w.%$]+", text) if (w := x.strip("._"))]
+
+
+def _same_word(words: list[str], n: int, hay: list[str], j: int) -> tuple[int, int] | None:
+    """How many words of the quote and of the source are the same word at ``n`` and ``j``, else ``None``: also one that
+    a line break has split ("cov- enant") and one with a footnote mark behind it ("facility2")."""
+    w, h = words[n], hay[j]
+    if w == h:
+        return 1, 1
+    if h.startswith(w) and re.fullmatch(r"\d{1,2}", h[len(w) :]) and re.fullmatch(r"[a-z]{3,}|\$?[\d.]*\d[%x]", w):
+        return 1, 1
+    if w.startswith(h) and j + 1 < len(hay) and w == h + hay[j + 1] and w.isalpha():
+        return 1, 2
+    if h.startswith(w) and n + 1 < len(words) and h == w + words[n + 1] and h.isalpha():
+        return 2, 1
+    return None
 
 
 # Words that turn a sentence round. A quote may lose a footnote mark, never one of these.
