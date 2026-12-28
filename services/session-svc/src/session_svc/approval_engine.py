@@ -116,13 +116,30 @@ def role_step_blocked(conn, approval: dict, stage: dict, principal_id: str, *, t
     return None
 
 
-def nobody_for(conn, stages: list[dict[str, Any]], *, task: dict, approver: str, used: frozenset[str] = frozenset()) -> str | None:
+def _may_act(conn, principal_id: str) -> bool:
+    row = conn.execute("select can_act from principal where principal_id = %s", (principal_id,)).fetchone()
+    return bool(row and row["can_act"])
+
+
+def nobody_for(
+    conn, stages: list[dict[str, Any]], *, task: dict, approver: str, authorized_by: str | None,
+    used: frozenset[str] = frozenset(),
+) -> str | None:  # fmt: skip
     """What to tell the person when the open steps meant for a role can't all be decided by different people."""
-    steps = [s for s in stages if s["role"] == "access_role" and s.get("status") != "approved"]
+    open_steps = [s for s in stages if s.get("status") != "approved"]
+    steps = [s for s in open_steps if s["role"] == "access_role"]
+    if not steps:
+        return None
+    # A run without a person needs somebody who may authorize actions: whoever decides its first step that isn't Compliance's.
+    service = conn.execute("select is_service from principal where principal_id = %s", (task["requested_by"],)).fetchone()
+    first = next(s for s in open_steps if s["role"] != "compliance")
     able: list[set[str]] = []
     for s in steps:
+        must_act = service["is_service"] and not authorized_by and s is first
         people: set[str] = set()
         for p in role_holders(conn, s["role_id"], s.get("division_id")):
+            if must_act and not _may_act(conn, p):
+                continue
             if p != approver and p not in used and role_step_blocked(conn, {}, s, p, task=task) is None:
                 people.add(p)
                 if len(people) == len(steps):  # enough, whoever takes the other steps
@@ -223,7 +240,8 @@ def post_card(conn, *, space: dict, task: dict, approval: dict, card: dict[str, 
 
 
 def update_bare_card(conn, approval: dict) -> None:
-    """After a decision: the room hears whom it waits for now, or that it no longer waits."""
+    """After a decision: the room hears whom it waits for now. That it no longer waits, however that came about, is written
+    by a trigger on ``approval`` (migration 0049)."""
     if approval["tool"] in CONFIRM_TOOLS:
         conn.execute(
             "update message set body = %s where task_id = %s and kind = 'approval' and body->>'approval_id' = %s",
@@ -989,10 +1007,12 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 "select * from principal where principal_id = %s", (task["requested_by"],)
             ).fetchone()
             if body.tool in CONFIRM_TOOLS:
-                from .platform_tools import check_proposal
+                from .platform_tools import check_proposal, one_at_a_time
 
                 if not body.call_id:
                     raise HTTPException(400, "this tool needs a call_id")
+                # Calls made side by side would otherwise each miss the others' cards when they are counted.
+                one_at_a_time(conn, task["root_task_id"])
                 try:
                     proposal = check_proposal(conn, task, body.tool, canon, body.call_id)
                 except HTTPException as exc:
@@ -1227,7 +1247,9 @@ def build_approval_policy_router(db: Database) -> APIRouter:
             )
             if row["status"] == "pending":
                 done_by = frozenset(s["decided_by"] for s in row["stages"] or [] if s.get("decided_by"))
-                nobody = nobody_for(conn, row["stages"] or [], task=task, approver=approver, used=done_by)
+                nobody = nobody_for(
+                    conn, row["stages"] or [], task=task, approver=approver, authorized_by=row["authorized_by"], used=done_by
+                )
                 if nobody:
                     raise _NobodyToApprove(nobody)
             from .send_gate import approval_requested

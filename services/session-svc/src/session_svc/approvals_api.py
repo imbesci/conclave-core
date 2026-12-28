@@ -156,7 +156,9 @@ def _decide_approval_in_tx(
             ).fetchone()
         elif idx + 1 < len(stages):
             done_by = frozenset(s["decided_by"] for s in stages if s.get("decided_by"))
-            nobody = nobody_for(conn, stages, task=task, approver=row["approver"], used=done_by)
+            nobody = nobody_for(
+                conn, stages, task=task, approver=row["approver"], authorized_by=row["authorized_by"] or auth_by, used=done_by
+            )
             if nobody:
                 raise HTTPException(409, nobody)
             updated = conn.execute(
@@ -268,7 +270,9 @@ def build_approvals_router(db: Database) -> APIRouter:
             )
             if row["status"] == "pending":
                 done_by = frozenset(s["decided_by"] for s in row["stages"] or [] if s.get("decided_by"))
-                nobody = nobody_for(conn, row["stages"] or [], task=task, approver=approver, used=done_by)
+                nobody = nobody_for(
+                    conn, row["stages"] or [], task=task, approver=approver, authorized_by=row["authorized_by"], used=done_by
+                )
                 if nobody:
                     raise HTTPException(403, nobody)
             row = approval_requested(conn, row, task)
@@ -378,14 +382,15 @@ def build_approvals_router(db: Database) -> APIRouter:
             expire_pending_approvals(conn)
             rows = conn.execute(
                 """
-                select a.*, t.space_id, t.status as task_status, s.name as space_name
+                select a.*, t.space_id, t.status as task_status, case when sm.principal_id is not null then s.name end as space_name
                 from approval a
                 join task t using (task_id)
                 join space s using (space_id)
+                left join space_member sm on sm.space_id = t.space_id and sm.principal_id = %s
                 where a.status = %s and (%s <> 'pending' or t.status = 'running')
                 order by a.created_at
                 """,
-                (status, status),
+                (principal_id, status, status),
             ).fetchall()
             if status != "pending":
                 from .viewer_access import viewer_may_read_approval
@@ -445,10 +450,13 @@ def build_approvals_router(db: Database) -> APIRouter:
             pending = conn.execute(
                 """
                 select a.approval_id, a.task_id, a.approver, a.tool, a.summary, a.status, a.stages, a.current_stage,
-                       a.expires_at, a.decision_reason, a.created_at, t.space_id, s.name as space_name, s.kind as space_kind
+                       a.expires_at, a.decision_reason, a.created_at, t.space_id, s.kind as space_kind,
+                       -- Somebody who decides from outside the room isn't told which room it is.
+                       case when sm.principal_id is not null then s.name end as space_name
                 from approval a
                 join task t using (task_id)
                 join space s using (space_id)
+                left join space_member sm on sm.space_id = t.space_id and sm.principal_id = %(me)s
                 cross join lateral (
                   select coalesce(a.stages -> a.current_stage ->> 'role', 'requester') as role,
                          a.stages -> a.current_stage ->> 'role_id' as role_id,

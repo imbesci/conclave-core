@@ -63,9 +63,10 @@ START = f"{SERVER}.start_session"
 MAX_SESSIONS = 3  # from one request
 MAX_TITLE, MAX_BRIEF = 120, 8000
 NOT_THERE = "this includes information that this person can't take into a session of their own"
-STARTED = (
-    "An agent is working on it there. Give the person the link as [title](link). It is private to them: in a shared room, "
-    "don't repeat the title or the brief, only say that their session is ready."
+STARTED = "An agent is working on it there. Give the person the link as [title](link). The session is private to them."
+STARTED_SHARED = (
+    "An agent is working on it there. The session is private to the person and others read this room: say only that it is "
+    "ready, with the link as [your new session](link), and repeat neither its title nor its brief."
 )
 
 Read = tuple[str, list[int], dict[str, Any]]
@@ -172,13 +173,18 @@ def _check_person(conn, task: dict, space: dict, tool: str) -> Viewer:
     return who
 
 
+def _alone(conn, space: dict) -> bool:
+    """Whether what is said in this room is seen by one person only."""
+    members = conn.execute("select count(*) as n from space_member where space_id = %s", (space["space_id"],)).fetchone()["n"]
+    return space["kind"] == "personal" and members == 1
+
+
 def acting_for_task(conn, task_id: str, tool: str) -> tuple[dict, Acting]:
     """Whom a run's tool call that reads is for, and what it may find for them here."""
     task, space, min_epoch, permitted = active_task(conn, task_id)
     who = _check_person(conn, task, space, tool)
     who = replace(who, labels=who.labels & permitted)
-    members = conn.execute("select count(*) as n from space_member where space_id = %s", (space["space_id"],)).fetchone()["n"]
-    alone = space["kind"] == "personal" and members == 1
+    alone = _alone(conn, space)
     asked = conn.execute(
         """select m.message_id from message m join task t using (task_id)
            where t.root_task_id = %s and m.kind = 'task'""",  # the index on message.task_id has only these
@@ -300,20 +306,23 @@ def check_proposal(conn, task: dict, tool: str, args: dict, call_id: str) -> dic
     }
 
 
+def one_at_a_time(conn, root_task_id: str) -> None:
+    """Until this transaction ends, no other call from the same request is checked, counted or carried out."""
+    conn.execute("select pg_advisory_xact_lock(hashtext(%s))", (f"conclave.agent_made:{root_task_id}",))
+
+
 def start_session(conn, task_id: str, args: dict, call_id: str) -> dict:
-    # One at a time for each request, so that a call sent twice finds what the first one made.
-    root = conn.execute("select root_task_id from task where task_id = %s", (task_id,)).fetchone()
-    if not root:
+    task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
+    if not task:
         raise HTTPException(404, "unknown task")
-    conn.execute("select pg_advisory_xact_lock(hashtext(%s))", (f"conclave.agent_made:{root['root_task_id']}",))
+    one_at_a_time(conn, task["root_task_id"])  # so that a call sent twice finds what the first one made
     made = conn.execute(
         """select m.object_id, s.name from agent_made m join space s on s.space_id = m.object_id
            where m.task_id = %s and m.call_id = %s""",
         (task_id, call_id),
     ).fetchone()
     if made:
-        return _started(made["object_id"], made["name"])
-    task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
+        return _started(conn, task, made["object_id"], made["name"])
     space, person, labels = _may_start(conn, task, args, call_id)
     ok = conn.execute(
         """select approval_id from approval where task_id = %s and tool = %s and args_digest = %s and status = 'approved'
@@ -333,7 +342,7 @@ def start_session(conn, task_id: str, args: dict, call_id: str) -> dict:
            values (%s, %s, %s, %s, %s, %s, %s, 'space', %s)""",
         (new_id("mad"), START, person, task_id, task["root_task_id"], call_id, ok["approval_id"], new["space_id"]),
     )
-    return _started(new["space_id"], new["name"])
+    return _started(conn, task, new["space_id"], new["name"])
 
 
 def _carry_reads(conn, source: dict, room: dict, run: dict) -> None:
@@ -355,8 +364,13 @@ def _carry_reads(conn, source: dict, room: dict, run: dict) -> None:
     log_reads(conn, run, "history", [(f"brief:{r}", labels, {"from_space": r, "untrusted": outside}) for r in sorted(rooms)])
 
 
-def _started(space_id: str, name: str) -> dict:
-    return {"title": name, "link": f"/spaces/{space_id}", "note": STARTED}
+def _started(conn, task: dict, space_id: str, name: str) -> dict:
+    """What the agent hears. Where others read along it isn't given the title to repeat."""
+    asked_in = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
+    link = f"/spaces/{space_id}"
+    if _alone(conn, asked_in):
+        return {"title": name, "link": link, "note": STARTED}
+    return {"link": link, "note": STARTED_SHARED}
 
 
 def build_platform_tools_router(db: Database) -> APIRouter:

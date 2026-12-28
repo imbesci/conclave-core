@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from conftest import ok
@@ -107,6 +108,7 @@ def test_nothing_happens_until_the_person_confirms_and_then_exactly_once(d):
     assert d.gate(task)["status"] == "approved"
     out = d.start(task)
     assert d.start(task) == out and d.sessions() == before + 1
+    assert out["title"] == "Covenant review" and "[title](link)" in out["note"]
     new = out["link"].removeprefix("/spaces/")
     space = d.f.sql("select * from space where space_id = %s", new)[0]
     assert (space["kind"], space["name"], space["created_by"]) == ("personal", "Covenant review", d.id("ivy"))
@@ -151,7 +153,10 @@ def test_the_room_sees_only_that_it_waits_for_somebody(d):
     d.decide(aid, "joe", status=403)
     d.decide(aid)
     assert next(c for c in d.cards(d.shared, "joe") if c["approval_id"] == aid)["waiting_for"] is None
-    new = d.start(task, title="Zebra exit", brief="Zebra price is 12")["link"].removeprefix("/spaces/")
+    out = d.start(task, title="Zebra exit", brief="Zebra price is 12")
+    assert out == d.start(task, title="Zebra exit", brief="Zebra price is 12")
+    assert "title" not in out and "zebra" not in json.dumps(out).lower() and "[your new session](link)" in out["note"]
+    new = out["link"].removeprefix("/spaces/")
     assert d.s.get(f"/v1/spaces/{new}/messages", params={"viewer": d.id("joe")}).status_code in (403, 404)
     d.done(task)
 
@@ -224,6 +229,33 @@ def test_limits(d):
     d.done(task, again)
 
 
+def test_side_by_side_requests_get_no_more_cards_than_can_start(d):
+    task = d.run()
+    with ThreadPoolExecutor(6) as pool:
+        cards = list(pool.map(lambda i: d.gate(task, call=f"p{i}"), range(6)))
+    asked = [i for i, c in enumerate(cards) if c["status"] == "approval_required"]
+    assert len(asked) == 3
+    for i in asked:
+        d.decide(cards[i]["approval_id"])
+        d.start(task, call=f"p{i}")
+    d.done(task)
+
+
+def test_a_card_that_lapses_or_is_called_off_waits_for_nobody(d):
+    def card(aid):
+        return next(c for c in d.cards(d.shared, "joe") if c["approval_id"] == aid)
+
+    task = d.run(d.shared)
+    late, off = d.gate(task, call="late")["approval_id"], d.gate(task, call="off")["approval_id"]
+    d.f.sql("update approval set expires_at = now() - interval '1 minute' where approval_id = %s", late)
+    d.inbox("ivy")  # reading the inbox is one of the things that lets it lapse
+    assert card(late) == {"approval_id": late, "scoped": True, "waiting_for": None}
+    assert card(off)["waiting_for"]
+    ok(d.s.post(f"/v1/tasks/{task}/status", json={"status": "cancelled"}))
+    assert d.f.sql("select status from approval where approval_id = %s", off)[0]["status"] == "cancelled"
+    assert card(off)["waiting_for"] is None
+
+
 def test_only_for_a_person_in_a_conversation_and_only_when_switched_on(d):
     task = d.run()
     d.decide(d.gate(task)["approval_id"])
@@ -271,6 +303,9 @@ def test_the_person_first_and_then_only_the_role(d, senior):
     assert d.cards(senior.room, "kim")[-1]["waiting_for"] == f"somebody with the role {senior.name}"
     assert aid in d.inbox("lee")
     assert ok(d.read(aid, "lee"))["summary"]["confirm"]["text"] == "Leopard terms"
+    seen = next(a for a in ok(d.s.get("/v1/inbox", params={"principal_id": d.id("lee")}))["approvals"] if a["approval_id"] == aid)
+    listed = next(a for a in ok(d.s.get("/v1/approvals", params={"principal_id": d.id("lee")})) if a["approval_id"] == aid)
+    assert seen["space_name"] is None and listed["space_name"] is None, "Lee isn't in the room"
     with d.tx() as conn:
         assert aid in str(brief_lines(conn, d.id("lee"), only=("waiting",)))
     assert d.decide(aid, "lee")["status"] == "approved"
@@ -313,6 +348,37 @@ def test_the_role_may_go_away_between_the_two_steps(d, senior):
     assert ok(d.read(aid, "ivy"))["current_stage"] == 0
     d.decide(aid, allow=False)
     d.done(task)
+
+
+def test_a_run_without_a_person_needs_a_role_holder_who_may_authorize_actions(d, senior):
+    from session_svc.approval_engine import can_decide_approval_stage, new_stages, nobody_for
+
+    senior.give("lee")
+    d.f.sql("update principal set can_act = false where principal_id = %s", d.id("lee"))
+    bot = d.f.principal(f"bot{senior.role}", "Desk bot", groups=[d.group])
+    d.f.sql("update principal set is_service = true, can_act = false where principal_id = %s", bot)
+    d.f.sql("insert into space_member (space_id, principal_id, joined_epoch) values (%s, %s, 1)", senior.room, bot)
+    tid = d.run(senior.room)
+    d.f.sql("update task set requested_by = %s where task_id = %s", bot, tid)
+    try:
+        with d.tx() as conn:
+            task = conn.execute("select * from task where task_id = %s", (tid,)).fetchone()
+            role = {"role": "access_role", "role_id": senior.role, "division_id": senior.div}
+
+            def nobody(*stages, authorized_by=None):
+                return nobody_for(conn, new_stages(conn, list(stages)), task=task, approver=bot, authorized_by=authorized_by)
+
+            assert senior.name in nobody(role) and senior.name in nobody({"role": "compliance"}, role)
+            # Once somebody who may authorize actions has decided, or will before them, the role is enough.
+            assert nobody(role, authorized_by=d.id("ivy")) is None and nobody({"role": "space_member"}, role) is None
+            asked = {"task_id": tid, "approver": bot, "stages": new_stages(conn, [role]), "current_stage": 0}
+            assert not can_decide_approval_stage(conn, asked, d.id("lee"))[0]
+            assert can_decide_approval_stage(conn, {**asked, "authorized_by": d.id("ivy")}, d.id("lee"))[0]
+            conn.execute("update principal set can_act = true where principal_id = %s", (d.id("lee"),))
+            assert nobody(role) is None
+    finally:
+        d.f.sql("update principal set can_act = true where principal_id = %s", d.id("lee"))
+        d.done(tid)
 
 
 def test_two_roles_need_two_people(d, senior):
