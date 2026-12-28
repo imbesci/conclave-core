@@ -15,11 +15,21 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from functools import cached_property, lru_cache
+from itertools import pairwise
 from typing import Any, Literal
 
 from conclave_contracts import EvidenceRef
 
-from .claim_subjects import beside, names_in, owners_in, same_metric, same_name, told_after, words_of
+from .claim_subjects import (
+    _METRICS,
+    beside,
+    names_in,
+    owners_in,
+    same_metric,
+    same_name,
+    told_after,
+    words_of,
+)
 from .evidence import (
     _RANGE_GAP_RE,
     DateMention,
@@ -478,6 +488,7 @@ class _ClaimSubject:
     claim_span: tuple[int, int] = (-1, -1)
     trailing_gap: str = ""
     is_directional_delta: bool = False
+    whole: str = ""  # the whole claim, for a sheet it names outside this part's own clause
 
 
 @dataclass(frozen=True)
@@ -597,6 +608,7 @@ class ReadySource:
     preceding_col_subs: tuple[tuple[str, ...], ...] = field(default=(), repr=False, compare=False)
     doc_all_entries: tuple[tuple[str, str, str], ...] = field(default=(), repr=False, compare=False)
     _doc_subannual_box: list[bool | None] | None = field(default=None, repr=False, compare=False)
+    doc_passages: list[ReadySource] = field(default_factory=list, repr=False, compare=False)  # all of this document
     tables: TableIndex | None = field(default=None, repr=False, compare=False)
     primary: bool = field(default=False, repr=False, compare=False)
     other_figs: list[tuple[int, int]] = field(default_factory=list, repr=False, compare=False)
@@ -803,6 +815,21 @@ class ReadySource:
             lbl_dup,
             blk.footnotes,
         )
+
+    @cached_property
+    def _rows_by_label(self) -> dict[str, list[tuple[int, int]]]:
+        out: dict[str, list[tuple[int, int]]] = {}
+        for r in self.tables.rows if self.tables is not None else ():
+            out.setdefault(_sheet_words(r.ctx.row_label), []).append((r.line_start, r.line_end))
+        return out
+
+    def figures_at(self, place: tuple[str, str]) -> list[Figure]:
+        """The figures of this passage's tables with that row label and column header."""
+        out: list[Figure] = []
+        for lo, hi in self._rows_by_label.get(place[0], ()):
+            row = self.figures[bisect_left(self.figures, lo, key=lambda f: f.start) : bisect_left(self.figures, hi, key=lambda f: f.start)]
+            out += [f for f in row if _cell_place(self, f) == place]
+        return out
 
     @cached_property
     def names(self) -> frozenset[str]:
@@ -1021,6 +1048,7 @@ def ready(sources: Iterable[Source], *, deadline: float | None = None) -> list[R
                     running_subs.append(sub_r)
 
     out: list[ReadySource] = []
+    passages_by_doc: dict[str, list[ReadySource]] = {}
     for idx, s in enumerate(src_list):
         if deadline is not None and time.monotonic() >= deadline:
             break
@@ -1036,8 +1064,10 @@ def ready(sources: Iterable[Source], *, deadline: float | None = None) -> list[R
             preceding_col_subs=prec_subs_by_idx.get(idx, ()),
             doc_all_entries=doc_entries_by_doc[s.doc],
             _doc_subannual_box=doc_sub_boxes[s.doc],
+            doc_passages=passages_by_doc.setdefault(s.doc, []),
             tables=tables,
         )
+        rs.doc_passages.append(rs)
         rs.ensure_indexed()
         out.append(rs)
     return out
@@ -1171,6 +1201,8 @@ def check_by_rule(
             if ref is None:
                 return None
             found.append(ref)
+        if _mixes_sheets(matched_figs, passages, about=about, deadline=deadline):
+            return None
         if not unmatched_figs:
             if not found:
                 return None
@@ -9089,6 +9121,7 @@ def _claim_subject(
         claim_span=claim_span,
         trailing_gap=trailing_gap,
         is_directional_delta=is_directional_delta,
+        whole=near_mine if claim.kind == "cell" else ct,
     )
 
 
@@ -9118,10 +9151,249 @@ def _subjects_match(subj: _ClaimSubject, hit: _HitSubject) -> bool:
     return True
 
 
+# ---------------------------------------------------------------- the sheet a figure stands on
+
+# What a sheet's name says about every figure on it. A claim has to say the same.
+_SHEET_QUALIFIERS = {
+    name: re.compile(rf"\b(?:{words})\b")
+    for name, words in {
+        "budget": r"budget(?:s|ed)?|bud|aop",
+        "plan": r"plan(?:s|ned)?",
+        "forecast": r"(?:re)?forecast(?:s|ed)?|r?fcst|project(?:ed|ions?)|proj|estimate[sd]?|est|expect(?:s|ed|ations?)?|outlook",
+        "guidance": r"guidance|guided",
+        "target": r"target(?:s|ed)?",
+        "consensus": r"consensus|street",
+        "assumed": r"assum(?:ptions?|e[sd]?|ing)",
+        "downside": r"downside",
+        "upside": r"upside",
+        "stress": r"stress(?:ed)?",
+        "bear": r"bear",
+        "bull": r"bull",
+        "base case": r"base case|(?<!.)base",
+        "case": r"cases?|scenarios?|sensitivit(?:y|ies)",
+        "pro forma": r"pro ?forma|pf",
+        "adjusted": r"adjusted|adj|adjustments?|normali[sz]ed|underlying",
+        "restated": r"restated",
+        "illustrative": r"illustrative",
+        "preliminary": r"prelim(?:inary)?|draft|flash",
+        "prior": r"prior|previous|superseded|old",
+        "peers": r"peers?|comps|comparables?|competitors?|benchmarks?|benchmarking|industry|sector|precedents?",
+        "ltm": r"[lt]tm|l12m",
+        "ntm": r"ntm",
+    }.items()
+}
+# These a column of actual figures on the same sheet is free of.
+_NOT_YET_REAL = frozenset(
+    {"budget", "plan", "forecast", "guidance", "target", "consensus", "assumed", "downside", "upside", "stress", "bear", "bull",
+     "base case", "case"}
+)  # fmt: skip
+_ACTUAL_RE = re.compile(r"\b(?:actuals?|reported)\b|\b(?:FY|CY)?\s?['’]?(?:19|20)?\d\dA\b", re.IGNORECASE)
+# "Above budget" compares with the budget; it doesn't say that the figure is budgeted. "Under the budget, ..." does.
+_SHEET_COMPARED_RE = re.compile(
+    r"\b(?:above|below|over|(?<=.)under|versus|vs|against|than|ahead of|behind|short of|beat|beats|beating"
+    r"|missed|misses|missing|met|exceed(?:s|ed|ing)?|in line with|compared (?:to|with)|relative to)"
+    r"(?: (?:the|its|our|their|a|management|company|s|initial|original|full|year|annual|fy|\d+))* "
+    r"(?:budget|plan|forecast|estimates?|expectations?|outlook|guidance|targets?|consensus|street|peers?|comps|sector|industry|prior|previous)\b"
+)
+# Names of sheets that say what kind of table it is, not whose or which figures.
+_PLAIN_SHEET_WORDS = (
+    _METRICS
+    | _FINANCIAL_NOUNS
+    | frozenset(
+        """pnl bs cf cfs statement statements balance sheet sheets summary data model kpi kpis cover index overview output outputs
+        input inputs structure covenants returns dashboard financials financial historical historicals actual actuals reported
+        results total notes note schedule schedules table tables sources uses metrics working key figures stats statistics and of the
+        for main page chart charts bridge detail details calc calcs company annual lbo dcf wacc irr ratio ratios tab export
+        extract report value values capitalization capitalisation cap position years yearly fy cy profile""".split()  # noqa: SIM905
+    )
+)
+
+
+_UNDOTTED_RE = re.compile(r"\b([A-Z])\.([A-Z])\b\.?")  # "U.S." is the sheet US
+_CURRENCY_SIGNS = {"usd": "$", "eur": "€", "gbp": "£"}
+
+
+def _sheet_words(text: str) -> str:
+    """Lower-case words with single spaces, also from "ProForma", "FY24_Budget" and "pro-forma"."""
+    return re.sub(r"(?<=[a-z])(?=[A-Z])|(?<=\d)(?=[A-Z][a-z])|[\W_]+", " ", text).strip().casefold()
+
+
+def _sheet_scope_left(sheet: str) -> str:
+    """What is left of a sheet's name without dates, numbers and words such as Summary or P&L: "US", "Retail"."""
+    text = sheet
+    for d in reversed(dates_in(sheet)):
+        text = text[: d.start] + " " + text[d.end :]
+    text = _sheet_words(text)
+    for rx in _SHEET_QUALIFIERS.values():
+        text = rx.sub(" ", text)
+    words = [re.sub(r"\d+$", "", w) for w in text.split() if not _INLINE_SUBANNUAL_WORD_RE.fullmatch(w)]
+    return " ".join(w for w in words if len(w) > 1 and w not in _PLAIN_SHEET_WORDS)
+
+
+@lru_cache(maxsize=2048)
+def _sheet_scope(sheet: str) -> tuple[frozenset[str], bool, tuple[DateMention, ...], str]:
+    """Its qualifiers, whether it covers less than a year, its dates and what else it names."""
+    words = _sheet_words(sheet)
+    said = frozenset(name for name, rx in _SHEET_QUALIFIERS.items() if rx.search(words))
+    return said, _text_has_non_annual_period(sheet, is_scope_header=True), tuple(dates_in(sheet)), _sheet_scope_left(sheet)
+
+
+def _sheets_named(text: str, sheets: Iterable[str]) -> tuple[set[str], bool]:
+    """The sheets of a workbook ``text`` names, and whether it takes two of them together ("US and EU revenue")."""
+    rows = {s.casefold(): s for s in sheets if len(s) > 1 and (_sheet_scope(s)[3] or s.casefold() in ("reported", "fy"))}
+    if not rows:
+        return set(), False
+    text = _UNDOTTED_RE.sub(r"\1\2", text)
+    pats = [
+        # "us" is a pronoun, and the FY of "FY 2024" isn't a sheet.
+        (rf"{re.escape(s)}(?!\s*['’]?\d)" if len(s) <= 3 and s.isupper() else rf"(?i:{re.escape(s)})")
+        for s in sorted(rows.values(), key=len, reverse=True)
+    ]
+    hits = list(re.finditer(rf"(?<!\w)(?:{'|'.join(pats)})(?!\w)", text))
+    joined = any(
+        a[0].casefold() != b[0].casefold() and re.fullmatch(r"\s*(?:,|&|/|\+|,?\s*\band\b|\bplus\b)\s*(?:the\s+)?", text[a.end() : b.start()])
+        for a, b in pairwise(hits)
+    )
+    return {m[0].casefold() for m in hits}, joined
+
+
+def _named_for(subj: _ClaimSubject, p: ReadySource) -> tuple[set[str], bool]:
+    """The sheets of ``p``'s workbook that the claim names for this part of it: in its own clause, else anywhere."""
+    sheets = {sheet for _, sheet, _ in p.doc_all_entries if sheet}
+    whole, joined = _sheets_named(subj.whole, sheets)
+    return (_sheets_named(subj.near, sheets)[0] or whole) if whole else whole, joined
+
+
+def _cell_place(p: ReadySource, f: Figure) -> tuple[str, str] | None:
+    ctx = p.tables.cell_context(f.start, f.end) if p.tables is not None else None
+    if ctx is None or not ctx.col_index or ctx.col_index >= len(ctx.columns):
+        return None
+    col = ctx.columns[ctx.col_index]
+    when = [(d.year, d.half, d.quarter, d.month, d.day) for d in dates_in(col)]
+    for d in reversed(dates_in(col)):
+        col = col[: d.start] + " " + col[d.end :]
+    return _sheet_words(ctx.row_label), f"{when} {_sheet_words(col)}"
+
+
+def _other_sheet_differs(p: ReadySource, hit: Figure, sheet: str) -> bool:
+    """Whether another sheet of the same standing gives a different value for the same row and column."""
+    place = _cell_place(p, hit)
+    if place is None:
+        return False
+    theirs: dict[str, list[Figure]] = {}
+    for other in p.doc_passages:
+        name = _base_sheet_name(other.source.sheet)
+        if name and name.casefold() != sheet.casefold() and _sheet_scope(name)[:2] == _sheet_scope(sheet)[:2]:
+            theirs.setdefault(name.casefold(), []).extend(other.figures_at(place))
+
+    def sizes(f: Figure) -> list[tuple[Decimal, Decimal]]:
+        scales = f.header_scales if not f.has_unit and f.header_scales else (0,)
+        return [(f.value.scaleb(n), f.step.scaleb(n)) for n in scales]
+
+    def agree(a: Figure, b: Figure) -> bool:
+        return any(abs(x - y) <= max(i, j) / 2 for x, i in sizes(a) for y, j in sizes(b))
+
+    return any(figs and not any(agree(hit, f) for f in figs) for figs in theirs.values())
+
+
+def _sheet_scope_unsaid(left: str, subj: _ClaimSubject, p: ReadySource, near: str, about: frozenset[str]) -> bool:
+    """Whether the sheet is about something the claim doesn't mention: "US", "Retail", "Contoso"."""
+    whole = _UNDOTTED_RE.sub(r"\1\2", subj.whole)
+    exact = set(re.findall(r"\w+", whole))
+    known = {*_sheet_words(whole).split(), *_sheet_words(near).split(), *words_of(p.source.title), *about}
+    return any(
+        not (w.upper() in exact or (len(w) > 3 and w in known) or _CURRENCY_SIGNS.get(w, "\0") in whole) for w in left.split()
+    )
+
+
+def _sheet_adds(
+    subj: _ClaimSubject, p: ReadySource, hit: Figure | DateMention, info: _HitSubject, about: frozenset[str]
+) -> str | None:
+    """What the name of the sheet adds to a figure on it, as a column header would: "Budget", "Downside case", "Q4".
+    ``None`` when the claim doesn't say so too, names another sheet, or leaves open which of two sheets it means."""
+    sheet = _base_sheet_name(p.source.sheet)
+    if not sheet:
+        return ""
+    quals, part_year, sheet_dates, left = _sheet_scope(sheet)
+    if _ACTUAL_RE.search(info.near):
+        quals -= _NOT_YET_REAL
+    if "peers" in quals and names_in(info.near) & set(_sheet_words(subj.near).split()):
+        quals -= {"peers"}  # the claim names the peer itself
+    near = _SHEET_COMPARED_RE.sub(" ", _sheet_words(subj.near))
+    # "In the downside case, revenue was $250M": what the claim opens with holds for its first figure at least.
+    opening = _SHEET_COMPARED_RE.sub(" ", _sheet_words(subj.whole[: subj.claim_span[0]])) if subj.claim_span[0] > 0 else ""
+    if re.search(r"\d", re.sub(r"\b(?:fy|cy|q|h)? ?(?:19|20)?\d\d?\b", "", opening)):
+        opening = ""
+    if quals and _ACTUAL_RE.search(subj.near):
+        return None
+    in_near = True
+    for name in quals:
+        if name == "case" and quals & {"downside", "upside", "stress", "bear", "bull", "base case"}:
+            continue
+        # Which case it is matters: "Lender case" isn't any case.
+        rxs = [re.compile(rf"\b{re.escape(w)}\b") for w in _sheet_words(sheet).split()] if name == "case" else [_SHEET_QUALIFIERS[name]]
+        if all(rx.search(near) for rx in rxs):
+            continue
+        if not all(rx.search(opening) for rx in rxs):
+            return None
+        in_near = False
+    own_dates = (*info.hit_dates, *info.col_dates)
+    said_dates = dates_in(subj.near) or dates_in(subj.whole)
+    if part_year and not any(d.quarter or d.half or d.month for d in own_dates):
+        parts = [(d.half, d.quarter, d.month) for d in sheet_dates if d.half or d.quarter or d.month]
+        if parts and not any((d.half, d.quarter, d.month) in parts for d in said_dates):
+            return None
+        if not parts and not _text_has_non_annual_period(subj.near):
+            return None
+    if sheet_dates and not own_dates and said_dates and not any(matching_dates(d, sheet_dates) for d in said_dates):
+        return None
+    named, joined = _named_for(subj, p)
+    if joined or (named and named != {sheet.casefold()}):
+        return None
+    if left and not named and _sheet_scope_unsaid(left, subj, p, info.near, about):
+        return None
+    if not named and isinstance(hit, Figure) and _other_sheet_differs(p, hit, sheet):
+        return None
+    if not quals or not in_near:
+        return ""
+    return f"{_sheet_words(sheet)} {' '.join(quals)}{' pro-forma' if 'pro-forma' in subj.near.casefold() else ''}"
+
+
+def _mixes_sheets(
+    matched: Sequence[tuple[Figure, _ClaimSubject, EvidenceRef, _HitRef]], passages: Sequence[ReadySource], *,
+    about: frozenset[str], deadline: float | None,
+) -> bool:  # fmt: skip
+    """Whether the figures of one claim come from sheets that don't belong together, such as US and EU, with the claim
+    not saying so. Revenue from the P&L and debt from the balance sheet do."""
+    by_doc: dict[str, list[tuple[Figure, _ClaimSubject, ReadySource, str, str]]] = {}
+    for fig, subj, _, href in matched:
+        if href.passage is not None and (sheet := _base_sheet_name(href.passage.source.sheet)):
+            row = _sheet_words(href.cell_ctx.row_label) if href.cell_ctx is not None else ""
+            by_doc.setdefault(href.passage.source.doc, []).append((fig, subj, href.passage, sheet, row))
+    for doc, hits in by_doc.items():
+        sheets = {h[3].casefold() for h in hits}
+        if len(sheets) < 2 or all(_named_for(subj, p)[0] for _, subj, p, _, _ in hits):
+            continue
+        rows: dict[str, set[str]] = {}
+        for _, _, _, sheet, row in hits:
+            rows.setdefault(row, set()).add(sheet.casefold())
+        dated = all(_sheet_scope(h[3])[2] for h in hits)
+        if not any(_sheet_scope(h[3])[3] for h in hits) and (dated or all(len(s) == 1 for s in rows.values())):
+            continue
+        # The first match may be on another sheet although one sheet has them all.
+        one_sheet = ([p for p in passages if p.source.doc == doc and _base_sheet_name(p.source.sheet).casefold() == s] for s in sorted(sheets))
+        if not any(all(_find_figure(h[0], h[1], ps, about=about, deadline=deadline)[0] for h in hits) for ps in one_sheet):
+            return True
+    return False
+
+
 def _same_thing(
     subj: _ClaimSubject, about: frozenset[str], p: ReadySource, hit: Figure | DateMention, info: _HitSubject
 ) -> bool:
     """The same company, metric and standing. Runs only on a hit that passed the cheaper tests."""
+    sheet_adds = _sheet_adds(subj, p, hit, info, about)
+    if sheet_adds is None:
+        return False
     text = p.source.text
     in_table = p.tables is not None and p.tables.cell_context(hit.start, hit.end) is not None
     lo = text.rfind("\n", 0, hit.start) + 1
@@ -9165,7 +9437,7 @@ def _same_thing(
             names_in(f"{more}\n{info.near}") & title_words
         )  # same_name has made sure there is nobody else it could be
     return same_metric(
-        mine, info.near, more=more, earlier="" if in_table else earlier, before=text[lo : hit.start],
+        mine, info.near, more=f"{more} {sheet_adds}" if sheet_adds else more, earlier="" if in_table else earlier, before=text[lo : hit.start],
         after=text[hit.end : hi], own=own, told=told, ignore=names_in(mine), known=known,
     )  # fmt: skip
 
