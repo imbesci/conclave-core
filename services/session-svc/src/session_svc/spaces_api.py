@@ -600,6 +600,15 @@ def build_spaces_router(db: Database) -> APIRouter:
                               and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
                               and r.label_ids <@ %(labels)s::int[]
                           ))) as pending_approvals,
+                       (select count(*)::int from agent_question q
+                        where q.space_id = s.space_id and q.status = 'pending'
+                          and (s.kind <> 'private' or q.epoch >= m.joined_epoch)
+                          and (q.thread_root_id is null or exists (
+                            select 1 from message r
+                            where r.message_id = q.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
+                              and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
+                              and r.label_ids <@ %(labels)s::int[]
+                          ))) as open_questions,
                        greatest(
                          s.created_at,
                          coalesce((select max(msg.created_at) from message msg
@@ -642,8 +651,8 @@ def build_spaces_router(db: Database) -> APIRouter:
             for r in mine_rows:
                 item = dict(r)
                 active = int(item.get("active_tasks") or 0)
-                pending = int(item.get("pending_approvals") or 0)
-                # Parked approvals keep task.status='running', so pending_approvals takes precedence over working!
+                pending = int(item.get("pending_approvals") or 0) + int(item["open_questions"])
+                # A run that waits for a person keeps task.status='running', so waiting takes precedence over working!
                 item["activity_state"] = "needs_input" if pending > 0 else ("working" if active > 0 else "idle")
                 mine.append(item)
             groups = groups_of(conn, principal_id)

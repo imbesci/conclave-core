@@ -13,7 +13,7 @@ The `core` namespace of Conclave, the multiplayer-agents platform: the label mod
 | `packages/conclave-db` | Connection pool (RDS IAM auth on AWS), SQL migrations, service-to-service auth (static token locally, Kubernetes TokenReview on EKS). |
 | `packages/conclave-policy` | Label catalog, epoch scope computation, flow checks, Cedar policies for admission and tool use. |
 | `packages/conclave-service` | FastAPI app factory: health checks, service auth, OpenTelemetry (IDs and metadata only, never content). |
-| `services/session-svc` | Spaces, membership, epochs, entitlement events, tasks, read log & click-to-verify citations, delivery, messages, artifacts, multi-stage approvals, playbook scheduler, and Teams/Slack channel bridges. |
+| `services/session-svc` | Spaces, membership, epochs, entitlement events, tasks, read log & click-to-verify citations, delivery, messages, artifacts, multi-stage approvals, agent questions, playbook scheduler, and Teams/Slack channel bridges. |
 | `services/policy-svc` | Label interning, permitted sets and flow checks for other repos. |
 | `services/broker-svc` | Mints 5-minute, audience-bound task tokens per tool call; JWKS for MCP servers. KMS-signed on AWS. |
 | `deploy/helm/conclave-core` | One chart, three Deployments from one image, a migration Job and default-deny network policy. |
@@ -25,6 +25,7 @@ The `core` namespace of Conclave, the multiplayer-agents platform: the label mod
 - **Personal groups.** Each person implicitly holds `user:<id>`, so systems with per-user ACLs express "readable by these people" as an ordinary `any_of` label.
 - **Tasks.** A task is pinned to its epoch. A child task's scope can only narrow its parent's. Delivery posts to the room only when the room is still in the task's epoch; otherwise the result goes privately to the requester, who can re-run it.
 - **Broker.** Checks the task is running and its epoch wasn't revoked, the tool is in the task's scope, and Cedar lets the requester use the tool. Every mint and denial is logged for the maze view.
+- **Agent questions.** A lead run that somebody started in the conversation can ask the people in its room one of nine kinds of question and wait up to 3 days. `questions.py` says what a good question and a good answer look like; `questions_api.py` decides how each question ends, in one transaction: answered on the card, answered in a message, out of time, feature turned off, or the run ended. The card is a message of kind `question` and carries the labels of everything the run has read. A run may ask only if it was created with `can_ask`, so older apps, Slack, Teams, schedules and features never leave one waiting. An answer gives no permission: approvals are separate. Turn it off under Admin > Features ("Agent questions").
 
 ## Run locally
 

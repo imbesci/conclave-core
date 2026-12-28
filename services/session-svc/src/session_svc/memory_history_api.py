@@ -19,6 +19,7 @@ from .epochs import epoch_info
 from .helpers import _AgentsOrCoreCaller, _context_label_set, _principal, _space, _task
 from .live import hub
 from .permissions import can
+from .questions import question_turn
 from .uploads import _division_upload_labels, _room_file_min_epoch
 from .viewer_access import message_visible_in_scope, room_scope, thread_root_visible
 
@@ -532,7 +533,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
                         left join task ht on ht.task_id = m.task_id
                         where m.space_id = %s
                           and m.epoch = %s
-                          and m.kind in ('chat', 'task', 'agent')
+                          and m.kind in ('chat', 'task', 'agent', 'question')
                           and (
                             m.thread_root_id = %s
                             or (
@@ -572,7 +573,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
                         left join task ht on ht.task_id = m.task_id
                         where m.space_id = %s
                           and m.epoch = %s
-                          and m.kind in ('chat', 'task', 'agent')
+                          and m.kind in ('chat', 'task', 'agent', 'question')
                           and (m.message_id = %s or m.thread_root_id = %s)
                           and coalesce(m.task_id, '') not in (%s, %s)
                           and m.created_at <= %s
@@ -600,7 +601,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     left join task ht on ht.task_id = m.task_id
                     where m.space_id = %s
                       and m.epoch = %s
-                      and m.kind in ('chat', 'task', 'agent')
+                      and m.kind in ('chat', 'task', 'agent', 'question')
                       and m.thread_root_id is null
                       and coalesce(m.task_id, '') not in (%s, %s)
                       and m.created_at <= %s
@@ -628,6 +629,8 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     return None
                 if r["kind"] == "task":
                     raw_text = str(body.get("prompt") or "").strip()
+                elif r["kind"] == "question":
+                    raw_text = question_turn(body)
                 else:
                     raw_text = str(body.get("text") or "").strip()
                 return raw_text or None
@@ -663,7 +666,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     where m.message_id = %s
                       and m.space_id = %s
                       and m.epoch = %s
-                      and m.kind in ('chat', 'task', 'agent')
+                      and m.kind in ('chat', 'task', 'agent', 'question')
                       and m.created_at <= %s
                     """,
                     (thread_root, space["space_id"], task["epoch"], task["created_at"]),
@@ -683,7 +686,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
                 # are treated as untrusted for FIDES approval-gate enforcement.
                 if body.get("via_bridge"):
                     is_untrusted = True
-                elif r["kind"] != "agent":
+                elif r["kind"] not in ("agent", "question"):
                     if r["author"] != task["requested_by"]:
                         is_untrusted = True
                 else:
@@ -707,7 +710,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
                 turns.append(
                     {
                         "message_id": r["message_id"],
-                        "role": "assistant" if r["kind"] == "agent" else "user",
+                        "role": "assistant" if r["kind"] in ("agent", "question") else "user",
                         "author": r["author"],
                         "author_name": r["author_name"],
                         "text": clipped,

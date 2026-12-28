@@ -589,6 +589,10 @@ _SAFE_FIELDS: dict[str, frozenset[str]] = {
         "approval_id", "task_id", "approver", "tool", "args_digest", "status", "decided_at",
         "created_at", "policy_id", "stages", "current_stage", "expires_at",
     }),
+    "agent_question": frozenset({
+        "question_id", "task_id", "call_id", "workflow_id", "space_id", "epoch", "thread_root_id", "message_id",
+        "label_ids", "kind", "status", "answered_by", "via", "settled_at", "expires_at", "created_at",
+    }),
     "read_log": frozenset({
         "id", "task_id", "root_task_id", "label_id", "server", "read_at",
     }),

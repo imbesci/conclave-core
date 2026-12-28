@@ -455,7 +455,7 @@ def build_approvals_router(db: Database) -> APIRouter:
 
     @router.get("/v1/inbox")
     def inbox(principal_id: str, _=EdgeOrCoreCaller) -> dict:
-        """Cross-space inbox: pending approvals (including multi-stage & peer 4-eyes), alerts, and mentions."""
+        """Cross-space inbox: pending approvals (including multi-stage & peer 4-eyes), open questions, alerts, and mentions."""
         with db.tx() as conn:
             from .viewer_access import require_active_principal
 
@@ -494,6 +494,9 @@ def build_approvals_router(db: Database) -> APIRouter:
             ).fetchall()
             approvals = [a for a in pending if can_decide_approval_stage(conn, a, principal_id)[0]][:20]
             readable_lids = sorted(mine)
+            from .questions_api import open_questions_for
+
+            questions = open_questions_for(conn, principal_id, set(mine))
             # Routine chat turn completions surface via per-room unread indicator dots rather than filling the inbox.
             finished: list[dict] = []
             mention_pattern = _mention_regex(principal_id, person.get("display_name"))
@@ -634,6 +637,7 @@ def build_approvals_router(db: Database) -> APIRouter:
                         )
         return {
             "approvals": approvals,
+            "questions": questions,
             "feature_requests": feature_requests[:20],
             "calculator_promotions": calculator_promotions[:20],
             "alerts": alerts,

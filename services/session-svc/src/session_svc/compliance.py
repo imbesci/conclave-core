@@ -922,6 +922,23 @@ def build_compliance_router(db: Database) -> APIRouter:
                         {"from": f"task:{ap['task_id']}", "to": apid, "relation": "requested_action"}
                     )
 
+                asked = conn.execute(
+                    "select * from agent_question where task_id = any(%s) order by created_at", (tids,)
+                ).fetchall()
+                for q in visible_here(asked):
+                    qid = f"question:{q['question_id']}"
+                    add_node(
+                        qid,
+                        "question",
+                        f"Question ({q['status']})",
+                        question_id=q["question_id"],
+                        message_id=q["message_id"],
+                        status=q["status"],
+                        answered_by=q["answered_by"],
+                        settled_at=q["settled_at"],
+                    )
+                    edges.append({"from": f"task:{q['task_id']}", "to": qid, "relation": "asked"})
+
                 msgs = conn.execute(
                     "select message_id, space_id, epoch, thread_root_id, label_ids from message where task_id = any(%s) and kind = 'agent'",
                     (tids,),

@@ -563,4 +563,4 @@ def _what(ev: dict) -> str:
         return "features"
     if sid.startswith("user:"):
         return "notifications" if kind == "notification" else "read"
-    return "rooms" if kind in ("message", "epoch") else ""
+    return "rooms" if kind in ("message", "epoch", "question") else ""

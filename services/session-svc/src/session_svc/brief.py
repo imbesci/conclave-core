@@ -92,6 +92,18 @@ def _waiting(conn, r: Reader) -> list[Line]:
             continue
         where = f" in {a['space_name']}" if a["inside"] and a["space_kind"] != "personal" else ""
         out.append(Line(f"Approve or decline: {action_words(a['tool'])}{where}", f"/inbox/{a['approval_id']}", at=a["created_at"]))
+    asked = conn.execute(
+        """select q.space_id, q.message_id, q.label_ids, q.created_at, s.name as space_name, s.kind as space_kind
+           from agent_question q join task t using (task_id) join space s on s.space_id = q.space_id
+           join space_member sm on sm.space_id = q.space_id and sm.principal_id = t.requested_by
+             and (s.kind <> 'private' or q.epoch >= sm.joined_epoch)
+           where q.status = 'pending' and t.requested_by = %s order by q.created_at limit 50""",
+        (r.principal_id,),
+    ).fetchall()
+    for q in asked:
+        if r.can_read(q["label_ids"]):
+            where = f" in {q['space_name']}" if q["space_kind"] != "personal" else ""
+            out.append(Line(f"Answer the agent’s question{where}", f"/spaces/{q['space_id']}/messages/{q['message_id']}", at=q["created_at"]))
     return out
 
 
