@@ -266,6 +266,47 @@ def test_a_preferred_model_must_be_enabled_when_it_is_picked(on_openrouter, apps
     assert ok(patch(default_model="lab/from-the-environment"))["default_model"] == "lab/from-the-environment"
 
 
+def test_moving_from_openrouter_to_bedrock_leaves_saved_models_in_nobodys_way(on_openrouter, apps, db_sql):
+    s, save, who = apps["session"], on_openrouter, on_openrouter.who
+    ok(
+        s.post(
+            "/v1/agent-definitions",
+            json={
+                "role": "lead",
+                "version": 0,
+                "tools": [
+                    "store1.*", "docs.*", "crm.*", "actions.*", "sandbox.*",
+                    "artifacts.*", "memory.*", "history.*", "room_files.*", "skills.*",
+                ],
+                "description": "Lead agent",
+            },
+        )
+    )
+    ok(s.patch(f"/v1/principals/{who}/preferences", json={"default_model": HAIKU, "extras": {"default_model_provider": "openrouter"}}))
+    room = save.f.space(who, kind="personal")
+    wf = ok(s.post("/v1/workflows", json={"actor": who, "name": f"Move {uuid.uuid4().hex[:6]}", "model_id": HAIKU, "space_id": room}))
+    run = lambda: ok(s.post(f"/v1/workflows/{wf['workflow_id']}/run", json={"actor": who}))["launch_id"]
+    queued = run()
+    ok(save(model_provider="bedrock", model_pools={"bedrock": [model(OPAQUE), model(BEDROCK_SONNET)]}, lead_model=OPAQUE))
+    later = run()
+    rt = ok(s.get("/v1/config/runtime"))
+    assert rt["lead_model"] == OPAQUE
+    assert [m["id"] for m in rt["enabled_models"]] == [OPAQUE, BEDROCK_SONNET]
+    # Both runs still go out. The agents service gives them the default, as their model isn't in the list.
+    for launch in (queued, later):  # a workflow has one run at a time
+        claimed = {c["launch_id"]: c for c in ok(s.post("/v1/launches/claim", json={"limit": 20}))}
+        assert claimed[launch]["model_id"] == HAIKU
+        ok(s.post(f"/v1/tasks/{claimed[launch]['task_id']}/status", json={"status": "done"}))
+    # The person and the workflow can still be changed, and moved to a Bedrock model, but not to another OpenRouter one.
+    patch = lambda **kw: s.patch(f"/v1/workflows/{wf['workflow_id']}", json={"actor": who, **kw})
+    assert ok(patch(name="Renamed", model_id=HAIKU))["name"] == "Renamed"
+    assert patch(model_id=SONNET).status_code == 400
+    assert ok(patch(model_id=BEDROCK_SONNET))["model_id"] == BEDROCK_SONNET
+    prefs = lambda **kw: s.patch(f"/v1/principals/{who}/preferences", json=kw)
+    assert ok(prefs(theme="dark"))["theme"] == "dark"
+    assert ok(prefs(default_model=OPAQUE, extras={"default_model_provider": "bedrock"}))["default_model"] == OPAQUE
+
+
 @pytest.fixture
 def before_pools(apps):
     """A throwaway database just before migration 0042, and what applies the rest and returns the settings in force."""
