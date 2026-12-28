@@ -14,6 +14,11 @@ create table if not exists run_stop (
   stopped_at   timestamptz not null default now()
 );
 
+-- The list of runs is asked for every few seconds while somebody looks at it.
+create index if not exists task_running_idx on task (created_at) where status = 'running' and parent_task_id is null;
+create index if not exists message_task_idx on message (task_id) where kind = 'task';
+create index if not exists approval_open_idx on approval (task_id) where status = 'pending';
+
 drop trigger if exists trg_audit_run_stop on run_stop;
 create trigger trg_audit_run_stop after insert or update or delete on run_stop
   for each row execute function conclave_record_audit_event('run_stop', 'task_id');

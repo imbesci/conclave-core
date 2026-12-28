@@ -327,6 +327,7 @@ EXEMPT_ROUTES: dict[tuple[str, str], str] = {
     ("POST", "/v1/tasks/{task_id}/skills/load"): "agent task skill load",
     ("GET", "/v1/tasks/{task_id}/sources"): "agent task cited sources list",
     ("POST", "/v1/tasks/{task_id}/status"): "agent task status transition",
+    ("POST", "/v1/tasks/stopped"): "agents ask which of the runs they name were stopped; returns ids and seconds only",
     ("GET", "/v1/tasks/{task_id}/workflow-state"): "agent task persistent workflow state list (epoch-checked)",
     ("GET", "/v1/tasks/{task_id}/workflow-state/{state_key}"): "agent task persistent workflow state read (epoch + read_log taint)",
     ("PUT", "/v1/tasks/{task_id}/workflow-state/{state_key}"): "agent task persistent workflow state write (label-stamped)",

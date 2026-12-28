@@ -40,7 +40,7 @@ join space s on s.space_id = t.space_id
 left join division d on d.division_id = s.division_id
 left join space_member sm on sm.space_id = t.space_id and sm.principal_id = %s
 left join lateral (select m.body, m.label_ids from message m
-                   where m.task_id = t.task_id and m.kind = 'task' order by m.created_at limit 1) q on true
+                   where m.task_id = t.task_id and m.space_id = t.space_id and m.kind = 'task' order by m.created_at limit 1) q on true
 where t.status = 'running' and t.parent_task_id is null
 order by t.created_at
 limit %s
@@ -52,8 +52,8 @@ class StopIn(BaseModel):
     reason: str = Field(default="", max_length=500)
 
 
-def _readable(conn, rows: list[dict], viewer: str) -> set[str]:
-    """The runs whose prompt this person may read: as a member of the room, or with oversight of division rooms."""
+def _readable(conn, rows: list[dict], viewer: str) -> tuple[set[str], bool]:
+    """The runs this person may read as a member of their room, and whether they have oversight of division rooms."""
     mine = own_rooms_scope(conn, viewer)
     # Asked again after overdue access was taken away, which may have ended a membership.
     member = {
@@ -64,9 +64,7 @@ def _readable(conn, rows: list[dict], viewer: str) -> set[str]:
     by_room: dict[str, list[dict]] = {}
     out: set[str] = set()
     for r in rows:
-        if r["space_kind"] == "division" and oversight:
-            out.add(r["task_id"])
-        elif r["space_id"] in member:
+        if r["space_id"] in member:
             by_room.setdefault(r["space_id"], []).append(r)
     for space_id, runs in by_room.items():
         since = member[space_id] if runs[0]["space_kind"] == "private" else 0
@@ -78,21 +76,24 @@ def _readable(conn, rows: list[dict], viewer: str) -> set[str]:
             and r["thread_root_id"] not in hidden
             and label_set_readable(r["prompt_label_ids"] or [], mine)
         }
-    return out
+    return out, oversight
 
 
-def _view(r: dict, readable: bool) -> dict[str, Any]:
+def _view(r: dict, may_open: bool, oversight: bool) -> dict[str, Any]:
     keys = (
         "task_id", "requested_by", "requested_by_name", "unattended", "agent_role", "purpose", "created_at", "space_kind",
         "division_name", "model_id", "waits_for_approval", "waits_for_answer", "subagents",
     )  # fmt: skip
-    # A private room's name can give away the deal it is about.
-    named = r["space_kind"] == "division" or r["joined_epoch"] is not None
+    overseen = oversight and r["space_kind"] == "division"
+    readable = may_open or overseen
+    # A room's name can give away the deal it is about, and not everybody is shown a division's rooms either.
+    named = overseen or r["joined_epoch"] is not None
     prompt = " ".join((r["prompt"] or "").split())
     return {
         **{k: r[k] for k in keys},
         "space_name": r["space_name"] if named else None,
-        "readable": readable,
+        # The run's own page is for members of its room.
+        "can_open": may_open,
         "prompt": (prompt[:MAX_PROMPT] + ("…" if len(prompt) > MAX_PROMPT else "")) if readable and prompt else None,
     }
 
@@ -107,9 +108,9 @@ def build_runs_router(db: Database) -> APIRouter:
             rows = conn.execute(_RUNNING, (viewer, MAX_RUNS + 1)).fetchall()
             more = len(rows) > MAX_RUNS
             rows = rows[:MAX_RUNS]
-            readable = _readable(conn, rows, viewer)
+            mine, oversight = _readable(conn, rows, viewer)
             now = conn.execute("select now() as at").fetchone()["at"]
-        return {"now": now, "more": more, "runs": [_view(r, r["task_id"] in readable) for r in rows]}
+        return {"now": now, "more": more, "runs": [_view(r, r["task_id"] in mine, oversight) for r in rows]}
 
     @router.post("/v1/admin/runs/{task_id}/stop")
     def stop(task_id: str, body: StopIn, _=EdgeOrCoreCaller) -> dict:
@@ -135,7 +136,8 @@ def build_runs_router(db: Database) -> APIRouter:
             )
             if task["requested_by"] != body.actor:
                 card = conn.execute(
-                    "select message_id from message where task_id = %s and kind = 'task' order by created_at limit 1", (task_id,)
+                    "select message_id from message where task_id = %s and space_id = %s and kind = 'task' order by created_at limit 1",
+                    (task_id, task["space_id"]),
                 ).fetchone()
                 link = f"/spaces/{task['space_id']}" + (f"/messages/{card['message_id']}" if card else "")
                 notify(

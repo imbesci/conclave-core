@@ -435,6 +435,10 @@ def _post_task_message_in_tx(conn, *, space_id: str, epoch: int, author: str, ta
     return message_id
 
 
+class StoppedIn(BaseModel):
+    task_ids: list[str] = Field(max_length=1000)
+
+
 class StatusIn(BaseModel):
     status: Literal["done", "cancelled", "failed"]
     usage: dict[str, Any] | None = None
@@ -828,6 +832,17 @@ def build_tasks_router(db: Database) -> APIRouter:
                     raise HTTPException(409, "a background run ends with a result")
             end_run(conn, task_id, body.status, body.usage)
         return {"ok": True}
+
+    @router.post("/v1/tasks/stopped")
+    def stopped(body: StoppedIn, _=AppCaller) -> dict:
+        """Which of these runs somebody stopped, and how many seconds ago, so the agents can end what still goes on."""
+        with db.tx() as conn:
+            rows = conn.execute(
+                """select task_id, extract(epoch from now() - coalesce(ended_at, now()))::float as ago
+                   from task where task_id = any(%s) and status = 'cancelled'""",
+                (body.task_ids,),
+            ).fetchall()
+        return {"stopped": {r["task_id"]: r["ago"] for r in rows}}
 
     @router.post("/v1/tasks/{task_id}/reopen")
     def reopen(task_id: str, _=_AGENTS_WORKER_OR_CORE) -> dict:

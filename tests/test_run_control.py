@@ -55,7 +55,7 @@ def test_only_who_may_manage_runs_sees_or_stops_them(d):
 def test_a_private_rooms_prompt_and_name_stay_in_the_room(d):
     task = d.run(d.f.space(d.ada, [d.ada, d.kit], name="Project Falcon"))
     r = d.seen(d.pat, task)
-    assert (r["requested_by_name"], r["space_kind"], r["model_id"], r["readable"]) == ("Ada", "private", "lab/one", False)
+    assert (r["requested_by_name"], r["space_kind"], r["model_id"], r["can_open"]) == ("Ada", "private", "lab/one", False)
     assert r["prompt"] is None and r["space_name"] is None
     assert "Falcon" not in str(r)
     # Nor does oversight of division rooms open it.
@@ -65,12 +65,13 @@ def test_a_private_rooms_prompt_and_name_stay_in_the_room(d):
 def test_the_prompt_shows_where_the_admin_could_read_it_anyway(d):
     room = d.f.space(d.ada, [d.ada, d.pat], name="Desk")
     r = d.seen(d.pat, d.run(room, "Price\n  the   bond"))
-    assert (r["readable"], r["prompt"], r["space_name"]) == (True, "Price the bond", "Desk")
+    assert (r["can_open"], r["prompt"], r["space_name"]) == (True, "Price the bond", "Desk")
     division = d.f.space(d.ada, name="Credit", kind="division", admission=[[d.f.uid("open")]])
     task = d.run(division)
     r = d.seen(d.pat, task)
-    assert (r["readable"], r["prompt"], r["space_name"]) == (False, None, "Credit"), "running the platform isn't oversight"
-    assert d.seen(d.ola, task)["prompt"] == "Price Falcon"
+    assert (r["can_open"], r["prompt"], r["space_name"]) == (False, None, None), "running the platform isn't oversight"
+    r = d.seen(d.ola, task)
+    assert (r["can_open"], r["prompt"], r["space_name"]) == (False, "Price Falcon", "Credit"), "its page is for members"
 
 
 def test_a_member_doesnt_see_a_prompt_with_labels_they_cant_read(d):
@@ -81,6 +82,38 @@ def test_a_member_doesnt_see_a_prompt_with_labels_they_cant_read(d):
     assert d.seen(d.pat, task)["prompt"] == "Price Falcon"
     d.sql("update message set label_ids = %s where task_id = %s", [d.f.label(all_of=[d.f.uid("deal")])], task)
     assert d.seen(d.pat, task)["prompt"] is None
+
+
+def test_someone_who_joined_later_doesnt_see_what_was_asked_before(d):
+    room = d.f.space(d.ada, [d.ada], name="Desk")
+    early = d.run(room)
+    ok(d.s.post(f"/v1/spaces/{room}/members", json={"principal_id": d.pat, "added_by": d.ada}))
+    r = d.seen(d.pat, early)
+    assert (r["can_open"], r["prompt"], r["space_name"]) == (False, None, "Desk")
+    assert d.seen(d.pat, d.run(room))["prompt"] == "Price Falcon"
+
+
+def test_a_prompt_in_a_thread_they_cant_read_stays_hidden(d):
+    d.f.group("deal")
+    room = d.f.space(d.ada, name="Threads", kind="division", admission=[[d.f.uid("open")]])
+    ok(d.s.post(f"/v1/spaces/{room}/members", json={"principal_id": d.pat, "added_by": d.ada}))
+    ask = {"author": d.ada, "kind": "chat", "body": {"text": "Start"}}
+    root = ok(d.s.post(f"/v1/spaces/{room}/messages", json=ask))["message_id"]
+    task = d.run(room)
+    d.sql("update task set thread_root_id = %s where task_id = %s", root, task)
+    assert d.seen(d.pat, task)["prompt"] == "Price Falcon"
+    d.sql("update message set label_ids = %s where message_id = %s", [d.f.label(all_of=[d.f.uid("deal")])], root)
+    r = d.seen(d.pat, task)
+    assert (r["can_open"], r["prompt"]) == (False, None)
+
+
+def test_the_agents_can_ask_which_runs_were_stopped(d):
+    room = d.f.space(d.ada, [d.ada])
+    on, off = d.run(room), d.run(room)
+    ok(d.s.post(f"/v1/tasks/{off}/status", json={"status": "cancelled"}))
+    d.sql("update task set ended_at = now() - interval '1 minute' where task_id = %s", off)
+    got = ok(d.s.post("/v1/tasks/stopped", json={"task_ids": [on, off, "t_unknown"]}))["stopped"]
+    assert list(got) == [off] and 55 < got[off] < 120
 
 
 def test_it_says_what_a_run_waits_for(d):
