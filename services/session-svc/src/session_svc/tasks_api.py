@@ -704,7 +704,14 @@ def build_tasks_router(db: Database) -> APIRouter:
                     token_budget = min(token_budget, wf_b) if token_budget is not None else wf_b
             from .questions_api import questions_allowed
 
-            return {**t, "can_ask": questions_allowed(conn, t), "token_budget": token_budget, **wf_extra}
+            return {
+                **t,
+                "can_ask": questions_allowed(conn, t),
+                # A scheduled playbook runs in the name of the room and otherwise looks like a run from the conversation.
+                "unattended": bool(_principal(conn, t["requested_by"]).get("is_service")),
+                "token_budget": token_budget,
+                **wf_extra,
+            }
 
     @router.get("/v1/tasks/{task_id}/details")
     def get_task_details(task_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict:

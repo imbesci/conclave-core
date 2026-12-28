@@ -183,6 +183,9 @@ def test_scheduled_brief_uses_readonly_service_principal_and_diffs_runs(apps, sc
     ).json()
     assert tr1["skipped"] is False and tr1["run_id"].startswith("pbr_")
     t1 = tr1["task_id"]
+    # The agent is told that nobody is there, so that it lists what it assumed instead of asking.
+    told = s.get(f"/v1/tasks/{t1}").json()
+    assert (told["unattended"], told["can_ask"]) == (True, False)
 
     # C2: Re-calling trigger with same idempotency_key returns exact same run_id & task_id (no duplicate task)!
     tr1_dup = s.post(

@@ -147,6 +147,12 @@
       "default": null,
       "title": "Token Budget"
     },
+    "unattended": {
+      "default": false,
+      "description": "Started by a schedule, with nobody in the conversation",
+      "title": "Unattended",
+      "type": "boolean"
+    },
     "usage": {
       "additionalProperties": true,
       "title": "Usage",

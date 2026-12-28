@@ -690,7 +690,10 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     if r["author"] != task["requested_by"]:
                         is_untrusted = True
                 else:
-                    if body.get("untrusted") or body.get("shared_from") or not r.get("task_id"):
+                    # A settled question also holds the words of whoever answered it.
+                    answered_by = body.get("answered_by") if r["kind"] == "question" else None
+                    from_another = bool(answered_by) and answered_by != task["requested_by"]
+                    if body.get("untrusted") or body.get("shared_from") or not r.get("task_id") or from_another:
                         is_untrusted = True
                     else:
                         ut = conn.execute(

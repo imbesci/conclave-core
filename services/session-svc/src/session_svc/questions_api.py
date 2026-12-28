@@ -343,12 +343,17 @@ def questions_of_run(conn, task_id: str) -> list[dict]:
 def close_overdue_questions(conn) -> int:
     """Questions nobody answered in time, or whose feature was turned off meanwhile."""
     n = 0
+    allowed: dict[tuple[str, str], bool] = {}
     for r in conn.execute(
         """select q.question_id, q.task_id, q.space_id, t.requested_by, q.expires_at <= now() as due
            from agent_question q join task t using (task_id) where q.status = 'pending' order by q.expires_at limit 500"""
     ).fetchall():
-        if not r["due"] and is_feature_enabled(conn, FEATURE, r["requested_by"], space_id=r["space_id"]):
-            continue
+        if not r["due"]:
+            who = (r["requested_by"], r["space_id"])
+            if who not in allowed:
+                allowed[who] = is_feature_enabled(conn, FEATURE, who[0], space_id=who[1])
+            if allowed[who]:
+                continue
         # Many runs in one transaction: a run that is busy waits for the next round instead of holding up the others.
         task = conn.execute("select * from task where task_id = %s for share skip locked", (r["task_id"],)).fetchone()
         q = task and conn.execute(
@@ -417,6 +422,8 @@ def build_questions_router(db: Database) -> APIRouter:
                 return {"closed": False}
             task, q = _locked(conn, seen["question_id"])
             if _close_if_over(conn, task, q)["status"] != "pending" or q["status"] != "pending":
+                return {"closed": False}
+            if conn.execute("select archived_at from space where space_id = %s", (q["space_id"],)).fetchone()["archived_at"]:
                 return {"closed": False}
             text = clean(body.text, lines=True)
             if not text:

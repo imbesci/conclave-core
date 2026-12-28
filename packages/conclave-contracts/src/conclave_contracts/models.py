@@ -75,6 +75,7 @@ class TaskRecord(BaseModel):
     result_schema: dict[str, Any] | None = Field(
         default=None, description="Set on background runs: the agent must end with a result matching this JSON schema"
     )
+    unattended: bool = Field(default=False, description="Started by a schedule, with nobody in the conversation")
     can_ask: bool = Field(
         default=False, description="Whether this run may put questions to the people in its room and wait for their answer"
     )
