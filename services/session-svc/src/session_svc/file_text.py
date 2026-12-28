@@ -355,11 +355,12 @@ def build_file_text_router(db: Database) -> APIRouter:
             found: list[dict] = []
             start = max(0, from_ord or 0)
             if find and find.strip():
-                needle = find.strip()[:200].replace("\x00", "")
+                needle = " ".join(find.replace("\x00", "").split())[:200]  # a table's columns are any number of spaces apart
                 pattern = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
                 found = conn.execute(
                     """select ord, page, heading from space_file_chunk
-                       where artifact_id = %s and text ilike %s escape '\\' order by ord limit 200""",
+                       where artifact_id = %s and regexp_replace(text, '\\s+', ' ', 'g') ilike %s escape '\\'
+                       order by ord limit 200""",
                     (artifact_id, f"%{pattern}%"),
                 ).fetchall()
                 after = [f for f in found if f["ord"] >= start]

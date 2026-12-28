@@ -179,6 +179,9 @@ def test_a_long_file_is_read_a_window_at_a_time(apps, world):
     f = text(find="change of control at 101%")
     assert [m["page"] for m in f["matches"]] == [300, 900] and f["chunks"][1]["page"] == 300
     assert text(find="100_%")["matches"] == []  # wildcards are plain characters
+    table = upload(s, room, ann, name="Accounts.pdf", chunks=[{"page": 1, "text": "            FY23   FY24\nFees                (12.4)"}])
+    found = s.get(f"/v1/spaces/{room}/uploads/{table['artifact_id']}/text", params={"viewer": ann, "find": "Fees (12.4)"}).json()
+    assert [m["page"] for m in found["matches"]] == [1]  # however far apart a table's columns are
 
     t = task_in(s, room, ann)
     read = lambda **kw: s.post(f"/v1/tasks/{t}/room-files/read", json={"artifact_id": aid, **kw}).json()
