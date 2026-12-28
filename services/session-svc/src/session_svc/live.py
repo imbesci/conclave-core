@@ -33,7 +33,7 @@ MAX_SUBAGENTS = 100
 ENDED = ("done", "failed", "cancelled")
 DRAFT_TTL_SECONDS = 3600.0  # a step can be silent for long; the end of a run clears its draft at once
 CLOSED_TOMBSTONE_TTL_SECONDS = 120.0
-PRESENCE_TTL_SECONDS = 40.0
+PRESENCE_TTL_SECONDS = 40.0  # for a page that doesn't say how often it reports; else two and a half times that
 TYPING_TTL_SECONDS = 6.0
 SWEEP_INTERVAL_SECONDS = 5.0
 NOTIFY_CHANNEL = "conclave_live"
@@ -355,6 +355,7 @@ class LiveHub:
                                             str(payload.get("display_name") or ""),
                                             online=bool(payload.get("online")),
                                             client_id=str(payload.get("client_id") or "default"),
+                                            ttl=float(payload.get("ttl") or PRESENCE_TTL_SECONDS),
                                         )
                                     elif ptype == "typing_op":
                                         self._apply_typing_local(
@@ -426,7 +427,7 @@ class LiveHub:
             return [], False
         expired_principals: list[str] = []
         for pid, entry in pmap.items():
-            stale_cids = [cid for cid, ts in entry.clients.items() if now - ts > PRESENCE_TTL_SECONDS]
+            stale_cids = [cid for cid, until in entry.clients.items() if now > until]
             for cid in stale_cids:
                 entry.clients.pop(cid, None)
             if not entry.clients:
@@ -529,6 +530,7 @@ class LiveHub:
         *,
         online: bool,
         client_id: str = "default",
+        ttl: float = PRESENCE_TTL_SECONDS,
     ) -> list[dict[str, str]]:
         if not space_id or not principal_id:
             return []
@@ -549,7 +551,7 @@ class LiveHub:
                 else:
                     if display_name:
                         entry.display_name = display_name
-                entry.clients[cid] = now
+                entry.clients[cid] = now + ttl
             else:
                 if pmap is not None:
                     entry = pmap.get(principal_id)
@@ -624,9 +626,11 @@ class LiveHub:
         *,
         online: bool,
         client_id: str = "default",
+        every_seconds: float | None = None,
         conn=None,
     ) -> list[dict[str, str]]:
         cid = (client_id or "default")[:64]
+        ttl = every_seconds * 2.5 if every_seconds else PRESENCE_TTL_SECONDS
         op = {
             "type": "presence_op",
             "space_id": space_id,
@@ -634,17 +638,18 @@ class LiveHub:
             "display_name": display_name,
             "online": online,
             "client_id": cid,
+            "ttl": ttl,
         }
         self._pg_notify(conn, op)
         if conn is not None:
             after_commit(
                 conn,
                 lambda sid=space_id, pid=principal_id, dn=display_name, on=online, c=cid: self._apply_presence_local(
-                    sid, pid, dn, online=on, client_id=c
+                    sid, pid, dn, online=on, client_id=c, ttl=ttl
                 ),
             )
             return self.active_presence(space_id)
-        return self._apply_presence_local(space_id, principal_id, display_name, online=online, client_id=cid)
+        return self._apply_presence_local(space_id, principal_id, display_name, online=online, client_id=cid, ttl=ttl)
 
     def update_typing(
         self,

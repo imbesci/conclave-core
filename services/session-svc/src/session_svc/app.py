@@ -15,6 +15,7 @@ from conclave_db.db import IamConnection
 from conclave_service import create_app
 from fastapi.responses import JSONResponse
 
+from .access_watch import watch
 from .agent_tools_api import build_agent_tools_router
 from .approvals_api import _decide_approval_in_tx, build_approvals_router
 from .artifacts_api import build_artifacts_router
@@ -69,12 +70,14 @@ db = Database()
 async def _lifespan(_app):
     conn_cls = IamConnection if os.environ.get("CONCLAVE_APP_DB_IAM") == "1" else psycopg.Connection
     hub.start_pg_listener(lambda: conn_cls.connect(db.url, autocommit=True))
+    watch.start(lambda: conn_cls.connect(db.url, autocommit=True, connect_timeout=5))
     jobs = JobLoop(db)
     jobs.start()
     try:
         yield
     finally:
         jobs.stop()
+        watch.stop()
         hub.stop()
 
 

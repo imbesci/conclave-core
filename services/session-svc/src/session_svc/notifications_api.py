@@ -26,6 +26,7 @@ from . import (
     notify_events,  # noqa: F401 - registers the event consumer
     webpush,
 )
+from .access_watch import backstop, watch
 from .bridge import approval_outcome
 from .brief import build_brief
 from .chat_api import build_chat_router, connection_summary
@@ -290,6 +291,7 @@ def build_notifications_router(db: Database) -> APIRouter:
                     return ""
             return _what(ev)
 
+        checked_at = clock.monotonic()
         initial = await asyncio.to_thread(_rooms)
         if initial is None:
             raise HTTPException(404, "unknown person")
@@ -298,32 +300,44 @@ def build_notifications_router(db: Database) -> APIRouter:
 
         async def _gen():
             check_every, keepalive_every = 5.0, 10.0
-            last_check = last_sent = clock.monotonic()
+            last_check, last_sent, anyway_after = checked_at, clock.monotonic(), backstop()
+            unwake = watch.wake(viewer, q)
             try:
                 yield 'data: {"type":"changed","what":["all"]}\n\n'
                 while True:
-                    what: set[str] = set()
+                    evs: list[dict] = []
                     try:
-                        ev = await asyncio.wait_for(q.get(), timeout=max(0.05, check_every - (clock.monotonic() - last_check)))
-                        what.add(_visible_what(ev, floors_now[0], permitted_now[0]))
+                        evs.append(await asyncio.wait_for(q.get(), timeout=2.0))
                         await asyncio.sleep(0.15)  # a burst becomes one event
                         while not q.empty():
-                            what.add(_visible_what(q.get_nowait(), floors_now[0], permitted_now[0]))
+                            evs.append(q.get_nowait())
                     except TimeoutError:
                         pass
+                    what = {_visible_what(ev, floors_now[0], permitted_now[0]) for ev in evs}
                     now = clock.monotonic()
-                    if now - last_check >= check_every or "rooms" in what:
+                    # A label made since the last look changes nobody's access, so nobody tells us.
+                    unknown = any(ev.get("_vis_labels") and not label_set_readable(ev["_vis_labels"], permitted_now[0]) for ev in evs)
+                    if (
+                        watch.due(viewer, last_check, alone_every=check_every, backstop=anyway_after)
+                        or ("rooms" in what and not watch.fresh())
+                        or (unknown and now - last_check >= check_every)
+                    ):
+                        began = clock.monotonic()
                         wanted = await asyncio.to_thread(_rooms)
-                        last_check = clock.monotonic()
+                        last_check = began
                         if wanted is None:
                             yield 'data: {"type":"revoked"}\n\n'
                             return
                         new_floors, new_permitted = wanted
-                        permitted_now[0] = new_permitted
                         if set(new_floors) != set(floors_now[0]):
                             follow(set(new_floors))
                             what.add("rooms")
-                        floors_now[0] = new_floors
+                        elif new_permitted != permitted_now[0]:
+                            what.add("rooms")  # other groups, so perhaps other rooms to join
+                        floors_now[0], permitted_now[0] = new_floors, new_permitted
+                        what |= {_visible_what(ev, new_floors, new_permitted) for ev in evs}
+                    if "pending" in what:
+                        what.add("rooms")  # a room that waits for somebody is shown so
                     what.discard("")
                     if what:
                         last_sent = clock.monotonic()
@@ -332,6 +346,7 @@ def build_notifications_router(db: Database) -> APIRouter:
                         last_sent = now
                         yield ": keepalive\n\n"
             finally:
+                unwake()
                 unsub()
 
         return StreamingResponse(
@@ -555,6 +570,10 @@ def _cursor(before: str) -> tuple[datetime | None, str]:
     return when, ident[:100]
 
 
+# What changes the list of rooms: "run" and "room", like "approval", come from triggers (migration 0047).
+ROOM_KINDS = frozenset({"message", "epoch", "epoch_rotated", "question", "run", "room", "renamed"})
+
+
 def _what(ev: dict) -> str:
     """Which part of the page to refresh. '' for changes that touch no badge."""
     kind = str(ev.get("kind") or "")
@@ -563,4 +582,6 @@ def _what(ev: dict) -> str:
         return "features"
     if sid.startswith("user:"):
         return "notifications" if kind == "notification" else "read"
-    return "rooms" if kind in ("message", "epoch", "question") else ""
+    if kind == "approval":
+        return "pending"
+    return "rooms" if kind in ROOM_KINDS else ""

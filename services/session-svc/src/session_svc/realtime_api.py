@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from .access_watch import WAKE, backstop, watch
 from .helpers import _context_label_set, _space
 from .live import hub, strip_internal, utc_iso
 from .viewer_access import (
@@ -29,6 +30,7 @@ class PresenceIn(BaseModel):
     principal_id: str = Field(min_length=1, max_length=120)
     online: bool = True
     client_id: str = Field(default="default", min_length=1, max_length=64)
+    every_seconds: float | None = Field(default=None, ge=5, le=120, description="How often this page says so again")
 
 
 class TypingIn(BaseModel):
@@ -78,7 +80,13 @@ def build_realtime_router(db: Database) -> APIRouter:
             ).fetchone()
             dname = p["display_name"] if p else body.principal_id
             hub.update_presence(
-                space_id, body.principal_id, dname, online=body.online, client_id=body.client_id, conn=conn
+                space_id,
+                body.principal_id,
+                dname,
+                online=body.online,
+                client_id=body.client_id,
+                every_seconds=body.every_seconds,
+                conn=conn,
             )
         return {"ok": True, "viewers": hub.active_presence(space_id)}
 
@@ -223,6 +231,7 @@ def build_realtime_router(db: Database) -> APIRouter:
             raise
 
     def _live_stream(space_id: str, viewer: str, q, unsub) -> StreamingResponse:
+        checked_at = time.monotonic()
         with db.tx() as conn:
             space, min_epoch, mine = room_scope(conn, space_id, viewer)
             is_private = space["kind"] == "private"
@@ -271,49 +280,56 @@ def build_realtime_router(db: Database) -> APIRouter:
         async def _gen():
             cur_min_epoch = min_epoch
             cur_mine = mine
-            last_check = time.monotonic()
-            last_keepalive = last_check
-            check_interval = 2.0
+            last_check = checked_at  # when the last check began: a change during it counts as after it
+            last_keepalive = time.monotonic()
+            check_interval = 2.0  # while nobody tells us about changes; see access_watch
+            anyway_after = backstop()
             keepalive_interval = 10.0
+            unwake = watch.wake(viewer, q)
+
+            sees_other_things = False
+
+            async def _look_again() -> bool:
+                nonlocal cur_min_epoch, cur_mine, last_check, sees_other_things
+                began, before = time.monotonic(), (cur_min_epoch, cur_mine)
+                ok, cur_min_epoch, cur_mine = await asyncio.to_thread(_still_member)
+                last_check = began
+                sees_other_things = sees_other_things or (cur_min_epoch, cur_mine) != before
+                return ok
+
             try:
                 for snap in initial:
                     yield f"data: {json.dumps(snap, separators=(',', ':'))}\n\n"
                 if initial_presence:
                     yield f"data: {json.dumps({'type': 'presence', 'space_id': space_id, 'viewers': initial_presence}, separators=(',', ':'))}\n\n"
                 while True:
-                    now = time.monotonic()
-                    # Recheck membership, wall-crossings, active flag, and entitlements every 2s (M7/H1/C3).
-                    if now - last_check >= check_interval:
-                        ok, cur_min_epoch, cur_mine = await asyncio.to_thread(_still_member)
-                        last_check = time.monotonic()
-                        if not ok:
-                            yield f"data: {json.dumps({'type': 'revoked', 'space_id': space_id})}\n\n"
-                            return
-                    wait_for_s = max(0.05, check_interval - (time.monotonic() - last_check))
+                    # Membership, wall-crossings, active flag and entitlements, before anything is sent (M7/H1/C3).
+                    if watch.due(viewer, last_check, alone_every=check_interval, backstop=anyway_after) and not await _look_again():
+                        yield f"data: {json.dumps({'type': 'revoked', 'space_id': space_id})}\n\n"
+                        return
+                    if sees_other_things:  # more or less of the same room, which the page has to load again
+                        sees_other_things = False
+                        yield f"data: {json.dumps({'type': 'space_event', 'kind': 'message', 'space_id': space_id, 'epoch': cur_min_epoch})}\n\n"
+                    if time.monotonic() - last_keepalive >= keepalive_interval:
+                        last_keepalive = time.monotonic()
+                        yield ": keepalive\n\n"
                     try:
-                        ev = await asyncio.wait_for(q.get(), timeout=wait_for_s)
+                        ev = await asyncio.wait_for(q.get(), timeout=check_interval)
                     except TimeoutError:
                         told.clear()  # what was queued while the snapshot was taken has been dealt with
-                        now = time.monotonic()
-                        ok, cur_min_epoch, cur_mine = await asyncio.to_thread(_still_member)
-                        last_check = now
-                        if not ok:
-                            yield f"data: {json.dumps({'type': 'revoked', 'space_id': space_id})}\n\n"
-                            return
-                        if now - last_keepalive >= keepalive_interval:
-                            last_keepalive = now
-                            yield ": keepalive\n\n"
                         continue
+                    if ev is WAKE:
+                        continue
+                    if watch.due(viewer, last_check, alone_every=check_interval, backstop=anyway_after) and not await _look_again():
+                        yield f"data: {json.dumps({'type': 'revoked', 'space_id': space_id})}\n\n"
+                        return
                     if ev.get("kind") in ("token", "thinking", "writing", "clear") and ev.get("task_id") in told:
                         if 0 < (ev.get("seq") or 0) <= told[ev["task_id"]]:
                             continue  # already in the snapshot this began with
                         del told[ev["task_id"]]
-                    if ev.get("type") == "space_event" and ev.get("kind") == "epoch":
-                        ok, cur_min_epoch, cur_mine = await asyncio.to_thread(_still_member)
-                        last_check = time.monotonic()
-                        if not ok:
-                            yield f"data: {json.dumps({'type': 'revoked', 'space_id': space_id})}\n\n"
-                            return
+                    if ev.get("type") == "space_event" and ev.get("kind") == "epoch" and not await _look_again():
+                        yield f"data: {json.dumps({'type': 'revoked', 'space_id': space_id})}\n\n"
+                        return
                     if ev.get("type") == "typing":
                         filtered_typers = []
                         for typer in ev.get("typers") or []:
@@ -331,6 +347,12 @@ def build_realtime_router(db: Database) -> APIRouter:
                         yield f"data: {json.dumps(out_ev, separators=(',', ':'))}\n\n"
                         continue
                     vis = _entry_visible(ev, cur_min_epoch, cur_mine)
+                    if vis is False and ev.get("_vis_labels") and time.monotonic() - last_check >= check_interval:
+                        # Perhaps a label made since the last look. That changes nobody's access, so nobody tells us.
+                        if not await _look_again():
+                            yield f"data: {json.dumps({'type': 'revoked', 'space_id': space_id})}\n\n"
+                            return
+                        vis = _entry_visible(ev, cur_min_epoch, cur_mine)
                     if vis is None:
                         tr_id = str(ev.get("thread_root_id") or ev.get("_thread_root_id"))
                         vis = await asyncio.to_thread(_check_thread, tr_id, cur_min_epoch, cur_mine)
@@ -339,6 +361,7 @@ def build_realtime_router(db: Database) -> APIRouter:
                     last_keepalive = time.monotonic()
                     yield f"data: {json.dumps(strip_internal(ev), separators=(',', ':'))}\n\n"
             finally:
+                unwake()
                 unsub()
 
         return StreamingResponse(
