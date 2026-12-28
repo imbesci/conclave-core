@@ -291,7 +291,9 @@ def _promotion_viewer_access(conn, rd: dict[str, Any], viewer: str) -> tuple[boo
 _PROMO_META_COLUMNS = """
     r.request_id, r.request_kind, r.source_calc_id, r.source_version,
     r.target_scope, r.target_space_id, r.target_group_id, r.target_division_id,
-    r.target_slug, r.target_calc_id, r.desired_agent_discoverable, r.desired_required_for,
+    r.target_slug, r.target_calc_id, r.desired_agent_discoverable,
+    coalesce(r.desired_required_for, (select c.required_for from calculator_def c
+      where c.calc_id = r.target_calc_id and r.desired_agent_discoverable), '{}') as desired_required_for,
     r.title, r.description, r.when_to_use, r.category, r.tags,
     r.document_sha256, r.test_results, r.rationale, r.requested_by,
     r.workflow_id, r.stages, r.current_stage, r.allow_self_approve,
@@ -459,6 +461,10 @@ def _enrich_promotion(
     why_not = None
     if viewer and row.get("status") == "pending":
         can_decide, why_not = lib.can_decide_promotion_stage(conn, row, viewer)
+    if row.get("desired_required_for") is None:
+        # It named none, so it keeps those of the calculator it changes.
+        live = conn.execute("select required_for from calculator_def where calc_id = %s", (row.get("target_calc_id"),)).fetchone()
+        row = {**row, "desired_required_for": list((live or {}).get("required_for") or []) if row.get("desired_agent_discoverable") else []}
     out: dict[str, Any] = {
         **row,
         "target_scope_label": _scope_label(conn, row, label_maps),
@@ -1162,12 +1168,20 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 wanted = house.clean_figures(body.required_for)
                 if wanted and is_personal:
                     raise HTTPException(400, "a personal calculator can't be required; share it for approval first")
-                if {house.key(n) for n in wanted} - {house.key(n) for n in next_required}:
+                if {lib.figure_key(n) for n in wanted} - {lib.figure_key(n) for n in next_required}:
                     raise HTTPException(
                         409,
                         "Making a shared calculator required for a figure needs approval. Submit a promotion request with request_kind='enable_discovery'.",
                     )
                 next_required = wanted
+            back = next_status == "active" and calc["status"] != "active" and next_disc
+            if back and next_required and (
+                conflict := lib.required_conflict(
+                    conn, scope=calc["scope"], space_id=calc["space_id"], group_id=calc["group_id"],
+                    division_id=calc["division_id"], slug=next_slug, figures=next_required, calc_id=calc_id,
+                )
+            ):  # fmt: skip
+                raise HTTPException(409, conflict)
 
             _scan_doc_dlp(conn, {}, next_title, next_desc, next_when, next_cat)
 
@@ -1627,22 +1641,13 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     raise HTTPException(422, "agents must be able to find a calculator that is required; turn on agent discovery as well")
             else:
                 required_for = list((existing_target or {}).get("required_for") or []) if desired_disc else []
-            if required_for:
-                if not any(o["format"] not in ("yes_no", "date") for o in doc["outputs"]):
-                    raise HTTPException(422, "a calculator can only be required for a figure when one of its results is a number")
-                taken = conn.execute(
-                    """
-                    select title, required_for from calculator_def
-                    where scope = %s and status = 'active' and agent_discoverable and cardinality(required_for) > 0
-                      and space_id is not distinct from %s and group_id is not distinct from %s
-                      and division_id is not distinct from %s and calc_id is distinct from %s
-                    """,
-                    (target_scope, target_space_id, target_group_id, target_division_id, target_calc_id),
-                ).fetchall()
-                for name in required_for:
-                    other = next((r["title"] for r in taken if house.key(name) in {house.key(n) for n in r["required_for"]}), None)
-                    if other:
-                        raise HTTPException(409, f"'{other}' is already the required calculator for {name} here")
+            if required_for and all(o["format"] in ("yes_no", "date") for o in doc["outputs"]):
+                raise HTTPException(422, "a calculator can only be required for a figure when one of its results is a number")
+            if conflict := lib.required_conflict(
+                conn, scope=target_scope, space_id=target_space_id, group_id=target_group_id, division_id=target_division_id,
+                slug=target_slug, figures=required_for, calc_id=target_calc_id,
+            ):  # fmt: skip
+                raise HTTPException(409, conflict)
             _scan_doc_dlp(conn, doc, src["title"], src.get("description") or "", when_to_use, rationale, *required_for)
 
             _raw, sha = lib.document_digest(doc)
@@ -1743,7 +1748,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                         int(policy.get("reminder_hours") or 24),
                         int(policy.get("ttl_hours") or 168),
                         "approved" if auto_apply else "pending",
-                        required_for,
+                        required_for if body.desired_required_for is not None else None,
                     ),
                 ).fetchone()
             except psycopg.errors.UniqueViolation as exc:
@@ -2116,7 +2121,8 @@ def build_calculator_library_router(db: Database) -> APIRouter:
         """Compact catalog of agent-discoverable calculators for prompt context (<available_calculators>)."""
         with db.tx() as conn:
             task, space, min_ep, permitted = active_task(conn, task_id)
-            if check_tool_policy_allowed(conn, task, space, "scenarios.list") is not None:
+            # A run that may only run calculators still has to know which ones it must run.
+            if all(check_tool_policy_allowed(conn, task, space, f"scenarios.{x}") is not None for x in ("list", "run")):
                 return []
             if not is_feature_enabled(conn, "calculators.agents", task["requested_by"], space_id=space["space_id"]):
                 return []
@@ -2351,7 +2357,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 title = art["title"] or art["artifact_id"]
                 version = int(art["version"])
                 doc = json.loads(art["inline_content"])
-                sha = art.get("content_sha256") or lib.document_digest(doc)[1]
+                sha = lib.document_digest(doc)[1]
                 inherited_labels = list(art["label_ids"] or [])
             else:
                 visible = lib.visible_library_for_task(

@@ -13,8 +13,9 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
+from itertools import islice
 from typing import Any
 
 from conclave_labels import label_set_readable
@@ -25,6 +26,7 @@ from . import calculator_library as lib
 from . import scenario_lang as lang
 from . import scenario_model as sm
 from .config_api import check_tool_policy_allowed
+from .epochs import epoch_info
 from .features import is_feature_enabled
 from .uploads import _room_file_min_epoch
 
@@ -32,7 +34,9 @@ log = logging.getLogger(__name__)
 
 MAX_FIGURES = 10
 MAX_SHOWN_RUNS = 12
+MAX_CITED_RUNS = 40
 MAX_CHECKED_TEXT = 60_000
+MAX_SENTENCE = 1_500
 _FIGURE_DROP = re.compile(r"[^\w %/&().,'+-]+")
 
 
@@ -55,16 +59,17 @@ def clean_figures(raw: Iterable[Any] | None) -> list[str]:
     return out
 
 
-def key(name: str) -> str:
-    """One spelling for a name: 'Net-IRR' and 'net  irr' are the same figure."""
-    return " ".join(re.findall(r"[^\W_]+|%", name.casefold()))
+key = lib.figure_key
 
 
 def in_rank(rows: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
-    """``(figure, calculator)`` for each required figure. Rows come narrowest scope first, and the narrowest one wins."""
+    """``(figure, calculator)`` for each required figure. The widest scope wins.
+
+    A room's approval may come from one other member, so it must not replace what the firm or a division requires.
+    """
     seen: set[str] = set()
     out = []
-    for r in rows:
+    for r in sorted(rows, key=lambda r: -lib.VALID_SCOPES.index(r["scope"])):
         if r["scope"] == "personal":
             continue
         for name in r.get("required_for") or []:
@@ -179,7 +184,7 @@ _NUMBER = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 _MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
-_NOT_A_FIGURE_AFTER = re.compile(rf"\s*-?\s*(?:years?|yrs?|months?|quarters?|weeks?|days?|hours?|{_MONTH}|(?:st|nd|rd|th))\b", re.IGNORECASE)
+_NOT_A_FIGURE_AFTER = re.compile(rf"\s?-?\s?(?:years?|yrs?|months?|quarters?|weeks?|days?|hours?|{_MONTH}|(?:st|nd|rd|th))\b", re.IGNORECASE)
 _NOT_A_FIGURE_BEFORE = re.compile(rf"(?:\b{_MONTH}|\bfund|\bpage|\bv|\bversion|\bnote|\bsection|\btable|\byear|\bstep|\bcase)\.?\s*$", re.IGNORECASE)
 _ROUGH = re.compile(r"(?:\babout|\baround|\bapprox(?:\.|imately)?|\broughly|\bnearly|\balmost|~|≈|\bc\.)\s*$", re.IGNORECASE)
 
@@ -191,7 +196,7 @@ def numbers(text: str) -> Iterator[Number]:
         plain = not (m["cur"] or suffix or "," in raw)
         if plain and whole and 1900 <= int(raw) <= 2199:
             continue  # a year
-        if (plain or suffix == "m") and _NOT_A_FIGURE_AFTER.match(text, m.end()):
+        if (plain or suffix == "m") and _NOT_A_FIGURE_AFTER.match(text[m.end() : m.end() + 14]):
             continue
         if plain and whole and _NOT_A_FIGURE_BEFORE.search(text[max(0, m.start() - 16) : m.start()]):
             continue
@@ -271,15 +276,21 @@ def _fits(n: Number, kinds: set[str], *, table: bool) -> bool:
 
 _FENCE = re.compile(r"^(```|~~~).*?(?:^\1\s*$|\Z)", re.MULTILINE | re.DOTALL)
 _CODE = re.compile(r"`([^`\n]*)`")
-_LINK = re.compile(r"!?\[([^\]\n]*)\]\([^)\n]*\)")
-_ID = re.compile(r"\[[a-z]+[-_][\w:.#-]+\]", re.IGNORECASE)
+_LINK = re.compile(r"!?\[([^\[\]\n]{0,300})\]\([^()\n]{0,2000}\)")
+_ID = re.compile(r"\[[a-z]{1,20}[-_][\w:.#-]{1,120}\]", re.IGNORECASE)
 _CLAUSE = re.compile(r"\b(?:because|since|if|unless|until|while|whereas|although|requires?|needs?|depends?|using|based|assum\w+|than|versus|vs|compared|against|after|before|with|excluding|including|cannot|can't|couldn't|not)\b", re.IGNORECASE)
 _SAYS = re.compile(r"(?:\b(?:is|was|are|were|be|equals?|reach(?:es|ed)?|(?:comes?|came|works?) (?:out )?(?:to|at)|stands? at|to|yields?|gives?|returns?)|=|:|→)\s*(?:\w+ly|now|only|just|about|around|~|≈|an?)?\s*$", re.IGNORECASE)
 _CHANGE = re.compile(r"\b(?:by|up|down|rose|rises?|fell|falls?|drops?|dropped|gains?|gained|adds?|added|loses?|lost|increased?|decreased?|improve[ds]?|declined?|change of|increase of|decrease of|drop of)\s*(?:\w+ly|about|around|~)?\s*$", re.IGNORECASE)
-_YARDSTICK = r"(?:target|targeted|hurdle|threshold|minimum|min|maximum|max|limit|floor|cap|required|requirement|benchmark|goal|covenant|test level|peers?|market|industry|change|variance|difference|delta)"
+# A clause that must not lend its number to the name before it, whatever its verb says.
+_HYPOTHETICAL = re.compile(r"\b(?:must|should|needs? to|has to|have to|won't|will not|wouldn't|doesn't|does not|didn't|did not|isn't|is not|never|fails? to|failed to)\b", re.IGNORECASE)
+_BOUND = re.compile(r"\b(?:above|below|under|over|at least|at most|exceed(?:s|ed|ing)?|more than|less than|no more than|up to|beyond|minimum of|maximum of)\s(?:an?\s)?$", re.IGNORECASE)
+_YARDSTICK = r"(?:targets?|targeted|hurdles?|thresholds?|minimum|min|maximum|max|limits?|floor|cap|require[sd]?|requirement|benchmark|goal|covenants?|test level|peers?|market|industry|change|variance|difference|delta)"
 _YARDSTICK_NEAR = re.compile(rf"\b{_YARDSTICK}\b", re.IGNORECASE)
-_YARDSTICK_NEXT = re.compile(rf"\s*\(?\s*(?:[\w-]+\s+){{0,2}}?{_YARDSTICK}\b", re.IGNORECASE)
-_LEAD_IN = re.compile(r"\s*\(?\s*(?:(?:the|an?|our|projected|expected|estimated|overall|total|deal|fund|base|case|annual|in|of)\s+){0,3}$", re.IGNORECASE)
+# "14.2% target", but not "14.2% (target 15%)" or "14.2% vs a market median of 11%": there it belongs to the next number.
+_YARDSTICK_NEXT = re.compile(rf"\s?(?:(?!(?:vs|versus|and|against|but|or|while|is|was|for|in|on|at|with)\b)[\w-]+\s)?{_YARDSTICK}\b(?!\s(?:of|is|was)?\s?[$€£]?\d)", re.IGNORECASE)
+_LEAD_IN = re.compile(r"\s?\(?(?:(?:the|an?|our|projected|expected|estimated|overall|total|deal|fund|base|case|annual|in|of)\s){0,3}", re.IGNORECASE)
+# "Net IRR, assuming an exit at 9.5x and fees of 2%, is 12.4%": what stands between the commas is an aside.
+_ASIDE = re.compile(r"\s?,[^;]{1,160}?,\s(?=(?:is|was|are|were|comes?|came|works?|stands?|equals?|reach(?:es|ed))\b)", re.IGNORECASE)
 
 
 def _figure_re(name: str) -> re.Pattern[str]:
@@ -289,7 +300,9 @@ def _figure_re(name: str) -> re.Pattern[str]:
 
 def _plain(text: str) -> str:
     """An answer without its code, links, ids and marks: what is left is what it says."""
-    text = _FENCE.sub("\n", text[:MAX_CHECKED_TEXT])
+    # One space for any run of them: nothing below may depend on how much padding an answer has.
+    text = re.sub(r"[^\S\n]+", " ", text[:MAX_CHECKED_TEXT])
+    text = _FENCE.sub("\n", text)
     text = _CODE.sub(lambda m: " " if re.fullmatch(r"(?=.*\d)[a-z]+[-_][\w:.#@/-]+", m[1].strip(), re.IGNORECASE) else m[1], text)
     text = _ID.sub(" ", _LINK.sub(r"\1", text))
     return re.sub(r"\*+|(?<!\w)_+|_+(?!\w)|^\s*>\s?", "", text, flags=re.MULTILINE)
@@ -303,12 +316,17 @@ class Piece:
     cells: list[str] | None = None  # for a table: the cells that hold the numbers
 
 
-def _tables_and_lines(text: str) -> Iterator[Piece | list[list[str]]]:
+def _is_rule(line: str) -> bool:
+    """The line of dashes under a table's header."""
+    return "|" in line and "-" in line and not line.strip(" |:-")
+
+
+def _tables_and_lines(text: str, patterns: Iterable[re.Pattern[str]]) -> Iterator[Piece | list[list[str]]]:
     lines = text.split("\n")
     i, carry = 0, ""
     while i < len(lines):
         line = lines[i].strip()
-        if "|" in line and i + 1 < len(lines) and re.fullmatch(r"[\s|:-]*-[\s|:-]*", lines[i + 1]) and "|" in lines[i + 1]:
+        if "|" in line and i + 1 < len(lines) and _is_rule(lines[i + 1]):
             table = []
             while i < len(lines) and "|" in lines[i]:
                 table.append([c.strip() for c in lines[i].strip().strip("|").split("|")])
@@ -323,12 +341,14 @@ def _tables_and_lines(text: str) -> Iterator[Piece | list[list[str]]]:
         line = re.sub(r"^(?:#+|[-+•]|\d+[.)])\s+", "", line)
         if carry:
             line, carry = f"{carry} {line}", ""
-        # "## Net IRR" and "Net IRR:" name what the next line says.
-        if (heading or line.endswith(":")) and not any(True for _ in numbers(line)):
+        # "## Net IRR", "Net IRR:" and "Net IRR" alone on its line name what the next line says.
+        alone = len(line) <= 80 and any(p.fullmatch(line) for p in patterns)
+        if (heading or alone or line.endswith(":")) and not any(True for _ in numbers(line)):
             carry = line.rstrip(":") + ":"
             continue
         for sentence in re.split(r"(?<=[.!?;])\s+", line):
-            yield Piece(sentence)
+            # A "sentence" past this is no prose, and searching it for each name would take too long.
+            yield Piece(sentence[:MAX_SENTENCE])
 
 
 def _stated_in_table(table: list[list[str]], pattern: re.Pattern[str]) -> Iterator[Number]:
@@ -346,42 +366,66 @@ def _stated_in_table(table: list[list[str]], pattern: re.Pattern[str]) -> Iterat
                 yield first
 
 
-def _stated_in_sentence(text: str, pattern: re.Pattern[str], others: list[tuple[int, int]]) -> Iterator[Number]:
+def _stated_in_sentence(
+    text: str, pattern: re.Pattern[str], others: list[tuple[int, int]], fits: Callable[[Number], bool]
+) -> Iterator[Number]:
     found = list(numbers(text))
+    bare = list(text)
+    for a, b in others:
+        bare[a:b] = " " * (b - a)
+    # Without the other figures' names, or the "covenant" of "covenant headroom" would read as a yardstick.
+    rest = "".join(bare)
     for m in pattern.finditer(text):
         if any(a <= m.start() and m.end() <= b and (b - a) > (m.end() - m.start()) for a, b in others):
             continue  # part of a longer name: the "IRR" of "gross IRR", when that is a figure of its own
-        before = next((n for n in reversed(found) if n.end <= m.start()), None)
-        if before and before.unit and _LEAD_IN.fullmatch(text[before.end : m.start()]) and not _YARDSTICK_NEXT.match(text, m.end()):
-            yield before
+        # "our target net IRR is 15%", "the LPA requires a net IRR of 8%": the name itself stands for a yardstick.
+        ahead = re.split(r"[,:;()]", rest[max(0, m.start() - 45) : m.start()])[-1]
+        if _YARDSTICK_NEAR.search(ahead):
             continue
-        since = m.end()
+        before = next((n for n in reversed(found) if n.end <= m.start()), None)
+        if before and before.unit and fits(before) and m.start() - before.end <= 40 and _LEAD_IN.fullmatch(text[before.end : m.start()]):
+            if not _YARDSTICK_NEXT.match(rest[m.end() : m.end() + 60]) and not _BOUND.search(text[max(0, before.start - 16) : before.start]):
+                yield before
+            continue
+        aside = _ASIDE.match(text[m.end() : m.end() + 200])
+        since, passed = m.end() + (aside.end() if aside else 0), False
         for n in found:
-            if n.start < m.end():
+            if n.start < since:
                 continue
-            lead = text[since : n.start]
-            if n.start - m.end() > 140 or any(a >= m.end() and b <= n.start for a, b in others):
+            if n.start - m.end() > 240 or n.start - since > 140 or any(a >= m.end() and b <= n.start for a, b in others):
                 break
+            lead = rest[since : n.start]
             since = n.end
-            if _CHANGE.search(lead) or _YARDSTICK_NEAR.search(lead) or _YARDSTICK_NEXT.match(text, n.end):
-                continue
-            if _CLAUSE.search(lead) and not _SAYS.search(lead):
+            says = _SAYS.search(lead)
+            if (
+                not fits(n)
+                or (passed and not says)
+                or _CHANGE.search(lead)
+                or _BOUND.search(lead)
+                or _HYPOTHETICAL.search(lead)
+                or _YARDSTICK_NEAR.search(lead)
+                or _YARDSTICK_NEXT.match(rest[n.end : n.end + 60])
+                or (_CLAUSE.search(lead) and not says)
+            ):
+                passed = True
                 continue
             yield n
             break
 
 
-def stated(text: str, names: list[str]) -> dict[str, list[tuple[Number, bool]]]:
+def stated(
+    text: str, names: list[str], fits: Callable[[str, Number, bool], bool] = lambda name, n, table: True
+) -> dict[str, list[tuple[Number, bool]]]:
     """For each figure, the numbers the answer gives for it, and whether each stands in a table."""
     patterns = {n: _figure_re(n) for n in names}
     out: dict[str, list[tuple[Number, bool]]] = {n: [] for n in names}
-    for piece in _tables_and_lines(_plain(text)):
+    for piece in _tables_and_lines(_plain(text), patterns.values()):
         for name, pattern in patterns.items():
             if isinstance(piece, list):
-                out[name] += [(n, True) for n in _stated_in_table(piece, pattern)]
+                out[name] += [(n, True) for n in _stated_in_table(piece, pattern) if fits(name, n, True)]
             elif pattern.search(piece.text):
                 others = [m.span() for o, p in patterns.items() if o != name for m in p.finditer(piece.text)]
-                out[name] += [(n, False) for n in _stated_in_sentence(piece.text, pattern, others)]
+                out[name] += [(n, False) for n in _stated_in_sentence(piece.text, pattern, others, lambda n, name=name: fits(name, n, False))]
     return out
 
 
@@ -424,14 +468,14 @@ def _quoted(conn, root_task_id: str, name: str, found: list[Number]) -> set[int]
             union all
             (select left(evidence::text, 8000) from read_log
              where root_task_id = %s and server not in ('scenarios', 'sandbox', 'memory', 'history', 'skills', 'artifacts')
-               and evidence <> '{}'::jsonb order by id limit 300)
+               and evidence <> '{}'::jsonb and evidence::text ilike %s order by id limit 300)
             """,
-            (root_task_id, root_task_id),
+            (root_task_id, root_task_id, f"%{max(re.findall(r'[^\W_]+', key(name)), key=len)}%"),
         ).fetchall()
     ]
     out: set[int] = set()
     for text in texts:
-        for m in pattern.finditer(text):
+        for m in islice(pattern.finditer(text), 20):
             near = list(numbers(text[max(0, m.start() - 60) : m.end() + 140]))
             for i, n in enumerate(found):
                 for q in near:
@@ -454,21 +498,31 @@ def check_answer(
     if not text.strip():
         return out
     root = task["root_task_id"]
-    mine = [dict(r) for r in conn.execute("select * from calculation_run where root_task_id = %s order by created_at, run_id limit 500", (root,))]
     names = [name for name, _ in rules]
-    found = stated(text, names) if names else {}
-    needed: set[str] = set()
+    kinds: dict[str, set[str]] = {}
     for name, calc in rules:
         doc = calc["document"] if isinstance(calc["document"], dict) else json.loads(calc["document"])
-        outputs = [o for o in doc["outputs"] if key(name) in (key(o["label"]), key(o["name"]))] or doc["outputs"]
-        kinds = _kinds(outputs)
-        given = [n for n, table in found.get(name, []) if _fits(n, kinds, table=table)]
+        kinds[name] = _kinds([o for o in doc["outputs"] if key(name) in (key(o["label"]), key(o["name"]))] or doc["outputs"])
+    found = stated(text, names, lambda name, n, table: _fits(n, kinds[name], table=table)) if names else {}
+    named = re.findall(r"\bcalc_[0-9a-f]{20}\b", text)[:MAX_CITED_RUNS]
+    # The ones the answer names and the newest: a table of sensitivities can hold hundreds.
+    mine = conn.execute(
+        """select * from calculation_run where root_task_id = %s
+           order by (run_id = any(%s)) desc, created_at desc, run_id limit 3000""",
+        (root, named),
+    ).fetchall()
+    needed: set[str] = set()
+    for name, calc in rules:
+        given = [n for n, _table in found.get(name, [])]
         if not given:
             continue
-        runs = [r for r in mine if r["calc_id"] == calc["calc_id"]]
+        # A copy of it in the room counts while it is the same calculator, to the letter.
+        runs = [r for r in mine if r["calc_id"] == calc["calc_id"] or r["sha256"] == calc["document_sha256"]]
         real = [r for r in runs if _given(r)]
-        needed |= {r["run_id"] for r in real}
-        if any(agrees(n, res) for r in real for res in _backs(name, r) for n in given):
+        backing = [r for r in real if any(agrees(n, res) for res in _backs(name, r) for n in given)]
+        # Where it doesn't match, the last run shows what the calculator did give.
+        needed |= {r["run_id"] for r in backing or real[:1]}
+        if backing:
             continue
         earlier = [
             r
@@ -495,15 +549,17 @@ def check_answer(
                     "calc_id": calc["calc_id"],
                 }
             )
-    said = [n for n in numbers(_plain(text)) if not n.whole]
+    # Any other run is shown when the answer gives a number of its own that can hardly be there by chance.
+    said = [n for n in islice(numbers(_plain(text)), 400) if len(re.sub(r"\D", "", n.text).strip("0")) >= 3]
     shown = [
-        r for r in mine
-        if r["run_id"] in needed or r["run_id"] in text or any(agrees(n, res) for res in r["results"] for n in said)
+        r for r in mine[:500]
+        if r["run_id"] in needed or r["run_id"] in named or any(agrees(n, res) for res in r["results"] for n in said)
     ]  # fmt: skip
-    # A run the answer names comes first, then in the order they were made.
-    shown.sort(key=lambda r: r["run_id"] not in text)
-    out.runs = [_shown(r) for r in shown[:MAX_SHOWN_RUNS]]
-    out.more_runs = max(0, len(shown) - MAX_SHOWN_RUNS)
+    # A run the answer names comes first, then the required ones.
+    shown.sort(key=lambda r: (r["run_id"] not in named, r["run_id"] not in needed))
+    most = max(MAX_SHOWN_RUNS, sum(r["run_id"] in named for r in shown))
+    out.runs = [_shown(r) for r in shown[:most]]
+    out.more_runs = max(0, len(shown) - most)
     return out
 
 
@@ -521,17 +577,38 @@ def _shown(r: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def check_for_delivery(conn, task: dict, space: dict, text: str, *, permitted: set[int], same_epoch: bool) -> Checked:
-    """The check of an answer that is about to be posted. Never raises: a check that fails must not lose the answer."""
+def check_for_delivery(db, task_id: str, text: str) -> Checked:
+    """The check of an answer that is about to be posted. Never raises: a check that fails must not lose the answer.
+
+    It has a transaction of its own, before delivery locks the room: reading a long answer must not keep others waiting.
+    The run has ended by then, so nothing it rests on can change in between.
+    """
     try:
-        with conn.transaction():
+        with db.tx() as conn:
+            task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
+            if not task or task["status"] != "running" or task["parent_task_id"] is not None:
+                return Checked()
+            space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
+            info = epoch_info(conn, task["space_id"], task["epoch"])
+            permitted = set(info["permitted_label_ids"]) if info else set()
             min_ep = _room_file_min_epoch(conn, space)
             rules = rules_for_task(conn, task, space, min_ep=min_ep, permitted=permitted)
-            out = check_answer(conn, task, space, text, rules, min_ep=min_ep, permitted=permitted)
-            if not same_epoch:
-                # It goes back to somebody who may have left the room: nothing about the room's calculators goes along.
-                out.missing = [{k: m[k] for k in ("figure", "status", "stated")} for m in out.missing]
-            return out
+            return check_answer(conn, task, space, text, rules, min_ep=min_ep, permitted=permitted)
     except Exception:
-        log.exception("house calculator check failed for task %s", task["task_id"])
+        log.exception("house calculator check failed for task %s", task_id)
         return Checked()
+
+
+def without_the_room(checked: Checked) -> Checked:
+    """For an answer that goes to somebody who may have left the room: which calculator it was stays behind."""
+    return Checked(
+        runs=[{k: v for k, v in r.items() if k not in ("calc_id", "slug", "scenario_id")} for r in checked.runs],
+        more_runs=checked.more_runs,
+        missing=[{k: m[k] for k in ("figure", "status", "stated")} for m in checked.missing],
+    )
+
+
+def text_with_notes(body: dict[str, Any]) -> str:
+    """An answer's text and what its readers must know about its figures, for where only text is shown."""
+    text, note = str(body.get("text") or ""), str(body.get("figure_notes") or "")
+    return f"{note}\n\n{text}" if note else text  # first, because long texts are cut at the end

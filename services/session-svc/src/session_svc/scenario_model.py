@@ -322,22 +322,15 @@ def _fill_range(inp: dict[str, Any], values: list[float]) -> None:
 def suggested_ends(inp: dict[str, Any]) -> set[str]:
     """The ends of an input's range that are only the slider's, not a limit its author set.
 
-    A saved document doesn't say who set them, so an end that is exactly what `_fill_range` would pick counts as its pick.
+    An end counts while it is still the one that was filled in. A document from before this was kept says nothing, and
+    then every end is a limit.
     """
-    if inp["type"] in ("date", "choice", "switch") or "min" not in inp or "max" not in inp:
-        return set()
-    values = inp["default"] if isinstance(inp["default"], list) else [inp["default"]]
-    out: set[str] = set()
-    for left_out in (("min", "max"), ("min",), ("max",)):
-        guess = {k: v for k, v in inp.items() if k not in (*left_out, "step")}
-        _fill_range(guess, values)
-        if all(guess[end] == inp[end] for end in left_out):
-            out |= set(left_out)
-    return out
+    filled = inp.get("suggested") or {}
+    return {end for end in ("min", "max") if end in filled and inp.get(end) == filled[end]}
 
 
 _INPUT_FIELDS = ("name", "label", "type", "default", "min", "max", "step", "unit", "options", "per_period", "group", "note",
-                 "source", "set_by")  # fmt: skip
+                 "source", "set_by", "suggested")  # fmt: skip
 
 
 def _source(c: _Check, raw: Any, where: str) -> dict[str, Any] | None:
@@ -410,7 +403,18 @@ def _input(c: _Check, raw: Any, where: str, taken: dict[str, str], periods: int)
             if len(c.problems) == before:
                 flat = values if isinstance(values, list) else [values]
                 if kind in NUMBER_TYPES:
+                    was = f["suggested"] if isinstance(f.get("suggested"), dict) else {}
+                    kept = {e: out[e] for e in ("min", "max") if e in out and e in was and was[e] == out[e]}
+                    if any(v < kept.get("min", v) or v > kept.get("max", v) for v in flat):
+                        # The starting value moved past an end that nobody set, so the slider moves with it.
+                        for e in kept:
+                            del out[e]
+                        kept = {}
+                        out.pop("step", None)
+                    given = {e for e in ("min", "max") if e in out and e not in kept}
                     _fill_range(out, flat)
+                    if ends := {e: out[e] for e in ("min", "max") if e not in given}:
+                        out["suggested"] = ends
                 if out.get("step") is not None and out["step"] <= 0:
                     c.no(f"{where}.step", "must be above zero")
                 if out.get("min") is not None and out.get("max") is not None and out["min"] >= out["max"]:

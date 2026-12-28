@@ -40,7 +40,7 @@ from .helpers import (
     intersect_scope,
     log,
 )
-from .house_calculators import check_for_delivery
+from .house_calculators import Checked, check_for_delivery, without_the_room
 from .jobs import periodic
 from .live import hub, utc_iso
 from .messages_api import latest_versions
@@ -953,6 +953,7 @@ def build_tasks_router(db: Database) -> APIRouter:
         blocked_exc: HTTPException | None = None
         result: dict | None = None
         final_task_status = "failed" if payload.failed else "done"
+        checked = Checked() if payload.failed else check_for_delivery(db, task_id, str(payload.body.get("text") or ""))
         with db.tx() as conn:
             # The space, then the task, then playbook_run: the order of every path that takes access away, so an answer
             # that lands meanwhile waits instead of deadlocking with it.
@@ -1009,17 +1010,19 @@ def build_tasks_router(db: Database) -> APIRouter:
             same_epoch = space["current_epoch"] == task["epoch"]
             permitted = set(info["permitted_label_ids"]) if info else set()
             # What the figures rest on is for core to say, never for the answer itself.
-            for claimed in ("calculations", "calculations_more", "house_figures"):
+            for claimed in ("calculations", "calculations_more", "house_figures", "figure_notes"):
                 enriched_body.pop(claimed, None)
             plain_text = str(enriched_body.get("text") or "")
             if not payload.failed:
-                checked = check_for_delivery(conn, task, space, plain_text, permitted=permitted, same_epoch=same_epoch)
+                if not same_epoch:
+                    checked = without_the_room(checked)
                 if checked.runs:
                     enriched_body["calculations"] = checked.runs
                 if checked.more_runs:
                     enriched_body["calculations_more"] = checked.more_runs
                 if checked.missing:
                     enriched_body["house_figures"] = checked.missing
+                    enriched_body["figure_notes"] = checked.note()
                     # Digests, emails and channel posts show only text, and often only the start of it.
                     plain_text = f"{checked.note()}\n\n{plain_text}"
             if same_epoch:

@@ -3,7 +3,8 @@
 -- The figures this calculator must be used for, by the name people write: 'Net IRR', 'Covenant headroom'. Only an approved
 -- request can fill it in; whoever manages the calculator can take names out at once.
 alter table calculator_def add column if not exists required_for text[] not null default '{}';
-alter table calculator_promotion_request add column if not exists desired_required_for text[] not null default '{}';
+-- Null: the request didn't name any, so the calculator keeps the ones it has when the request is approved.
+alter table calculator_promotion_request add column if not exists desired_required_for text[];
 
 alter table calculator_def drop constraint if exists calculator_def_required_shared_chk;
 alter table calculator_def add constraint calculator_def_required_shared_chk

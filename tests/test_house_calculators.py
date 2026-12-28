@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 from conftest import CoreFactory, ok
 from session_svc import house_calculators as house
@@ -40,7 +42,19 @@ GOLDEN = [{"name": "base", "inputs": {"gross_irr": 15}, "expect": {"net_irr": {"
         ("In 2026 the net IRR for Fund 4 was 14.2%.", ["14.2%"]),
         ("| Metric | Base | Down |\n|---|---|---|\n| Net IRR | 14.2% | 9.1% |\n| MOIC | 1.9x | 1.4x |", ["14.2%", "9.1%"]),
         ("| Fund | Net IRR (%) | MOIC |\n|---|---|---|\n| IV | 14.2 | 1.9x |\n| V | 11.0 | 1.5x |", ["14.2", "11.0"]),
+        ("The Net IRR, assuming a 5-year hold, exit at 9.5x and fees of 2%, is 12.4%.", ["12.4%"]),
+        ("Net IRR is 14.2% (target 15%).", ["14.2%"]),
+        ("Net IRR is 14.2% vs a market median of 11%.", ["14.2%"]),
+        ("Net IRR\n\n14.2%", ["14.2%"]),
+        ("Net IRR would be 14.2%.", ["14.2%"]),
         # Not a figure for it
+        ("Our target Net IRR is 15%.", []),
+        ("The hurdle is a Net IRR of 8%.", []),
+        ("The LPA requires a Net IRR of at least 8% before carry.", []),
+        ("A Net IRR above 15% would clear the hurdle.", []),
+        ("The minimum Net IRR is 12%, and Net IRR must stay above 12.5%.", []),
+        ("The net IRR won't reach 15%; it is 12.4%.", []),
+        ("We need at least a 15% net IRR.", []),
         ("The net IRR target is 15%.", []),
         ("It clears the 15% net IRR hurdle.", []),
         ("Net IRR rose by 2.1%.", []),
@@ -53,8 +67,27 @@ GOLDEN = [{"name": "base", "inputs": {"gross_irr": 15}, "expect": {"net_irr": {"
     ],
 )
 def test_finds_what_an_answer_states(text, want):
-    found = house.stated(text, ["Net IRR"])["Net IRR"]
-    assert [n.text for n, table in found if house._fits(n, {"percent"}, table=table)] == want
+    found = house.stated(text, ["Net IRR"], lambda _name, n, table: house._fits(n, {"percent"}, table=table))["Net IRR"]
+    assert [n.text for n, _table in found] == want
+
+
+def test_the_next_figures_name_is_not_a_yardstick():
+    found = house.stated("Net IRR is 14.2% and covenant headroom is $41.3m.", ["Net IRR", "Covenant headroom"])
+    assert [[n.text for n, _ in found[f]] for f in found] == [["14.2%"], ["$41.3m"]]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Net IRR is 5" + " " * 59_000 + "x", "Net IRR 14.2%" + "\t" * 59_000 + "x", "[" * 59_000, "[a](" * 15_000, "a|b\n" + "-" * 59_000 + "x",
+        "net IRR " * 7_000, "net IRR 5% " * 5_000, "1" * 59_000, "1,111" * 11_000, "|" * 30_000 + "\n" + "|-" * 15_000, "`" * 59_000,
+        "net IRR, " + "a, " * 19_000, "```\n" * 14_000, "a-" * 29_000 + "net IRR",
+    ],
+)  # fmt: skip
+def test_no_text_takes_long_to_read(text):
+    began = time.perf_counter()
+    house.stated(text, ["Net IRR", "DSCR"])
+    assert time.perf_counter() - began < 2
 
 
 def test_longer_name_wins():
@@ -104,6 +137,21 @@ def test_only_a_limit_the_author_set_stops_a_run():
         model.read_values_freely({"fee_drag": 9})
     with pytest.raises(sm.ScenarioProblems):
         model.read_values({"gross_irr": 85})  # a person at the slider still gets its range
+
+
+def test_whose_limit_it_is_survives_saving():
+    def saved(**inp):
+        doc = irr_doc()
+        doc["inputs"][0].update(inp)
+        return sm.normalise(doc)[0]["inputs"][0]
+
+    first = saved()
+    assert first["suggested"] == {"min": first["min"], "max": first["max"]} and sm.suggested_ends(first) == {"min", "max"}
+    assert saved(**first) == first
+    assert sm.suggested_ends(saved(**{**first, "max": 40})) == {"min"}  # the author moved it
+    assert sm.suggested_ends(saved(min=0, max=first["max"])) == set()  # the author chose the very same ends
+    assert saved(**{**first, "default": 90})["max"] >= 90  # nobody set the old end, so it moves along
+    assert sm.suggested_ends({k: v for k, v in first.items() if k != "suggested"}) == set()  # saved before this was kept
 
 
 # ------------------------------------------------------------------------------------------------------- through the API
@@ -283,3 +331,58 @@ def test_paused_or_switched_off_means_no_rule(env):
 def test_a_failing_check_never_loses_the_answer(env, monkeypatch):
     monkeypatch.setattr(house, "check_answer", lambda *a, **k: 1 / 0)
     assert deliver(env, task(env), "Net IRR is 14.2%.")["text"] == "Net IRR is 14.2%."
+
+
+def test_a_rooms_own_rule_cannot_replace_a_wider_one(env):
+    s = env["s"]
+    room = {"target_scope": "space", "target_division_id": None, "target_space_id": env["room"], "desired_agent_discoverable": True}
+    assert "belongs to" in promote(env, **room, desired_required_for=["Quick check"]).json()["detail"]
+    assert "already" in promote(env, **room, target_slug="my-irr", desired_required_for=["Net IRR"]).json()["detail"]
+    # One that got there all the same, from before the division had its rule, still doesn't win.
+    env["sql"]("update calculator_def set required_for = '{}' where calc_id = %s", env["shared"])
+    req = ok(promote(env, **room, desired_required_for=["Net IRR", "Quick check"]), 201)["request"]
+    env["sql"](
+        """update calculator_promotion_request set status = 'approved', current_stage = 1,
+           stages = jsonb_set(stages, '{0,status}', '"approved"') where request_id = %s""",
+        req["request_id"],
+    )
+    ok(s.post(f"/v1/internal/calculator-promotions/{req['request_id']}/apply", json={}))
+    env["sql"]("update calculator_def set required_for = '{\"Net IRR\"}' where calc_id = %s", env["shared"])
+    tid = task(env)
+    listed = [c for c in ok(s.get(f"/v1/tasks/{tid}/calculators")) if c.get("slug") == "net-irr"]
+    assert [(c["scope"], c["required_for"]) for c in listed] == [("division", ["Net IRR"])]
+    assert check(env, tid, "Net IRR is 14.9%.")[0]["calc_id"] == env["shared"]
+    env["sql"]("update calculator_def set status = 'archived' where scope = 'space' and slug = 'net-irr'")
+
+
+def test_a_waiting_request_does_not_undo_stop_requiring(env):
+    req = ok(promote(env, desired_agent_discoverable=True), 201)["request"]
+    url = f"/v1/calculators/{env['shared']}"
+    ok(env["s"].patch(url, json={"actor": P + "boss", "required_for": []}))
+    approve(env, req["request_id"])
+    assert ok(env["s"].get(url, params={"viewer": P + "ana"}))["required_for"] == []
+    env["sql"]("update calculator_def set required_for = '{\"Net IRR\"}' where calc_id = %s", env["shared"])
+
+
+def test_hundreds_of_cases_do_not_hide_the_run_that_counts(env):
+    tid = task(env)
+    text = f"Net IRR is 14.2% `{run(env, tid, gross_irr=16.2, fee_drag=2)['run_id']}`."
+    for k in range(11):
+        batch = [{"label": f"c{k}-{i}", "inputs": {"gross_irr": 20 + k + i / 100, "fee_drag": 1}} for i in range(50)]
+        ok(env["s"].post(f"/v1/tasks/{tid}/scenarios/run", json={"slug": "net-irr", "batch": batch}))
+    assert check(env, tid, text) == [] and check(env, tid, "Net IRR is 14.2%.") == []
+    assert [c["results"][0]["text"] for c in deliver(env, tid, text)["calculations"]] == ["14.2%"]
+
+
+def test_the_note_goes_where_only_text_is_shown(env):
+    deliver(env, task(env), "Net IRR is 14.3%.")
+    turns = ok(env["s"].get(f"/v1/tasks/{task(env)}/history"))["turns"]
+    assert any(t["text"].startswith("Net IRR: not worked out with the house calculator.") for t in turns)
+
+
+def test_an_answer_that_leaves_the_room_leaves_the_calculator_behind():
+    out = house.without_the_room(house.Checked(
+        runs=[{"run_id": "r", "title": "T", "slug": "s", "calc_id": "c", "inputs": []}],
+        missing=[{"figure": "Net IRR", "status": "not_run", "stated": "1%", "title": "T", "slug": "s", "calc_id": "c"}],
+    ))
+    assert out.runs == [{"run_id": "r", "title": "T", "inputs": []}] and out.missing == [{"figure": "Net IRR", "status": "not_run", "stated": "1%"}]
