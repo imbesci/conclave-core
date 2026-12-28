@@ -40,8 +40,8 @@ _CURRENCY_CODES = (
 _CURRENCY_SIGNS = r"£¥฿৳\u20a0-\u20cf"
 # Any capitals right before "$" name somebody's dollar or peso (R$, MX$, NT$), known here or not: never plain "$".
 _CURRENCY = (
-    rf"(?:(?<![A-Za-z])(?:USD|CAD|AUD|HKD|NZD|SGD|US|CA|AU|HK|NZ|SG|[CAS]|Mex|(?-i:[A-Z]{{1,3}})))?\$"
-    rf"|[{_CURRENCY_SIGNS}]|(?<![A-Za-z])(?:{_CURRENCY_CODES}|(?-i:[Kk]r|z[łl]|Rs|GBX)\.?)(?![A-Za-z])"
+    rf"(?:(?<![A-Za-z])(?=[A-Za-z]{{1,4}}\$)(?:USD|CAD|AUD|HKD|NZD|SGD|US|CA|AU|HK|NZ|SG|[CAS]|Mex|(?-i:[A-Z]{{1,3}})))?\$"
+    rf"|[{_CURRENCY_SIGNS}]|(?<![A-Za-z])(?=[A-Za-zł]{{2,3}}(?![A-Za-z]))(?:{_CURRENCY_CODES}|(?-i:[Kk]r|z[łl]|Rs|GBX)\.?)"
 )
 _CURRENCY_MAP = {
     "$": "USD", "US$": "USD", "USD$": "USD", "USD": "USD",
@@ -83,7 +83,7 @@ _NUMBER_RE = re.compile(
     (?P<num>\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)
     (?:{_GAP1}(?P<unit>{_UNIT}))?
     (?:(?P<close>\))(?:{_GAP1}(?P<unit2>{_UNIT}))?)?
-    (?:(?:[ \t]+|[ \t]*\n[ \t]*)(?P<cur2>{_CURRENCY_CODES})\b
+    (?:(?:[ \t]+|[ \t]*\n[ \t]*)(?=[A-Za-z]{{3}}\b)(?P<cur2>{_CURRENCY_CODES})
         |[ ]?(?P<cur3>[${_CURRENCY_SIGNS}]|(?-i:kr|zł)\b)(?![A-Za-z]|[ \t]*[(-]?\.?\d))?
     """,
     re.IGNORECASE | re.VERBOSE,
