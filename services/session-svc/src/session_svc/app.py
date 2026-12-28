@@ -70,7 +70,7 @@ db = Database()
 async def _lifespan(_app):
     conn_cls = IamConnection if os.environ.get("CONCLAVE_APP_DB_IAM") == "1" else psycopg.Connection
     hub.start_pg_listener(lambda: conn_cls.connect(db.url, autocommit=True))
-    alive = {"connect_timeout": 5, "keepalives_idle": 5, "keepalives_interval": 5, "keepalives_count": 2}
+    alive = {"connect_timeout": 5, "keepalives_idle": 5, "keepalives_interval": 5, "keepalives_count": 2, "tcp_user_timeout": 10000}
     watch.start(lambda: conn_cls.connect(db.url, autocommit=True, **alive))
     jobs = JobLoop(db)
     jobs.start()

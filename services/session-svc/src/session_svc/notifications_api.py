@@ -334,7 +334,7 @@ def build_notifications_router(db: Database) -> APIRouter:
                             follow(set(new_floors))
                             what.add("rooms")
                         elif new_permitted != permitted_now[0]:
-                            what.add("rooms")  # other groups, so perhaps other rooms to join
+                            what |= {"rooms", "pending"}  # perhaps also for something that was held back
                         floors_now[0], permitted_now[0] = new_floors, new_permitted
                         what |= {_visible_what(ev, new_floors, new_permitted) for ev in evs}
                     if "pending" in what:
@@ -576,9 +576,9 @@ ROOM_KINDS = frozenset({"message", "epoch", "epoch_rotated", "question", "run", 
 
 
 def _what(ev: dict) -> str:
+    """Which part of the page to refresh. '' for changes that touch no badge."""
     if ev is WAKE:
         return "rooms"  # which rooms one may join also goes by one's groups, barrier and wall-crossings
-    """Which part of the page to refresh. '' for changes that touch no badge."""
     kind = str(ev.get("kind") or "")
     sid = str(ev.get("space_id") or "")
     if sid == GLOBAL_FEATURES_CHANNEL or kind == "features":
