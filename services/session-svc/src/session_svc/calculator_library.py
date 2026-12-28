@@ -487,9 +487,11 @@ def visible_library_for_task(
     ).fetchall()
 
     # Deduplicate by slug in scope priority order (personal > space > group > division > global).
+    # One that is required for a figure goes first, and the widest of those before the others: neither a copy with the
+    # same slug nor a room's own rule can take its place.
     seen_slugs: set[str] = set()
     out: list[dict[str, Any]] = []
-    for r in rows:
+    for r in sorted(rows, key=lambda r: -VALID_SCOPES.index(r["scope"]) if r["required_for"] and r["agent_discoverable"] else 1):
         if r["slug"] not in seen_slugs:
             seen_slugs.add(r["slug"])
             out.append(dict(r))
@@ -661,6 +663,51 @@ def validate_and_run_test_cases(
     return norm_cases, summary
 
 
+def figure_key(name: str) -> str:
+    """One spelling for a figure's name: 'Net-IRR' and 'net  irr' are the same figure."""
+    return " ".join(re.findall(r"[^\W_]+|%", name.casefold()))
+
+
+def required_conflict(
+    conn,
+    *,
+    scope: str,
+    space_id: str | None,
+    group_id: str | None,
+    division_id: str | None,
+    slug: str,
+    figures: list[str],
+    calc_id: str | None,
+) -> str | None:
+    """Why a calculator can't have this slug or these figures here: one that applies here as well already does.
+
+    Looks at its own scope and the wider ones it sits in. A wider rule wins in any case, so this is about telling people.
+    """
+    if scope == "space":
+        row = conn.execute("select division_id from space where space_id = %s", (space_id,)).fetchone()
+        inside = (row or {}).get("division_id")
+    else:
+        inside = None
+    taken = conn.execute(
+        """
+        select title, slug, scope, required_for from calculator_def
+        where status = 'active' and agent_discoverable and cardinality(required_for) > 0 and calc_id is distinct from %s
+          and (scope = 'global'
+               or (scope = 'division' and division_id = %s)
+               or (scope = %s and space_id is not distinct from %s and group_id is not distinct from %s
+                   and division_id is not distinct from %s))
+        """,
+        (calc_id, inside, scope, space_id, group_id, division_id),
+    ).fetchall()
+    for r in taken:
+        for name in figures:
+            if figure_key(name) in {figure_key(n) for n in r["required_for"]}:
+                return f"'{r['title']}' is already the required calculator for {name} here"
+        if r["slug"] == slug and r["scope"] != scope:
+            return f"the slug '{slug}' belongs to '{r['title']}', which is required for {', '.join(r['required_for'])}; choose another"
+    return None
+
+
 def summarize_calculator_diff(
     old_doc: dict[str, Any] | None,
     new_doc: dict[str, Any],
@@ -671,7 +718,7 @@ def summarize_calculator_diff(
     """Structured semantic diff between two normalized calculator documents & metadata (for promotion review)."""
     meta_changed: list[dict[str, Any]] = []
     if old_meta is not None and new_meta is not None:
-        for field in ("title", "description", "when_to_use", "category", "tags", "agent_discoverable"):
+        for field in ("title", "description", "when_to_use", "category", "tags", "agent_discoverable", "required_for"):
             if old_meta.get(field) != new_meta.get(field):
                 meta_changed.append({"field": field, "before": old_meta.get(field), "after": new_meta.get(field)})
 
@@ -710,10 +757,13 @@ def summarize_calculator_diff(
     old_c = {c["name"]: c for c in old_doc.get("cases") or [] if isinstance(c, dict) and c.get("name")}
     new_c = {c["name"]: c for c in new_doc.get("cases") or [] if isinstance(c, dict) and c.get("name")}
 
+    def plain(inp: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in inp.items() if k != "suggested"}  # a note to ourselves, nothing to review
+
     inputs_changed_detail = [
-        {"name": n, "before": old_in[n], "after": new_in[n]}
+        {"name": n, "before": plain(old_in[n]), "after": plain(new_in[n])}
         for n in new_in
-        if n in old_in and new_in[n] != old_in[n]
+        if n in old_in and plain(new_in[n]) != plain(old_in[n])
     ]
     outputs_changed_detail = [
         {"name": n, "before": old_o[n], "after": new_o[n]}
@@ -890,6 +940,8 @@ def notify_promotion_stage_in_tx(
         scope_desc = f"group {req_row['target_group_id']}"
     title = f"{prefix}Calculator approval needed: {req_row['title']}"
     disc_note = " (agent-discoverable)" if req_row.get("desired_agent_discoverable") else ""
+    if req_row.get("desired_required_for"):
+        disc_note += f", and to require it for {', '.join(req_row['desired_required_for'])}"
     body = f"{req_row['requested_by']} requested to {req_row['request_kind']} '{req_row['title']}' to {scope_desc}{disc_note}."
     if req_row.get("rationale"):
         body += f" Rationale: {req_row['rationale']}"
@@ -1001,6 +1053,17 @@ def apply_calculator_promotion_in_tx(
                 )
             target = existing_at_slug
 
+    # A request that didn't name figures keeps what the calculator is required for now, which may have changed meanwhile.
+    figures = cur["desired_required_for"]
+    if figures is None:
+        figures = list((target or {}).get("required_for") or []) if cur["desired_agent_discoverable"] else []
+    if conflict := required_conflict(
+        conn, scope=cur["target_scope"], space_id=cur.get("target_space_id"), group_id=cur.get("target_group_id"),
+        division_id=cur.get("target_division_id"), slug=cur["target_slug"], figures=figures,
+        calc_id=target["calc_id"] if target else None,
+    ):  # fmt: skip
+        raise ValueError(conflict)
+
     space_epoch = 0
     if cur["target_scope"] == "space" and cur.get("target_space_id"):
         sp_row = conn.execute(
@@ -1020,6 +1083,7 @@ def apply_calculator_promotion_in_tx(
                 """
                 update calculator_def
                 set agent_discoverable = %s,
+                    required_for = %s,
                     when_to_use = case when %s <> '' then %s else when_to_use end,
                     updated_by = %s,
                     updated_at = now()
@@ -1027,6 +1091,7 @@ def apply_calculator_promotion_in_tx(
                 """,
                 (
                     bool(cur["desired_agent_discoverable"]),
+                    list(figures),
                     cur.get("when_to_use") or "",
                     cur.get("when_to_use") or "",
                     actor,
@@ -1070,6 +1135,7 @@ def apply_calculator_promotion_in_tx(
                     category = %s,
                     tags = %s,
                     agent_discoverable = %s,
+                    required_for = %s,
                     active_version = %s,
                     created_epoch = case when scope = 'space' then greatest(created_epoch, %s) else created_epoch end,
                     updated_by = %s,
@@ -1083,6 +1149,7 @@ def apply_calculator_promotion_in_tx(
                     cur.get("category") or "Custom",
                     list(cur.get("tags") or []),
                     bool(cur["desired_agent_discoverable"]),
+                    list(figures),
                     applied_version,
                     space_epoch,
                     actor,
@@ -1097,10 +1164,10 @@ def apply_calculator_promotion_in_tx(
                 insert into calculator_def (
                   calc_id, slug, scope, space_id, group_id, division_id, created_epoch,
                   title, description, when_to_use, category, tags,
-                  agent_discoverable, status, active_version, origin_calc_id,
+                  agent_discoverable, required_for, status, active_version, origin_calc_id,
                   is_builtin, created_by, updated_by
                 )
-                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'active', 1, %s, false, %s, %s)
+                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'active', 1, %s, false, %s, %s)
                 """,
                 (
                     applied_calc_id,
@@ -1116,6 +1183,7 @@ def apply_calculator_promotion_in_tx(
                     cur.get("category") or "Custom",
                     list(cur.get("tags") or []),
                     bool(cur["desired_agent_discoverable"]),
+                    list(figures),
                     cur["source_calc_id"],
                     cur["requested_by"],
                     actor,

@@ -612,6 +612,8 @@ def build_approvals_router(db: Database) -> APIRouter:
                     select r.request_id, r.request_kind, r.source_calc_id, r.source_version,
                            r.target_scope, r.target_space_id, r.target_group_id, r.target_division_id,
                            r.target_slug, r.target_calc_id, r.desired_agent_discoverable,
+                           coalesce(r.desired_required_for, (select c.required_for from calculator_def c
+                             where c.calc_id = r.target_calc_id and r.desired_agent_discoverable), '{}') as desired_required_for,
                            r.title, r.description, r.when_to_use, r.category, r.tags,
                            r.document_sha256, r.test_results, r.rationale, r.requested_by,
                            r.workflow_id, r.stages, r.current_stage, r.allow_self_approve,

@@ -17,6 +17,7 @@ from .compliance import expire_wall_crossings
 from .config_api import check_tool_policy_allowed
 from .epochs import epoch_info
 from .helpers import _AgentsOrCoreCaller, _context_label_set, _principal, _space, _task
+from .house_calculators import text_with_notes
 from .live import hub
 from .permissions import can
 from .questions import question_turn
@@ -194,12 +195,13 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     conn, space, epoch=int(src_msg["epoch"]), label_ids=labels, source_message=src_msg
                 )
                 task_id = src_msg.get("task_id")
-                raw_text = str(src_body.get("text") or "").strip()
+                raw_text = text_with_notes(src_body).strip()
                 # Pass2-#15: Explicitly mark when a long answer was truncated at the 4,000-char memory cap.
                 pin_truncated = len(raw_text) > 4000
                 text_body = raw_text[:4000]
                 if not title:
-                    first_line = (text_body.splitlines()[0] if text_body else "Pinned answer").lstrip("#*•- ").strip()
+                    said = str(src_body.get("text") or "").strip()
+                    first_line = (said.splitlines()[0] if said else "Pinned answer").lstrip("#*•- ").strip()
                     title = _clean_memory_title(first_line)[:90] or "Pinned insight"
                 # Pass2-#11: Preserve untrusted data taint when pinning an agent answer or tainted task output!
                 if task_id:
@@ -632,7 +634,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
                 elif r["kind"] == "question":
                     raw_text = question_turn(body)
                 else:
-                    raw_text = str(body.get("text") or "").strip()
+                    raw_text = text_with_notes(body).strip()
                 return raw_text or None
 
             # Select the most recent permitted turns within the turn and character budget (newest first, then reverse).

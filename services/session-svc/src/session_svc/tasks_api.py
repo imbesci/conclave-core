@@ -40,6 +40,7 @@ from .helpers import (
     intersect_scope,
     log,
 )
+from .house_calculators import Checked, check_for_delivery, without_the_room
 from .jobs import periodic
 from .live import hub, utc_iso
 from .messages_api import latest_versions
@@ -952,6 +953,7 @@ def build_tasks_router(db: Database) -> APIRouter:
         blocked_exc: HTTPException | None = None
         result: dict | None = None
         final_task_status = "failed" if payload.failed else "done"
+        checked = Checked() if payload.failed else check_for_delivery(db, task_id, str(payload.body.get("text") or ""))
         with db.tx() as conn:
             # The space, then the task, then playbook_run: the order of every path that takes access away, so an answer
             # that lands meanwhile waits instead of deadlocking with it.
@@ -1007,6 +1009,22 @@ def build_tasks_router(db: Database) -> APIRouter:
                 enriched_body["workflow_run_id"] = wf["workflow_run_id"]
             same_epoch = space["current_epoch"] == task["epoch"]
             permitted = set(info["permitted_label_ids"]) if info else set()
+            # What the figures rest on is for core to say, never for the answer itself.
+            for claimed in ("calculations", "calculations_more", "house_figures", "figure_notes"):
+                enriched_body.pop(claimed, None)
+            plain_text = str(enriched_body.get("text") or "")
+            if not payload.failed:
+                if not same_epoch:
+                    checked = without_the_room(checked)
+                if checked.runs:
+                    enriched_body["calculations"] = checked.runs
+                if checked.more_runs:
+                    enriched_body["calculations_more"] = checked.more_runs
+                if checked.missing:
+                    enriched_body["house_figures"] = checked.missing
+                    enriched_body["figure_notes"] = checked.note()
+                    # Digests, emails and channel posts show only text, and often only the start of it.
+                    plain_text = f"{checked.note()}\n\n{plain_text}"
             if same_epoch:
                 if not label_set_readable(label_ids, permitted):
                     log.critical(
@@ -1029,7 +1047,7 @@ def build_tasks_router(db: Database) -> APIRouter:
                     )
                 elif wf and wf.get("output_mode") in ("digest", "inbox") and not payload.failed:
                     # Quiet workflow delivery: items go to Daily Digest or Inbox without flooding the room feed.
-                    summary_txt = str(enriched_body.get("text") or "")
+                    summary_txt = plain_text
                     finalize_workflow_run(
                         conn,
                         task_id,
@@ -1117,7 +1135,7 @@ def build_tasks_router(db: Database) -> APIRouter:
                                 conn,
                                 task_id,
                                 status="done",
-                                summary=str(enriched_body.get("text") or ""),
+                                summary=plain_text,
                                 label_ids=eff_labels,
                                 epoch=eff_epoch,
                             )
@@ -1137,7 +1155,7 @@ def build_tasks_router(db: Database) -> APIRouter:
                                 epoch=eff_epoch,
                                 permitted_label_ids=permitted,
                                 message_id=message_id,
-                                text=str(enriched_body.get("text") or ""),
+                                text=plain_text,
                                 label_ids=eff_labels,
                                 sources=sources,
                                 diff=pb_run["diff_summary"] if pb_run else None,

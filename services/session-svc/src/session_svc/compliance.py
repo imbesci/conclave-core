@@ -478,7 +478,7 @@ def build_compliance_router(db: Database) -> APIRouter:
             if can(conn, viewer, "approvals.compliance"):
                 rows = conn.execute(
                     """
-                    select rr.*, m.body->>'text' as original_text, m.body->'sources' as original_sources,
+                    select rr.*, concat_ws(E'\n\n', m.body->>'text', nullif(m.body->>'figure_notes', '')) as original_text, m.body->'sources' as original_sources,
                            ss.name as source_space_name, ts.name as target_space_name, p.display_name as requester_name
                     from release_request rr
                     join message m on m.message_id = rr.source_message_id

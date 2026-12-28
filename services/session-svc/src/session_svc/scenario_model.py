@@ -320,8 +320,18 @@ def _fill_range(inp: dict[str, Any], values: list[float]) -> None:
         inp.setdefault("step", tidy(_nice((high - low) / 200, up=False)))
 
 
+def suggested_ends(inp: dict[str, Any]) -> set[str]:
+    """The ends of an input's range that are only the slider's, not a limit its author set.
+
+    An end counts while it is still the one that was filled in. A document from before this was kept says nothing, and
+    then every end is a limit.
+    """
+    filled = inp.get("suggested") or {}
+    return {end for end in ("min", "max") if end in filled and inp.get(end) == filled[end]}
+
+
 _INPUT_FIELDS = ("name", "label", "type", "default", "min", "max", "step", "unit", "options", "per_period", "group", "note",
-                 "source", "set_by")  # fmt: skip
+                 "source", "set_by", "suggested")  # fmt: skip
 
 
 def _source(c: _Check, raw: Any, where: str) -> dict[str, Any] | None:
@@ -394,7 +404,18 @@ def _input(c: _Check, raw: Any, where: str, taken: dict[str, str], periods: int)
             if len(c.problems) == before:
                 flat = values if isinstance(values, list) else [values]
                 if kind in NUMBER_TYPES:
+                    was = f["suggested"] if isinstance(f.get("suggested"), dict) else {}
+                    kept = {e: out[e] for e in ("min", "max") if e in out and e in was and was[e] == out[e]}
+                    if any(v < kept.get("min", v) or v > kept.get("max", v) for v in flat):
+                        # The starting value moved past an end that nobody set, so the slider moves with it.
+                        for e in kept:
+                            del out[e]
+                        kept = {}
+                        out.pop("step", None)
+                    given = {e for e in ("min", "max") if e in out and e not in kept}
                     _fill_range(out, flat)
+                    if ends := {e: out[e] for e in ("min", "max") if e not in given}:
+                        out["suggested"] = ends
                 if out.get("step") is not None and out["step"] <= 0:
                     c.no(f"{where}.step", "must be above zero")
                 if out.get("min") is not None and out.get("max") is not None and out["min"] >= out["max"]:
@@ -672,6 +693,29 @@ class Model:
         if problems:
             raise ScenarioProblems(problems[:MAX_PROBLEMS])
         return out
+
+    def read_values_freely(self, raw: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+        """`read_values` for somebody who has the real figure: only a limit the author set stops it.
+
+        Also returns what lies outside a slider's suggested range, because that can still be a slip.
+        """
+        strict, warnings = self.inputs, []
+        ends = {n: suggested_ends(strict[n]) for n in raw if n in strict}
+        self.inputs = {n: {k: v for k, v in i.items() if k not in ends.get(n, ())} for n, i in strict.items()}
+        try:
+            out = self.read_values(raw)
+        finally:
+            self.inputs = strict
+        for n, value in out.items():
+            inp = strict[n]
+            for v in value if isinstance(value, list) else [value]:
+                if ("min" in ends[n] and v < inp["min"]) or ("max" in ends[n] and v > inp["max"]):
+                    warnings.append(
+                        f"{inp['label']}: {format_input({**inp, 'per_period': False}, v)} is outside the usual range of this calculator, "
+                        f"{format_input(inp, inp['min'])} to {format_input(inp, inp['max'])}. Check the figure and its unit."
+                    )
+                    break
+        return out, warnings
 
     def run(self, values: dict[str, Any] | None = None, *, base: Run | None = None, only: set[str] | None = None) -> Run:
         """Work everything out for the starting values changed by ``values``. With ``base`` and ``only``, redo just those."""

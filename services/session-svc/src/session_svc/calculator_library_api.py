@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -16,6 +17,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from . import calculator_library as lib
+from . import house_calculators as house
 from . import scenario_model as sm
 from . import scenario_words as words
 from .calculator_library import require_active_human
@@ -74,6 +76,7 @@ class LibraryCalculatorPatchIn(BaseModel):
     category: str | None = Field(default=None, max_length=60)
     tags: list[str] | None = Field(default=None, max_length=12)
     agent_discoverable: bool | None = None
+    required_for: list[str] | None = Field(default=None, max_length=house.MAX_FIGURES)
     status: Literal["active", "deprecated", "archived"] | None = None
 
 
@@ -112,6 +115,8 @@ class PromotionCreateIn(BaseModel):
     target_slug: str | None = Field(default=None, max_length=48)
     target_calc_id: str | None = Field(default=None, max_length=120)
     desired_agent_discoverable: bool = False
+    # The figures agents must use this calculator for. Left out, a calculator that already has some keeps them.
+    desired_required_for: list[str] | None = Field(default=None, max_length=house.MAX_FIGURES)
     when_to_use: str | None = Field(default=None, max_length=400)
     category: str | None = Field(default=None, max_length=60)
     tags: list[str] | None = Field(default=None, max_length=12)
@@ -164,6 +169,10 @@ class AgentScenarioRunIn(BaseModel):
     batch: list[AgentScenarioBatchItem] | None = Field(default=None, max_length=lib.MAX_BATCH_RUNS)
     sources: dict[str, dict[str, Any]] = Field(default_factory=dict)
     include_working: bool = False
+
+
+class AnswerCheckIn(BaseModel):
+    text: str = Field(max_length=400_000)
 
 
 # ---------------------------------------------------------------- serialization helpers
@@ -283,6 +292,8 @@ _PROMO_META_COLUMNS = """
     r.request_id, r.request_kind, r.source_calc_id, r.source_version,
     r.target_scope, r.target_space_id, r.target_group_id, r.target_division_id,
     r.target_slug, r.target_calc_id, r.desired_agent_discoverable,
+    coalesce(r.desired_required_for, (select c.required_for from calculator_def c
+      where c.calc_id = r.target_calc_id and r.desired_agent_discoverable), '{}') as desired_required_for,
     r.title, r.description, r.when_to_use, r.category, r.tags,
     r.document_sha256, r.test_results, r.rationale, r.requested_by,
     r.workflow_id, r.stages, r.current_stage, r.allow_self_approve,
@@ -321,6 +332,7 @@ def _serialize_library_summary(
         "category": row.get("category") or "Custom",
         "tags": list(row.get("tags") or []),
         "agent_discoverable": bool(row.get("agent_discoverable")),
+        "required_for": list(row.get("required_for") or []),
         "effectively_agent_discoverable": bool(row.get("agent_discoverable")) and agents_flag_on and row["status"] == "active",
         "status": row["status"],
         "active_version": int(row["active_version"]),
@@ -449,6 +461,10 @@ def _enrich_promotion(
     why_not = None
     if viewer and row.get("status") == "pending":
         can_decide, why_not = lib.can_decide_promotion_stage(conn, row, viewer)
+    if row.get("desired_required_for") is None:
+        # It named none, so it keeps those of the calculator it changes.
+        live = conn.execute("select required_for from calculator_def where calc_id = %s", (row.get("target_calc_id"),)).fetchone()
+        row = {**row, "desired_required_for": list((live or {}).get("required_for") or []) if row.get("desired_agent_discoverable") else []}
     out: dict[str, Any] = {
         **row,
         "target_scope_label": _scope_label(conn, row, label_maps),
@@ -468,7 +484,7 @@ def _enrich_promotion(
     if row.get("target_calc_id"):
         live_ver = conn.execute(
             """
-            select c.title, c.description, c.when_to_use, c.category, c.tags, c.agent_discoverable,
+            select c.title, c.description, c.when_to_use, c.category, c.tags, c.agent_discoverable, c.required_for,
                    v.document
             from calculator_def c
             join calculator_def_version v on v.calc_id = c.calc_id and v.version = c.active_version
@@ -485,6 +501,7 @@ def _enrich_promotion(
                 "category": live_ver.get("category") or "Custom",
                 "tags": list(live_ver.get("tags") or []),
                 "agent_discoverable": bool(live_ver.get("agent_discoverable")),
+                "required_for": list(live_ver.get("required_for") or []),
             }
     new_meta = {
         "title": row["title"],
@@ -493,6 +510,7 @@ def _enrich_promotion(
         "category": row.get("category") or "Custom",
         "tags": list(row.get("tags") or []),
         "agent_discoverable": bool(row.get("desired_agent_discoverable")),
+        "required_for": list(row.get("desired_required_for") or []),
     }
     out["results"] = _serialize_results(model, run)
     out["headline"] = words.headline(model)
@@ -537,6 +555,37 @@ def _visible_room_scenarios_for_task(
     return sorted(latest.values(), key=lambda x: x["created_at"], reverse=True)
 
 
+MAX_LISTED = 50
+CITE_RUN = "Put the run_id in backticks beside each figure you take from this run, so that people can see how it was worked out."
+_SEARCH_NOISE = frozenset(
+    ["a", "an", "and", "any", "are", "as", "at", "by", "calc", "calculate", "calculation", "calculator", "calculators", "compute", "do", "find", "for", "from", "get", "how", "i", "in", "is", "it", "model", "of", "on", "or", "our", "the", "this", "to", "use", "we", "what", "which", "with", "work", "out"]
+)
+
+
+def _query_words(query: str) -> list[str]:
+    said = [w for w in re.findall(r"[^\W_]+", query.casefold())]
+    return [w for w in dict.fromkeys(said) if w not in _SEARCH_NOISE] or list(dict.fromkeys(said))
+
+
+def _field_words(doc: dict[str, Any]) -> list[str]:
+    return [f"{x['name']} {x['label']}" for part in ("outputs", "inputs") for x in doc.get(part) or []]
+
+
+def _fit(wanted: list[str], names: list[str], rest: list[str]) -> float | None:
+    """How well a calculator fits the words searched for, or None when it has fewer than half of them."""
+    if not wanted:
+        return 0.0
+
+    def has(word: str, among: list[str]) -> bool:
+        # The start of a word is enough either way round, so that "covenants" finds "covenant".
+        return any(w.startswith(word) or (len(w) >= 3 and word.startswith(w)) for w in among)
+
+    in_names = re.findall(r"[^\W_]+", " ".join(names).casefold())
+    in_rest = re.findall(r"[^\W_]+", " ".join(str(r or "") for r in rest).casefold())
+    points = [2.0 if has(w, in_names) else 1.0 if has(w, in_rest) else 0.0 for w in wanted]
+    return sum(points) if sum(p > 0 for p in points) * 2 >= len(wanted) else None
+
+
 def _compact_input_schema(doc: dict[str, Any]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for i in doc.get("inputs") or []:
@@ -552,9 +601,11 @@ def _compact_input_schema(doc: dict[str, Any]) -> list[dict[str, Any]]:
             entry["per_period"] = True
         if i.get("options"):
             entry["options"] = i["options"]
-        if i.get("min") is not None:
+        # Only a limit its author set. The ends of a slider say nothing about what the input can be.
+        suggested = sm.suggested_ends(i)
+        if i.get("min") is not None and "min" not in suggested:
             entry["min"] = i["min"]
-        if i.get("max") is not None:
+        if i.get("max") is not None and "max" not in suggested:
             entry["max"] = i["max"]
         if i.get("note"):
             entry["note"] = i["note"]
@@ -1111,6 +1162,26 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 else bool(calc["agent_discoverable"])
             )
             next_status = body.status if body.status is not None else calc["status"]
+            # Like discovery: whoever manages it can take a figure out at once, but putting one in needs approval.
+            next_required = list(calc["required_for"] or [])
+            if body.required_for is not None:
+                wanted = house.clean_figures(body.required_for)
+                if wanted and is_personal:
+                    raise HTTPException(400, "a personal calculator can't be required; share it for approval first")
+                if {lib.figure_key(n) for n in wanted} - {lib.figure_key(n) for n in next_required}:
+                    raise HTTPException(
+                        409,
+                        "Making a shared calculator required for a figure needs approval. Submit a promotion request with request_kind='enable_discovery'.",
+                    )
+                next_required = wanted
+            back = next_status == "active" and calc["status"] != "active" and next_disc
+            if back and next_required and (
+                conflict := lib.required_conflict(
+                    conn, scope=calc["scope"], space_id=calc["space_id"], group_id=calc["group_id"],
+                    division_id=calc["division_id"], slug=next_slug, figures=next_required, calc_id=calc_id,
+                )
+            ):  # fmt: skip
+                raise HTTPException(409, conflict)
 
             _scan_doc_dlp(conn, {}, next_title, next_desc, next_when, next_cat)
 
@@ -1120,7 +1191,8 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     """
                     update calculator_def
                     set slug = %s, title = %s, description = %s, when_to_use = %s, category = %s,
-                        tags = %s, agent_discoverable = %s, status = %s, updated_by = %s, updated_at = now()
+                        tags = %s, agent_discoverable = %s, required_for = %s, status = %s, updated_by = %s,
+                        updated_at = now()
                     where calc_id = %s
                     returning *
                     """,
@@ -1132,6 +1204,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                         next_cat or "Custom",
                         next_tags,
                         next_disc,
+                        next_required,
                         next_status,
                         body.actor,
                         calc_id,
@@ -1562,7 +1635,20 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             ) or "Custom"
             tags = lib.clean_tags(body.tags if body.tags is not None else list(src.get("tags") or []))
             rationale = lib.clean_single_line(body.rationale, 1000)
-            _scan_doc_dlp(conn, doc, src["title"], src.get("description") or "", when_to_use, rationale)
+            if body.desired_required_for is not None:
+                required_for = house.clean_figures(body.desired_required_for)
+                if required_for and not desired_disc:
+                    raise HTTPException(422, "agents must be able to find a calculator that is required; turn on agent discovery as well")
+            else:
+                required_for = list((existing_target or {}).get("required_for") or []) if desired_disc else []
+            if required_for and all(o["format"] in ("yes_no", "date") for o in doc["outputs"]):
+                raise HTTPException(422, "a calculator can only be required for a figure when one of its results is a number")
+            if conflict := lib.required_conflict(
+                conn, scope=target_scope, space_id=target_space_id, group_id=target_group_id, division_id=target_division_id,
+                slug=target_slug, figures=required_for, calc_id=target_calc_id,
+            ):  # fmt: skip
+                raise HTTPException(409, conflict)
+            _scan_doc_dlp(conn, doc, src["title"], src.get("description") or "", when_to_use, rationale, *required_for)
 
             _raw, sha = lib.document_digest(doc)
             policy = lib.resolve_approval_policy(conn, target_scope, target_division_id)
@@ -1625,11 +1711,11 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                       title, description, when_to_use, category, tags,
                       document_snapshot, document_sha256, test_cases_snapshot, test_results,
                       rationale, requested_by, stages, current_stage, allow_self_approve,
-                      reminder_hours, ttl_hours, status
+                      reminder_hours, ttl_hours, status, desired_required_for
                     )
                     values (
                       %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                      %s::jsonb, %s, %s::jsonb, %s::jsonb, %s, %s, %s::jsonb, %s, %s, %s, %s, %s
+                      %s::jsonb, %s, %s::jsonb, %s::jsonb, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s
                     )
                     returning *
                     """,
@@ -1662,6 +1748,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                         int(policy.get("reminder_hours") or 24),
                         int(policy.get("ttl_hours") or 168),
                         "approved" if auto_apply else "pending",
+                        required_for if body.desired_required_for is not None else None,
                     ),
                 ).fetchone()
             except psycopg.errors.UniqueViolation as exc:
@@ -2034,7 +2121,8 @@ def build_calculator_library_router(db: Database) -> APIRouter:
         """Compact catalog of agent-discoverable calculators for prompt context (<available_calculators>)."""
         with db.tx() as conn:
             task, space, min_ep, permitted = active_task(conn, task_id)
-            if check_tool_policy_allowed(conn, task, space, "scenarios.list") is not None:
+            # A run that may only run calculators still has to know which ones it must run.
+            if all(check_tool_policy_allowed(conn, task, space, f"scenarios.{x}") is not None for x in ("list", "run")):
                 return []
             if not is_feature_enabled(conn, "calculators.agents", task["requested_by"], space_id=space["space_id"]):
                 return []
@@ -2047,7 +2135,11 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             # M9: Reserve dedicated slots for room calculators so >20 library entries never crowd out room calculators.
             room_cap = min(len(room_rows), lib.MAX_ROOM_IN_CONTEXT)
             lib_cap = min(len(lib_rows), lib.MAX_CALCULATORS_IN_CONTEXT - room_cap)
-            chosen_lib = lib_rows[:lib_cap]
+            # The required ones first: they are the ones that must not fall off the end.
+            must: dict[str, list[str]] = {}
+            for name, r in house.in_rank(lib_rows):
+                must.setdefault(r["calc_id"], []).append(name)
+            chosen_lib = sorted(lib_rows, key=lambda r: r["calc_id"] not in must)[:lib_cap]
             chosen_room = room_rows[:room_cap]
             label_maps = _batch_scope_label_maps(conn, chosen_lib)
 
@@ -2068,11 +2160,13 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                         "category": r.get("category") or "Custom",
                         "inputs": [i["name"] for i in doc.get("inputs") or []],
                         "outputs": [o["name"] for o in doc.get("outputs") or []],
+                        **({"required_for": must[r["calc_id"]]} if r["calc_id"] in must else {}),
                     }
                 )
 
             for art in chosen_room:
                 meta = art.get("meta") if isinstance(art.get("meta"), dict) else {}
+                doc = json.loads(art["inline_content"])
                 out.append(
                     {
                         "source": "room",
@@ -2084,9 +2178,22 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                         "title": art["title"] or art["artifact_id"],
                         "description": str(meta.get("description") or ""),
                         "when_to_use": "",
+                        "inputs": [i["name"] for i in doc.get("inputs") or []],
+                        "outputs": [o["name"] for o in doc.get("outputs") or []],
                     }
                 )
             return out
+
+    @router.post("/v1/tasks/{task_id}/calculators/check")
+    def check_task_answer(task_id: str, body: AnswerCheckIn, _=AgentsOrCoreCaller) -> dict[str, Any]:
+        """Before an answer goes out: the required figures it states that no house calculator backs. Changes nothing."""
+        with db.tx() as conn:
+            task, space, min_ep, permitted = active_task(conn, task_id)
+            rules = house.rules_for_task(conn, task, space, min_ep=min_ep, permitted=permitted)
+            if not rules:
+                return {"missing": []}
+            found = house.check_answer(conn, task, space, body.text, rules, min_ep=min_ep, permitted=permitted)
+            return {"missing": found.missing}
 
     @router.post("/v1/tasks/{task_id}/scenarios/list")
     def agent_list_scenarios(
@@ -2095,34 +2202,39 @@ def build_calculator_library_router(db: Database) -> APIRouter:
         """Agent tool `scenarios.list`: list opt-in library calculators and room calculators with input/output schemas."""
         with db.tx() as conn:
             task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.list")
-            needle = body.query.strip().casefold()
-            items: list[dict[str, Any]] = []
-            read_entries: list[tuple[str, list[int], dict[str, Any]]] = []
-            seen_label_ids: set[int] = set()
+            wanted = _query_words(body.query)
+            # (how well it fits, what the agent gets, its labels, the read to log)
+            found: list[tuple[float, dict[str, Any], list[int], tuple[str, list[int], dict[str, Any]] | None]] = []
+            looked_at = 0
 
             if body.scope != "room":
                 vis_lib = lib.visible_library_for_task(
                     conn, task, space, only_discoverable=True, min_ep=min_ep, permitted=permitted
                 )
                 label_maps = _batch_scope_label_maps(conn, vis_lib)
+                must: dict[str, list[str]] = {}
+                for name, r in house.in_rank(vis_lib):
+                    must.setdefault(r["calc_id"], []).append(name)
                 for r in vis_lib:
                     if body.scope != "all" and r["scope"] != body.scope:
                         continue
                     doc = r["document"] if isinstance(r["document"], dict) else json.loads(r["document"])
-                    hay = f"{r['slug']} {r['title']} {r['description']} {r['when_to_use']} {r['category']} {' '.join(r['tags'] or [])}".casefold()
-                    if needle and needle not in hay:
+                    looked_at += 1
+                    fit = _fit(
+                        wanted,
+                        [r["title"], r["slug"], *must.get(r["calc_id"], [])],
+                        [r["description"], r["when_to_use"], r["category"], *(r["tags"] or []), *_field_words(doc)],
+                    )
+                    if fit is None:
                         continue
                     r_labels = list(r.get("label_ids") or [])
-                    if r_labels:
-                        seen_label_ids.update(r_labels)
-                        read_entries.append(
-                            (
-                                f"{r['calc_id']}@v{r['active_version']}",
-                                r_labels,
-                                {"kind": "library_list", "slug": r["slug"], "title": r["title"]},
-                            )
-                        )
-                    items.append(
+                    read = (
+                        f"{r['calc_id']}@v{r['active_version']}",
+                        r_labels,
+                        {"kind": "library_list", "slug": r["slug"], "title": r["title"]},
+                    )
+                    found.append((
+                        fit,
                         {
                             "source": "library",
                             "calc_id": r["calc_id"],
@@ -2135,29 +2247,25 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                             "when_to_use": r.get("when_to_use") or "",
                             "category": r.get("category") or "Custom",
                             "tags": list(r.get("tags") or []),
+                            **({"required_for": must[r["calc_id"]]} if r["calc_id"] in must else {}),
                             "has_periods": bool(doc.get("periods")),
                             "inputs": _compact_input_schema(doc),
                             "outputs": _compact_output_schema(doc),
-                        }
-                    )
+                        },
+                        r_labels,
+                        read if r_labels else None,
+                    ))
 
             if body.include_room and body.scope in ("all", "room"):
                 for art in _visible_room_scenarios_for_task(conn, task, space, min_ep, permitted):
                     doc = json.loads(art["inline_content"])
-                    hay = f"{art['title']} {doc.get('description', '')}".casefold()
-                    if needle and needle not in hay:
+                    looked_at += 1
+                    fit = _fit(wanted, [doc["title"]], [doc.get("description", ""), *_field_words(doc)])
+                    if fit is None:
                         continue
                     art_labels = list(art.get("label_ids") or [])
-                    seen_label_ids.update(art_labels)
-                    # H3: Record authoritative read_log entry for EVERY room calculator whose figures are returned!
-                    read_entries.append(
-                        (
-                            art["artifact_id"],
-                            art_labels,
-                            {"kind": "scenario_list", "artifact_id": art["artifact_id"], "title": doc["title"]},
-                        )
-                    )
-                    items.append(
+                    found.append((
+                        fit,
                         {
                             "source": "room",
                             "scenario_id": art["artifact_id"],
@@ -2170,13 +2278,35 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                             "has_periods": bool(doc.get("periods")),
                             "inputs": _compact_input_schema(doc),
                             "outputs": _compact_output_schema(doc),
-                        }
-                    )
+                        },
+                        art_labels,
+                        # H3: Record authoritative read_log entry for EVERY room calculator whose figures are returned!
+                        (
+                            art["artifact_id"],
+                            art_labels,
+                            {"kind": "scenario_list", "artifact_id": art["artifact_id"], "title": doc["title"]},
+                        ),
+                    ))
 
-            if read_entries:
-                log_reads(conn, task, "scenarios", read_entries[:50])
-
-            return {"calculators": items[:50], "count": len(items), "label_ids": sorted(seen_label_ids)}
+            found.sort(key=lambda f: -f[0])
+            top = found[:MAX_LISTED]
+            reads = [read for *_x, read in top if read]
+            if reads:
+                log_reads(conn, task, "scenarios", reads)
+            note = ""
+            if wanted and not found and looked_at:
+                note = (
+                    f"No calculator fits '{body.query.strip()[:80]}'. There are {looked_at} here in all: call scenarios__list "
+                    "without a query to see them before you work it out another way."
+                )
+            elif len(found) > len(top):
+                note = f"Showing the {len(top)} best of {len(found)}. Search with more exact words to see others."
+            return {
+                "calculators": [item for _fit_, item, *_x in top],
+                "count": len(found),
+                **({"note": note} if note else {}),
+                "label_ids": sorted({lid for _f, _i, labels, _r in top for lid in labels}),
+            }
 
     @router.post("/v1/tasks/{task_id}/scenarios/run")
     def agent_run_scenario(
@@ -2198,6 +2328,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             doc: dict[str, Any]
             sha = ""
             inherited_labels: list[int] = []
+            match: dict[str, Any] | None = None
 
             if body.scenario_id:
                 art = conn.execute(
@@ -2226,13 +2357,12 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 title = art["title"] or art["artifact_id"]
                 version = int(art["version"])
                 doc = json.loads(art["inline_content"])
-                sha = art.get("content_sha256") or lib.document_digest(doc)[1]
+                sha = lib.document_digest(doc)[1]
                 inherited_labels = list(art["label_ids"] or [])
             else:
                 visible = lib.visible_library_for_task(
                     conn, task, space, only_discoverable=True, min_ep=min_ep, permitted=permitted
                 )
-                match: dict[str, Any] | None = None
                 if body.calc_id:
                     match = next((c for c in visible if c["calc_id"] == body.calc_id), None)
                 elif body.slug:
@@ -2272,10 +2402,10 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                         inp_copy = deepcopy(model.inputs[inp_name])
                         if inp_name in inp_set:
                             try:
-                                inp_copy["default"] = sm.read_value(inp_copy, inp_set[inp_name], model.periods)
-                            except ValueError as exc:
+                                inp_copy["default"] = model.read_values_freely({inp_name: inp_set[inp_name]})[0][inp_name]
+                            except sm.ScenarioProblems as exc:
                                 raise HTTPException(
-                                    422, {"message": str(exc), "problems": [f"inputs.{inp_name}: {exc}"]}
+                                    422, {"message": str(exc), "problems": [f"inputs.{inp_name}: {p}" for p in exc.problems]}
                                 ) from exc
                         inp_copy["source"] = deepcopy(raw_src)
                         check_inputs.append(inp_copy)
@@ -2286,6 +2416,20 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                         raise HTTPException(422, {"message": "; ".join(src_problems), "problems": src_problems})
                     extra_labels |= src_labels
 
+            def keep(checked: dict[str, Any], run: Any, warnings: list[str], case: str = "") -> dict[str, Any]:
+                """Records the run, and returns what the agent has to know about it besides the results."""
+                run_id = house.record_run(
+                    conn, task, model, run, given=checked, source=source_kind, ref_id=ref_id,
+                    calc_id=match["calc_id"] if match else None, slug=slug, version=version, title=title, sha=sha,
+                    label_ids=extra_labels, case_label=case, warnings=warnings,
+                )  # fmt: skip
+                notice = house.example_notice(model, checked)
+                return {
+                    "run_id": run_id,
+                    **({"example_inputs": [n for n in model.inputs if n not in checked], "example_inputs_notice": notice} if notice else {}),
+                    **({"warnings": warnings} if warnings else {}),
+                }
+
             if body.batch:
                 if len(body.batch) > lib.MAX_BATCH_RUNS:
                     raise HTTPException(400, f"batch supports at most {lib.MAX_BATCH_RUNS} evaluations per call")
@@ -2293,7 +2437,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 for item in body.batch:
                     merged_in = {**body.inputs, **item.inputs}
                     try:
-                        checked = model.read_values(merged_in)
+                        checked, warnings = model.read_values_freely(merged_in)
                     except sm.ScenarioProblems as exc:
                         raise HTTPException(
                             422,
@@ -2302,6 +2446,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     run = model.run(checked)
                     entry: dict[str, Any] = {
                         "label": item.label,
+                        **keep(checked, run, warnings, item.label),
                         "inputs_used": {**model.starting(), **checked},
                         "results": _serialize_results(model, run),
                     }
@@ -2347,12 +2492,13 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     "title": title,
                     "document_sha256": sha,
                     "batch_results": batch_results,
+                    "cite": CITE_RUN,
                     "label_ids": sorted(extra_labels),
                 }
 
             # Single evaluation
             try:
-                checked = model.read_values(body.inputs) if body.inputs else {}
+                checked, warnings = model.read_values_freely(body.inputs)
             except sm.ScenarioProblems as exc:
                 raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
             run = model.run(checked)
@@ -2389,8 +2535,10 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 "version": version,
                 "title": title,
                 "document_sha256": sha,
+                **keep(checked, run, warnings),
                 "inputs_used": inputs_used,
                 "results": serialized,
+                "cite": CITE_RUN,
                 "label_ids": sorted(extra_labels),
             }
             if model.periods:
