@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from conftest import CoreFactory, ok
+from session_svc.search_query import Query, Term
 
 START = datetime(2026, 1, 5, 9, 0, tzinfo=UTC)
 
@@ -136,6 +137,38 @@ def test_words_phrases_minus_or_and_codes(w):
     for odd in ("", "   ", "-", '"', "'; drop table message; --", "a & b | !c:*", "%", "\\", "((", "in:", "🙂", "-turbine", "x" * 300):
         w.search(odd)
     w.search("x" * 301, status=422)
+
+
+def test_a_code_that_reads_as_a_number_then_a_word(w):
+    # Postgres cuts "7e3abc" into the number 7e3 and the word "abc", with nothing between them to mark a gap by.
+    said = w.say("Payment ref 7e3abc cleared today")
+    spaced = w.say("Lots 7e3 abc and others")
+    w.say("The abc desk quoted 7e3")
+    file = w.upload("Wire_7e3abc.pdf", ["Cover page", "x " * 400 + "Beneficiary for 7e3abc is Quill"])
+    assert set(w.ids("7e3abc", kind="message")) == {said, spaced}
+    hits = {h["id"]: h for h in w.hits("7E3ABC", kind="message")}
+    assert marked(hits[said]) == ["7e3abc"] and marked(hits[spaced]) == ["7e3 abc"]
+    [by_name] = w.hits("wire_7e3abc", kind="file")
+    assert by_name["id"] == file and by_name["title_ranges"] == [[0, 11]]
+    [inside] = w.hits("beneficiary for 7e3abc", kind="file")
+    assert (inside["page"], inside["mark"]) == (2, "Beneficiary for 7e3abc")
+    assert marked(inside) == ["Beneficiary for 7e3abc"]
+    # While it is being typed, and by a name that holds it.
+    assert said in w.ids("7e3ab", kind="message")
+    room = w.make_room("Desk 7e3abc", "ivy")
+    assert w.ids("desk 7e3abc", kind="room") == [room] == w.ids('"desk 7e3abc"', kind="room")
+    assert room not in w.ids("desk -7e3abc", kind="room")
+
+
+def test_a_code_ranks_like_any_other_code():
+    def term(text, *words):
+        return Query([[Term(text, words=words)]])
+
+    for q, text in ((term("7e3abc", "7e3", "abc"), "Ref 7e3abc cleared"), (term("nw-2031", "nw", "2031"), "Ref NW-2031 cleared")):
+        assert (q.rank("", text), q.rank(text, ""), q.coverage(text)) == (2.0, 4.0, 1)
+    # Only that kind of number can touch the next word: "nw2031" is one word to Postgres.
+    assert term("nw-2031", "nw", "2031").ranges("nw2031") == []
+    assert term("7e3abc", "7e3", "abc").ranges("17e3abc 7e3abcd") == [(8, 15)]
 
 
 def test_ranking_prefers_titles_then_exact_then_recent(w):

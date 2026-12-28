@@ -12,6 +12,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from functools import cached_property
+from itertools import pairwise
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MAX_QUERY_CHARS = 300
@@ -22,6 +23,7 @@ OPERATORS = {"in", "from", "type", "before", "after", "on"}
 _TOKEN = re.compile(r'(-?)(?:([A-Za-z]+):)?(?:"([^"]*)"?|(\S+))')
 _ALNUM = r"[^\W_]"
 _START, _END, _GAP = rf"(?<!{_ALNUM})", rf"(?!{_ALNUM})", r"[\W_]+"
+_SCIENTIFIC = re.compile(r"[0-9]+e[0-9]+")
 _TITLE = "t."  # the prefix migration 0021 gives words of a file's title
 
 
@@ -46,14 +48,35 @@ class Term:
     def pattern(self) -> str:
         *first, last = self.words
         grow = not self.exact and len(last) >= (2 if first else 3)
-        forms = [_GAP.join(re.escape(w) for w in self.words) + (rf"{_ALNUM}*" if grow else _END)]
+        forms = [_run(self.words) + (rf"{_ALNUM}*" if grow else _END)]
         if self.stem:
             forms.append(rf"{re.escape(self.stem)}{_ALNUM}*")
         return rf"{_START}(?:{'|'.join(forms)})"
 
     @cached_property
     def whole_word(self) -> str:
-        return _START + _GAP.join(re.escape(w) for w in self.words) + _END
+        return _START + _run(self.words) + _END
+
+    @cached_property
+    def name(self) -> str:
+        """The words as ``conclave_search_name`` writes them: a code that Postgres cuts in two is still one word there."""
+        typed, out = self.text.lower(), self.words[0]
+        for a, b in pairwise(self.words):
+            out += b if _may_touch(a, b) and a + b in typed else f" {b}"
+        return out
+
+
+def _may_touch(a: str, b: str) -> bool:
+    """Whether Postgres can have cut ``a`` and ``b`` out of one code: it reads "7e3abc" as the number 7e3 and "abc"."""
+    return bool(_SCIENTIFIC.fullmatch(a)) and b[0].isalpha()
+
+
+def _run(words: tuple[str, ...] | list[str]) -> str:
+    """A pattern for ``words`` one after the other, as Postgres finds them."""
+    out = re.escape(words[0])
+    for a, b in pairwise(words):
+        out += (r"[\W_]*" if _may_touch(a, b) else _GAP) + re.escape(b)
+    return out
 
 
 def _lexeme(word: str, *, title: bool = False, prefix: bool = False) -> str:
@@ -125,7 +148,7 @@ class Query:
         if not words:
             return None
         grow = not self.terms[-1].exact and len(words[-1]) >= 3
-        return re.compile(_START + _GAP.join(map(re.escape, words)) + (f"{_ALNUM}*" if grow else _END), re.IGNORECASE)
+        return re.compile(_START + _run(words) + (f"{_ALNUM}*" if grow else _END), re.IGNORECASE)
 
     @cached_property
     def _any(self) -> re.Pattern[str] | None:
@@ -162,17 +185,17 @@ class Query:
         def has(t: Term) -> bool:
             if t.exact:
                 return re.search(t.whole_word, low) is not None
-            part = " ".join(t.words)
+            part = t.name
             return (part in low if len(part) > 2 else f" {part}" in f" {low}") or bool(t.stem and t.stem in low)
 
         return all(any(has(t) for t in g) for g in self.groups) and not any(has(t) for t in self.without)
 
     def name_patterns(self) -> list[list[str]]:
         """The same rule as ``in_name``, as alternatives for ``like`` on ``conclave_search_name``."""
-        return [[f"%{' '.join(t.words)}%" for t in g] + [f"%{t.stem}%" for t in g if t.stem] for g in self.groups]
+        return [[f"%{t.name}%" for t in g] + [f"%{t.stem}%" for t in g if t.stem] for g in self.groups]
 
     def unwanted_patterns(self) -> list[str]:
-        return [f"%{' '.join(t.words)}%" for t in self.without] + [f"%{t.stem}%" for t in self.without if t.stem]
+        return [f"%{t.name}%" for t in self.without] + [f"%{t.stem}%" for t in self.without if t.stem]
 
     def ranges(self, text: str) -> list[tuple[int, int]]:
         out: list[tuple[int, int]] = []
