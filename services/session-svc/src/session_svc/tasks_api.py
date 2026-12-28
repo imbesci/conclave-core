@@ -58,6 +58,7 @@ from .workflows_api import finalize_workflow_run
 
 MAX_ATTACHED_ARTIFACTS = 50
 _AGENTS_WORKER_OR_CORE = require_caller_roles("agents:conclave-agents-worker", "core:conclave-core")
+_AGENTS = require_caller_roles("agents:conclave-agents-worker", "agents:conclave-agents-api")
 _AUTO_TITLE_THINK_CLOSED_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
 _AUTO_TITLE_THINK_UNCLOSED_RE = re.compile(r"<think>[\s\S]*$", re.IGNORECASE)
 # Strip control, bidi, zero-width (preserving ZWNJ \u200c and ZWJ \u200d), invisible filler, and tag chars.
@@ -436,6 +437,15 @@ def _post_task_message_in_tx(conn, *, space_id: str, epoch: int, author: str, ta
     return message_id
 
 
+class AtWorkIn(BaseModel):
+    after: str = ""
+    limit: int = Field(default=500, ge=1, le=1000)
+
+
+class RunIdsIn(BaseModel):
+    task_ids: list[str] = Field(max_length=1000)
+
+
 class StoppedIn(BaseModel):
     task_ids: list[str] = Field(max_length=1000)
 
@@ -586,6 +596,24 @@ LOST_MARGIN_SECONDS = 3600
 LOST_CHAT_SECONDS = 24 * 3600
 
 
+# How old a run is before the agents service may look for its workflow: starting one takes a moment.
+UNSTARTED_SECONDS = 600
+
+
+_SHOULD_HAVE_WORKFLOW = """t.status = 'running' and t.parent_task_id is null
+    and t.created_at < now() - make_interval(secs => %(age)s)
+    and not exists (select 1 from agent_launch l where l.task_id = t.task_id and l.status = 'claimed')"""
+
+
+def _end_lost(conn, task_id: str) -> None:
+    log.error("run %s never reported back; ending it", task_id)
+    end_run(conn, task_id, "failed")
+    conn.execute(
+        "update task set result = %s where task_id = %s and result is null",
+        (json.dumps({"error": "the run stopped responding"}), task_id),
+    )
+
+
 @periodic("lost-runs", seconds=60)
 def end_lost_runs(conn) -> int:
     """End runs that can't still be working, so they stop using up the firm's and the rooms' limits. The feature that
@@ -610,12 +638,7 @@ def end_lost_runs(conn) -> int:
         {"limit": limit, "chat": LOST_CHAT_SECONDS},
     ).fetchall()
     for r in lost:
-        log.error("run %s never reported back; ending it", r["task_id"])
-        end_run(conn, r["task_id"], "failed")
-        conn.execute(
-            "update task set result = %s where task_id = %s and result is null",
-            (json.dumps({"error": "the run stopped responding"}), r["task_id"]),
-        )
+        _end_lost(conn, r["task_id"])
     # From the few that are still running or pending, each with an index of its own, to the runs they belong to.
     left_running = conn.execute(
         """select distinct c.root_task_id from task c join task r on r.task_id = c.root_task_id
@@ -844,6 +867,32 @@ def build_tasks_router(db: Database) -> APIRouter:
                 (body.task_ids,),
             ).fetchall()
         return {"stopped": {r["task_id"]: r["ago"] for r in rows}}
+
+    @router.post("/v1/tasks/at-work")
+    def at_work(body: AtWorkIn, _=_AGENTS) -> dict:
+        """The runs that should have a workflow by now, so the agents can tell which have lost theirs. One that is still
+        being started isn't among them: its launch is handed out again."""
+        with db.tx() as conn:
+            rows = conn.execute(
+                f"""select t.task_id from task t
+                    where t.task_id > %(after)s and {_SHOULD_HAVE_WORKFLOW} order by t.task_id limit %(limit)s""",
+                {"after": body.after, "limit": body.limit, "age": UNSTARTED_SECONDS},
+            ).fetchall()
+        return {"task_ids": [r["task_id"] for r in rows]}
+
+    @router.post("/v1/tasks/lost")
+    def lost(body: RunIdsIn, _=_AGENTS) -> dict:
+        """End the runs whose workflow is gone from Temporal, or over without having told us."""
+        ended = []
+        for task_id in body.task_ids:
+            with db.tx() as conn:
+                if conn.execute(
+                    f"select 1 from task t where t.task_id = %(id)s and {_SHOULD_HAVE_WORKFLOW} for update of t",
+                    {"id": task_id, "age": UNSTARTED_SECONDS},
+                ).fetchone():
+                    _end_lost(conn, task_id)
+                    ended.append(task_id)
+        return {"ended": ended}
 
     @router.post("/v1/tasks/{task_id}/reopen")
     def reopen(task_id: str, _=_AGENTS_WORKER_OR_CORE) -> dict:

@@ -184,7 +184,10 @@ def test_a_question_that_never_starts_is_reported_back(c):
     user = c.link(c.ben)
     _claim(c)
     c.event(user, "Anything?")
-    [run] = [r for r in _claim(c) if r["requested_by"] == c.ben]
+    with c.tx() as conn:  # handed out even while Temporal is away
+        waiting = conn.execute("select task_id from task where requested_by = %s and status = 'running'", (c.ben,)).fetchall()
+    claimed = _ok(c.s.post("/v1/launches/claim", json={"limit": 20, "queued": False}))
+    [run] = [r for r in claimed if r["task_id"] in {t["task_id"] for t in waiting}]
     _ok(c.s.post(f"/v1/launches/{run['launch_id']}/failed", json={"error": "engine is down"}))
     [item] = c.outbox()
     assert "couldn’t start" in item["title"] and "engine" not in json.dumps(item)

@@ -60,6 +60,8 @@ _RESERVED_INTERNAL_PREFIXES = ("room.", "approval.", "workflow.", "data.", "docu
 _EMIT_CALLER = require_caller_roles("agents:conclave-agents-worker", "core:conclave-core")
 MAX_WEBHOOK_BYTES = 262_144
 MAX_CHAIN_DEPTH = 3
+MAX_LAUNCH_ATTEMPTS = 20  # with the waits below, about four hours
+MAX_LAUNCH_DELAY_SECONDS = 900
 MAX_TIMESTAMP_SKEW_SECONDS = 300
 
 _BRIDGED_DOMAIN_KINDS = {
@@ -74,6 +76,7 @@ _BRIDGED_DOMAIN_KINDS = {
 
 
 from .cron import next_cron_time
+from .scheduler import ensure_scheduler_principal
 
 # ---------------------------------------------------------------- JSON path & matching helpers
 
@@ -393,7 +396,8 @@ def _check_trigger_limits(conn, trig: dict, wf_id: str) -> str | None:
 
 
 def _record_skipped_run(
-    conn, wf: dict, *, trigger_id: str | None, trigger_kind: str, event_ids: list[str], reason: str
+    conn, wf: dict, *, trigger_id: str | None, trigger_kind: str, event_ids: list[str], reason: str,
+    status: str = "skipped"
 ) -> None:
     space_id = wf.get("space_id")
     requested_by = wf.get("owner_principal_id") or (f"svc:space:{space_id}" if space_id else None)
@@ -406,7 +410,7 @@ def _record_skipped_run(
              run_id, workflow_id, workflow_version, trigger_id, trigger_kind, space_id,
              requested_by, event_ids, status, error, completed_at
            )
-           values (%s, %s, %s, %s, %s, %s, %s, %s, 'skipped', %s, now())""",
+           values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())""",
         (
             new_id("wfr"),
             wf["workflow_id"],
@@ -416,33 +420,92 @@ def _record_skipped_run(
             space_id,
             requested_by,
             event_ids,
+            status,
             reason[:300],
         ),
     )
 
 
-def _enqueue_batch(conn, trigger_id: str, event_ids: list[str], chain_depth: int, untrusted: bool, delay_secs: int) -> None:
+def _record_failed_run(conn, wf: dict, *, trigger_id: str, trigger_kind: str, event_ids: list[str], reason: str) -> None:
+    """Show in the workflow's history that a trigger fired and nothing could be started."""
+    try:
+        with conn.transaction():
+            if not wf.get("owner_principal_id"):  # the room's service account may not be there before its first run
+                space = conn.execute("select * from space where space_id = %s", (wf["space_id"],)).fetchone()
+                if space:
+                    ensure_scheduler_principal(conn, space["space_id"], space.get("division_id"), space.get("barriers"))
+            _record_skipped_run(
+                conn, wf, trigger_id=trigger_id, trigger_kind=trigger_kind, event_ids=event_ids, reason=reason, status="failed"
+            )
+    except Exception:
+        log.exception("could not record the failed launch of workflow %s", wf["workflow_id"])
+
+
+def _launch(conn, workflow_id: str, *, trigger_id: str, trigger_kind: str, event_ids: list[str], chain_depth: int,
+            untrusted: bool, attempts: int = 0) -> bool:
+    """Queue the run a trigger asks for. What cannot work (the room is archived, the owner left it) is shown as a failed
+    run. After any other error the trigger's batch tries again later, so nothing that fired is lost."""
+    from .workflows_api import launch_workflow_run
+
+    wf = conn.execute("select * from workflow_agent where workflow_id = %s and enabled = true", (workflow_id,)).fetchone()
+    if not wf:
+        return False
+    try:
+        with conn.transaction():
+            launch_workflow_run(
+                conn,
+                wf,
+                trigger_id=trigger_id,
+                trigger_kind=trigger_kind,
+                event_ids=event_ids,
+                chain_depth=chain_depth,
+                untrusted=untrusted,
+            )
+        return True
+    except HTTPException as exc:
+        if exc.status_code < 500 and exc.status_code != 429:
+            log.warning("workflow %s can't run: %s", workflow_id, exc.detail)
+            _record_failed_run(
+                conn, wf, trigger_id=trigger_id, trigger_kind=trigger_kind, event_ids=event_ids, reason=str(exc.detail)
+            )
+            return False
+        error: Exception = exc
+    except Exception as exc:  # noqa: BLE001  logged and tried again below
+        error = exc
+    if attempts + 1 >= MAX_LAUNCH_ATTEMPTS:
+        log.error("giving up on launching workflow %s for trigger %s", workflow_id, trigger_id, exc_info=error)
+        _record_failed_run(
+            conn, wf, trigger_id=trigger_id, trigger_kind=trigger_kind, event_ids=event_ids, reason="it could not be started"
+        )
+        return False
+    log.warning("could not launch workflow %s for trigger %s; it is tried again", workflow_id, trigger_id, exc_info=error)
+    delay = min(MAX_LAUNCH_DELAY_SECONDS, 15 * 2 ** min(attempts, 10))
+    _enqueue_batch(conn, trigger_id, event_ids, chain_depth, untrusted, delay, attempts=attempts + 1)
+    return False
+
+
+def _enqueue_batch(conn, trigger_id: str, event_ids: list[str], chain_depth: int, untrusted: bool, delay_secs: int, *,
+                   attempts: int = 0) -> None:
     conn.execute(
         """
-        insert into workflow_trigger_batch (trigger_id, event_ids, max_chain_depth, untrusted, due_at, updated_at)
-        values (%s, %s, %s, %s, now() + make_interval(secs => %s), now())
+        insert into workflow_trigger_batch (trigger_id, event_ids, max_chain_depth, untrusted, attempts, due_at, updated_at)
+        values (%s, %s, %s, %s, %s, now() + make_interval(secs => %s), now())
         on conflict (trigger_id) do update
           set event_ids = (
-                select array_agg(distinct x)
+                select coalesce(array_agg(distinct x), '{}')
                 from unnest(workflow_trigger_batch.event_ids || excluded.event_ids) as x
               ),
               max_chain_depth = greatest(workflow_trigger_batch.max_chain_depth, excluded.max_chain_depth),
               untrusted = workflow_trigger_batch.untrusted or excluded.untrusted,
+              attempts = greatest(workflow_trigger_batch.attempts, excluded.attempts),
               updated_at = now()
         """,
-        (trigger_id, event_ids, chain_depth, untrusted, delay_secs),
+        (trigger_id, event_ids, chain_depth, untrusted, attempts, delay_secs),
     )
 
 
 def dispatch_event_bus(conn) -> int:
     """Bridge internal events, match event triggers, flush due debounce batches, and fire due cron triggers."""
-    from .workflows_api import launch_workflow_run
-
     launched = 0
     _bridge_domain_events(conn)
 
@@ -504,29 +567,20 @@ def dispatch_event_bus(conn) -> int:
                             reason=skip_reason,
                         )
                     continue
-                try:
-                    with conn.transaction():
-                        wf_row = conn.execute(
-                            "select * from workflow_agent where workflow_id = %s", (trig["workflow_id"],)
-                        ).fetchone()
-                        if wf_row and wf_row["enabled"]:
-                            launch_workflow_run(
-                                conn,
-                                wf_row,
-                                trigger_id=trig["trigger_id"],
-                                trigger_kind="event",
-                                event_ids=[ev["bus_event_id"]],
-                                chain_depth=int(ev.get("chain_depth") or 0),
-                                untrusted=is_untrusted,
-                            )
-                            launched += 1
-                except Exception:
-                    log.exception("failed launching workflow %s for event %s", trig["workflow_id"], ev["bus_event_id"])
+                launched += _launch(
+                    conn,
+                    trig["workflow_id"],
+                    trigger_id=trig["trigger_id"],
+                    trigger_kind="event",
+                    event_ids=[ev["bus_event_id"]],
+                    chain_depth=int(ev.get("chain_depth") or 0),
+                    untrusted=is_untrusted,
+                )
 
-    # 2. Flush due debounced batches.
+    # 2. Flush due batches: debounced events, and launches that are tried again.
     batches = conn.execute(
         """
-        select b.*, t.workflow_id, t.max_runs_per_hour, t.concurrency_mode
+        select b.*, t.workflow_id, t.kind, t.max_runs_per_hour, t.concurrency_mode
         from workflow_trigger_batch b
         join workflow_trigger t using (trigger_id)
         where b.due_at <= now()
@@ -554,30 +608,21 @@ def dispatch_event_bus(conn) -> int:
                     conn,
                     wf_row,
                     trigger_id=batch["trigger_id"],
-                    trigger_kind="event",
+                    trigger_kind=batch["kind"],
                     event_ids=list(batch["event_ids"] or []),
                     reason=skip_reason,
                 )
             continue
-        try:
-            with conn.transaction():
-                wf_row = conn.execute(
-                    "select * from workflow_agent where workflow_id = %s and enabled = true",
-                    (batch["workflow_id"],),
-                ).fetchone()
-                if wf_row:
-                    launch_workflow_run(
-                        conn,
-                        wf_row,
-                        trigger_id=batch["trigger_id"],
-                        trigger_kind="event",
-                        event_ids=list(batch["event_ids"] or []),
-                        chain_depth=int(batch["max_chain_depth"] or 0),
-                        untrusted=bool(batch["untrusted"]),
-                    )
-                    launched += 1
-        except Exception:
-            log.exception("failed flushing debounced batch for trigger %s", batch["trigger_id"])
+        launched += _launch(
+            conn,
+            batch["workflow_id"],
+            trigger_id=batch["trigger_id"],
+            trigger_kind=batch["kind"],
+            event_ids=list(batch["event_ids"] or []),
+            chain_depth=int(batch["max_chain_depth"] or 0),
+            untrusted=bool(batch["untrusted"]),
+            attempts=int(batch["attempts"]),
+        )
 
     # 3. Fire due cron triggers.
     now = datetime.now(UTC)
@@ -612,27 +657,31 @@ def dispatch_event_bus(conn) -> int:
                     conn, wf_row, trigger_id=ct["trigger_id"], trigger_kind="cron", event_ids=[], reason=skip_reason
                 )
             continue
-        try:
-            with conn.transaction():
-                wf_row = conn.execute(
-                    "select * from workflow_agent where workflow_id = %s and enabled = true",
-                    (ct["workflow_id"],),
-                ).fetchone()
-                if wf_row:
-                    launch_workflow_run(
-                        conn,
-                        wf_row,
-                        trigger_id=ct["trigger_id"],
-                        trigger_kind="cron",
-                        event_ids=[],
-                        chain_depth=0,
-                        untrusted=False,
-                    )
-                    launched += 1
-        except Exception:
-            log.exception("failed firing cron trigger %s for workflow %s", ct["trigger_id"], ct["workflow_id"])
+        launched += _launch(
+            conn,
+            ct["workflow_id"],
+            trigger_id=ct["trigger_id"],
+            trigger_kind="cron",
+            event_ids=[],
+            chain_depth=0,
+            untrusted=False,
+        )
 
     return launched
+
+
+def _pass_over_due_crons(conn) -> None:
+    due = conn.execute(
+        """select trigger_id, cron_expr, timezone from workflow_trigger
+           where kind = 'cron' and enabled and cron_expr is not null and next_run_at <= now()
+           order by next_run_at limit 100 for update skip locked"""
+    ).fetchall()
+    for t in due:
+        conn.execute(
+            "update workflow_trigger set next_run_at = %s, updated_at = now() where trigger_id = %s",
+            (next_cron_time(t["cron_expr"], t["timezone"] or "America/New_York", after=datetime.now(UTC), raise_if_none=False),
+             t["trigger_id"]),
+        )
 
 
 @periodic("event-bus-dispatch", seconds=2)
@@ -640,6 +689,8 @@ def _periodic_dispatch_event_bus(conn) -> int:
     from .features import is_firm_feature_enabled
 
     if not is_firm_feature_enabled(conn, "automations.workflows"):
+        # What comes due while workflows are switched off is passed over, not saved up for when they are back on.
+        _pass_over_due_crons(conn)
         return 0
     return dispatch_event_bus(conn)
 

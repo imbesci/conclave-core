@@ -36,7 +36,11 @@ AgentsCaller = require_caller_roles(
     "agents:conclave-agents-worker", "agents:conclave-agents-api", "core:conclave-core"
 )
 RECLAIM_SECONDS = 120
-MAX_ATTEMPTS = 3  # to start a run
+MAX_ATTEMPTS = 3  # to start a run that Temporal refuses
+# A start that failed because something was away is tried for a day, so an outage delays runs and doesn't lose them.
+START_WINDOW_SECONDS = 24 * 3600
+MAX_START_DELAY_SECONDS = 300
+BUSY_DELAY_SECONDS = 10  # until a run whose room is full asks again
 MAX_HANDLE_ATTEMPTS = events.MAX_EVENT_ATTEMPTS  # to hand its result to the feature that asked
 MAX_SCHEMA_BYTES = 40_000
 MAX_RESULT_BYTES = 400_000
@@ -381,12 +385,21 @@ def _prune_events(conn) -> int:
     return events.prune(conn)
 
 
+class _RoomBusy(Exception):
+    """As many workflows as may run at once in the room are at work; this one waits."""
+
+
 class ClaimIn(BaseModel):
     limit: int = Field(default=4, ge=1, le=20)
+    # False while Temporal is away: queued runs keep waiting. A question from Slack or Teams is handed out all the same,
+    # so the person who asked hears that it couldn't start.
+    queued: bool = True
 
 
 class LaunchFailedIn(BaseModel):
     error: str = "could not start"
+    # Starting this very run was refused, so trying for long is of no use.
+    refused: bool = False
 
 
 class ResultIn(BaseModel):
@@ -426,7 +439,7 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
             for row in stale:
                 conn.execute("update agent_launch set claimed_at = now() where launch_id = %s", (row["launch_id"],))
                 out.append(_run_spec(row, row["task_id"]))
-            room = min(body.limit - len(out), ceiling - running)
+            room = min(body.limit - len(out), ceiling - running) if body.queued else 0
             while room > 0:
                 rows = conn.execute(
                     """
@@ -460,7 +473,7 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                 ).fetchall()
                 if not rows:
                     break
-                failed_any = False
+                again = False
                 for row in rows:
                     spec = row["spec"]
                     try:
@@ -477,12 +490,16 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                                 if not wfr or not wfr["enabled"]:
                                     raise HTTPException(409, "workflow was deleted or paused before start")
                                 space_active = conn.execute(
-                                    """select count(*)::int as n from task
-                                       where space_id = %s and purpose = 'workflow' and status = 'running'""",
+                                    """select count(*)::int as n from task t
+                                       where t.space_id = %s and t.purpose = 'workflow' and t.status = 'running'
+                                         and t.parent_task_id is null
+                                         and not exists (
+                                           select 1 from approval a where a.task_id = t.task_id and a.status = 'pending'
+                                         )""",
                                     (row["space_id"],),
                                 ).fetchone()["n"]
                                 if space_active >= 3:
-                                    raise HTTPException(429, "per-space concurrent workflow limit (3) reached")
+                                    raise _RoomBusy
                             task = create_task(
                                 conn,
                                 agent_role=row["role"],
@@ -522,9 +539,17 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                                     "update workflow_run set task_id = %s, epoch = %s, status = 'running' where run_id = %s",
                                     (task["task_id"], int(task["epoch"]), row["purpose_ref"]),
                                 )
+                    except _RoomBusy:
+                        # It keeps its place: the queue is in the order the runs were asked for.
+                        conn.execute(
+                            "update agent_launch set not_before = now() + make_interval(secs => %s) where launch_id = %s",
+                            (BUSY_DELAY_SECONDS, row["launch_id"]),
+                        )
+                        again = True
+                        continue
                     except HTTPException as exc:
                         _fail_launch(conn, row, str(exc.detail))
-                        failed_any = True
+                        again = True
                         continue
                     conn.execute(
                         """update agent_launch set status = 'claimed', claimed_at = now(), attempts = attempts + 1, task_id = %s
@@ -533,7 +558,7 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                     )
                     out.append(_run_spec(row, task["task_id"]))
                     room -= 1
-                if not failed_any:
+                if not again:
                     break
         return out
 
@@ -572,10 +597,13 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
 
     @router.post("/v1/launches/{launch_id}/failed")
     def launch_failed(launch_id: str, body: LaunchFailedIn, _=AgentsCaller) -> dict:
-        """The agents service couldn't start the workflow: try again a little later, then give up."""
+        """The agents service couldn't start the workflow: try again later, and give up only after a day, or soon when
+        it was refused rather than unreachable."""
         with db.tx() as conn:
             row = conn.execute(
-                "select * from agent_launch where launch_id = %s and status = 'claimed' for update", (launch_id,)
+                """select *, created_at < now() - make_interval(secs => %s) as too_old
+                   from agent_launch where launch_id = %s and status = 'claimed' for update""",
+                (START_WINDOW_SECONDS, launch_id),
             ).fetchone()
             if not row:
                 return {"ok": False, "retry": False}
@@ -594,14 +622,20 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                 "update task set purpose = 'unstarted', status = 'failed', ended_at = now() where task_id = %s and status = 'running'",
                 (row["task_id"],),
             )
-            if row["attempts"] >= MAX_ATTEMPTS:
+            quick = body.refused or row["purpose"] == "chat"  # someone is waiting for the answer to a question
+            if row["too_old"] or (quick and row["attempts"] >= MAX_ATTEMPTS):
                 _fail_launch(conn, row, body.error)
                 return {"ok": True, "retry": False}
             conn.execute(
                 """update agent_launch set status = 'queued', claimed_at = null, error = %s,
                           not_before = now() + make_interval(secs => %s) where launch_id = %s""",
-                (body.error[:500], 15 * row["attempts"], launch_id),
+                (body.error[:500], min(MAX_START_DELAY_SECONDS, 15 * row["attempts"]), launch_id),
             )
+            if row["purpose"] == "workflow":  # the next claim takes only a run that is still waiting
+                conn.execute(
+                    "update workflow_run set status = 'queued', task_id = null where run_id = %s and status = 'running'",
+                    (row["purpose_ref"],),
+                )
         return {"ok": True, "retry": True}
 
     @router.post("/v1/tasks/{task_id}/result")

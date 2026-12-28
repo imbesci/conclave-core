@@ -241,14 +241,30 @@ def test_groups_are_limited_and_people_outside_the_room_cannot_run(apps, world, 
     assert o.status == "failed" and "not in this space" in o.error
 
 
-def test_a_run_that_could_not_start_is_retried_then_given_up(apps, world, tx, handled):
+def _fails_to_start(s, f, launch: str, **body) -> bool:
+    f.sql("update agent_launch set not_before = now() where launch_id = %s", launch)
+    assert launch in [c["launch_id"] for c in _claim_all(s)]
+    return ok(s.post(f"/v1/launches/{launch}/failed", json=body))["retry"]
+
+
+def test_a_run_waits_out_an_outage_and_is_given_up_after_a_day(apps, world, tx, handled):
     s, f = apps["session"], world["f"]
     launch = _enqueue(tx, world, "flaky")
-    for attempt in range(3):
-        f.sql("update agent_launch set not_before = now() where launch_id = %s", launch)
-        assert launch in [c["launch_id"] for c in _claim_all(s)]
-        assert ok(s.post(f"/v1/launches/{launch}/failed", json={"error": "temporal is down"}))["retry"] is (attempt < 2)
+    for _ in range(25):
+        assert _fails_to_start(s, f, launch, error="temporal is down") is True
+    (row,) = f.sql("select status, not_before - now() as wait from agent_launch where launch_id = %s", launch)
+    assert row["status"] == "queued" and 290 < row["wait"].total_seconds() <= 300
+    assert not [o for o in handled if o.purpose_ref == "flaky"]
+    f.sql("update agent_launch set created_at = now() - interval '25 hours' where launch_id = %s", launch)
+    assert _fails_to_start(s, f, launch, error="temporal is down") is False
     assert [o.error for o in handled if o.purpose_ref == "flaky"] == ["temporal is down"]
+
+
+def test_a_run_that_is_refused_is_given_up_soon(apps, world, tx, handled):
+    s, f = apps["session"], world["f"]
+    launch = _enqueue(tx, world, "refused")
+    assert [_fails_to_start(s, f, launch, error="too large", refused=True) for _ in range(3)] == [True, True, False]
+    assert [o.error for o in handled if o.purpose_ref == "refused"] == ["too large"]
 
 
 def test_a_generated_file_keeps_its_sources_labels_and_becomes_the_next_version(apps, tx, world):

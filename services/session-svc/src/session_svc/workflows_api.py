@@ -185,6 +185,19 @@ def _replace_triggers(conn, workflow_id: str, specs: list[dict[str, Any]]) -> li
     return inserted
 
 
+def _restart_schedules(conn, workflow_id: str) -> None:
+    """Count each schedule from now: what came due while the workflow was paused is not made up for on resuming."""
+    now = datetime.now(UTC)
+    for t in conn.execute(
+        "select trigger_id, cron_expr, timezone from workflow_trigger where workflow_id = %s and kind = 'cron' and cron_expr is not null",
+        (workflow_id,),
+    ).fetchall():
+        conn.execute(
+            "update workflow_trigger set next_run_at = %s, updated_at = now() where trigger_id = %s",
+            (next_cron_time(t["cron_expr"], t["timezone"] or "America/New_York", after=now, raise_if_none=False), t["trigger_id"]),
+        )
+
+
 def _can_view_workflow(conn, wf: dict, viewer: str) -> bool:
     if wf["scope"] == "template":
         if not wf.get("division_id"):
@@ -707,8 +720,15 @@ def build_workflows_router(db: Database) -> APIRouter:
                     "update workflow_run set status = 'cancelled', completed_at = now() where workflow_id = %s and status in ('queued', 'running')",
                     (workflow_id,),
                 )
+                conn.execute(
+                    """delete from workflow_trigger_batch b using workflow_trigger t
+                       where t.trigger_id = b.trigger_id and t.workflow_id = %s""",
+                    (workflow_id,),
+                )
             if trig_specs is not None:
                 _replace_triggers(conn, workflow_id, trig_specs)
+            elif body.enabled and not wf["enabled"]:
+                _restart_schedules(conn, workflow_id)
             return _hydrate_workflows(conn, [row], viewer=body.actor)[0]
 
     @router.delete("/v1/workflows/{workflow_id}")
