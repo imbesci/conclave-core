@@ -495,7 +495,7 @@ _SAFE_FIELDS: dict[str, frozenset[str]] = {
     }),
     "calculator_def": frozenset({
         "calc_id", "scope", "space_id", "group_id", "division_id", "created_epoch", "label_ids",
-        "agent_discoverable", "status", "active_version", "origin_calc_id", "is_builtin",
+        "agent_discoverable", "required_for", "status", "active_version", "origin_calc_id", "is_builtin",
         "created_by", "updated_by", "created_at", "updated_at",
     }),
     "calculator_def_version": frozenset({
@@ -505,7 +505,7 @@ _SAFE_FIELDS: dict[str, frozenset[str]] = {
     "calculator_promotion_request": frozenset({
         "request_id", "request_kind", "source_calc_id", "source_version", "target_scope",
         "target_space_id", "target_group_id", "target_division_id", "target_slug", "target_calc_id",
-        "desired_agent_discoverable", "document_sha256", "requested_by", "workflow_id",
+        "desired_agent_discoverable", "desired_required_for", "document_sha256", "requested_by", "workflow_id",
         "current_stage", "allow_self_approve", "reminder_hours", "ttl_hours", "status",
         "applied_calc_id", "applied_version", "applied_at", "created_at", "updated_at",
     }),

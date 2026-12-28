@@ -437,7 +437,10 @@ def push(w, monkeypatch):
 
             self.seen.clear()
             w.settle()
-            w.job("notification-fanout")
+            # One run hands out 200 at most, oldest first, and other tests leave theirs behind.
+            waiting = w.sql("select count(*)::int as n from notification where fanned_out_at is null")[0]["n"]
+            for _ in range(waiting // 200 + 1):
+                w.job("notification-fanout")
             w.job("notification-send")
             wait_for_sends()
             return [self.open(body) for _, _, body in self.seen]

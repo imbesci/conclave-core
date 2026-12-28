@@ -87,3 +87,17 @@ print(base64.urlsafe_b64encode(k).rstrip(b'=').decode())"
 ```
 
 Changing it later silently ends every browser's subscription; people have to switch push on again.
+
+## Required calculators
+
+An approved shared calculator can be the firm's required way to work out named figures, such as "Net IRR"
+(`calculator_def.required_for`). Adding a name needs an approved promotion request; a manager can take one out at once.
+
+- Agents are told the rule in every mode. `POST /v1/tasks/{id}/calculators/check` tells the agents service which required
+  figures a finished answer states without a matching run, and the answer goes back once.
+- When the answer is posted, `house_calculators.py` checks it again and adds `calculations` (what it rests on) and
+  `house_figures` (what no calculator backs) to the message. The answer itself is never changed or held back.
+- `calculation_run` keeps every run: inputs, which of them were example values, and results.
+
+The check reads prose and stays quiet when unsure. It covers the text of an answer, not the files attached to it, and
+figures that are numbers, not yes/no or dates.

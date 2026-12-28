@@ -487,9 +487,10 @@ def visible_library_for_task(
     ).fetchall()
 
     # Deduplicate by slug in scope priority order (personal > space > group > division > global).
+    # One that is required for a figure goes first, so that a copy with its slug can't take its place.
     seen_slugs: set[str] = set()
     out: list[dict[str, Any]] = []
-    for r in rows:
+    for r in sorted(rows, key=lambda r: not (r["required_for"] and r["agent_discoverable"])):
         if r["slug"] not in seen_slugs:
             seen_slugs.add(r["slug"])
             out.append(dict(r))
@@ -671,7 +672,7 @@ def summarize_calculator_diff(
     """Structured semantic diff between two normalized calculator documents & metadata (for promotion review)."""
     meta_changed: list[dict[str, Any]] = []
     if old_meta is not None and new_meta is not None:
-        for field in ("title", "description", "when_to_use", "category", "tags", "agent_discoverable"):
+        for field in ("title", "description", "when_to_use", "category", "tags", "agent_discoverable", "required_for"):
             if old_meta.get(field) != new_meta.get(field):
                 meta_changed.append({"field": field, "before": old_meta.get(field), "after": new_meta.get(field)})
 
@@ -890,6 +891,8 @@ def notify_promotion_stage_in_tx(
         scope_desc = f"group {req_row['target_group_id']}"
     title = f"{prefix}Calculator approval needed: {req_row['title']}"
     disc_note = " (agent-discoverable)" if req_row.get("desired_agent_discoverable") else ""
+    if req_row.get("desired_required_for"):
+        disc_note += f", and to require it for {', '.join(req_row['desired_required_for'])}"
     body = f"{req_row['requested_by']} requested to {req_row['request_kind']} '{req_row['title']}' to {scope_desc}{disc_note}."
     if req_row.get("rationale"):
         body += f" Rationale: {req_row['rationale']}"
@@ -1020,6 +1023,7 @@ def apply_calculator_promotion_in_tx(
                 """
                 update calculator_def
                 set agent_discoverable = %s,
+                    required_for = %s,
                     when_to_use = case when %s <> '' then %s else when_to_use end,
                     updated_by = %s,
                     updated_at = now()
@@ -1027,6 +1031,7 @@ def apply_calculator_promotion_in_tx(
                 """,
                 (
                     bool(cur["desired_agent_discoverable"]),
+                    list(cur["desired_required_for"] or []),
                     cur.get("when_to_use") or "",
                     cur.get("when_to_use") or "",
                     actor,
@@ -1070,6 +1075,7 @@ def apply_calculator_promotion_in_tx(
                     category = %s,
                     tags = %s,
                     agent_discoverable = %s,
+                    required_for = %s,
                     active_version = %s,
                     created_epoch = case when scope = 'space' then greatest(created_epoch, %s) else created_epoch end,
                     updated_by = %s,
@@ -1083,6 +1089,7 @@ def apply_calculator_promotion_in_tx(
                     cur.get("category") or "Custom",
                     list(cur.get("tags") or []),
                     bool(cur["desired_agent_discoverable"]),
+                    list(cur["desired_required_for"] or []),
                     applied_version,
                     space_epoch,
                     actor,
@@ -1097,10 +1104,10 @@ def apply_calculator_promotion_in_tx(
                 insert into calculator_def (
                   calc_id, slug, scope, space_id, group_id, division_id, created_epoch,
                   title, description, when_to_use, category, tags,
-                  agent_discoverable, status, active_version, origin_calc_id,
+                  agent_discoverable, required_for, status, active_version, origin_calc_id,
                   is_builtin, created_by, updated_by
                 )
-                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'active', 1, %s, false, %s, %s)
+                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'active', 1, %s, false, %s, %s)
                 """,
                 (
                     applied_calc_id,
@@ -1116,6 +1123,7 @@ def apply_calculator_promotion_in_tx(
                     cur.get("category") or "Custom",
                     list(cur.get("tags") or []),
                     bool(cur["desired_agent_discoverable"]),
+                    list(cur["desired_required_for"] or []),
                     cur["source_calc_id"],
                     cur["requested_by"],
                     actor,

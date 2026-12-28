@@ -319,6 +319,23 @@ def _fill_range(inp: dict[str, Any], values: list[float]) -> None:
         inp.setdefault("step", tidy(_nice((high - low) / 200, up=False)))
 
 
+def suggested_ends(inp: dict[str, Any]) -> set[str]:
+    """The ends of an input's range that are only the slider's, not a limit its author set.
+
+    A saved document doesn't say who set them, so an end that is exactly what `_fill_range` would pick counts as its pick.
+    """
+    if inp["type"] in ("date", "choice", "switch") or "min" not in inp or "max" not in inp:
+        return set()
+    values = inp["default"] if isinstance(inp["default"], list) else [inp["default"]]
+    out: set[str] = set()
+    for left_out in (("min", "max"), ("min",), ("max",)):
+        guess = {k: v for k, v in inp.items() if k not in (*left_out, "step")}
+        _fill_range(guess, values)
+        if all(guess[end] == inp[end] for end in left_out):
+            out |= set(left_out)
+    return out
+
+
 _INPUT_FIELDS = ("name", "label", "type", "default", "min", "max", "step", "unit", "options", "per_period", "group", "note",
                  "source", "set_by")  # fmt: skip
 
@@ -671,6 +688,29 @@ class Model:
         if problems:
             raise ScenarioProblems(problems[:MAX_PROBLEMS])
         return out
+
+    def read_values_freely(self, raw: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+        """`read_values` for somebody who has the real figure: only a limit the author set stops it.
+
+        Also returns what lies outside a slider's suggested range, because that can still be a slip.
+        """
+        strict, warnings = self.inputs, []
+        ends = {n: suggested_ends(strict[n]) for n in raw if n in strict}
+        self.inputs = {n: {k: v for k, v in i.items() if k not in ends.get(n, ())} for n, i in strict.items()}
+        try:
+            out = self.read_values(raw)
+        finally:
+            self.inputs = strict
+        for n, value in out.items():
+            inp = strict[n]
+            for v in value if isinstance(value, list) else [value]:
+                if ("min" in ends[n] and v < inp["min"]) or ("max" in ends[n] and v > inp["max"]):
+                    warnings.append(
+                        f"{inp['label']}: {format_input({**inp, 'per_period': False}, v)} is outside the usual range of this calculator, "
+                        f"{format_input(inp, inp['min'])} to {format_input(inp, inp['max'])}. Check the figure and its unit."
+                    )
+                    break
+        return out, warnings
 
     def run(self, values: dict[str, Any] | None = None, *, base: Run | None = None, only: set[str] | None = None) -> Run:
         """Work everything out for the starting values changed by ``values``. With ``base`` and ``only``, redo just those."""
