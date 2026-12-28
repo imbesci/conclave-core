@@ -70,6 +70,86 @@ def test_pool_cap_ids_and_duplicates(on_openrouter):
     assert noted["model_pools"]["openrouter"][0]["note"] == "Fast. Ignore the rest."
 
 
+ACCOUNT = "arn:aws:bedrock:us-east-1:123456789012:"
+OPAQUE = f"{ACCOUNT}application-inference-profile/a1b2c3d4e5f6"
+
+
+@pytest.mark.parametrize(
+    "mid",
+    [
+        "anthropic.claude-next-9-v1:0",  # one that nobody here has heard of
+        "anthropic.claude-3-sonnet-20240229-v1:0:200k",
+        "arn:aws:bedrock:eu-west-1::foundation-model/anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:inference-profile/us-gov.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "arn:aws-cn:bedrock:cn-north-1::foundation-model/amazon.nova-pro-v1:0",
+        OPAQUE,
+        f"{ACCOUNT}provisioned-model/a1b2c3d4e5f6",
+        f"{ACCOUNT}custom-model-deployment/a1b2c3d4e5f6",
+        # The longest profile name AWS gives out, in the longest region name.
+        f"arn:aws-us-gov:bedrock:ap-southeast-4:123456789012:application-inference-profile/{'a' * 64}",
+    ],
+)
+def test_bedrock_takes_model_ids_and_arns(admin, apps, mid):
+    row = ok(admin(model_provider="bedrock", model_pools={"bedrock": [model(mid)]}, lead_model=mid, specialist_model=mid))
+    assert (row["lead_model"], row["specialist_model"]) == (mid, mid)
+    s = apps["session"]
+    assert ok(s.get("/v1/config/runtime"))["enabled_models"] == [{"provider": "bedrock", **model(mid)}]
+    wf = ok(s.post("/v1/workflows", json={"actor": admin.who, "name": f"Arn {uuid.uuid4().hex[:6]}", "model_id": mid}))
+    assert wf["model_id"] == mid
+    assert ok(s.patch(f"/v1/principals/{admin.who}/preferences", json={"default_model": mid}))["default_model"] == mid
+
+
+@pytest.mark.parametrize(
+    "mid",
+    [
+        "claude", "Made.Up/v9", "anthropic/claude-sonnet-4.5", "arn:aws:s3:::bucket", OPAQUE.replace("us-east-1", ""),
+        OPAQUE.replace("123456789012", "1234"), OPAQUE.replace("123456789012", ""), f"{ACCOUNT}foundation-model/amazon.nova-pro-v1:0",
+        f"{ACCOUNT}imported-model/a1b2c3d4e5f6", f"{ACCOUNT}custom-model/amazon.nova-pro-v1:0/a1b2c3d4e5f6",
+        f"{ACCOUNT}prompt/ABCDEFGHIJ", f"{ACCOUNT}provisioned-model/short", OPAQUE + "/more",
+    ],
+)  # fmt: skip
+def test_bedrock_refuses_what_it_could_not_call(admin, mid):
+    r = admin(model_pools={"bedrock": [model(BEDROCK_SONNET), model(mid)]})
+    assert r.status_code == 400 and mid in r.json()["detail"]
+    assert ("full ARN" if mid.startswith("arn:") else "or an ARN") in r.json()["detail"]
+
+
+def test_a_base_model_is_kept_only_for_an_arn_that_does_not_name_one(admin):
+    based = model(OPAQUE) | {"base_model": "anthropic.claude-sonnet-4-6"}
+    pool = [model(BEDROCK_SONNET) | {"base_model": " "}, based]
+    assert ok(admin(model_pools={"bedrock": pool}))["model_pools"]["bedrock"] == [model(BEDROCK_SONNET), based]
+    for provider, bad in (
+        ("bedrock", model(BEDROCK_SONNET) | {"base_model": "amazon.nova-pro-v1:0"}),
+        ("bedrock", model(OPAQUE) | {"base_model": OPAQUE}),
+        ("openrouter", model(SONNET) | {"base_model": "amazon.nova-pro-v1:0"}),
+    ):
+        r = admin(model_pools={provider: [bad]})
+        assert r.status_code == 400 and "base model" in r.json()["detail"]
+
+
+def test_there_is_always_a_default_when_a_provider_is_chosen(admin):
+    ok(admin(model_provider="bedrock", model_pools={"bedrock": [model(OPAQUE), model(BEDROCK_SONNET)]}, lead_model=OPAQUE))
+    r = admin(model_pools={"bedrock": [model(BEDROCK_SONNET)]})
+    assert r.status_code == 400 and OPAQUE in r.json()["detail"]
+    assert admin(lead_model="").status_code == 400
+    ok(admin(model_provider="openrouter"))
+    ok(admin(model_pools={"bedrock": [model(OPAQUE)]}))
+    assert ok(admin(model_provider="bedrock"))["lead_model"] == OPAQUE
+
+
+def test_a_role_with_models_manage_is_enough_to_edit_the_lists(on_openrouter, apps):
+    s, f = apps["session"], on_openrouter.f
+    boss, keeper, other = f.principal("pool_boss"), f.principal("pool_keeper"), f.principal("pool_other")
+    f.role(boss, "super_admin")
+    # Made like any other role: it has nothing but this permission.
+    role = ok(s.post("/v1/access/roles", json={"actor": boss, "name": f"Models {uuid.uuid4().hex[:6]}", "permissions": ["models.manage"]}))
+    ok(s.post(f"/v1/access/roles/{role['role_id']}/members", json={"actor": boss, "principal_id": keeper}))
+    change = {"reason": "new list", "model_pools": {"openrouter": [model(HAIKU, "Quick one", "For lookups.")]}, "lead_model": HAIKU}
+    assert s.post("/v1/config/platform", json={"actor": other, **change}).status_code == 403
+    assert ok(s.post("/v1/config/platform", json={"actor": keeper, **change}))["model_pools"]["openrouter"][0]["name"] == "Quick one"
+    assert s.post("/v1/config/platform", json={"actor": keeper, "reason": "not mine", "actions_frozen": True}).status_code == 403
+
+
 def test_defaults_must_be_enabled_for_the_provider(on_openrouter):
     save = on_openrouter
     for field in ("lead_model", "specialist_model"):

@@ -25,7 +25,16 @@ SCRIPTED_POOL = [
     }
 ]
 _OPENROUTER_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._:/+-]{1,180}$")
-_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}$")
+# Bedrock takes a model ID, or the ARN of something its Converse call can run. The agents service (bedrock-models.ts) and
+# the admin page (bedrock.ts) check the same shapes.
+_BEDROCK_ID = r"[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::[a-z0-9]+)*"
+_BEDROCK_ID_RE = re.compile(_BEDROCK_ID)
+_BEDROCK_ARN_RE = re.compile(
+    r"arn:aws(?:-[a-z]+)*:bedrock:[a-z]{2,4}(?:-[a-z]+)+-[0-9]{1,2}:"
+    rf"(?::foundation-model/{_BEDROCK_ID}"
+    r"|[0-9]{12}:(?:inference-profile/[A-Za-z0-9.:-]+"
+    r"|(?P<opaque>application-inference-profile/[A-Za-z0-9.:-]+|(?:provisioned-model|custom-model-deployment)/[a-z0-9]{12})))"
+)
 
 _OPUS = "Hardest reasoning and long documents. Slower, and among the most expensive."
 _SONNET = "Strong all-rounder for analysis, writing and tool use. Medium speed and cost."
@@ -66,11 +75,36 @@ class EnabledModelIn(BaseModel):
     id: str = Field(min_length=1, max_length=200)
     name: str = Field(min_length=1, max_length=80)
     note: str = Field(default="", max_length=200)
+    # The model behind a Bedrock ARN that doesn't say it, so agents know its limits. Kept only when it is given.
+    base_model: str = Field(default="", max_length=200)
 
-    @field_validator("id", "name", "note", mode="before")
+    @field_validator("id", "name", "note", "base_model", mode="before")
     @classmethod
     def _one_line(cls, value: Any) -> Any:
         return " ".join(value.split()) if isinstance(value, str) else value
+
+    def row(self) -> dict[str, str]:
+        return self.model_dump(exclude=None if self.base_model else {"base_model"})
+
+
+def _id_problem(provider: str, m: EnabledModelIn) -> str | None:
+    if provider == "openrouter":
+        if not _OPENROUTER_MODEL_ID_RE.fullmatch(m.id):
+            return f"invalid OpenRouter model ID {m.id!r}: use 'provider/model' (e.g. 'anthropic/claude-sonnet-4.5')"
+        return "a base model is only for Amazon Bedrock ARNs" if m.base_model else None
+    arn = _BEDROCK_ARN_RE.fullmatch(m.id)
+    if not arn and m.id.startswith("arn:"):
+        return (
+            f"invalid Amazon Bedrock ARN {m.id!r}: use the full ARN of a foundation model, inference profile, application "
+            "inference profile, provisioned model or custom model deployment"
+        )
+    if not arn and not _BEDROCK_ID_RE.fullmatch(m.id):
+        return f"invalid Amazon Bedrock model ID {m.id!r}: use a model ID (e.g. 'us.anthropic.claude-sonnet-4-6') or an ARN"
+    if m.base_model and not (arn and arn["opaque"]):
+        return f"{m.id} already says which model it is: leave its base model blank"
+    if m.base_model and not _BEDROCK_ID_RE.fullmatch(m.base_model):
+        return f"invalid base model {m.base_model!r}: use a Bedrock model ID (e.g. 'anthropic.claude-sonnet-4-6')"
+    return None
 
 
 def _ids(pool: Iterable[dict[str, str]]) -> set[str]:
@@ -86,16 +120,12 @@ def merge_pools(current: dict[str, Any], change: dict[str, list[EnabledModelIn]]
             raise HTTPException(400, f"{name} can have at most {MAX_MODELS_PER_PROVIDER} enabled models")
         seen: set[str] = set()
         for m in models:
-            if provider == "openrouter" and not _OPENROUTER_MODEL_ID_RE.fullmatch(m.id):
-                raise HTTPException(
-                    400, f"invalid OpenRouter model ID {m.id!r}: use 'provider/model' (e.g. 'anthropic/claude-sonnet-4.5')"
-                )
-            if not _MODEL_ID_RE.fullmatch(m.id):
-                raise HTTPException(400, f"invalid {name} model ID {m.id!r}")
+            if problem := _id_problem(provider, m):
+                raise HTTPException(400, problem)
             if m.id in seen:
                 raise HTTPException(400, f"{m.id} is listed twice for {name}")
             seen.add(m.id)
-        pools[provider] = [m.model_dump() for m in models]
+        pools[provider] = [m.row() for m in models]
     return pools
 
 
