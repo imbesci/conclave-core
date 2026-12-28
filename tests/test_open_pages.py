@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 
@@ -212,6 +213,22 @@ def test_an_open_room_is_loaded_again_when_its_viewer_may_see_more_of_it(world, 
     assert took < 2
 
 
+def test_something_with_a_label_newer_than_the_last_check_is_held_back_only_for_a_moment(world, running):
+    from session_svc import realtime_api
+
+    cf = world["cf"]
+
+    def act():
+        label = cf.label(any_of=[world["group"], cf.group("brand-new")])
+        ev = {"type": "space_event", "kind": "message", "space_id": world["room"], "epoch": 1, "_vis_epoch": 1, "_vis_labels": [label]}
+        cf.sql("select pg_notify('conclave_live', %s)", json.dumps(ev))
+
+    listen(
+        realtime_api.build_realtime_router, "/v1/spaces/{space_id}/live-stream", act, '"kind": "message"',
+        seconds=4, space_id=world["room"], viewer=world["bob"],
+    )  # fmt: skip
+
+
 def test_the_list_of_rooms_is_told_when_a_run_starts_and_ends(world, running):
     from session_svc.notifications_api import build_notifications_router
 
@@ -222,6 +239,10 @@ def test_the_list_of_rooms_is_told_when_a_run_starts_and_ends(world, running):
         lambda: cf.sql("update task set status = 'done' where task_id = %s", task["task_id"]),
         lambda: cf.sql("update space set name = 'Renamed' where space_id = %s", world["room"]),
         lambda: cf.space(world["ann"], [world["bob"]]),
+        lambda: cf.space(world["ann"], kind="division", name="One bob may join", admission=[[world["group"]]]),
+        lambda: cf.sql("update principal set barrier = 'private' where principal_id = %s", world["bob"]),
+        lambda: task.update(cf.task(world["room"], world["ann"])),
+        lambda: cf.sql("update task set purpose = 'unstarted', status = 'failed' where task_id = %s", task["task_id"]),
     ):
         listen(build_notifications_router, path, act, '"rooms"', seconds=4, viewer=world["bob"])
 

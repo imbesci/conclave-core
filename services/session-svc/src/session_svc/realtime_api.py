@@ -88,7 +88,8 @@ def build_realtime_router(db: Database) -> APIRouter:
                 every_seconds=body.every_seconds,
                 conn=conn,
             )
-        return {"ok": True, "viewers": hub.active_presence(space_id)}
+        # What it goes by: a page that is told nothing here, by an older version, has to report every 15 seconds.
+        return {"ok": True, "viewers": hub.active_presence(space_id), "every_seconds": body.every_seconds}
 
     @router.post("/v1/spaces/{space_id}/typing")
     def update_space_typing(space_id: str, body: TypingIn, _=EdgeOrCoreCaller) -> dict:
@@ -288,12 +289,13 @@ def build_realtime_router(db: Database) -> APIRouter:
             unwake = watch.wake(viewer, q)
 
             sees_other_things = False
+            unsure = False  # something was held back for a label that may be newer than the last check
 
             async def _look_again() -> bool:
-                nonlocal cur_min_epoch, cur_mine, last_check, sees_other_things
+                nonlocal cur_min_epoch, cur_mine, last_check, sees_other_things, unsure
                 began, before = time.monotonic(), (cur_min_epoch, cur_mine)
                 ok, cur_min_epoch, cur_mine = await asyncio.to_thread(_still_member)
-                last_check = began
+                last_check, unsure = began, False
                 sees_other_things = sees_other_things or (cur_min_epoch, cur_mine) != before
                 return ok
 
@@ -304,7 +306,10 @@ def build_realtime_router(db: Database) -> APIRouter:
                     yield f"data: {json.dumps({'type': 'presence', 'space_id': space_id, 'viewers': initial_presence}, separators=(',', ':'))}\n\n"
                 while True:
                     # Membership, wall-crossings, active flag and entitlements, before anything is sent (M7/H1/C3).
-                    if watch.due(viewer, last_check, alone_every=check_interval, backstop=anyway_after) and not await _look_again():
+                    if (
+                        watch.due(viewer, last_check, alone_every=check_interval, backstop=anyway_after)
+                        or (unsure and time.monotonic() - last_check >= check_interval)
+                    ) and not await _look_again():
                         yield f"data: {json.dumps({'type': 'revoked', 'space_id': space_id})}\n\n"
                         return
                     if sees_other_things:  # more or less of the same room, which the page has to load again
@@ -347,8 +352,10 @@ def build_realtime_router(db: Database) -> APIRouter:
                         yield f"data: {json.dumps(out_ev, separators=(',', ':'))}\n\n"
                         continue
                     vis = _entry_visible(ev, cur_min_epoch, cur_mine)
-                    if vis is False and ev.get("_vis_labels") and time.monotonic() - last_check >= check_interval:
+                    if vis is False and ev.get("_vis_labels"):
                         # Perhaps a label made since the last look. That changes nobody's access, so nobody tells us.
+                        unsure = True
+                    if unsure and not vis and time.monotonic() - last_check >= check_interval:
                         if not await _look_again():
                             yield f"data: {json.dumps({'type': 'revoked', 'space_id': space_id})}\n\n"
                             return

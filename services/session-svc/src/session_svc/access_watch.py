@@ -22,7 +22,7 @@ from .jobs import periodic
 log = logging.getLogger("conclave.session.access")
 
 POLL_SECONDS = 1.0
-FRESH_SECONDS = 3.0  # without a good read for this long, streams ask for themselves
+FRESH_SECONDS = 2.0  # without a good read for this long, streams ask for themselves
 BACKSTOP_SECONDS = 300.0  # and now and then they ask in any case
 KEEP_SECONDS = 600.0
 KEPT_ROWS = "1 hour"  # far longer than any copy can go without reading and still trust what it read before
@@ -142,6 +142,7 @@ class AccessWatch:
                 with conn_factory() as conn:
                     conn.autocommit = True
                     conn.execute("set statement_timeout = '5s'")
+                    self._last = None  # perhaps another server by now, whose transactions say nothing about the last one's
                     while not self._stop.is_set():
                         self.read(conn)
                         wait = POLL_SECONDS

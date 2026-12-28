@@ -26,7 +26,7 @@ from . import (
     notify_events,  # noqa: F401 - registers the event consumer
     webpush,
 )
-from .access_watch import backstop, watch
+from .access_watch import WAKE, backstop, watch
 from .bridge import approval_outcome
 from .brief import build_brief
 from .chat_api import build_chat_router, connection_summary
@@ -278,7 +278,7 @@ def build_notifications_router(db: Database) -> APIRouter:
         def _visible_what(ev: dict, floors: dict[str, int], permitted: frozenset[int]) -> str:
             sid = str(ev.get("space_id") or "")
             if sid == GLOBAL_FEATURES_CHANNEL:
-                return "features"
+                return "rooms" if ev.get("kind") == "joinable" else "features"
             if sid and not sid.startswith("user:"):
                 floor = floors.get(sid)
                 if floor is None:
@@ -300,6 +300,7 @@ def build_notifications_router(db: Database) -> APIRouter:
 
         async def _gen():
             check_every, keepalive_every = 5.0, 10.0
+            unsure = False  # something was held back for a label that may be newer than the last check
             last_check, last_sent, anyway_after = checked_at, clock.monotonic(), backstop()
             unwake = watch.wake(viewer, q)
             try:
@@ -316,15 +317,15 @@ def build_notifications_router(db: Database) -> APIRouter:
                     what = {_visible_what(ev, floors_now[0], permitted_now[0]) for ev in evs}
                     now = clock.monotonic()
                     # A label made since the last look changes nobody's access, so nobody tells us.
-                    unknown = any(ev.get("_vis_labels") and not label_set_readable(ev["_vis_labels"], permitted_now[0]) for ev in evs)
+                    unsure = unsure or any(ev.get("_vis_labels") and not label_set_readable(ev["_vis_labels"], permitted_now[0]) for ev in evs)
                     if (
                         watch.due(viewer, last_check, alone_every=check_every, backstop=anyway_after)
                         or ("rooms" in what and not watch.fresh())
-                        or (unknown and now - last_check >= check_every)
+                        or (unsure and now - last_check >= check_every)
                     ):
                         began = clock.monotonic()
                         wanted = await asyncio.to_thread(_rooms)
-                        last_check = began
+                        last_check, unsure = began, False
                         if wanted is None:
                             yield 'data: {"type":"revoked"}\n\n'
                             return
@@ -575,6 +576,8 @@ ROOM_KINDS = frozenset({"message", "epoch", "epoch_rotated", "question", "run", 
 
 
 def _what(ev: dict) -> str:
+    if ev is WAKE:
+        return "rooms"  # which rooms one may join also goes by one's groups, barrier and wall-crossings
     """Which part of the page to refresh. '' for changes that touch no badge."""
     kind = str(ev.get("kind") or "")
     sid = str(ev.get("space_id") or "")

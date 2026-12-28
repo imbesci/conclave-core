@@ -1,6 +1,9 @@
 -- An open page used to ask again and again whether anything had changed: whether its viewer still has access (every 2
 -- seconds) and what the list of rooms looks like (every 5). Now the database says when something did.
 
+-- Rather fail and be run again than hold up everybody's writes behind a transaction that has long been open.
+set local lock_timeout = '10s';
+
 -- ------------------------------------------------------------------ who may see what
 -- One row for each change to what a person may see, written by triggers so that no code path can forget it. Each
 -- session-svc copy reads what is new once a second (session_svc.access_watch) for all the live streams it serves.
@@ -64,7 +67,10 @@ declare
   ev     jsonb;
   kind   text := 'run';
 begin
-  if tg_table_name = 'space' then
+  if tg_table_name = 'space' and tg_argv[0] = 'joinable' then
+    -- Who may join isn't worked out here: everybody's list is loaded again. That says nothing about the room.
+    ev := jsonb_build_object('type', 'space_event', 'kind', 'joinable', 'space_id', 'global:features');
+  elsif tg_table_name = 'space' then
     ev := jsonb_build_object('type', 'space_event', 'kind', 'room', 'space_id', new.space_id, 'epoch', new.current_epoch);
   else
     if tg_table_name = 'approval' then
@@ -93,7 +99,7 @@ create trigger trg_rooms_task_started after insert on task
   for each row when (new.parent_task_id is null and new.purpose = 'chat') execute function conclave_tell_rooms();
 drop trigger if exists trg_rooms_task_ended on task;
 create trigger trg_rooms_task_ended after update of status on task
-  for each row when (new.parent_task_id is null and new.purpose = 'chat' and old.status is distinct from new.status)
+  for each row when (new.parent_task_id is null and 'chat' in (old.purpose, new.purpose) and old.status is distinct from new.status)
   execute function conclave_tell_rooms();
 drop trigger if exists trg_rooms_approval_asked on approval;
 create trigger trg_rooms_approval_asked after insert on approval
@@ -107,6 +113,17 @@ create trigger trg_rooms_space after update on space
   for each row when (old.name is distinct from new.name or old.archived_at is distinct from new.archived_at
                      or old.closed_by is distinct from new.closed_by or old.division_id is distinct from new.division_id)
   execute function conclave_tell_rooms();
+
+-- Division rooms are also listed for those who aren't in them but may join.
+drop trigger if exists trg_rooms_joinable_new on space;
+create trigger trg_rooms_joinable_new after insert on space
+  for each row when (new.kind = 'division') execute function conclave_tell_rooms('joinable');
+drop trigger if exists trg_rooms_joinable on space;
+create trigger trg_rooms_joinable after update on space
+  for each row when ('division' in (old.kind, new.kind)
+                     and (old.name, old.kind, old.division_id, old.archived_at, old.admission)
+                         is distinct from (new.name, new.kind, new.division_id, new.archived_at, new.admission))
+  execute function conclave_tell_rooms('joinable');
 
 do $$ begin
   if exists (select 1 from pg_roles where rolname = 'conclave_core') then

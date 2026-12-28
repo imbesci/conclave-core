@@ -27,6 +27,7 @@ from .config_common import (
     is_connector_write_tool,
     workflow_for_task,
 )
+from .jobs import periodic
 from .live import hub
 from .permissions import can, permission_scopes, require_permission
 
@@ -217,6 +218,12 @@ def expire_pending_approvals(
                returning approval_id"""
         ).fetchall()
     return [r["approval_id"] for r in rows]
+
+
+@periodic("expire-approvals", seconds=30)
+def _expire_overdue(conn) -> int:
+    """Also when nobody lists them, for open pages wait to be told."""
+    return len(expire_pending_approvals(conn))
 
 
 def _args_digest(args: dict[str, Any]) -> str:
