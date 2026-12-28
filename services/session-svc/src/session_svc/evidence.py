@@ -154,6 +154,22 @@ _LOSS_CLAUSE_RE = re.compile(
 _TABLE_RULE_LINE_RE = re.compile(r"^[ \t]*(?:\|[ \t]*)?:?-{2,}:?[ \t]*(?:\|[ \t]*:?-{2,}:?[ \t]*)*(?:\|[ \t]*)?$")
 
 
+# Rows and columns that a table's "$ in millions" is not about, whether or not its title says "except per share data".
+# "Gross margin", "employee costs" and "interest rate swaps" are amounts like any other.
+_UNSCALED_RE = re.compile(
+    r"(?<!\w)(?:[ed]ps|arpu|headcount|d[sip]o|dscr|ltv|moic|irr|cagr|ro[aei]|roic|roce|per[\s-](?:\w+[\s-])?(?:share|unit|employee|customer|user|store"
+    r"|day|barrel|tonne?|sq\w*|adr|ads)|number\s+of|no\.\s+of|\#\s+of|%|percent(?:age)?)(?!\w)"
+    r"|(?<!gross )(?<!contribution )\bmargins?\s*$|\b(?:ratio|leverage|coverage|multiple|rate|yield|churn|occupancy|utili[sz]ation"
+    r"|ftes?)s?\s*$|^(?:total\s+|average\s+|full-time\s+)?employees\s*$|^(?:basic|diluted)\s*$",
+    re.IGNORECASE,
+)
+
+
+def is_unscaled(label: str) -> bool:
+    """Whether a row or column holds something no table-wide scale applies to: EPS, headcount, a margin, a ratio."""
+    return bool(_UNSCALED_RE.search(re.sub(r"\s*\([^()]*\)\s*$", "", label.strip()) or label))
+
+
 def _is_table_rule_line(ln: str) -> bool:
     return "--" in ln and bool(_TABLE_RULE_LINE_RE.match(ln))
 
@@ -190,12 +206,26 @@ class TableRowContext:
     cells: tuple[str, ...] = ()
     col_index: int | None = None
     row_currencies: frozenset[str] = frozenset()  # named by the row's own label: "Revenue (€)"
+    own_unit: bool = False  # the row's label says its unit ("Revenue ($000)") or takes none ("EPS")
 
     def cell_header(self, col_index: int) -> HeaderContext:
         """Effective HeaderContext for column ``col_index``: an explicit column unit/scale overrides the table banner,
         and a currency in the row's label overrides both."""
         hdr = self._column_header(col_index)
+        if self.own_unit and (hdr.scales or not hdr.kinds):
+            hdr = HeaderContext(self.header.scales, self.header.kinds, hdr.currencies)
+        elif hdr.scales and self._column_unscaled(col_index):
+            hdr = replace(hdr, scales=hdr.scales & {_MINOR_SCALE})
         return replace(hdr, currencies=self.row_currencies) if self.row_currencies else hdr
+
+    def _column_unscaled(self, col_index: int) -> bool:
+        if not 0 <= col_index < len(self.columns):
+            return False
+        return not self.col_headers[col_index].scales and is_unscaled(self.columns[col_index])
+
+    def takes_outer_scale(self, col_index: int) -> bool:
+        """Whether a scale declared elsewhere for the whole sheet applies to this cell too."""
+        return not self.own_unit and not self._column_unscaled(col_index)
 
     def _column_header(self, col_index: int) -> HeaderContext:
         col_h = self.col_headers[col_index] if 0 <= col_index < len(self.col_headers) else HeaderContext()
@@ -472,7 +502,11 @@ def _parse_tables(text: str, extra_header: str = "") -> tuple[HeaderContext, lis
             c_texts = tuple(s[2] for s in spans)
             row_label = next((c for c in c_texts if c and re.search(r"[A-Za-z]", c)), c_texts[0] if c_texts else "")
             row_label_hdr = header_context(row_label)
-            eff_banner = table_banner.merge(row_label_hdr) if row_label_hdr else table_banner
+            eff_banner, own_unit = table_banner, bool(row_label_hdr.scales or row_label_hdr.kinds)
+            if own_unit:
+                eff_banner = replace(row_label_hdr, currencies=row_label_hdr.currencies or table_banner.currencies)
+            elif own_unit := bool(row_label) and is_unscaled(row_label):
+                eff_banner = replace(table_banner, scales=table_banner.scales & {_MINOR_SCALE})  # "EPS in pence" does apply
             row_cur = row_label_hdr.currencies
             if not row_cur and (ends := _LABEL_END_CUR_RE.search(row_label)):
                 row_cur = frozenset(_currencies_named(ends["cur"]))
@@ -481,7 +515,7 @@ def _parse_tables(text: str, extra_header: str = "") -> tuple[HeaderContext, lis
                     r_start,
                     r_end,
                     tuple(spans),
-                    TableRowContext(eff_banner, cols, col_hdrs, row_label, c_texts, row_currencies=row_cur),
+                    TableRowContext(eff_banner, cols, col_hdrs, row_label, c_texts, row_currencies=row_cur, own_unit=own_unit),
                     table_idx=t_idx,
                     table_start=t_start,
                 )
@@ -551,7 +585,7 @@ class TableIndex:
                     for col_idx, (cs, ce, _) in enumerate(r.spans):
                         if cs <= start and end <= ce:
                             h = r.ctx.cell_header(col_idx)
-                            return h.merge(context) if context else h
+                            return h.merge(context) if context and r.ctx.takes_outer_scale(col_idx) else h
                     return r.ctx.header.merge(context) if context else r.ctx.header
         return fallback
 

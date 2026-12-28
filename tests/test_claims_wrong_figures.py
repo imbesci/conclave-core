@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 from session_svc.claims import check_by_rule, ready, split_claims
-from session_svc.evidence import Source
+from session_svc.evidence import Source, is_unscaled
 
 
 def found(answer: str, text: str) -> str | None:
@@ -247,3 +247,59 @@ def test_a_quarterly_figure_does_not_confirm_the_year():
 )
 def test_the_whole_year_is_still_confirmed(answer, source):
     assert found(answer, source) == "supported"
+
+
+# ---------------------------------------------------------------- what a table's scale is about
+
+MILLIONS = "($ in millions)"
+
+
+@pytest.mark.parametrize(
+    ("answer", "source"),
+    [
+        ("Northwind's EPS was $344.2M in FY2024.", table("(in millions, except per share amounts)", "| EPS | 310.0 | 344.2 |")),
+        ("Northwind's EPS was $344.2M in FY2024.", table("(in millions)", "| EPS | 310.0 | 344.2 |")),
+        ("Northwind's earnings per share were $344.2M in FY2024.", table(MILLIONS, "| Earnings per share | 310.0 | 344.2 |")),
+        (REVENUE, table(MILLIONS, "| Revenue ($000) | 310.0 | 344.2 |")),
+        (REVENUE, table(MILLIONS, "| Revenue (in thousands) | 310.0 | 344.2 |")),
+        (REVENUE, table("", "| Revenue ($000) | 310.0 | 344.2 |", head="| Metric | FY2023 ($M) | FY2024 ($M) |")),
+        ("Northwind's headcount was 344.2M in FY2024.", table(MILLIONS, "| Headcount | 310.0 | 344.2 |")),
+        ("Northwind's margin was 344.2M in FY2024.", table(MILLIONS, "| Margin | 310.0 | 344.2 |")),
+        ("Northwind's margin was $34.2M in FY2024.", table(MILLIONS, "| Margin (%) | 31.0 | 34.2 |")),
+        ("Northwind's headcount was 344.2M.", table(MILLIONS, "| Northwind | 310.0 | 344.2 |", head="| Company | Revenue | Headcount |")),
+    ],
+)
+def test_a_tables_scale_does_not_apply_to_every_row(answer, source):
+    assert found(answer, source) is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "source"),
+    [
+        ("Northwind's EPS was $4.20 in FY2024.", table("($ in millions, except per share amounts)", "| EPS | 3.80 | 4.20 |")),
+        (REVENUE, table("($ in millions, except per share amounts)", REVENUE_ROW, "| EPS | 3.80 | 4.20 |")),
+        ("Northwind's revenue was $344.2K in FY2024.", table(MILLIONS, "| Revenue ($000) | 310.0 | 344.2 |")),
+        ("Northwind's headcount was 1,204 in FY2024.", table(MILLIONS, "| Headcount | 1,100 | 1,204 |")),
+        ("Northwind's margin was 34.2% in FY2024.", table(MILLIONS, "| Margin (%) | 31.0 | 34.2 |")),
+        ("Northwind's gross margin was $34.2M in FY2024.", table(MILLIONS, "| Gross margin | 31.0 | 34.2 |")),
+        ("Northwind's revenue was $344.2M.", table(MILLIONS, "| Northwind | 344.2 | 1,204 |", head="| Company | Revenue | Headcount |")),
+        ("| Item | FY2024 ($M) |\n|---|---|\n| Northwind EPS | 4.20 |", table(MILLIONS, "| EPS | 3.80 | 4.20 |")),
+    ],
+)
+def test_a_tables_scale_still_applies_to_its_amounts(answer, source):
+    assert found(answer, source) == "supported"
+
+
+def test_which_rows_take_no_scale():
+    for label in ("EPS", "Diluted EPS (GAAP)", "Dividends per share", "Headcount", "EBITDA margin", "Net leverage ratio", "Number of stores", "ROE"):
+        assert is_unscaled(label), label
+    for label in ("Revenue", "Gross margin", "Employee costs", "Interest rate swaps", "Loans to employees", "Past due 30 days", "Shares outstanding"):
+        assert not is_unscaled(label), label
+
+
+def test_earnings_in_pence_beside_amounts_in_millions():
+    source = table("(£ in millions, except EPS in pence)", REVENUE_ROW, "| EPS | 38.0 | 42.0 |")
+    assert found("Northwind's EPS was 42.0p in FY2024.", source) == "supported"
+    assert found("Northwind's revenue was £344.2M in FY2024.", source) == "supported"
+    assert found("Northwind's EPS was £42.0 in FY2024.", source) is None
+    assert found("Northwind's EPS was £42.0M in FY2024.", source) is None

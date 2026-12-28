@@ -32,6 +32,7 @@ from .evidence import (
     figures_in,
     fold_width,
     header_context,
+    is_unscaled,
     match_quote,
     matching_dates,
     matching_figures,
@@ -287,8 +288,12 @@ def _blocks(text: str, *, include_fenced: bool = False) -> Iterable[tuple[int, i
                         ctx = " · ".join(x for x in (_plain(row), _plain(head)) if x)
                         lbl_hdr = row_hdr
                     col_hdr = head_hdrs[c] if c < len(head_hdrs) else HeaderContext()
-                    # Column header unit/scale takes priority, then explicit header unit in row label, then table banner.
-                    eff_hdr = next((h for h in (col_hdr, lbl_hdr, banner_hdr) if h.scales or h.kinds), HeaderContext())
+                    # The unit in the row's label takes priority, then the column header's, then the table banner's. A
+                    # percentage column stays one, and "EPS" or "Headcount" takes no scale from outside its own label.
+                    order = (col_hdr, lbl_hdr, banner_hdr) if col_hdr.kinds and not col_hdr.scales else (lbl_hdr, col_hdr, banner_hdr)
+                    eff_hdr = next((h for h in order if h.scales or h.kinds), HeaderContext())
+                    if (eff_hdr is not lbl_hdr and is_unscaled(_plain(row if c else label))) or (eff_hdr is banner_hdr and is_unscaled(_plain(head))):
+                        eff_hdr = replace(eff_hdr, scales=eff_hdr.scales & {-2})  # hundredths: "EPS in pence"
                     if own_cur := lbl_hdr.currencies or col_hdr.currencies:
                         eff_hdr = replace(eff_hdr, currencies=own_cur)
                     yield a, b, "cell", ctx, eff_hdr
