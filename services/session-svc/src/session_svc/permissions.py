@@ -40,6 +40,7 @@ CATALOG: tuple[Permission, ...] = (
     Permission("notifications.manage", "Platform", "Manage notifications", "Which channels may be used, and for what"),
     Permission("features.govern", "Platform", "Manage feature flags", "Choose feature owners, approval rules, and toggle capabilities"),
     Permission("safety.pause", "Platform", "Pause agents and tools", "Emergency stops, blocked tools and export filters"),
+    Permission("runs.manage", "Platform", "See and stop running agents", "Every run in the firm. Prompts only from rooms they can read"),
     Permission("spend.view", "Spend", "See spend", "Cost by division, person, model and month", True),
     Permission("spend.manage", "Spend", "Set spending caps", "Monthly limits for the firm and each division"),
     Permission("audit.view", "Compliance", "See the audit log", "Search, verify and export the record"),

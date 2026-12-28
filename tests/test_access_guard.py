@@ -60,6 +60,8 @@ CENTRAL_ROLE_HELPERS = frozenset(
 # /v1/spaces/{id}/messages*, /v1/artifacts*, /v1/spaces/{id}/memories, /v1/search, /v1/grids*, /v1/monitors*,
 # /v1/scenarios*) MUST NEVER be added here — they must delegate to viewer_access.
 ROLE_CHECK_ALLOWLIST: dict[tuple[str, str], str] = {
+    ("GET", "/v1/admin/runs"): "runs.manage opens the list; prompts and room names in it only by viewer_access rules",
+    ("POST", "/v1/admin/runs/{task_id}/stop"): "Ends a run and returns nothing of it; needs runs.manage",
     # Compliance/admin audit & governance queues (C1-redacted or explicit Compliance workflows)
     ("GET", "/v1/audit/entitlements"): "compliance audit stream (C1 allow-list redacted)",
     ("GET", "/v1/audit/events"): "compliance audit stream (C1 allow-list redacted)",
