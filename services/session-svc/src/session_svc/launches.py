@@ -40,7 +40,6 @@ MAX_ATTEMPTS = 3  # to start a run that Temporal refuses
 # A start that failed because something was away is tried for a day, so an outage delays runs and doesn't lose them.
 START_WINDOW_SECONDS = 24 * 3600
 MAX_START_DELAY_SECONDS = 300
-BUSY_DELAY_SECONDS = 10  # until a run whose room is full asks again
 MAX_HANDLE_ATTEMPTS = events.MAX_EVENT_ATTEMPTS  # to hand its result to the feature that asked
 MAX_SCHEMA_BYTES = 40_000
 MAX_RESULT_BYTES = 400_000
@@ -440,6 +439,7 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                 conn.execute("update agent_launch set claimed_at = now() where launch_id = %s", (row["launch_id"],))
                 out.append(_run_spec(row, row["task_id"]))
             room = min(body.limit - len(out), ceiling - running) if body.queued else 0
+            busy: set[str] = set()  # rooms with no place for another workflow; theirs stay queued, in order
             while room > 0:
                 rows = conn.execute(
                     """
@@ -457,6 +457,7 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                       from agent_launch l
                       left join active a on a.group_key = l.group_key
                       where l.status = 'queued' and l.not_before <= now()
+                        and not (l.purpose = 'workflow' and l.space_id = any(%s))
                         and coalesce(a.n, 0) < l.group_limit
                     )
                     select l.*
@@ -469,7 +470,7 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                     for no key update of s skip locked
                     limit %s
                     """,
-                    (room,),
+                    (list(busy), room),
                 ).fetchall()
                 if not rows:
                     break
@@ -540,11 +541,7 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                                     (task["task_id"], int(task["epoch"]), row["purpose_ref"]),
                                 )
                     except _RoomBusy:
-                        # It keeps its place: the queue is in the order the runs were asked for.
-                        conn.execute(
-                            "update agent_launch set not_before = now() + make_interval(secs => %s) where launch_id = %s",
-                            (BUSY_DELAY_SECONDS, row["launch_id"]),
-                        )
+                        busy.add(row["space_id"])
                         again = True
                         continue
                     except HTTPException as exc:

@@ -68,7 +68,7 @@ def broken_launch(monkeypatch, error: Exception):
 
 
 def test_a_workflow_waits_for_its_place_in_a_busy_room(env):
-    s, cf, room = env
+    s, _, room = env
     busy = [_run_claim(s, workflow(s, room))[1] for _ in range(3)]
     fourth, fifth = workflow(s, room), workflow(s, room)
     for wf_id in (fourth, fifth):
@@ -76,9 +76,10 @@ def test_a_workflow_waits_for_its_place_in_a_busy_room(env):
     assert ok(s.post("/v1/launches/claim", json={"limit": 10})) == []
     assert [runs(s, w)[0]["status"] for w in (fourth, fifth)] == ["queued", "queued"]
     ok(s.post(f"/v1/tasks/{busy[0]}/status", json={"status": "failed"}))
-    cf.sql("update agent_launch set not_before = now() where status = 'queued'")
+    sixth = workflow(s, room)
+    ok(s.post(f"/v1/workflows/{sixth}/run", json={"actor": "wf_admin"}))
     assert len(ok(s.post("/v1/launches/claim", json={"limit": 10}))) == 1
-    assert [runs(s, w)[0]["status"] for w in (fourth, fifth)] == ["running", "queued"], "first come, first served"
+    assert [runs(s, w)[0]["status"] for w in (fourth, fifth, sixth)] == ["running", "queued", "queued"], "first come, first served"
 
 
 def test_a_workflow_that_could_not_start_runs_once_temporal_is_back(env):
@@ -164,6 +165,31 @@ def test_schedules_pass_while_workflows_are_switched_off(env, monkeypatch):
         run_job(db, "event-bus-dispatch")
     run_job(db, "event-bus-dispatch")
     assert runs(s, wf_id) == []
+
+
+def test_events_pass_while_workflows_are_switched_off(env, monkeypatch):
+    from session_svc import event_bus, events, features
+    from session_svc.app import db
+    from session_svc.jobs import run_job
+
+    s, cf, room = env
+    wf_id = workflow(s, room, EVENT)
+    run_job(db, "event-bus-dispatch")
+    emit(cf, room, f"off_{wf_id}")
+    with cf.tx() as conn:
+        events.emit(conn, next(iter(event_bus._BRIDGED_DOMAIN_KINDS)), space_id=room, ref_id=f"off_{wf_id}")
+    trigger = cf.sql("select trigger_id from workflow_trigger where workflow_id = %s", wf_id)[0]["trigger_id"]
+    cf.sql("insert into workflow_trigger_batch (trigger_id, due_at) values (%s, now() + interval '1 minute')", trigger)
+    with monkeypatch.context() as m:
+        m.setattr(features, "is_firm_feature_enabled", lambda *a, **kw: False)
+        run_job(db, "event-bus-dispatch")
+    assert cf.sql("select 1 from workflow_trigger_batch") == []
+    run_job(db, "event-bus-dispatch")
+    assert runs(s, wf_id) == []
+    assert cf.sql("select 1 from bus_event where subject_ref = %s", f"off_{wf_id}") == []
+    emit(cf, room, f"on_{wf_id}")
+    run_job(db, "event-bus-dispatch")
+    assert len(runs(s, wf_id)) == 1
 
 
 def test_runs_whose_workflow_is_gone_are_found_and_ended(env):

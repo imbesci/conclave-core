@@ -451,12 +451,23 @@ GROWTH = "Northwind's revenue was $200M in FY2023 and $250M in FY2024, up 25%"
 @pytest.mark.parametrize(
     "tail",
     [" vs. guidance", " vs guidance", " versus budget", " vs. plan", " vs. the street", " against management's plan", " compared with peers",
-     " relative to the sector", " vs. $200M guidance", " vs. the FY2024 budget", " in total vs. budget"],
+     " relative to the sector", " vs. $200M guidance", " vs. the FY2024 budget", " in total vs. budget", " vs. last year's guidance",
+     " vs. comparable companies", " vs. comparables", " vs. FY2024 plan levels"],
 )  # fmt: skip
 def test_growth_over_time_does_not_confirm_a_change_against_something_else(tail):
     assert found(f"{GROWTH}{tail}.", GROWTH_SOURCE) is None
 
 
-@pytest.mark.parametrize("tail", ["", " vs. FY2023", " vs. the same period a year earlier"])
+def test_guidance_named_earlier_in_the_sentence_is_still_something_else():
+    assert found(f"Guidance was raised as {GROWTH} vs. guidance.", GROWTH_SOURCE) is None
+
+
+@pytest.mark.parametrize(
+    "tail",
+    ["", " vs. FY2023", " vs. the same period a year earlier", " vs. the prior fiscal year", " vs. the prior-year period",
+     " vs. the year-ago period", " vs. the year-earlier figure", " vs. the comparable period", " vs. the corresponding period",
+     " vs. the preceding year", " vs. last fiscal year", " vs. this time last year", " vs. the twelve months before",
+     " vs. FY2023 levels", " vs. FY2023 actuals", " vs. the prior year's revenue", " vs. pcp"],
+)  # fmt: skip
 def test_growth_over_time_is_still_worked_out(tail):
     assert found(f"{GROWTH}{tail}.", GROWTH_SOURCE) == "calculated"

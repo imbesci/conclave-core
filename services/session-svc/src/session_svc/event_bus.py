@@ -670,6 +670,17 @@ def dispatch_event_bus(conn) -> int:
     return launched
 
 
+def _pass_over_events(conn) -> None:
+    for _ in range(20):
+        if len(events.drain(conn, "event-bus-bridge", kinds=set(_BRIDGED_DOMAIN_KINDS), limit=500)) < 500:
+            break
+    conn.execute(
+        """update bus_event set dispatched = true where bus_event_id in (
+             select bus_event_id from bus_event where not dispatched limit 5000 for update skip locked)"""
+    )
+    conn.execute("delete from workflow_trigger_batch")
+
+
 def _pass_over_due_crons(conn) -> None:
     due = conn.execute(
         """select trigger_id, cron_expr, timezone from workflow_trigger
@@ -691,6 +702,7 @@ def _periodic_dispatch_event_bus(conn) -> int:
     if not is_firm_feature_enabled(conn, "automations.workflows"):
         # What comes due while workflows are switched off is passed over, not saved up for when they are back on.
         _pass_over_due_crons(conn)
+        _pass_over_events(conn)
         return 0
     return dispatch_event_bus(conn)
 

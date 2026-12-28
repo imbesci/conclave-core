@@ -3425,7 +3425,12 @@ _AGAINST_RE = re.compile(
     r"^[^.;,()\d]{0,40}?\b(?:vs\.?|versus|against|relative\s+to|compared\s+(?:to|with)|than)\s+(?P<base>[^.;,()]*)", re.IGNORECASE
 )
 _EARLIER_PERIOD_WORDS = frozenset(
-    "a an the same prior previous last year years quarter quarters month months half period earlier ago before in of for its and".split()  # noqa: SIM905
+    ["a", "an", "the", "same", "prior", "previous", "preceding", "last", "year", "years", "quarter", "quarters", "month", "months", "half", "period", "earlier", "ago", "before", "in", "of", "for", "its", "and", "fiscal", "calendar", "financial", "twelve", "nine", "six", "three", "pcp"]
+)
+# Say nothing of what is compared with, so they need a period beside them: "FY2023 levels", but not "comparable companies".
+_VAGUE_BASE_WORDS = frozenset("level levels figure figures actual actuals result results comparable corresponding time this".split())  # noqa: SIM905
+_OTHER_BASE_WORDS = frozenset(
+    ["guidance", "budget", "budgeted", "plan", "planned", "target", "targets", "forecast", "forecasts", "consensus", "estimate", "estimates", "expectations", "street", "peers", "peer", "sector", "industry", "market", "benchmark", "index", "covenant"]
 )
 
 
@@ -3435,8 +3440,11 @@ def _measured_against_other(text: str, start: int, end: int) -> bool:
     m = _AGAINST_RE.match(text[end:]) if end > 0 else None
     if m is None:
         return False
-    known = _EARLIER_PERIOD_WORDS | set(_words(text[:start]))
-    return any(w not in known for w in _words(_strip_clause_literals(m["base"])) if not w.isdigit())
+    base = [w.removesuffix("'s") for w in _words(_strip_clause_literals(re.sub(r"[-–]", " ", m["base"].replace("’", "'"))))]
+    if any(w in _VAGUE_BASE_WORDS for w in base) and not (dates_in(m["base"]) or any(w in _EARLIER_PERIOD_WORDS for w in base)):
+        return True
+    known = (_EARLIER_PERIOD_WORDS | _VAGUE_BASE_WORDS | {w.removesuffix("'s") for w in _words(text[:start])}) - _OTHER_BASE_WORDS
+    return any(w not in known for w in base)
 
 
 def _target_date_is_base_ref(subj: _ClaimSubject, d: DateMention) -> bool:
