@@ -127,7 +127,12 @@ class CoreClient:
     async def create_artifact(self, **record: Any) -> str:
         return (await self._post(f"{self.session_url}/v1/artifacts", record))["artifact_id"]
 
-    async def artifact(self, artifact_id: str, *, task_id: str | None = None) -> dict:
+    async def artifact(self, artifact_id: str, *, task_id: str | None = None, to_revise: bool = False) -> dict:
+        """``to_revise``: 409 when a newer version was saved, as ``create_artifact`` with this parent would answer."""
+        if task_id and to_revise:
+            return await self._get(
+                f"{self.session_url}/v1/artifacts/{artifact_id}", task_id=task_id, to_revise=True
+            )
         if task_id:
             return await self._get(f"{self.session_url}/v1/artifacts/{artifact_id}", task_id=task_id)
         return await self._get(f"{self.session_url}/v1/artifacts/{artifact_id}")

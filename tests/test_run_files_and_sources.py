@@ -74,3 +74,65 @@ def test_a_long_run_keeps_every_source(world):
         ).raise_for_status()
     got = {(r["server"], r["object_ref"]) for r in s.get(f"/v1/tasks/{task}/sources").json()}
     assert got == set(refs)
+
+
+def _by_nina(s, artifact_id):
+    """A person saves the next version of the file, as the document editor does."""
+    r = s.post(
+        f"/v1/spaces/personal_rf_nina/artifacts/{artifact_id}/versions",
+        json={"uploaded_by": "rf_nina", "uri": "file:///tmp/nina", "size_bytes": 4, "only_if_latest": True},
+    )
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def test_an_agents_file_never_replaces_a_newer_version(world):
+    """CC-2: a file built on an older version became the newest one without what had been saved in between."""
+    s, label = world
+    v1 = _save(s, label, _task(s))
+    v2 = _by_nina(s, v1["artifact_id"])
+    run = _task(s)
+
+    def try_on(artifact_id):
+        body = {
+            "space_id": "personal_rf_nina", "epoch": 1, "task_id": run, "label_ids": [label], "uri": "file:///tmp/new",
+            "kind": "pptx", "name": "Deck.pptx", "revise_same_name": True, "parent_artifact_id": artifact_id,
+        }
+        saved = s.post("/v1/artifacts", json=body)
+        asked = s.get(f"/v1/artifacts/{artifact_id}", params={"task_id": run, "to_revise": True})
+        return saved, asked
+
+    # The save is refused, and so is asking beforehand; reading the older version is still fine.
+    for r in try_on(v1["artifact_id"]):
+        assert r.status_code == 409, r.text
+        detail = r.json()["detail"]
+        assert (detail["code"], detail["artifact_id"], detail["version"]) == ("newer_version", v2["artifact_id"], 2)
+        assert detail["message"].startswith("Somebody saved version 2") and v2["artifact_id"] in detail["message"]
+        assert "sandbox__office_mutate" in detail["message"] and "artifacts__" not in detail["message"]
+    assert s.get(f"/v1/artifacts/{v1['artifact_id']}", params={"task_id": run}).status_code == 200
+
+    # On the newest version it goes through, and a run can go on from what it saved itself.
+    assert s.get(f"/v1/artifacts/{v2['artifact_id']}", params={"task_id": run, "to_revise": True}).status_code == 200
+    v3 = _save(s, label, run, parent_artifact_id=v2["artifact_id"])
+    v4 = _save(s, label, run, parent_artifact_id=v3["artifact_id"])
+    assert (v3["version"], v4["version"], v4["series_id"]) == (3, 4, v1["series_id"])
+    assert try_on(v3["artifact_id"])[0].json()["detail"]["message"].startswith("This run already saved version 4")
+
+    # Adding to the end of a series on purpose doesn't name a version, so there is nothing to compare.
+    assert _save(s, label, _task(s), series_id=v1["series_id"])["version"] == 5
+
+
+def test_saving_a_name_again_after_somebody_else_changed_the_file_starts_a_new_file(world):
+    s, label = world
+    run = _task(s)
+    v1 = _save(s, label, run, name="Model.pptx")
+    v2 = _by_nina(s, v1["artifact_id"])
+    again = _save(s, label, run, name="Model.pptx")
+    assert again["version"] == 1 and again["series_id"] != v1["series_id"], "Nina's version must stay the newest"
+    # From there on the run's own file gets the versions.
+    assert _save(s, label, run, name="Model.pptx")["series_id"] == again["series_id"]
+
+    # Once the run has built on Nina's version, the same name goes on from there.
+    v3 = _save(s, label, run, name="Model.pptx", parent_artifact_id=v2["artifact_id"])
+    v4 = _save(s, label, run, name="Model.pptx")
+    assert (v3["version"], v4["version"], v4["series_id"]) == (3, 4, v1["series_id"])

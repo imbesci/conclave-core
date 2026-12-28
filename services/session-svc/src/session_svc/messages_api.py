@@ -20,7 +20,7 @@ from conclave_service import (
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from .artifacts_api import effective_render_mode, infer_mime_type, infer_render_mode
+from .artifacts_api import effective_render_mode, infer_mime_type, infer_render_mode, refuse_if_newer
 from .config_api import check_tool_policy_allowed
 from .epochs import epoch_info
 from .helpers import LEFT_BY_UNFINISHED_CHILD, _principal, _space
@@ -77,16 +77,20 @@ def _same_run_file(conn, body: ArtifactIn, min_epoch: int) -> dict | None:
 
     Not the whole run's: two subagents that each save a ``summary.xlsx`` made two files, not two versions of one. That is
     on purpose. To revise a file from another task, name it with ``series_id`` or ``parent_artifact_id``; a name in common
-    never lets a subagent replace its lead's file or a sibling's."""
-    if not conn.execute(
-        "select 1 from task where task_id = %s and space_id = %s", (body.task_id, body.space_id)
-    ).fetchone():
+    never lets a subagent replace its lead's file or a sibling's.
+
+    None too when somebody outside the run has saved a newer version of that file since: this one doesn't have their
+    changes, so it starts a file of its own and theirs stays the newest."""
+    task = conn.execute(
+        "select root_task_id from task where task_id = %s and space_id = %s", (body.task_id, body.space_id)
+    ).fetchone()
+    if not task:
         return None
     # Two saves at once must not both find nothing and start separate files.
     conn.execute(
         "select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"artifact-name:{body.task_id}:{body.name}",)
     )
-    return conn.execute(
+    mine = conn.execute(
         """
         select a.artifact_id, a.series_id, a.epoch, a.label_ids
         from artifact a
@@ -97,6 +101,15 @@ def _same_run_file(conn, body: ArtifactIn, min_epoch: int) -> dict | None:
         """,
         (body.task_id, body.space_id, body.name, body.kind, min_epoch, body.epoch),
     ).fetchone()
+    if not mine:
+        return None
+    conn.execute("select artifact_id from artifact where series_id = %s for update", (mine["series_id"],))
+    top = conn.execute(
+        """select t.root_task_id from artifact a left join task t on t.task_id = a.task_id
+           where a.series_id = %s order by a.version desc, a.created_at desc limit 1""",
+        (mine["series_id"],),
+    ).fetchone()
+    return mine if top["root_task_id"] == task["root_task_id"] else None
 
 
 def latest_versions(conn, artifact_ids: list) -> list:
@@ -501,13 +514,26 @@ def build_messages_router(db: Database) -> APIRouter:
             parent: dict | None = None
             if body.parent_artifact_id:
                 parent = conn.execute(
-                    "select artifact_id, series_id, epoch, label_ids from artifact where artifact_id = %s and space_id = %s",
+                    "select artifact_id, series_id, version, epoch, label_ids from artifact where artifact_id = %s and space_id = %s",
                     (body.parent_artifact_id, body.space_id),
                 ).fetchone()
                 if not parent:
                     raise HTTPException(404, "unknown parent artifact")
                 if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > body.epoch):
                     raise HTTPException(404, "unknown parent artifact")
+                run = conn.execute(
+                    "select root_task_id from task where task_id = %s and space_id = %s", (body.task_id, body.space_id)
+                ).fetchone()
+                ep = epoch_info(conn, body.space_id, body.epoch)
+                refuse_if_newer(
+                    conn,
+                    {"epoch": body.epoch, "root_task_id": run["root_task_id"] if run else None},
+                    space,
+                    parent,
+                    min_ep,
+                    set(ep["permitted_label_ids"]) if ep else set(),
+                    stored_file=True,
+                )
             elif body.series_id:
                 parent = conn.execute(
                     """
@@ -592,8 +618,11 @@ def build_messages_router(db: Database) -> APIRouter:
         artifact_id: str,
         viewer: str | None = None,
         task_id: str | None = None,
+        to_revise: bool = False,
         caller: ServiceIdentity = ServiceCaller,
     ) -> dict:
+        """``to_revise``, with ``task_id``: refuse as saving a new version of this one would, so that a caller can ask before
+        it stores a file that nothing would point to."""
         if viewer:
             require_app_caller(caller)
         with db.tx() as conn:
@@ -626,6 +655,7 @@ def build_messages_router(db: Database) -> APIRouter:
                 ep = epoch_info(conn, space["space_id"], task["epoch"])
                 if not ep or (ep["end_reason"] == "revocation"):
                     raise HTTPException(404, "unknown artifact")
+                min_epoch = 0
                 # Enforce private-room min epoch across all current members so sandbox cannot load pre-join uploads (M3).
                 if space["kind"] == "private":
                     min_row = conn.execute(
@@ -644,6 +674,10 @@ def build_messages_router(db: Database) -> APIRouter:
                     is not None
                 ):
                     raise HTTPException(403, "room_files is disabled by policy")
+                if to_revise:
+                    refuse_if_newer(
+                        conn, task, space, row, min_epoch, set(ep["permitted_label_ids"]), stored_file=True
+                    )
             return row
 
 
