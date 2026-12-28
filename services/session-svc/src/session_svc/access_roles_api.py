@@ -7,6 +7,7 @@ always had to give their own role and division admin.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -328,6 +329,16 @@ def build_access_roles_router(db: Database) -> APIRouter:
             if role["built_in"]:
                 raise HTTPException(403, "built-in roles can't be deleted")
             _need_every(conn, actor, set(role["permissions"]))
+            named = json.dumps([{"role_id": role_id}])
+            rule = conn.execute(
+                "select name from approval_policy where stages @> %s::jsonb order by name limit 1", (named,)
+            ).fetchone()
+            if rule:
+                raise HTTPException(409, f"the approval rule {rule['name']!r} needs this role. Change that rule first")
+            if conn.execute(
+                "select 1 from approval where status = 'pending' and stages @> %s::jsonb limit 1", (named,)
+            ).fetchone():
+                raise HTTPException(409, "something is still waiting for approval by this role")
             conn.execute("delete from access_role where role_id = %s", (role_id,))
         return {"deleted": True}
 

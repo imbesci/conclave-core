@@ -72,6 +72,23 @@ class CheckInviteIn(BaseModel):
     space_id: str | None = None
 
 
+def open_personal_session(
+    conn, owner: str, name: str, *, space_id: str | None = None, customized: bool = True, title_source: str = "user"
+) -> dict:
+    """A new session that only ``owner`` is in."""
+    space_id = space_id or new_id("ps")
+    conn.execute(
+        """insert into space (space_id, kind, name, created_by, title_customized, title_source)
+           values (%s, 'personal', %s, %s, %s, %s)""",
+        (space_id, name, owner, customized, title_source),
+    )
+    space = _space(conn, space_id, for_update=True)
+    _admit(conn, space, owner)
+    conn.execute("insert into space_member values (%s, %s, 1)", (space_id, owner))
+    info = start_new_epoch(conn, space, None)
+    return {"space_id": space_id, "epoch": info["epoch"], "kind": "personal", "name": name}
+
+
 def build_spaces_router(db: Database) -> APIRouter:
     router = APIRouter()
 
@@ -134,16 +151,9 @@ def build_spaces_router(db: Database) -> APIRouter:
                     "select 1 from space where space_id = %s", (space_id,)
                 ).fetchone():
                     raise HTTPException(409, "space_id already exists")
-                conn.execute(
-                    """insert into space (space_id, kind, name, created_by, title_customized, title_source)
-                       values (%s, 'personal', %s, %s, %s, %s)""",
-                    (space_id, clean_name, body.created_by, title_custom, title_source),
+                return open_personal_session(
+                    conn, body.created_by, clean_name, space_id=space_id, customized=title_custom, title_source=title_source
                 )
-                space = _space(conn, space_id, for_update=True)
-                _admit(conn, space, body.created_by)
-                conn.execute("insert into space_member values (%s, %s, 1)", (space_id, body.created_by))
-                info = start_new_epoch(conn, space, None)
-            return {"space_id": space_id, "epoch": info["epoch"], "kind": "personal", "name": clean_name}
 
         if body.kind == "division" and (not body.admission or any(not alt for alt in body.admission)):
             raise HTTPException(400, "division space admission alternatives cannot be empty")

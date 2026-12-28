@@ -290,6 +290,14 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         tool_patterns=("conclave.find_work",),
     ),
     FeatureSpec(
+        "platform_tools.start_session",
+        "ai_controls",
+        "Start a session",
+        "Open a private session for a person and start an agent on a brief, each time after they confirm it.",
+        parent_key="platform_tools",
+        tool_patterns=("conclave.start_session",),
+    ),
+    FeatureSpec(
         "platform_tools.needs_me",
         "ai_controls",
         "What needs me",

@@ -28,8 +28,8 @@ def tool_matches(pattern: str, tool: str) -> bool:
     return pattern == tool
 
 
-CHILD_DENIED_TOOLS = frozenset({"sandbox.reset", "sandbox.release"})
-"""Tools a delegated task may never use, whatever its scope says (``sandbox.*`` included): they wipe a session."""
+CHILD_DENIED_TOOLS = frozenset({"sandbox.reset", "sandbox.release", "conclave.start_session"})
+"""Tools a delegated task may never use, whatever its scope says: they wipe a session, or start more work."""
 
 
 class EpochInfo(BaseModel):

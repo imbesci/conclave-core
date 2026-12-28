@@ -6,11 +6,13 @@ import hashlib
 import json
 import re
 from datetime import UTC, datetime, timedelta
+from itertools import combinations
 from typing import Any, Literal
 
 from conclave_contracts import server_of_tool, tool_matches
 from conclave_db import Database
-from conclave_policy import flow_allowed
+from conclave_labels import label_set_readable
+from conclave_policy import barrier_conflicts, flow_allowed, viewer_permitted
 from conclave_service import EdgeOrCoreCaller, ServiceCaller, ServiceIdentity, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -29,7 +31,204 @@ from .config_common import (
 )
 from .jobs import periodic
 from .live import hub
-from .permissions import can, permission_scopes, require_permission
+from .permissions import can, can_any, permission_scopes, require_permission, role_holders
+
+# Acting for a person needs that person's own confirmation, always. Rules can add steps after it and never replace it.
+CONFIRM_TOOLS = frozenset({"conclave.start_session"})
+CONFIRMATION = {"policy_id": None, "name": "Your confirmation", "owner_tier": "platform"}
+
+
+def stage_key(st: dict[str, Any]) -> tuple[str, str, str]:
+    """What makes two approval steps the same step."""
+    role = str(st.get("role") or "requester")
+    div = str(st.get("division_id") or "*") if role in ("division_admin", "access_role") else "*"
+    return role, str(st.get("role_id") or "") if role == "access_role" else "", div
+
+
+def stage_spec(st: dict[str, Any]) -> dict[str, Any]:
+    """Only who has to decide a step, without how it stands."""
+    role, role_id, div = stage_key(st)
+    return {
+        "role": role,
+        **({"role_id": role_id} if role == "access_role" else {}),
+        **({"division_id": div} if role in ("division_admin", "access_role") else {}),
+    }
+
+
+def new_stages(conn, specs: list[dict[str, Any]], *, after: int = 0) -> list[dict[str, Any]]:
+    """Open steps for ``specs``, numbered from ``after`` + 1. A chosen role is named, so that a card can say who is needed."""
+    names = {
+        r["role_id"]: r["name"]
+        for r in conn.execute(
+            "select role_id, name from access_role where role_id = any(%s)", ([s["role_id"] for s in specs if s.get("role_id")],)
+        ).fetchall()
+    }
+    return [
+        {
+            "stage": after + i,
+            **stage_spec(s),
+            **({"role_name": names.get(s["role_id"], "a role that no longer exists")} if s.get("role_id") else {}),
+            "status": "pending",
+            "decided_by": None,
+            "decided_at": None,
+        }
+        for i, s in enumerate(specs, 1)
+    ]
+
+
+def person_first(tool: str, ev: dict[str, Any]) -> dict[str, Any]:
+    """Put the person's own confirmation first where one is always needed, or where somebody senior decides after them."""
+    must = tool in CONFIRM_TOOLS
+    stages = ev["stages"]
+    if not must and not any(s["role"] == "access_role" for s in stages):
+        return ev
+    return {
+        **ev,
+        "required": True,
+        "stages": [{"role": "requester"}, *(s for s in stages if s["role"] != "requester")],
+        # Last, because the first rule is the one an approval is filed under.
+        "matched_policies": [*ev["matched_policies"], *([CONFIRMATION] if must else [])],
+    }
+
+
+def role_step_blocked(conn, approval: dict, stage: dict, principal_id: str, *, task: dict | None = None) -> str | None:
+    """Why this person can't decide a step meant for a role: they must hold it there, and be allowed to read what it is about."""
+    if principal_id not in role_holders(conn, str(stage.get("role_id") or ""), stage.get("division_id")):
+        return f"stage requires the role {stage.get('role_name') or 'that was chosen for it'}"
+    from .helpers import _context_label_set, _space_barriers
+    from .viewer_access import visible_task
+
+    task = task or conn.execute("select * from task where task_id = %s", (approval["task_id"],)).fetchone()
+    if not label_set_readable(_context_label_set(conn, task), viewer_permitted(conn, principal_id)):
+        return "this includes information you may not read"
+    try:
+        visible_task(conn, task["task_id"], principal_id)
+        return None  # already in the room, by whichever way in
+    except HTTPException:
+        pass
+    person = conn.execute("select barrier from principal where principal_id = %s", (principal_id,)).fetchone()
+    mine = (person["barrier"] or "").strip().lower()
+    declared = conn.execute("select barriers from space where space_id = %s", (task["space_id"],)).fetchone()["barriers"]
+    room = {str(b).strip().lower() for b in [*(declared or []), *_space_barriers(conn, task["space_id"])] if b}
+    pairs = barrier_conflicts(conn)
+    if any((mine, b) in pairs or (b, mine) in pairs for b in room):
+        return "ethical barrier conflict prevents deciding this approval"
+    return None
+
+
+def nobody_for(conn, stages: list[dict[str, Any]], *, task: dict, approver: str, used: frozenset[str] = frozenset()) -> str | None:
+    """What to tell the person when the open steps meant for a role can't all be decided by different people."""
+    steps = [s for s in stages if s["role"] == "access_role" and s.get("status") != "approved"]
+    able: list[set[str]] = []
+    for s in steps:
+        people: set[str] = set()
+        for p in role_holders(conn, s["role_id"], s.get("division_id")):
+            if p != approver and p not in used and role_step_blocked(conn, {}, s, p, task=task) is None:
+                people.add(p)
+                if len(people) == len(steps):  # enough, whoever takes the other steps
+                    break
+        if not people:
+            return (
+                f"This also needs approval from somebody else with the role {s['role_name']}, and nobody who may read it "
+                "holds that role here. Nothing was done."
+            )
+        able.append(people)
+    if any(len(set().union(*some)) < n for n in range(2, len(able) + 1) for some in combinations(able, n)):
+        return "This needs approval from more people than hold the roles it asks for. Nothing was done."
+    return None
+
+
+_STEP_BY = {
+    "requester": "the person who asked", "peer": "another member of the room", "space_member": "another member of the room",
+    "compliance": "Compliance", "division_admin": "a division administrator",
+}
+
+
+def step_by(stage: dict[str, Any]) -> str:
+    """Who has to decide a step, in plain words."""
+    if stage.get("role") == "access_role":
+        return f"somebody with the role {stage.get('role_name') or 'chosen for this'}"
+    return _STEP_BY.get(stage.get("role", "requester"), "an approver")
+
+
+def waiting_for(conn, approval: dict) -> str | None:
+    """Whom an approval waits for, without saying what it is about. ``None`` once it is settled."""
+    if approval["status"] != "pending":
+        return None
+    stages, i = approval.get("stages") or [], int(approval.get("current_stage") or 0)
+    stage = stages[i] if i < len(stages) else {"role": "requester"}
+    if stage["role"] == "requester":
+        row = conn.execute("select display_name from principal where principal_id = %s", (approval["approver"],)).fetchone()
+        return row["display_name"] if row else approval["approver"]
+    return step_by(stage)
+
+
+def bare_card(conn, approval: dict) -> dict[str, Any]:
+    """The card for something that is not about the room it was asked in: that an answer is awaited, and from whom.
+
+    Everybody in the room gets this. Those who may see more ask for the approval itself, which checks who they are.
+    """
+    return {"approval_id": approval["approval_id"], "scoped": True, "waiting_for": waiting_for(conn, approval)}
+
+
+def without_details(conn, approval: dict) -> dict[str, Any]:
+    """An approval as somebody else in the room may see it when it is not about that room."""
+    return {
+        "approval_id": approval["approval_id"],
+        "task_id": approval["task_id"],
+        "approver": approval["approver"],
+        "tool": "",
+        "status": approval["status"],
+        "summary": bare_card(conn, approval),
+        "stages": [],
+        "current_stage": 0,
+        "expires_at": approval["expires_at"],
+        "created_at": approval["created_at"],
+        "decided_at": approval["decided_at"],
+    }
+
+
+def post_card(conn, *, space: dict, task: dict, approval: dict, card: dict[str, Any], label_ids: list[int]) -> None:
+    """Show a waiting approval in the conversation it was asked in, once, and in the channels connected to the room."""
+    from .viewer_access import effective_thread_visibility
+
+    eff_epoch, eff_labels, root_id = effective_thread_visibility(
+        conn, space, epoch=int(task["epoch"]), label_ids=label_ids, task=task
+    )
+    scoped = approval["tool"] in CONFIRM_TOOLS
+    body = json.dumps(bare_card(conn, approval) if scoped else card)
+    existing = conn.execute(
+        "select message_id from message where task_id = %s and kind = 'approval' and body->>'approval_id' = %s",
+        (task["task_id"], approval["approval_id"]),
+    ).fetchone()
+    if existing:
+        conn.execute(
+            "update message set body = %s, epoch = %s, label_ids = %s, thread_root_id = %s where message_id = %s",
+            (body, eff_epoch, eff_labels, root_id, existing["message_id"]),
+        )
+    else:
+        conn.execute(
+            """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id, thread_root_id)
+               values (%s, %s, %s, 'system', 'approval', %s, %s, %s, %s)""",
+            (new_id("msg"), task["space_id"], eff_epoch, body, eff_labels, task["task_id"], root_id),
+        )
+    hub.publish_space_event(
+        space["space_id"], "message", epoch=eff_epoch, task_id=task["task_id"], thread_root_id=root_id,
+        vis_epoch=eff_epoch, vis_labels=eff_labels, conn=conn,
+    )  # fmt: skip
+    if not scoped:
+        from .bridge import publish_approval_to_bridges
+
+        publish_approval_to_bridges(conn, space=space, epoch=eff_epoch, approval=approval, task_label_ids=eff_labels)
+
+
+def update_bare_card(conn, approval: dict) -> None:
+    """After a decision: the room hears whom it waits for now, or that it no longer waits."""
+    if approval["tool"] in CONFIRM_TOOLS:
+        conn.execute(
+            "update message set body = %s where task_id = %s and kind = 'approval' and body->>'approval_id' = %s",
+            (json.dumps(bare_card(conn, approval)), approval["task_id"], approval["approval_id"]),
+        )
 
 
 def _groups_touched_by_labels(conn, label_ids: list[int]) -> set[str]:
@@ -109,7 +308,7 @@ def evaluate_approval_policies(
     effective_tools = _effective_policy_tools(tool, args)
     matched: list[dict[str, Any]] = []
     combined_stages: list[dict[str, Any]] = []
-    seen_stage_keys: set[tuple[str, str]] = set()
+    seen_stage_keys: set[tuple[str, str, str]] = set()
     ttl_candidates: list[int] = []
 
     for pol in policies:
@@ -132,14 +331,10 @@ def evaluate_approval_policies(
         if pol.get("ttl_minutes"):
             ttl_candidates.append(int(pol["ttl_minutes"]))
         for st in pol["stages"] or []:
-            role = str(st.get("role") or "requester")
-            div = str(st.get("division_id") or pol["division_id"] or space.get("division_id") or "*")
-            key = (role, div if role == "division_admin" else "*")
-            if key not in seen_stage_keys:
-                seen_stage_keys.add(key)
-                combined_stages.append(
-                    {"role": role, **({"division_id": div} if role == "division_admin" else {})}
-                )
+            spec = stage_spec({**st, "division_id": st.get("division_id") or pol["division_id"] or space.get("division_id")})
+            if stage_key(spec) not in seen_stage_keys:
+                seen_stage_keys.add(stage_key(spec))
+                combined_stages.append(spec)
 
     # Fail-closed defaults for custom MCP connectors (F3):
     # 1. If the task has read restricted labelled data, outbound calls to external (non-broker_jwt) custom
@@ -159,15 +354,15 @@ def evaluate_approval_policies(
                         "owner_tier": "compliance",
                     }
                 )
-                if ("requester", "*") not in seen_stage_keys:
-                    seen_stage_keys.add(("requester", "*"))
+                if ("requester", "", "*") not in seen_stage_keys:
+                    seen_stage_keys.add(("requester", "", "*"))
                     combined_stages.append({"role": "requester"})
                 non_releasable = conn.execute(
                     "select 1 from acg_group where group_id = any(%s) and not allow_release limit 1",
                     (sorted(touched_groups),),
                 ).fetchone()
-                if non_releasable and ("compliance", "*") not in seen_stage_keys:
-                    seen_stage_keys.add(("compliance", "*"))
+                if non_releasable and ("compliance", "", "*") not in seen_stage_keys:
+                    seen_stage_keys.add(("compliance", "", "*"))
                     combined_stages.append({"role": "compliance"})
             elif not combined_stages and cc.get("access_mode") == "read_write":
                 leaf = tool.split(".", 1)[-1]
@@ -235,6 +430,11 @@ def _args_digest(args: dict[str, Any]) -> str:
     )
 
 
+def call_digest(args: dict[str, Any], call_id: str) -> str:
+    """An approval bound to one call: the same words in another call need another approval."""
+    return _args_digest({"call_id": call_id, "args": args})
+
+
 def ensure_approval_satisfies_stages(
     conn,
     row: dict,
@@ -262,34 +462,11 @@ def ensure_approval_satisfies_stages(
             }
         ]
 
-    existing_keys = {
-        (
-            str(s.get("role") or "requester"),
-            str(s.get("division_id") or "*") if s.get("role") == "division_admin" else "*",
-        )
-        for s in cur_stages
-    }
-    added = False
-    for st in required_stages:
-        role = str(st.get("role") or "requester")
-        div = str(st.get("division_id") or "*") if role == "division_admin" else "*"
-        key = (role, div)
-        if key not in existing_keys:
-            existing_keys.add(key)
-            cur_stages.append(
-                {
-                    "stage": len(cur_stages) + 1,
-                    "role": role,
-                    **({"division_id": div} if role == "division_admin" else {}),
-                    "status": "pending",
-                    "decided_by": None,
-                    "decided_at": None,
-                }
-            )
-            added = True
-
-    if not added:
+    existing_keys = {stage_key(s) for s in cur_stages}
+    missing = {stage_key(st): st for st in required_stages if stage_key(st) not in existing_keys}
+    if not missing:
         return row
+    cur_stages += new_stages(conn, list(missing.values()), after=len(cur_stages))
 
     first_pending = next(
         (i for i, s in enumerate(cur_stages) if s.get("status") != "approved"),
@@ -351,7 +528,7 @@ def rewrite_stages_for_service_workflow(
     has_explicit_member = any(str(st.get("role") or "") in ("space_member", "peer") for st in stages)
 
     out: list[dict[str, Any]] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, str]] = set()
     for st in stages:
         role = str(st.get("role") or "requester")
         if role == "requester":
@@ -364,16 +541,13 @@ def rewrite_stages_for_service_workflow(
                 cand = primary
         else:
             cand = dict(st)
-        c_role = str(cand.get("role") or "division_admin")
-        c_div = str(cand.get("division_id") or "*") if c_role == "division_admin" else "*"
-        key = (c_role, c_div)
-        if key not in seen:
-            seen.add(key)
-            out.append({"role": c_role, **({"division_id": c_div} if c_role == "division_admin" else {})})
+        if stage_key(cand) not in seen:
+            seen.add(stage_key(cand))
+            out.append(stage_spec(cand))
 
     # Ensure at least one human action-authorizing stage precedes any compliance-only policy stage (M6).
     has_action_stage = any(
-        s["role"] in ("space_member", "division_admin", "peer") for s in out
+        s["role"] in ("space_member", "division_admin", "peer", "access_role") for s in out
     )
     if require_human_stage and not has_action_stage:
         out.insert(0, primary)
@@ -382,8 +556,6 @@ def rewrite_stages_for_service_workflow(
 
 def can_decide_approval_stage(conn, approval: dict, principal_id: str) -> tuple[bool, str | None]:
     """Check whether ``principal_id`` may decide the current stage of ``approval`` (enforcing separation of duties)."""
-    from conclave_policy import barrier_conflicts
-
     from .viewer_access import visible_task
 
     p = conn.execute(
@@ -447,6 +619,11 @@ def can_decide_approval_stage(conn, approval: dict, principal_id: str) -> tuple[
         except HTTPException:
             return False, "stage requires 4-eyes approval from another member of this space"
         return True, None
+    if role == "access_role":
+        if is_service_task and not approval.get("authorized_by") and not p.get("can_act", False):
+            return False, "your account does not have permission to authorize actions"
+        blocked = role_step_blocked(conn, approval, stage, principal_id)
+        return blocked is None, blocked
     if role == "compliance":
         if not can(conn, principal_id, "approvals.compliance"):
             return False, "stage requires Compliance officer authority"
@@ -471,8 +648,9 @@ def can_decide_approval_stage(conn, approval: dict, principal_id: str) -> tuple[
 
 
 class ApprovalStageSpec(BaseModel):
-    role: Literal["requester", "peer", "space_member", "division_admin", "compliance"]
+    role: Literal["requester", "peer", "space_member", "division_admin", "compliance", "access_role"]
     division_id: str | None = None
+    role_id: str | None = Field(default=None, max_length=120)  # for access_role: who has to approve after the person
 
 
 class ApprovalPolicyIn(BaseModel):
@@ -512,6 +690,10 @@ class ToolGateCheckIn(BaseModel):
     tool: str
     args: dict[str, Any] = Field(default_factory=dict)
     call_id: str | None = None
+
+
+class _NobodyToApprove(Exception):
+    """Undoes the request, so that asking again works once somebody holds the role."""
 
 
 def build_approval_policy_router(db: Database) -> APIRouter:
@@ -559,6 +741,22 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                     visible.append({**r, "label_groups": []} if r["owner_tier"] == "compliance" else r)
             return visible
 
+    @router.get("/v1/approval-policies/roles")
+    def roles_to_choose_from(viewer: str, _=EdgeOrCoreCaller) -> list[dict]:
+        """The roles a rule can name, and how many people hold each: for the firm ('*') and in each division."""
+        with db.tx() as conn:
+            _require_active(conn, viewer)
+            allowed = can_any(conn, viewer, "policies.platform", "policies.compliance")
+            if not allowed and not permission_scopes(conn, viewer, "policies.division"):
+                raise HTTPException(403, "you need permission to set approval rules")
+            return conn.execute(
+                """select r.role_id, r.name, coalesce(h.holders, '{}'::jsonb) as holders
+                   from access_role r left join (
+                     select role_id, jsonb_object_agg(scope_id, n) as holders
+                     from (select role_id, scope_id, count(*) as n from role_holder group by 1, 2) c group by 1) h using (role_id)
+                   order by r.built_in, lower(r.name)"""
+            ).fetchall()
+
     @router.post("/v1/approval-policies")
     def upsert_approval_policy(body: ApprovalPolicyIn, caller: ServiceIdentity = EdgeOrCoreCaller) -> dict:
         if not _TOOL_PATTERN_RE.fullmatch(body.tool_pattern):
@@ -595,8 +793,18 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 if body.owner_tier == "platform" and sp["kind"] != "division":
                     raise HTTPException(404, "unknown space")
             for st in body.stages:
-                if st.role == "division_admin":
-                    if st.division_id is None and not body.division_id and body.space_kind != "division":
+                if st.role == "access_role":
+                    if not st.role_id:
+                        raise HTTPException(400, "choose which role has to approve")
+                    # Kept from being deleted meanwhile.
+                    if not conn.execute(
+                        "select 1 from access_role where role_id = %s for key share", (st.role_id,)
+                    ).fetchone():
+                        raise HTTPException(404, "this role no longer exists")
+                else:
+                    st.role_id = None
+                if st.role in ("division_admin", "access_role"):
+                    if st.role == "division_admin" and st.division_id is None and not body.division_id and body.space_kind != "division":
                         raise HTTPException(
                             400,
                             "division_admin approval stage requires division_id or space_kind='division'",
@@ -741,6 +949,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 untrusted_data_read=body.untrusted_data_read,
                 args=canonical_tool_args(body.tool, body.args),
             )
+            res = person_first(body.tool, res)
             if hide_groups:
                 res.pop("touched_groups", None)
             return res
@@ -752,6 +961,12 @@ def build_approval_policy_router(db: Database) -> APIRouter:
         Enforces live kill-switches, recipient flow checks (for actions.*), declarative approval policies,
         and per-call / content-bound digests so approvals cannot be replayed across different arguments or calls.
         """
+        try:
+            return _gate(body)
+        except _NobodyToApprove as exc:
+            return {"status": "declined", "reason": str(exc)}
+
+    def _gate(body: ToolGateCheckIn) -> dict:
         try:
             server = server_of_tool(body.tool)
         except ValueError as exc:
@@ -773,6 +988,17 @@ def build_approval_policy_router(db: Database) -> APIRouter:
             requester = conn.execute(
                 "select * from principal where principal_id = %s", (task["requested_by"],)
             ).fetchone()
+            if body.tool in CONFIRM_TOOLS:
+                from .platform_tools import check_proposal
+
+                if not body.call_id:
+                    raise HTTPException(400, "this tool needs a call_id")
+                try:
+                    proposal = check_proposal(conn, task, body.tool, canon, body.call_id)
+                except HTTPException as exc:
+                    return {"status": "declined", "reason": str(exc.detail)}
+            else:
+                proposal = None
             wf = workflow_for_task(conn, task)
             cc = conn.execute("select * from connector_config where server_id = %s", (server,)).fetchone()
             is_write_connector = is_connector_write_tool(cc, server, body.tool)
@@ -891,6 +1117,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                             }
                         ],
                     }
+                ev = person_first(body.tool, ev)
                 if not ev["required"]:
                     return {"status": "ok", "matched_policies": []}
 
@@ -899,22 +1126,12 @@ def build_approval_policy_router(db: Database) -> APIRouter:
             if server == "actions" or not body.call_id:
                 digest = _args_digest(canon)
             else:
-                digest = _args_digest({"call_id": body.call_id, "args": canon})
+                digest = call_digest(canon, body.call_id)
             root = conn.execute(
                 "select requested_by from task where task_id = %s", (task["root_task_id"],)
             ).fetchone()
             approver = root["requested_by"]
-            stages_init = [
-                {
-                    "stage": i + 1,
-                    "role": st["role"],
-                    **({"division_id": st["division_id"]} if st.get("division_id") else {}),
-                    "status": "pending",
-                    "decided_by": None,
-                    "decided_at": None,
-                }
-                for i, st in enumerate(ev["stages"])
-            ]
+            stages_init = new_stages(conn, ev["stages"])
             # Compact card summary (never put full draft body on the room message — C1).
             _tool_actions = {
                 "actions.email_send": "Send email",
@@ -927,6 +1144,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 "sandbox.python": "Run Python analysis",
                 "artifacts.create": "Create artifact",
                 "artifacts.revise": "Revise artifact",
+                "conclave.start_session": "Start a private session",
             }
             human_action = _tool_actions.get(body.tool)
             if not human_action:
@@ -970,7 +1188,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                     for k, v in list(canon.items())[:12]
                 }
                 compact_summary["args_preview"] = json.dumps(safe_preview, default=str, separators=(",", ":"))[:360]
-            full_summary = {**compact_summary, "args": canon}
+            full_summary = {**compact_summary, "args": canon, **({"confirm": proposal} if proposal else {})}
             if canon.get("body"):
                 full_summary["body"] = str(canon["body"])
 
@@ -1007,59 +1225,28 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 policy_id=policy_id,
                 summary_doc=full_summary,
             )
+            if row["status"] == "pending":
+                done_by = frozenset(s["decided_by"] for s in row["stages"] or [] if s.get("decided_by"))
+                nobody = nobody_for(conn, row["stages"] or [], task=task, approver=approver, used=done_by)
+                if nobody:
+                    raise _NobodyToApprove(nobody)
             from .send_gate import approval_requested
 
             row = approval_requested(conn, row, task)
             if row["status"] == "pending":
-                from .viewer_access import effective_thread_visibility
-
-                eff_epoch, eff_labels, root_id = effective_thread_visibility(
-                    conn, space, epoch=int(task["epoch"]), label_ids=label_ids, task=task
-                )
-                existing_msg = conn.execute(
-                    "select message_id from message where task_id = %s and kind = 'approval' and body->>'approval_id' = %s",
-                    (body.task_id, row["approval_id"]),
-                ).fetchone()
-                card_body = json.dumps(
-                    {
+                post_card(
+                    conn,
+                    space=space,
+                    task=task,
+                    approval=row,
+                    label_ids=label_ids,
+                    card={
                         "approval_id": row["approval_id"],
                         "approver": approver,
                         **compact_summary,
                         "stages": row["stages"],
                         "expires_at": row["expires_at"].isoformat() if row.get("expires_at") else None,
-                    }
-                )
-                if not existing_msg:
-                    conn.execute(
-                        """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id, thread_root_id)
-                           values (%s, %s, %s, 'system', 'approval', %s, %s, %s, %s)""",
-                        (
-                            new_id("msg"),
-                            task["space_id"],
-                            eff_epoch,
-                            card_body,
-                            eff_labels,
-                            body.task_id,
-                            root_id,
-                        ),
-                    )
-                else:
-                    conn.execute(
-                        "update message set body = %s, epoch = %s, label_ids = %s, thread_root_id = %s where message_id = %s",
-                        (card_body, eff_epoch, eff_labels, root_id, existing_msg["message_id"]),
-                    )
-                from .bridge import publish_approval_to_bridges
-
-                hub.publish_space_event(
-                    space["space_id"], "message", epoch=eff_epoch, task_id=body.task_id, thread_root_id=root_id,
-                    vis_epoch=eff_epoch, vis_labels=eff_labels, conn=conn,
-                )  # fmt: skip
-                publish_approval_to_bridges(
-                    conn,
-                    space=space,
-                    epoch=eff_epoch,
-                    approval=row,
-                    task_label_ids=eff_labels,
+                    },
                 )
                 res_out = {
                     "status": "approval_required",

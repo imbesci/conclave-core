@@ -13,7 +13,16 @@ from conclave_service import AppCaller, EdgeOrCoreCaller, ServiceCaller, new_id,
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from .approval_engine import expire_pending_approvals, rewrite_stages_for_service_workflow
+from .approval_engine import (
+    CONFIRM_TOOLS,
+    expire_pending_approvals,
+    new_stages,
+    nobody_for,
+    person_first,
+    post_card,
+    rewrite_stages_for_service_workflow,
+    update_bare_card,
+)
 from .bridge import publish_approval_to_bridges
 from .compliance import expire_wall_crossings
 from .config_api import (
@@ -135,7 +144,7 @@ def _decide_approval_in_tx(
             if (
                 allow
                 and person.get("can_act", False)
-                and stage_role in ("requester", "space_member", "division_admin", "peer")
+                and stage_role in ("requester", "space_member", "division_admin", "peer", "access_role")
             )
             else None
         )
@@ -146,6 +155,10 @@ def _decide_approval_in_tx(
                 (json.dumps(stages), clean_reason, approval_id),
             ).fetchone()
         elif idx + 1 < len(stages):
+            done_by = frozenset(s["decided_by"] for s in stages if s.get("decided_by"))
+            nobody = nobody_for(conn, stages, task=task, approver=row["approver"], used=done_by)
+            if nobody:
+                raise HTTPException(409, nobody)
             updated = conn.execute(
                 """update approval set stages = %s, current_stage = %s,
                        authorized_by = coalesce(authorized_by, %s),
@@ -161,6 +174,7 @@ def _decide_approval_in_tx(
                    where approval_id = %s returning *""",
                 (json.dumps(stages), len(stages), auth_by, clean_reason, approval_id),
             ).fetchone()
+    update_bare_card(conn, updated)
     hub.publish_space_event(
         task["space_id"], "approval", epoch=int(task["epoch"]), thread_root_id=task.get("thread_root_id"), conn=conn
     )
@@ -183,6 +197,8 @@ def build_approvals_router(db: Database) -> APIRouter:
         Also evaluates declarative `approval_policy` rules server-side so direct MCP calls can never downgrade a
         multi-stage policy to single-stage. Full draft body stays strictly on the approval row (C1).
         """
+        if body.tool in CONFIRM_TOOLS:
+            raise HTTPException(400, "this tool is confirmed through its own check")
         with db.tx() as conn:
             task = _task(conn, body.task_id)
             if task["status"] != "running":
@@ -212,18 +228,10 @@ def build_approvals_router(db: Database) -> APIRouter:
                         ev["stages"], space, wf, require_human_stage=True
                     ),
                 }
+            else:
+                ev = person_first(body.tool, ev)
             policy_id = ev["matched_policies"][0]["policy_id"] if ev["matched_policies"] else None
-            stages_init = [
-                {
-                    "stage": i + 1,
-                    "role": st["role"],
-                    **({"division_id": st["division_id"]} if st.get("division_id") else {}),
-                    "status": "pending",
-                    "decided_by": None,
-                    "decided_at": None,
-                }
-                for i, st in enumerate(ev["stages"])
-            ]
+            stages_init = new_stages(conn, ev["stages"])
             summary_doc = dict(body.summary)
             if stages_init and "stages" not in summary_doc:
                 summary_doc["stages"] = stages_init
@@ -258,52 +266,21 @@ def build_approvals_router(db: Database) -> APIRouter:
                 policy_id=policy_id,
                 summary_doc=summary_doc,
             )
+            if row["status"] == "pending":
+                done_by = frozenset(s["decided_by"] for s in row["stages"] or [] if s.get("decided_by"))
+                nobody = nobody_for(conn, row["stages"] or [], task=task, approver=approver, used=done_by)
+                if nobody:
+                    raise HTTPException(403, nobody)
             row = approval_requested(conn, row, task)
             if row["status"] == "pending":
-                from .viewer_access import effective_thread_visibility
-
-                eff_epoch, eff_labels, root_id = effective_thread_visibility(
-                    conn, space, epoch=int(task["epoch"]), label_ids=label_ids, task=task
-                )
-                existing_msg = conn.execute(
-                    "select message_id from message where task_id = %s and kind = 'approval' and body->>'approval_id' = %s",
-                    (body.task_id, row["approval_id"]),
-                ).fetchone()
-                card_summary = {k: v for k, v in summary_doc.items() if k != "body"}
+                card = {k: v for k, v in summary_doc.items() if k != "body"}
                 if row.get("stages"):
-                    card_summary["stages"] = row["stages"]
+                    card["stages"] = row["stages"]
                 if row.get("expires_at"):
-                    card_summary["expires_at"] = row["expires_at"].isoformat()
-                card_body = json.dumps({"approval_id": row["approval_id"], "approver": approver, **card_summary})
-                if not existing_msg:
-                    conn.execute(
-                        """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id, thread_root_id)
-                           values (%s, %s, %s, 'system', 'approval', %s, %s, %s, %s)""",
-                        (
-                            new_id("msg"),
-                            task["space_id"],
-                            eff_epoch,
-                            card_body,
-                            eff_labels,
-                            body.task_id,
-                            root_id,
-                        ),
-                    )
-                else:
-                    conn.execute(
-                        "update message set body = %s, epoch = %s, label_ids = %s, thread_root_id = %s where message_id = %s",
-                        (card_body, eff_epoch, eff_labels, root_id, existing_msg["message_id"]),
-                    )
-                hub.publish_space_event(
-                    space["space_id"], "message", epoch=eff_epoch, task_id=body.task_id, thread_root_id=root_id,
-                    vis_epoch=eff_epoch, vis_labels=eff_labels, conn=conn,
-                )  # fmt: skip
-                publish_approval_to_bridges(
-                    conn,
-                    space=space,
-                    epoch=eff_epoch,
-                    approval=row,
-                    task_label_ids=eff_labels,
+                    card["expires_at"] = row["expires_at"].isoformat()
+                post_card(
+                    conn, space=space, task=task, approval=row, label_ids=label_ids,
+                    card={"approval_id": row["approval_id"], "approver": approver, **card},
                 )
         return row
 
@@ -474,6 +451,7 @@ def build_approvals_router(db: Database) -> APIRouter:
                 join space s using (space_id)
                 cross join lateral (
                   select coalesce(a.stages -> a.current_stage ->> 'role', 'requester') as role,
+                         a.stages -> a.current_stage ->> 'role_id' as role_id,
                          coalesce(nullif(a.stages -> a.current_stage ->> 'division_id', ''), '*') as division_id
                 ) st
                 where a.status = 'pending' and t.status = 'running'
@@ -482,6 +460,9 @@ def build_approvals_router(db: Database) -> APIRouter:
                              select 1 from space_member sm where sm.space_id = t.space_id and sm.principal_id = %(me)s)
                            when st.role = 'compliance' then %(compliance)s
                            when st.role = 'division_admin' then st.division_id = any(%(divisions)s) or '*' = any(%(divisions)s)
+                           when st.role = 'access_role' then exists (
+                             select 1 from role_holder h where h.principal_id = %(me)s and h.role_id = st.role_id
+                               and h.scope_id in ('*', st.division_id))
                            else false end
                 order by (a.approver = %(me)s) desc, a.created_at desc
                 limit 200

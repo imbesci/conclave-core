@@ -20,6 +20,7 @@ from .helpers import _context_label_set
 from .jobs import periodic
 from .live import hub
 from .notify import notify, user_channel
+from .permissions import role_holders
 
 log = logging.getLogger("conclave.notifications")
 
@@ -31,6 +32,7 @@ _ACTIONS = {
     "actions.email_send": "send an email",
     "store1.export": "export records",
     "docs.export": "export a document",
+    "conclave.start_session": "start a private session",
 }
 
 
@@ -237,6 +239,8 @@ def deciders(conn, a: dict) -> list[str]:
                 "select principal_id from space_member where space_id = %s order by principal_id", (a["space_id"],)
             ).fetchall()
         ]
+    elif role == "access_role":
+        ids = role_holders(conn, stage["role_id"], stage.get("division_id"))
     else:
         ids = [
             r["principal_id"]

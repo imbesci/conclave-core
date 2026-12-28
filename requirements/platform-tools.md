@@ -49,7 +49,7 @@ For anyone who chats with an agent. Example, in a private session:
 - Build on what exists: per-call permission checks and tool rules, data labels, approvals that pause a run and are tied to exact content, feature switches, sharing rules, and the shared agent tool list.
 - These tools go through the same functions as the web app, so that the rules can't drift apart.
 - Admins can add stricter approval rules on top; they can't remove the confirmation.
-- Approval rules already have steps, and already stop people approving their own request at later steps. Today a later step can go only to a division admin, Compliance or another member of the room. Escalation (R17) adds a step for any role.
+- Approval rules already have steps, and already stop people approving their own request at later steps. A step can go to a division admin, Compliance, another member of the room or, for escalation (R17), anybody with a chosen role.
 
 ## Data & integrations
 Reads and writes existing Conclave content in core. The agents service offers the tools; the web app shows the cards. No new outside system in v1. Content is confidential, and some is behind information barriers.
@@ -69,18 +69,20 @@ Various internal systems would call the same tools through MCP. Before that, it 
 - **2026-12-28** (Kevin) All seven tools are in v1. A new session always asks first. Shared rooms get shared matches with an offer of a private search. The public connection is backlog, for internal systems.
 - **2026-12-28** (Kevin) An approval card can go to an individual, from a private session or a shared room, and is scoped to where it was raised (R13).
 - **2026-12-28** (Kevin) For highly secure actions in a division, the same person may not approve. Somebody more senior does, targeted by a role that admins configure (R17, R18).
+- **2026-12-28** (Kevin) Both steps: the person confirms first, then somebody else with the chosen role approves.
 
 ## Assumptions
 - **A1** Creating a calculator or diagram in the *current* room stays as it is today, without a card.
 - **A2** "Always confirm first" covers the first run of a new session. Later messages there work as in any session.
 - **A3** Saving a draft skill or workflow needs no card, since it is private and off.
 - **A4** What needs me stays out of shared rooms, because the list itself is private.
-- **A5** Escalation comes on top of the person's own confirmation: they confirm first, then the senior person approves.
+- **A8** A session an agent started never lets an agent start another, also not when the person asks for it there. Starting one from any other session works.
+- **A9** A senior approver may be outside the room. They see what is asked and the exact text, not the conversation around it.
 - **A6** In a division room, Find my work covers that room and division rooms with the same or easier entry, because people who join later can read back. A room with members on one side of an information barrier is left out unless this room is set to the same side.
 - **A7** In a room linked to a Slack or Teams channel, it covers only that room, because Conclave doesn't know everyone who reads the channel.
 
 ## Open questions
 - **Q1** Should existing approvals, such as sending an email, also be able to hide their details from the rest of a shared room? v1 leaves them as they are — resolved by Kevin
-- **Q4** Which actions count as highly secure from the start, and which role approves them in each division? — resolved by Kevin before step 2 ships
+- **Q4** Which actions count as highly secure from the start, and which role approves them in each division? No rule is set until this is decided: admins add one under Approval rules — resolved by Kevin
 - **Q2** Should the grid card also estimate the cost in money? — resolved by checking whether past grids give a reliable estimate
 - **Q3** Which internal systems come first, and what may each read? — resolved by Kevin when the public connection leaves the backlog

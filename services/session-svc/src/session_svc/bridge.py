@@ -43,6 +43,7 @@ from conclave_service import EdgeOrCoreCaller, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from .approval_engine import CONFIRM_TOOLS, step_by
 from .compliance import expire_wall_crossings
 from .config_api import _require_active, latest_platform_config
 from .live import hub
@@ -194,18 +195,12 @@ class WebhookGone(Exception):
     """The address no longer exists, so trying again is pointless."""
 
 
-_STEP_BY = {
-    "requester": "the person who asked", "peer": "another member of the room", "compliance": "Compliance",
-    "division_admin": "a division administrator",
-}
-
-
 def _step_lines(approval: dict, names: dict[str, str]) -> list[str]:
     """Each approval step in plain words: who it needs, or who decided it."""
     stages = approval.get("stages") or [{"role": "requester", "status": approval.get("status", "pending")}]
     out: list[str] = []
     for i, st in enumerate(stages):
-        who, status = _STEP_BY.get(st.get("role", "requester"), "an approver"), st.get("status", "pending")
+        who, status = step_by(st), st.get("status", "pending")
         if status == "pending":
             text = f"needs {who}" if approval.get("status") == "pending" else "not needed"
         else:
@@ -225,7 +220,7 @@ def approval_outcome(conn, approval: dict) -> str:
     by = f" by {row['display_name']}" if row else ""
     if status == "pending":
         i = int(approval.get("current_stage") or 0)
-        nxt = _STEP_BY.get(stages[i].get("role", "requester"), "an approver") if i < len(stages) else "an approver"
+        nxt = step_by(stages[i]) if i < len(stages) else "an approver"
         return (f"Step {i} approved{by}. " if i else "") + f"Waiting for {nxt}."
     return {
         "approved": f"Approved{by}.", "declined": f"Declined{by}.", "expired": "This request ran out of time.",
@@ -679,8 +674,8 @@ def publish_approval_to_bridges(
     """Emit an interactive Adaptive Card / Slack Block Kit approval card to every enabled bridge on `space`."""
     from .features import is_firm_feature_enabled
 
-    if not is_firm_feature_enabled(conn, "chat_bridges"):
-        return []
+    if approval["tool"] in CONFIRM_TOOLS or not is_firm_feature_enabled(conn, "chat_bridges"):
+        return []  # a confirmation is between the person and the agent
     bindings = conn.execute(
         """select * from channel_binding
            where space_id = %s and enabled = true and deleted_at is null and post_approvals = true

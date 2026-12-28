@@ -92,6 +92,17 @@ def permissions_of(conn, principal_id: str) -> list[dict]:
     ).fetchall()
 
 
+def role_holders(conn, role_id: str, division_id: str | None) -> list[str]:
+    """Active people who hold a role, built-in or the firm's own, for ``division_id`` or for the whole firm."""
+    return [
+        r["principal_id"]
+        for r in conn.execute(
+            "select distinct principal_id from role_holder where role_id = %s and scope_id in ('*', %s) order by 1",
+            (role_id, division_id or "*"),
+        ).fetchall()
+    ]
+
+
 def require_permission(conn, principal_id: str, *permissions: str, division_id: str | None = None) -> dict:
     """The person, if active and holding any of ``permissions``; otherwise 403."""
     from .viewer_access import require_active_principal

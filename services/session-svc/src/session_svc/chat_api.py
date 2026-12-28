@@ -44,7 +44,7 @@ from .notify_delivery import claim, frozen, record_result
 from .notify_events import action_words, load_approval
 from .notify_prefs import firm_channels, public_url
 from .send_gate import approval_requires_in_app_check, message_egress_block
-from .tasks_api import _create_task_in_tx, _post_task_message_in_tx
+from .tasks_api import start_chat_run
 from .verification import room_modes
 
 log = logging.getLogger("conclave.chat")
@@ -233,20 +233,9 @@ def _ask(conn, provider: str, e: ChatEventIn, pid: str, space_id: str, binding: 
     text = e.text.strip()
     if not text or len(text) > MAX_ASK:
         raise HTTPException(400, f"Send me a question of up to {MAX_ASK} characters.")
-    task = _create_task_in_tx(conn, agent_role="lead", space_id=space_id, requested_by=pid)
-    body = {"prompt": text, "role": "lead", "via_bridge": provider}
-    if binding:
-        body["channel"] = binding["external_channel_name"]
-    mid = _post_task_message_in_tx(
-        conn, space_id=space_id, epoch=task["epoch"], author=pid, task_id=task["task_id"], body=body
-    )
-    # The agents service picks this up with the features' queued runs. The task exists already, so the row starts out
-    # claimed long ago: the next claim hands it over at once, and a failed start is reported instead of tried again.
-    conn.execute(
-        """insert into agent_launch (launch_id, space_id, requested_by, role, prompt, purpose, purpose_ref, spec, group_key,
-                                     status, task_id, attempts, claimed_at)
-           values (%s, %s, %s, 'lead', %s, 'chat', %s, '{}', %s, 'claimed', %s, 99, now() - interval '1 day')""",
-        (new_id("lnc"), space_id, pid, text, mid, f"chat:{space_id}", task["task_id"]),
+    task = start_chat_run(
+        conn, space_id, pid, text,
+        {"via_bridge": provider, **({"channel": binding["external_channel_name"]} if binding else {})},
     )
     conn.execute(
         "insert into chat_task (task_id, provider, conversation_id, thread_ref, binding_id) values (%s, %s, %s, %s, %s)",
@@ -256,7 +245,7 @@ def _ask(conn, provider: str, e: ChatEventIn, pid: str, space_id: str, binding: 
 
 @on_result("chat")
 def _could_not_start(conn, o: Outcome) -> None:
-    """A question from Slack or Teams that never became a run."""
+    """A question asked without the web app, from Slack or Teams or by an agent, that never became a run."""
     chat = conn.execute("select * from chat_task where task_id = %s", (o.task_id or "",)).fetchone()
     source = {"task_id": o.task_id}
     if chat:

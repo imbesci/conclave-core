@@ -85,9 +85,12 @@ def _waiting(conn, r: Reader) -> list[Line]:
         """select a.*, t.space_id, t.epoch, s.name as space_name, s.kind as space_kind, sm.principal_id is not null as inside
            from approval a join task t using (task_id) join space s using (space_id)
            left join space_member sm on sm.space_id = t.space_id and sm.principal_id = %s
-           where a.status = 'pending' and t.status = 'running' and (a.approver = %s or sm.principal_id is not null or %s)
+           where a.status = 'pending' and t.status = 'running' and (a.approver = %s or sm.principal_id is not null or %s
+               or exists (select 1 from role_holder h where h.principal_id = %s
+                            and h.role_id = a.stages -> a.current_stage ->> 'role_id'
+                            and h.scope_id in ('*', a.stages -> a.current_stage ->> 'division_id')))
            order by a.created_at limit 300""",
-        (r.principal_id, r.principal_id, wide),
+        (r.principal_id, r.principal_id, wide, r.principal_id),
     ).fetchall()
     out = []
     for a in rows:

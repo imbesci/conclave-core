@@ -76,6 +76,7 @@ ROLE_CHECK_ALLOWLIST: dict[tuple[str, str], str] = {
     ("DELETE", "/v1/barriers/conflicts"): "compliance barrier conflict delete",
     # Approval policies, simulation & send-checks (policy CRUD & release verification)
     ("GET", "/v1/approval-policies"): "approval policy catalog filtered by role",
+    ("GET", "/v1/approval-policies/roles"): "roles an approval rule can name, for people who may set rules",
     ("POST", "/v1/approval-policies"): "approval policy upsert by platform/compliance/division admin",
     ("PATCH", "/v1/approval-policies/{policy_id}"): "approval policy toggle by owner tier",
     ("DELETE", "/v1/approval-policies/{policy_id}"): "approval policy delete by owner tier",
@@ -133,6 +134,7 @@ ROLE_CHECK_ALLOWLIST: dict[tuple[str, str], str] = {
     ("POST", "/v1/approvals"): "agent approval creation calling bridge egress check",
     ("POST", "/v1/approvals/{approval_id}/decide"): "approval decision calling bridge egress check",
     ("POST", "/v1/chat/{provider}/events"): "chat adapter event calling bridge egress check & service-account guard",
+    ("POST", "/v1/tasks/{task_id}/conclave/start-session"): "same task creation, for the person a run works for",
     ("POST", "/v1/tasks"): "task creation enforcing service principals cannot hold is_compliance",
     ("POST", "/v1/tasks/check-tool-approval"): "agent tool gate calling policy eval & bridge egress check",
     ("POST", "/v1/tasks/{task_id}/deliver"): "agent task delivery calling bridge egress check",
@@ -307,6 +309,7 @@ EXEMPT_ROUTES: dict[tuple[str, str], str] = {
     ("POST", "/v1/tasks/{task_id}/artifacts/{artifact_id}/revise"): "agent task artifact revision",
     ("POST", "/v1/tasks/{task_id}/conclave/find-work"): "agent task search tool, for the person the run is for",
     ("POST", "/v1/tasks/{task_id}/conclave/needs-me"): "agent task inbox tool, for the person the run is for",
+    ("POST", "/v1/tasks/{task_id}/conclave/start-session"): "agent task tool, only for what that person has confirmed",
     ("POST", "/v1/tasks/{task_id}/grids/list"): "agent task grid list tool",
     ("POST", "/v1/tasks/{task_id}/grids/read"): "agent task grid read tool",
     ("GET", "/v1/tasks/{task_id}/history"): "agent task chat history read",
@@ -637,7 +640,7 @@ def test_agent_tools_manifest_pinned_hash_and_routes():
 
     manifest_path = SESSION_SVC_DIR / "agent_tools_manifest.json"
     raw = manifest_path.read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == "4269eaa20e9ac779be39489ffe488ef8b75c9820ae9f556b2846ea3c2cf3cd33"
+    assert hashlib.sha256(raw).hexdigest() == "a215d1a8e8c6ed8c3651907a4cd66d0e04ec2c9ce4e93b3d9994f992c3a9326d"
     tools = json.loads(raw.decode("utf-8"))
-    assert len(tools) == 23
+    assert len(tools) == 24
     assert any(t["name"] == "events.emit" and t["path"] == "/v1/bus-events/emit" for t in tools)

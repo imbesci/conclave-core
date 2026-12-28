@@ -22,6 +22,7 @@ from conclave_service import (
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from .approval_engine import CONFIRM_TOOLS, without_details
 from .bridge import publish_space_answer_to_bridges
 from .citations_api import _task_sources
 from .compliance import expire_wall_crossings
@@ -426,15 +427,37 @@ def _create_task_in_tx(
     return {**_task(conn, task_id), "auto_title": auto_title}
 
 
-def _post_task_message_in_tx(conn, *, space_id: str, epoch: int, author: str, task_id: str, body: dict) -> str:
+def _post_task_message_in_tx(
+    conn, *, space_id: str, epoch: int, author: str, task_id: str, body: dict, label_ids: list[int] | None = None
+) -> str:
     message_id = new_id("msg")
     conn.execute(
-        """insert into message (message_id, space_id, epoch, author, kind, body, task_id)
-           values (%s, %s, %s, %s, 'task', %s, %s)""",
-        (message_id, space_id, epoch, author, json.dumps(body), task_id),
+        """insert into message (message_id, space_id, epoch, author, kind, body, task_id, label_ids)
+           values (%s, %s, %s, %s, 'task', %s, %s, %s)""",
+        (message_id, space_id, epoch, author, json.dumps(body), task_id, label_ids or []),
     )
-    hub.publish_space_event(space_id, "message", epoch=epoch, task_id=task_id, conn=conn)
+    hub.publish_space_event(space_id, "message", epoch=epoch, task_id=task_id, vis_labels=label_ids or None, conn=conn)
     return message_id
+
+
+def start_chat_run(
+    conn, space_id: str, person: str, prompt: str, about: dict[str, Any], *, label_ids: list[int] | None = None
+) -> dict:
+    """Start the lead on ``prompt`` as if ``person`` had asked it in the room, for a request that didn't come from the web app."""
+    task = _create_task_in_tx(conn, agent_role="lead", space_id=space_id, requested_by=person)
+    message_id = _post_task_message_in_tx(
+        conn, space_id=space_id, epoch=task["epoch"], author=person, task_id=task["task_id"], label_ids=label_ids,
+        body={"prompt": prompt, "role": "lead", **about},
+    )  # fmt: skip
+    # The agents service picks this up with the features' queued runs. The task exists already, so the row starts out
+    # claimed long ago: the next claim hands it over at once, and a failed start is reported instead of tried again.
+    conn.execute(
+        """insert into agent_launch (launch_id, space_id, requested_by, role, prompt, purpose, purpose_ref, spec, group_key,
+                                     status, task_id, attempts, claimed_at)
+           values (%s, %s, %s, 'lead', %s, 'chat', %s, '{}', %s, 'claimed', %s, 99, now() - interval '1 day')""",
+        (new_id("lnc"), space_id, person, prompt, message_id, f"chat:{space_id}", task["task_id"]),
+    )
+    return task
 
 
 class AtWorkIn(BaseModel):
@@ -778,6 +801,9 @@ def build_tasks_router(db: Database) -> APIRouter:
                     continue
                 summary = dict(ap["summary"]) if isinstance(ap["summary"], dict) else {}
                 if not viewer_may_read_approval(conn, ap, viewer):
+                    if ap["tool"] in CONFIRM_TOOLS:
+                        approvals.append(without_details(conn, ap))
+                        continue
                     summary.pop("body", None)
                 approvals.append({**ap, "summary": summary})
             prompt_msg = conn.execute(

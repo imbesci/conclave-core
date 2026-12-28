@@ -207,6 +207,15 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
                                 if not has_div:
                                     stages_ok = False
                                     break
+                            elif st_role == "access_role":
+                                holds = conn.execute(
+                                    """select 1 from role_holder where principal_id = %s and role_id = %s
+                                       and scope_id in ('*', %s) limit 1""",
+                                    (decider, st.get("role_id"), str(st.get("division_id") or "*")),
+                                ).fetchone()
+                                if not holds:
+                                    stages_ok = False
+                                    break
                             elif st_role == "compliance":
                                 has_comp = conn.execute(
                                     """select 1 from principal_permission where principal_id = %s

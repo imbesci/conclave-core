@@ -447,7 +447,7 @@ def viewer_may_read_approval(
       when ``allow_division_compliance=False``).
     - Division-admin access requires a ``division_admin`` stage matching the viewer's division scope.
     """
-    from .approval_engine import can_decide_approval_stage
+    from .approval_engine import can_decide_approval_stage, role_step_blocked
 
     if person is None:
         try:
@@ -505,6 +505,8 @@ def viewer_may_read_approval(
         if role in ("requester", "peer", "space_member") and member_visible:
             return True
         if role == "compliance" and can(conn, viewer, "approvals.compliance"):
+            return True
+        if role == "access_role" and role_step_blocked(conn, approval, st, viewer, task=task) is None:
             return True
         if role == "division_admin" and can(conn, viewer, "approvals.division", str(st.get("division_id") or "*")):
             return True

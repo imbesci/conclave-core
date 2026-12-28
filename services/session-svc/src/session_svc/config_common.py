@@ -478,6 +478,8 @@ def canonical_tool_args(tool: str, args: dict[str, Any]) -> dict[str, Any]:
             # Part of what is approved and checked, so never drop them from the digest.
             **({"attachments": args["attachments"]} if args.get("attachments") else {}),
         }
+    if tool == "conclave.start_session":  # what the card shows is what is confirmed
+        return {"title": " ".join(str(args.get("title") or "").split()), "brief": str(args.get("brief") or "").strip()}
     return dict(args)
 
 
