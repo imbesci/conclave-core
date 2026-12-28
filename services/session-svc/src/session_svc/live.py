@@ -382,9 +382,9 @@ class LiveHub:
                                 diagram_hub.sweep_stale()
                             except Exception:
                                 log.debug("diagram hub sweep failed", exc_info=True)
-                except (psycopg.Error, OSError) as exc:
+                except Exception as exc:  # noqa: BLE001  also a failed AWS sign-in: nothing else would start this thread again
                     if not self._pg_stop.is_set():
-                        log.debug("live pg listener reconnecting in %.1fs: %s", backoff, exc)
+                        log.warning("live pg listener reconnecting in %.1fs: %s", backoff, exc)
                         self._pg_stop.wait(backoff)
                         backoff = min(backoff * 2.0, 5.0)
 
