@@ -128,7 +128,7 @@ def test_a_linked_channel_gets_this_room_only(d):
     assert d.found("lemur", here) == {a, b}
     d.f.sql(
         """insert into channel_binding (binding_id, space_id, provider, external_channel_id, external_channel_name,
-                                        signing_secret, created_by) values (%s, %s, 'slack', %s, 'c', 'x', %s)""",
+                                        signing_secret, created_by) values (%s, %s, 'teams', %s, 'c', 'x', %s)""",
         f"b{uuid.uuid4().hex[:8]}", here, uuid.uuid4().hex, d.id("ivy"),
     )
     assert d.found("lemur", here) == {a}

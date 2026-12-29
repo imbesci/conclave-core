@@ -227,14 +227,14 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
     FeatureSpec(
         "chat_bridges",
         "integrations",
-        "Slack & Teams bridges",
-        "Bind spaces to Slack or Microsoft Teams channels with interactive approval cards.",
+        "Teams channels",
+        "Bind spaces to Microsoft Teams channels with interactive approval cards.",
     ),
     FeatureSpec(
         "external_notifications",
         "integrations",
         "External notification channels",
-        "Deliver notifications outside the app over email, browser push, Slack, or Teams DMs.",
+        "Deliver notifications outside the app over email, browser push, or Teams DMs.",
     ),
     FeatureSpec(
         "outbound_actions",

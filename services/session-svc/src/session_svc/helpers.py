@@ -395,7 +395,7 @@ def first_time(conn, scope: str, key: str, *, keep_seconds: int) -> bool:
     gets False: a replayed webhook callback, or a chat event delivered twice. What was remembered longer ago than that
     counts as new again.
 
-    Scopes: ``bridge:<binding_id>`` for signed callbacks of a room's channel, ``chat:<provider>`` for Slack and Teams
+    Scopes: ``bridge:<binding_id>`` for signed callbacks of a room's channel, ``chat:<provider>`` for Teams
     events. ``notify_delivery.prune`` clears what has run out.
     """
     return bool(

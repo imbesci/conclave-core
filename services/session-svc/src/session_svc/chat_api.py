@@ -1,6 +1,6 @@
-"""Core's side of the Teams and Slack adapter (``conclave-edge/services/chat-adapter``).
+"""Core's side of the Teams adapter (``conclave-edge/services/chat-adapter``).
 
-The adapter checks that a message really comes from Slack or Teams and speaks their formats; everything that decides
+The adapter checks that a message really comes from Teams and speaks its formats; everything that decides
 anything happens here. It may only call ``/v1/chat/*``: it says which chat account did something, never which person, and
 gets back only what may be shown there.
 
@@ -51,8 +51,8 @@ from .verification import room_modes
 log = logging.getLogger("conclave.chat")
 
 ChatAdapter = require_caller_roles("edge:conclave-chat-adapter", "core:conclave-core")
-Provider = Literal["slack", "teams"]
-NAMES = {"slack": "Slack", "teams": "Teams"}
+Provider = Literal["teams"]
+NAMES = {"teams": "Teams"}
 LINK_MINUTES = 10
 MAX_TRIES = 5
 MAX_ASK = 4000
@@ -271,7 +271,7 @@ def _ask(conn, provider: str, e: ChatEventIn, pid: str, space_id: str, binding: 
 
 @on_result("chat")
 def _could_not_start(conn, o: Outcome) -> None:
-    """A question asked without the web app, from Slack or Teams or by an agent, that never became a run."""
+    """A question asked without the web app, from Teams or by an agent, that never became a run."""
     chat = conn.execute(
         """select chat_provider as provider, chat_conversation_id as conversation_id, chat_thread_ref as thread_ref
            from task where task_id = %s and chat_provider is not null""",
@@ -460,7 +460,7 @@ def _prepare_room(conn, r: dict) -> tuple[dict | None, str]:
         why = _check_bridge_egress(conn, binding=b, space=space, label_ids=labels, permitted_label_ids=None, is_approval=True)
         # Rebuilt from the approval as it is now, so a card never offers buttons that no longer apply.
         card = build_approval_card(
-            d["provider"], b, space, a, names=approval_names(conn, a), link=public_url(f"/inbox/{a['approval_id']}"),
+            b, space, a, names=approval_names(conn, a), link=public_url(f"/inbox/{a['approval_id']}"),
             buttons=not outside_block(conn, d["provider"], a, in_channel=True),
         )
         task_id = a["root_task_id"]
@@ -488,7 +488,7 @@ def _prepare_room(conn, r: dict) -> tuple[dict | None, str]:
                 why = f"verification required before posting outside: {vblock[1]}"
         task_id, fallback = m["task_id"], f"New answer in {space['name']}"
         if space["kind"] == "private":
-            card = build_agent_answer_card(d["provider"], space, message_id=m["message_id"], text="", sources=[])
+            card = build_agent_answer_card(space, message_id=m["message_id"], text="", sources=[])
     why = why or outgoing_problem(conn, b, card)
     if why:
         return stop(why)

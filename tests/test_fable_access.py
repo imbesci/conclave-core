@@ -69,14 +69,14 @@ def w(apps):
 
         def bind(self, actor: str, space: str, code: int = 201, **more):
             return self.ok(s.post("/v1/channel-bindings", json={
-                "actor": actor, "space_id": space, "provider": "slack", "external_channel_id": f"C-{uuid.uuid4().hex[:8]}",
+                "actor": actor, "space_id": space, "provider": "teams", "external_channel_id": f"C-{uuid.uuid4().hex[:8]}",
                 **more}), code)
 
         def callback(self, binding: dict, secret: str, **payload):
             from session_svc.bridge import sign_bridge_payload
 
             raw, ts = json.dumps({"binding_id": binding["binding_id"], **payload}), str(int(time.time()))
-            return s.post("/v1/bridges/slack/callback", json={
+            return s.post("/v1/bridges/teams/callback", json={
                 "binding_id": binding["binding_id"], "timestamp": ts, "raw_body": raw,
                 "signature": sign_bridge_payload(secret, ts, raw.encode()),
             })
@@ -85,7 +85,7 @@ def w(apps):
     return World()
 
 
-SLACK = "https://hooks.slack.com/services/T000/B000/"
+WEBHOOK = "https://firm.webhook.office.com/webhookb2/T000/"
 
 
 # ------------------------------------------------------------------ losing access
@@ -231,17 +231,17 @@ def test_rooms_post_only_to_addresses_the_installation_allows(apps, w, monkeypat
     room = w.room(fay)
     for bad in ("https://collector.example.com/hook", "https://hooks.slack.com.example.com/x", "https://xhooks.slack.com/x"):
         w.bind(fay, room, 400, webhook_url=bad)
-    assert webhook_allowed(SLACK + "x") and webhook_allowed("https://acme.webhook.office.com/webhookb2/1")
-    monkeypatch.setenv("CONCLAVE_BRIDGE_WEBHOOK_HOSTS", "hooks.slack.com/services/T111/, *.acme.example")
-    assert webhook_allowed("https://hooks.slack.com/services/T111/B/x") and webhook_allowed("https://chat.acme.example/x")
-    assert not webhook_allowed(SLACK + "x") and not webhook_allowed("https://acme.example/x")
-    assert not webhook_allowed("https://hooks.slack.com/services/T111/../T000/B/x")
+    assert webhook_allowed(WEBHOOK + "x") and webhook_allowed("https://acme.webhook.office.com/webhookb2/1")
+    monkeypatch.setenv("CONCLAVE_BRIDGE_WEBHOOK_HOSTS", "firm.webhook.office.com/webhookb2/T111/, *.acme.example")
+    assert webhook_allowed("https://firm.webhook.office.com/webhookb2/T111/B/x") and webhook_allowed("https://chat.acme.example/x")
+    assert not webhook_allowed(WEBHOOK + "x") and not webhook_allowed("https://acme.example/x")
+    assert not webhook_allowed("https://firm.webhook.office.com/webhookb2/T111/../T000/B/x")
     monkeypatch.setenv("CONCLAVE_BRIDGE_WEBHOOK_HOSTS", "")
-    assert not webhook_allowed(SLACK + "x")
+    assert not webhook_allowed(WEBHOOK + "x")
 
 
 def _posts(monkeypatch, *outcomes):
-    """Stand in for Slack: each post is recorded and answered with the next outcome, then with success."""
+    """Stand in for Teams: each post is recorded and answered with the next outcome, then with success."""
     from session_svc import bridge
 
     sent, answers = [], list(outcomes)
@@ -276,7 +276,7 @@ def test_a_private_rooms_channel_learns_only_that_there_is_an_answer(apps, w, mo
     s, sent = apps["session"], _posts(monkeypatch)
     fay, eve = w.person("fay"), w.person("eve")
     room = w.room(fay, eve)
-    b = w.bind(eve, room, webhook_url=SLACK + "x", allowed_external_users={"U1": eve})
+    b = w.bind(eve, room, webhook_url=WEBHOOK + "x", allowed_external_users={"U1": eve})
     t = w.task(room, fay)
     ap = w.ok(s.post("/v1/approvals", json={
         "task_id": t["task_id"], "tool": "actions.email_send", "args_digest": "sha256:x",
@@ -295,12 +295,12 @@ def test_a_channel_post_is_tried_again_and_checked_again(apps, w, monkeypatch):
     from session_svc.app import db
     from session_svc.bridge import WebhookGone
 
-    monkeypatch.setenv("CONCLAVE_BRIDGE_WEBHOOK_HOSTS", "hooks.slack.com/services/T000/")
+    monkeypatch.setenv("CONCLAVE_BRIDGE_WEBHOOK_HOSTS", "firm.webhook.office.com/webhookb2/T000/")
     s, base = apps["session"], w.group("base")
     _, adm, room = w.division_room(base)
     ann = w.person("ann", base)
     w.ok(s.post(f"/v1/spaces/{room}/members", json={"principal_id": ann, "added_by": ann}))
-    b = w.bind(adm, room, webhook_url=SLACK + "secret-part")
+    b = w.bind(adm, room, webhook_url=WEBHOOK + "secret-part")
 
     def answer(text: str) -> dict:
         t = w.task(room, ann)
@@ -360,7 +360,7 @@ def test_the_audit_log_filters_by_operation_and_holds_no_webhook_address(apps, w
 
     s, base, comp = apps["session"], w.group("base"), w.person("comp", compliance=True)
     _, adm, room = w.division_room(base)
-    b = w.bind(adm, room, webhook_url=SLACK + "SECRETTOKEN")
+    b = w.bind(adm, room, webhook_url=WEBHOOK + "SECRETTOKEN")
     for op in ("insert", "INSERT"):
         got = w.ok(s.get("/v1/audit/events", params={
             "actor": comp, "stream": "channel_binding", "op": op, "record_id": b["binding_id"]}))["events"]

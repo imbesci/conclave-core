@@ -569,12 +569,12 @@ def test_hidden_prompts_and_answers_sent_to_a_channel_stay_hidden(w):
             (f"msg_h_{w.tag}", w.room, ivy, [w.label], task),
         )
         conn.execute(
-            "insert into channel_binding (binding_id, space_id, provider, external_channel_id, external_channel_name, signing_secret, created_by) values (%s, %s, 'slack', %s, 'deal', 'x', %s)",
+            "insert into channel_binding (binding_id, space_id, provider, external_channel_id, external_channel_name, signing_secret, created_by) values (%s, %s, 'teams', %s, 'deal', 'x', %s)",
             (binding, w.room, f"C{w.tag}", ivy),
         )
         for mid, text in ((answer, "Zirconium price is 41"), (open_answer, "Lunch is at noon")):
             conn.execute(
-                "insert into channel_delivery (delivery_id, binding_id, space_id, epoch, provider, kind, reference_id, card_payload) values (%s, %s, %s, 1, 'slack', 'agent_answer', %s, %s)",
+                "insert into channel_delivery (delivery_id, binding_id, space_id, epoch, provider, kind, reference_id, card_payload) values (%s, %s, %s, 1, 'teams', 'agent_answer', %s, %s)",
                 (f"cbd_{mid}", binding, w.room, mid, json.dumps({"text": text})),
             )
 

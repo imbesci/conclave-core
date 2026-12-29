@@ -606,15 +606,83 @@ def test_admin_delete_policy_rbac_division_space_metadata_and_bridge_patch(apps,
 
     # 4. PATCH /v1/channel-bindings/{id} updates external_channel_name & webhook_url (enforcing HTTPS/SSRF guard).
     b = s.post("/v1/channel-bindings", json={
-        "actor": "cfg_div", "space_id": sp["space_id"], "provider": "slack",
+        "actor": "cfg_div", "space_id": sp["space_id"], "provider": "teams",
         "external_channel_id": "C998877", "external_channel_name": "#old-desk",
     }).json()
     patched = ok(s.patch(f"/v1/channel-bindings/{b['binding_id']}", json={
         "actor": "cfg_div", "external_channel_name": "#credit-desk-renamed",
-        "webhook_url": "https://hooks.slack.com/services/T000/B000/XXX", "post_agent_answers": False,
+        "webhook_url": "https://firm.webhook.office.com/webhookb2/T000/XXX", "post_agent_answers": False,
     }), 200)
     assert (patched["external_channel_name"], patched["webhook_url"], patched["post_agent_answers"]) == (
-        "#credit-desk-renamed", "https://hooks.slack.com/services/T000/B000/XXX", False,
+        "#credit-desk-renamed", "https://firm.webhook.office.com/webhookb2/T000/XXX", False,
     )
     assert s.patch(f"/v1/channel-bindings/{b['binding_id']}", json={"actor": "cfg_div", "webhook_url": "http://127.0.0.1/evil"}).status_code == 400
     ok(s.delete(f"/v1/channel-bindings/{b['binding_id']}", params={"actor": "cfg_div"}))
+
+
+def test_a_division_takes_only_real_groups_and_tools(apps, cfg_world):
+    """Groups come from the directory and tools from the catalogue. What a room still relies on can't be taken away."""
+    from session_svc.app import db
+
+    s = apps["session"]
+    div = lambda: next(d for d in ok(s.get("/v1/divisions")) if d["division_id"] == "div_credit")
+    before = div()
+
+    r = _div(s, "cfg_plat", group_ids=["cfg-res", "cfg-cr", "cfg-crdit"])
+    assert r.status_code == 400 and "cfg-crdit" in r.text
+    r = _div(s, "cfg_plat", enabled_tools=["store1.*", "sandbx.*"])
+    assert r.status_code == 400 and "sandbx.*" in r.text and "store1" not in r.text
+    assert _div(s, "cfg_plat", enabled_tools=["store1.serch"]).status_code == 400
+    made = s.post("/v1/divisions", json={"actor": "cfg_plat", "division_id": "div_typo", "display_name": "T", "group_ids": ["nope"]})
+    assert made.status_code == 400
+    assert div()["group_ids"] == before["group_ids"] and div()["enabled_tools"] == before["enabled_tools"]
+
+    room = ok(s.post("/v1/divisions/div_credit/spaces", json={"actor": "cfg_div", "name": "Group Keeper", "admission": [["cfg-cr"]]}))
+    r = _div(s, "cfg_plat", group_ids=["cfg-res"])
+    assert r.status_code == 409 and "Group Keeper" in r.text
+    assert ok(_div(s, "cfg_plat", group_ids=[" cfg-cr", "cfg-res", "cfg-cr", "cfg-eq"]))["group_ids"] == ["cfg-cr", "cfg-res", "cfg-eq"]
+    ok(_div(s, "cfg_plat", group_ids=before["group_ids"]))
+
+    # A name saved before the check stays, so the rest of the division can still be edited.
+    with db.tx() as conn:
+        conn.execute("update division set enabled_tools = enabled_tools || '{old_server.*}' where division_id = 'div_credit'")
+    ok(_div(s, "cfg_plat", enabled_tools=[*before["enabled_tools"], "old_server.*", "crm.get"]))
+    ok(_div(s, "cfg_plat", enabled_tools=before["enabled_tools"]))
+
+    groups = {g["group_id"]: g for g in ok(s.get("/v1/divisions/div_credit/choices", params={"viewer": "cfg_plat"}))["groups"]}
+    assert groups["cfg-cr"]["display_name"] == "Credit" and groups["cfg-cr"]["people"] == 2
+    assert "Group Keeper" in groups["cfg-cr"]["rooms"] and groups["cfg-res"]["also_in"] == ["Equities Division"]
+    assert "cfg-deal" in groups
+    limited = ok(s.get("/v1/divisions/div_credit/choices", params={"viewer": "cfg_div"}))
+    own = {g["group_id"] for g in limited["groups"]}
+    assert limited["barriers"] == []
+    assert {"public", "private"} <= set(ok(s.get("/v1/divisions/div_credit/choices", params={"viewer": "cfg_comp"}))["barriers"])
+    assert own == set(before["group_ids"])  # a division admin doesn't get the firm's directory
+    assert s.get("/v1/divisions/div_equities/choices", params={"viewer": "cfg_div"}).status_code == 403
+    assert room["space_id"]
+
+
+def test_the_tool_catalog_lists_every_tool_an_agent_can_have(apps, cfg_world):
+    from session_svc.agent_tools_api import AGENT_TOOLS_MANIFEST
+
+    s = apps["session"]
+    listed = ok(s.get("/v1/tool-catalog", params={"viewer": "cfg_plat"}))
+    names = {t["name"] for server in listed for t in server["tools"]}
+    exempt = ("workflow_state.", "digest.", "events.")
+    assert {t["name"] for t in AGENT_TOOLS_MANIFEST if not t["name"].startswith(exempt)} <= names
+    assert {"store1.search", "sandbox.python", "actions.email_send", "room_files.read", "memory.read"} <= names
+    assert not any(n.startswith(exempt) for n in names)
+    assert ok(s.get("/v1/tool-catalog", params={"viewer": "cfg_div"})) == listed
+    assert s.get("/v1/tool-catalog", params={"viewer": "cfg_user"}).status_code == 403
+
+
+def test_group_names_are_shown_only_to_people_who_write_rules_about_them(apps, cfg_world):
+    s = apps["session"]
+
+    def names(viewer: str) -> set[str]:
+        return {g["group_id"] for g in ok(s.get("/v1/group-names", params={"viewer": viewer}))}
+
+    credit = next(d for d in ok(s.get("/v1/divisions")) if d["division_id"] == "div_credit")
+    assert names("cfg_div") and names("cfg_div") <= set(credit["group_ids"])
+    assert names("cfg_div") < names("cfg_comp")
+    assert s.get("/v1/group-names", params={"viewer": "cfg_user"}).status_code == 403

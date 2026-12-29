@@ -1222,7 +1222,7 @@ def build_tasks_router(db: Database) -> APIRouter:
                                 label_ids=eff_labels,
                                 epoch=eff_epoch,
                             )
-                        # M9: Never bridge answers into external Teams/Slack channels if personal user_oauth data was read in a shared room.
+                        # M9: Never bridge answers into external Teams channels if personal user_oauth data was read in a shared room.
                         read_user_oauth_shared = space["kind"] != "personal" and bool(
                             conn.execute(
                                 """select 1 from read_log rl

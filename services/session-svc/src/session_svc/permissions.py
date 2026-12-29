@@ -26,7 +26,7 @@ CATALOG: tuple[Permission, ...] = (
     Permission("divisions.settings", "Divisions", "Edit division settings", "Tighten a division's tools and limits", True),
     Permission("spaces.manage", "Divisions", "Manage division spaces", "Create spaces and choose who may join", True),
     Permission("content.moderate", "Divisions", "Tidy division spaces", "Unpin notes and resolve other people's comments", True),
-    Permission("channels.manage", "Divisions", "Connect Slack and Teams", "Link division spaces to chat channels", True),
+    Permission("channels.manage", "Divisions", "Connect Microsoft Teams", "Link division spaces to chat channels", True),
     Permission("policies.division", "Approvals", "Set division approval rules", "And how strictly its answers are checked", True),
     Permission("approvals.division", "Approvals", "Approve for a division", "Decide requests that need a division admin", True),
     Permission("calculators.approve", "Approvals", "Approve shared calculators", "Approve calculators promoted to a space, group, division, or firm library", True),

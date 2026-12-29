@@ -891,7 +891,7 @@ def build_principals_router(db: Database) -> APIRouter:
             ):
                 pid = None
             # M-6: If this caller is an existing principal who lost the entry group, mark entry_denied in core
-            # so non-HTTP paths (Slack/Teams bridges, scheduled monitors, workflows) also stop serving them.
+            # so non-HTTP paths (Teams bridges, scheduled monitors, workflows) also stop serving them.
             if pid:
                 conn.execute(
                     "update principal set entry_denied = true, entitlements_updated_at = now() where principal_id = %s",

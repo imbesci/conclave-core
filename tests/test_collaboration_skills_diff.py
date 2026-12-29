@@ -397,7 +397,7 @@ def test_pass2_scim_string_bools_bridge_removal_and_raw_sha_diff(collab_world):
         s.post(
             "/v1/channel-bindings",
             json={
-                "actor": "sam_p", "space_id": br_room, "provider": "slack", "external_channel_id": "C_PASS2_TEST",
+                "actor": "sam_p", "space_id": br_room, "provider": "teams", "external_channel_id": "C_PASS2_TEST",
                 "external_channel_name": "#pass2", "allowed_external_users": {"U_SAM": "sam_p"}, "post_agent_answers": True,
             },
         ),

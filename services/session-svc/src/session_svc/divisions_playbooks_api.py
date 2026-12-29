@@ -31,7 +31,8 @@ from .config_common import (
 )
 from .epochs import start_new_epoch
 from .live import hub
-from .permissions import BY_ID, can, can_any, permissions_of, require_permission
+from .permissions import BY_ID, can, can_any, permission_scopes, permissions_of, require_permission
+from .tool_catalog import unknown_tools
 
 DEFAULT_TOKEN_BUDGET_PER_TASK = 1_000_000
 
@@ -103,6 +104,41 @@ def _shown(division: dict) -> dict:
     return {k: v for k, v in division.items() if k != "monthly_spend_cap_usd"}
 
 
+def _clean(values: list[str]) -> list[str]:
+    return list(dict.fromkeys(v.strip() for v in values if v.strip()))
+
+
+def _checked_tools(conn, tools: list[str], had: list[str]) -> list[str]:
+    """The tool list to save. Each new entry must be a real tool or server; one saved before stays, known or not."""
+    tools = _clean(tools)
+    unknown = unknown_tools(conn, [t for t in tools if t not in had])
+    if unknown:
+        raise HTTPException(400, f"no such tool: {', '.join(unknown)}")
+    return tools
+
+
+def _checked_groups(conn, groups: list[str], had: list[str]) -> list[str]:
+    """The group list to save. A new group must be one the firm's directory has."""
+    groups = _clean(groups)
+    added = [g for g in groups if g not in had]
+    known = {r["group_id"] for r in conn.execute("select group_id from acg_group where group_id = any(%s)", (added,)).fetchall()}
+    unknown = [g for g in added if g not in known]
+    if unknown:
+        raise HTTPException(400, f"no such group in the directory: {', '.join(unknown)}")
+    return groups
+
+
+def _rooms_by_group(conn, division_id: str) -> dict[str, list[str]]:
+    """For each group, the division's open spaces whose admission rule names it."""
+    out: dict[str, list[str]] = {}
+    for sp in conn.execute(
+        "select name, admission from space where division_id = %s and closed_by is null order by name", (division_id,)
+    ).fetchall():
+        for g in sorted({g for alternative in sp["admission"] or [] for g in alternative}):
+            out.setdefault(g, []).append(sp["name"])
+    return out
+
+
 def build_divisions_playbooks_router(db: Database) -> APIRouter:
     router = APIRouter()
 
@@ -115,6 +151,11 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             if not _is_internal_system_caller(caller, body.actor):
                 require_permission(conn, body.actor, "divisions.manage")
+                had = conn.execute(
+                    "select group_ids, enabled_tools from division where division_id = %s for update", (body.division_id,)
+                ).fetchone() or {"group_ids": [], "enabled_tools": []}
+                body.group_ids = _checked_groups(conn, body.group_ids, had["group_ids"])
+                body.enabled_tools = _checked_tools(conn, body.enabled_tools, had["enabled_tools"])
             row = conn.execute(
                 """
                 insert into division (
@@ -167,6 +208,68 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             }
             return [d for d in all_divs if d["division_id"] in allowed or "*" in allowed]
 
+    @router.get("/v1/divisions/{division_id}/choices")
+    def division_choices(division_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict:
+        """What an admin picks from for this division: the directory's groups, with how many people each has and which rooms
+        here rely on it, and the information barriers in use. Somebody who may only tighten the division sees just the
+        groups it has, and only whoever may customize barriers gets those."""
+        with db.tx() as conn:
+            require_permission(
+                conn, viewer, "divisions.settings", "divisions.manage", "spaces.manage", division_id=division_id
+            )
+            div = conn.execute("select group_ids from division where division_id = %s", (division_id,)).fetchone()
+            if not div:
+                raise HTTPException(404, "unknown division")
+            rows = conn.execute(
+                """select g.group_id, g.display_name,
+                          (select count(*)::int from principal_group pg join principal p using (principal_id)
+                           where pg.group_id = g.group_id and p.active) as people,
+                          array(select d.display_name from division d
+                                where g.group_id = any(d.group_ids) and d.division_id <> %s order by 1) as also_in
+                   from acg_group g order by g.display_name, g.group_id""",
+                (division_id,),
+            ).fetchall()
+            rooms = _rooms_by_group(conn, division_id)
+            owned = list(div["group_ids"] or [])
+            listed = {r["group_id"] for r in rows}
+            everything = can(conn, viewer, "divisions.manage")
+            out = [{**r, "known": True} for r in rows if everything or r["group_id"] in owned]
+            # A group typed in before this was checked, or deleted from the directory since.
+            out += [
+                {"group_id": g, "display_name": g, "people": 0, "also_in": [], "known": False} for g in owned if g not in listed
+            ]
+            barriers: list[str] = []
+            if can(conn, viewer, "sharing.relax"):
+                barriers = [
+                    r["b"]
+                    for r in conn.execute(
+                        """select distinct lower(trim(b)) as b from (
+                             select barrier as b from principal where active
+                             union all select barrier_a from barrier_conflict union all select barrier_b from barrier_conflict
+                             union all values ('public'), ('private')
+                           ) x where coalesce(trim(b), '') <> '' order by 1"""
+                    ).fetchall()
+                    if is_valid_barrier(r["b"])
+                ]
+            return {"groups": [{**g, "rooms": rooms.get(g["group_id"], [])} for g in out], "barriers": barriers}
+
+    @router.get("/v1/group-names")
+    def group_names(viewer: str, _=EdgeOrCoreCaller) -> list[dict]:
+        """The directory's groups, for whoever writes approval rules about what a run has read. A group's name can give away
+        a deal, so somebody with rules in only some divisions sees those divisions' groups."""
+        with db.tx() as conn:
+            _require_active(conn, viewer)
+            everything = can_any(conn, viewer, "policies.platform", "policies.compliance", "divisions.manage")
+            scopes = permission_scopes(conn, viewer, "policies.division")
+            if not everything and not scopes:
+                raise HTTPException(403, "you need a permission to set approval rules")
+            return conn.execute(
+                """select group_id, display_name from acg_group
+                   where %s or group_id in (select unnest(group_ids) from division where division_id = any(%s))
+                   order by display_name, group_id""",
+                (everything or "*" in scopes, sorted(scopes)),
+            ).fetchall()
+
     @router.patch("/v1/divisions/{division_id}")
     def patch_division(division_id: str, body: DivisionPatchIn, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
@@ -184,6 +287,16 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             ).fetchone()
             if not cur:
                 raise HTTPException(404, "unknown division")
+            if body.group_ids is not None:
+                body.group_ids = _checked_groups(conn, body.group_ids, cur["group_ids"])
+                rooms = _rooms_by_group(conn, division_id)
+                for g in cur["group_ids"]:
+                    if g not in body.group_ids and g in rooms:
+                        raise HTTPException(
+                            409, f"{', '.join(rooms[g])} still lets in the group {g!r}. Change who may join there first"
+                        )
+            if body.enabled_tools is not None:
+                body.enabled_tools = _checked_tools(conn, body.enabled_tools, cur["enabled_tools"])
             pc = latest_platform_config(conn)
             # Monotonic security ceilings for division_admin: can narrow, never widen above platform/current ceiling.
             if not widens:

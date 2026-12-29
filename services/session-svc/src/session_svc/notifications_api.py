@@ -1,7 +1,7 @@
 """Reading, preferences, delivery channels and the morning brief, for ``session_svc.notify``.
 
 The people-facing routes; what makes a notification is in ``notify_events``, room read state in ``read_state``, sending in
-``notify_delivery``, the brief in ``brief``, and Teams and Slack in ``chat_api``.
+``notify_delivery``, the brief in ``brief``, and Teams in ``chat_api``.
 """
 
 from __future__ import annotations
@@ -93,7 +93,7 @@ class PreferencesIn(BaseModel):
     brief_enabled: bool | None = None
     brief_time: str | None = None
     brief_days: list[int] | None = Field(default=None, max_length=7)
-    brief_channels: list[Literal["push", "email", "slack", "teams"]] | None = Field(default=None, max_length=4)
+    brief_channels: list[Literal["push", "email", "teams"]] | None = Field(default=None, max_length=3)
     brief_when_empty: Literal["short", "none"] | None = None
 
     @field_validator("quiet_start", "quiet_end", "brief_time")
@@ -505,12 +505,12 @@ def build_notifications_router(db: Database) -> APIRouter:
             }
 
     @router.patch("/v1/notification-channels/{channel}")
-    def patch_channel(channel: Literal["push", "email", "slack", "teams"], body: ChannelIn, _=EdgeOrCoreCaller) -> dict:
+    def patch_channel(channel: Literal["push", "email", "teams"], body: ChannelIn, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             require_permission(conn, body.actor, "notifications.manage")
             conn.execute(
                 """update notification_channel set enabled = coalesce(%s, enabled), allow_body = coalesce(%s, allow_body),
-                          allow_decisions = coalesce(%s, allow_decisions) and channel in ('slack', 'teams'),
+                          allow_decisions = coalesce(%s, allow_decisions) and channel = 'teams',
                           updated_by = %s, updated_at = now() where channel = %s""",
                 (body.enabled, body.allow_body, body.allow_decisions, body.actor, channel),
             )
@@ -518,7 +518,7 @@ def build_notifications_router(db: Database) -> APIRouter:
 
     @router.put("/v1/approval-policies/{policy_id}/outside")
     def policy_outside(policy_id: str, body: PolicyOutsideIn, _=EdgeOrCoreCaller) -> dict:
-        """Whether this policy's approvals may be decided in Slack or Teams. Only the policy's owner can say so."""
+        """Whether this policy's approvals may be decided in Teams. Only the policy's owner can say so."""
         with db.tx() as conn:
             _require_active(conn, body.actor)
             p = conn.execute("select * from approval_policy where policy_id = %s for update", (policy_id,)).fetchone()

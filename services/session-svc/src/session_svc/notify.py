@@ -91,7 +91,7 @@ def _tell(
     and right before external delivery.
 
     To name something that should not leave the app when message bodies are off (a labelled file or room item), put the
-    full text in ``title`` and give a ``safe_title`` without it so email, push, Slack and Teams get the safe one.
+    full text in ``title`` and give a ``safe_title`` without it so email, push and Teams get the safe one.
 
     To gather a burst into one line, give a ``group_key`` and a ``group_title`` with ``{n}``, e.g. "{n} new comments on
     Q4 memo". While the person hasn't read it, later ones add to the count instead of adding a row.

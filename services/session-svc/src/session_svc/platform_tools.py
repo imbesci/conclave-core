@@ -103,7 +103,7 @@ def _shared_reach(conn, space: dict, who: Viewer, min_epoch: int) -> Viewer:
         ).fetchall()
     ]
     rooms = {k: r for k, r in who.rooms.items() if k != here}
-    # A linked Slack or Teams channel has readers nobody here knows of.
+    # A linked Teams channel has readers nobody here knows of.
     linked = conn.execute(
         "select 1 from channel_binding where space_id = %s and enabled and deleted_at is null limit 1", (here,)
     ).fetchone()

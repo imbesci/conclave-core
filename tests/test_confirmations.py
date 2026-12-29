@@ -165,7 +165,7 @@ def test_no_connected_channel_hears_of_it(d):
     room = d.make_room("Linked", "ivy", "joe")
     d.f.sql(
         """insert into channel_binding (binding_id, space_id, provider, external_channel_id, external_channel_name,
-                                        signing_secret, created_by, post_approvals) values (%s, %s, 'slack', %s, 'c', 'x', %s, true)""",
+                                        signing_secret, created_by, post_approvals) values (%s, %s, 'teams', %s, 'c', 'x', %s, true)""",
         f"b{uuid.uuid4().hex[:8]}", room, uuid.uuid4().hex, d.id("ivy"),
     )
     task = d.run(room)
