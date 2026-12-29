@@ -208,7 +208,7 @@ def _member_divisions(conn, viewer: str, person: dict | None = None) -> set[str]
         select distinct s.division_id
         from space_member sm
         join space s on s.space_id = sm.space_id
-        where sm.principal_id = %s and s.division_id is not null
+        where sm.principal_id = %s and s.kind = 'division' and s.division_id is not null
         """,
         (viewer,),
     ).fetchall():
@@ -971,6 +971,9 @@ def build_slide_packs_router(db: Database) -> APIRouter:
             v_permitted = viewer_permitted(conn, viewer)
             filtered: list[dict[str, Any]] = []
             epoch_restricted_ids: set[str] = set()
+            priv_min_ep_cache: dict[str, int] = {}
+            if target_space is not None and target_space["kind"] == "private" and target_min_ep is not None:
+                priv_min_ep_cache[target_space["space_id"]] = target_min_ep
             needle = (q or "").strip().casefold()
             for r in rows:
                 rd = dict(r)
@@ -981,14 +984,16 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                     sp_kind, joined_ep = info
                     if sp_kind == "private" and int(rd.get("created_epoch") or 0) < joined_ep:
                         continue
-                    if (
-                        target_space is not None
-                        and target_space["kind"] == "private"
-                        and target_min_ep is not None
-                        and rd["space_id"] == target_space["space_id"]
-                        and int(rd.get("created_epoch") or 0) < target_min_ep
-                    ):
-                        epoch_restricted_ids.add(rd["pack_id"])
+                    if sp_kind == "private":
+                        sid_k = str(rd["space_id"])
+                        if sid_k not in priv_min_ep_cache:
+                            sp_row = conn.execute(
+                                "select space_id, kind, current_epoch from space where space_id = %s",
+                                (sid_k,),
+                            ).fetchone()
+                            priv_min_ep_cache[sid_k] = _room_file_min_epoch(conn, dict(sp_row)) if sp_row else 0
+                        if int(rd.get("created_epoch") or 0) < priv_min_ep_cache[sid_k]:
+                            epoch_restricted_ids.add(rd["pack_id"])
                 if rd.get("label_ids") and not label_set_readable(rd["label_ids"], v_permitted):
                     continue
                 if scope and scope != "all" and rd["scope"] != scope:
@@ -1302,9 +1307,13 @@ def build_slide_packs_router(db: Database) -> APIRouter:
             if bump_version:
                 updates["version"] = int(rd.get("version") or 1) + 1
 
-            # M3: When a manager replaces the template or explicitly re-confirms default on a private-room pack,
-            # advance created_epoch to the room's current_epoch so newly joined members & tasks inherit it cleanly.
-            if rd["scope"] == "space" and rd.get("space_id") and (body.template_uri is not None or body.is_default is True):
+            # M3 / Low 3: When a manager replaces the template or explicitly re-confirms an ENABLED default on a
+            # private-room pack, advance created_epoch to current_epoch (never advance when disabling the pack!).
+            if (
+                rd["scope"] == "space"
+                and rd.get("space_id")
+                and (body.template_uri is not None or (body.is_default is True and new_enabled))
+            ):
                 sp_row = conn.execute(
                     "select kind, current_epoch from space where space_id = %s",
                     (rd["space_id"],),
@@ -1401,6 +1410,9 @@ def build_slide_packs_router(db: Database) -> APIRouter:
             packs = _visible_packs_for_task(conn, task, space, min_ep=min_ep, permitted=permitted)
             if not packs:
                 return []
+            # Compute true effective default BEFORE filtering for_prompt so a lower-precedence public pack is
+            # never falsely flagged as `is_effective_default: true` when a higher-precedence labelled pack wins (M1).
+            eff_def = _effective_default_pack_id(packs)
             if for_prompt:
                 anybody = {
                     r["label_id"]
@@ -1411,7 +1423,6 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                 packs = [p for p in packs if set(p.get("label_ids") or []) <= anybody]
                 if not packs:
                     return []
-            eff_def = _effective_default_pack_id(packs)
             packs.sort(
                 key=lambda p: (
                     0 if p["pack_id"] == eff_def else 1,

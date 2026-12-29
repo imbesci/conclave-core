@@ -231,11 +231,15 @@ def test_slide_packs_crud_barriers_precedence_and_audit_fixes(env):
     t_walled = _new_task(env, env["walled_personal"], "walled")
     assert ok(s.get(f"/v1/tasks/{t_walled}/slide-packs/resolve"))["slug"] == "firm-master"
 
-    # H3: for_prompt=true omits labelled division/group packs from unlogged prompt injection!
+    # H3 + v2 M1: for_prompt=true omits labelled division/group packs AND must NOT falsely flag firm-master
+    # as is_effective_default when ib-pitch is the real effective default!
     t_ib = _new_task(env, env["ib_space"], "alice")
-    prompt_slugs = {p["slug"] for p in ok(s.get(f"/v1/tasks/{t_ib}/slide-packs", params={"for_prompt": "true"}))}
+    ib_prompt = ok(s.get(f"/v1/tasks/{t_ib}/slide-packs", params={"for_prompt": "true"}))
+    prompt_slugs = {p["slug"] for p in ib_prompt}
     assert "firm-master" in prompt_slugs
     assert "ib-pitch" not in prompt_slugs  # labelled -> omitted from unlogged prompt!
+    firm_in_ib_prompt = next(p for p in ib_prompt if p["slug"] == "firm-master")
+    assert firm_in_ib_prompt["is_effective_default"] is False
     # Full list (for labeled MCP tool) & /resolve still see & return ib-pitch!
     full_slugs = {p["slug"] for p in ok(s.get(f"/v1/tasks/{t_ib}/slide-packs"))}
     assert "ib-pitch" in full_slugs and "deals-pack" not in full_slugs
@@ -251,8 +255,10 @@ def test_slide_packs_crud_barriers_precedence_and_audit_fixes(env):
     ok(s.delete(f"/v1/slide-packs/{personal_pack['pack_id']}", params={"actor": P + "alice"}))
 
     # Precedence checks:
-    # AM Desk -> firm-master; Alice personal -> deals-pack; IB Private Deal -> deal-alpha; Cross-Div Private -> firm-master
+    # AM Desk -> firm-master (including is_effective_default=True in for_prompt=true!); Alice personal -> deals-pack
     t_am = _new_task(env, env["am_space"], "cara")
+    am_prompt = ok(s.get(f"/v1/tasks/{t_am}/slide-packs", params={"for_prompt": "true"}))
+    assert next(p for p in am_prompt if p["slug"] == "firm-master")["is_effective_default"] is True
     assert ok(s.get(f"/v1/tasks/{t_am}/slide-packs/resolve"))["slug"] == "firm-master"
     assert s.get(f"/v1/tasks/{t_am}/slide-packs/resolve", params={"ref": "ib-pitch"}).status_code == 404
     t_alice = _new_task(env, env["alice_personal"], "alice")
@@ -270,13 +276,21 @@ def test_slide_packs_crud_barriers_precedence_and_audit_fixes(env):
     assert s.patch(f"/v1/slide-packs/{space_pack['pack_id']}", json={"actor": P + "late_join", "name": "Hacked"}).status_code == 404
     assert s.delete(f"/v1/slide-packs/{space_pack['pack_id']}", params={"actor": P + "late_join"}).status_code == 404
 
-    # M3: After late_join joined, human space list agrees with task /resolve (epoch_restricted=True, not effective default!)
+    # M3: After late_join joined, human space list (AND unfiltered admin list) marks epoch_restricted=True
     list_after_join = ok(s.get("/v1/slide-packs", params={"viewer": P + "plat", "space_id": env["priv_ib"]}))
     alpha_row = next(p for p in list_after_join["slide_packs"] if p["pack_id"] == space_pack["pack_id"])
     assert alpha_row.get("epoch_restricted") is True
     assert alpha_row["is_effective_default"] is False
+    admin_list_after_join = ok(s.get("/v1/slide-packs", params={"viewer": P + "plat"}))
+    assert next(p for p in admin_list_after_join["slide_packs"] if p["pack_id"] == space_pack["pack_id"]).get("epoch_restricted") is True
     t_priv_after = _new_task(env, env["priv_ib"], "alice")
     assert ok(s.get(f"/v1/tasks/{t_priv_after}/slide-packs/resolve"))["slug"] == "ib-pitch"
+
+    # Low 3: PATCH with is_default=True AND enabled=False MUST NOT advance created_epoch or expose pack to late_join!
+    ok(s.patch(f"/v1/slide-packs/{space_pack['pack_id']}", json={"actor": P + "plat", "is_default": True, "enabled": False}))
+    assert s.get(f"/v1/slide-packs/{space_pack['pack_id']}", params={"viewer": P + "late_join"}).status_code == 404
+    # Re-enable before testing template re-upload restoration
+    ok(s.patch(f"/v1/slide-packs/{space_pack['pack_id']}", json={"actor": P + "plat", "enabled": True}))
 
     # M3: Replacing template on space_pack refreshes created_epoch so it becomes active again for current room epoch!
     re_up = ok(
@@ -284,6 +298,7 @@ def test_slide_packs_crud_barriers_precedence_and_audit_fixes(env):
             f"/v1/slide-packs/{space_pack['pack_id']}",
             json={
                 "actor": P + "plat",
+                "is_default": True,
                 "template_uri": _uri("deal-alpha-v2.potx"),
                 "template_filename": "deal-alpha-v2.potx",
                 "template_sha256": _sha("deal-alpha-v2"),
