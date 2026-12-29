@@ -66,6 +66,7 @@ from .memory_engine import (
     decide_memory_change_in_tx,
     eligible_memories_for_context,
     expire_memory_change_in_tx,
+    is_memory_removal_command,
     member_divisions,
     normalize_subject_key,
     notify_memory_change_stage,
@@ -1834,6 +1835,15 @@ def build_memory_router(db: Database) -> APIRouter:
             matched_verbatim = clean_memory_body(verified_msg["matched_quote"]) if verified_msg else ""
 
             if row["status"] == "active":
+                if (
+                    is_memory_removal_command(body.quote)
+                    or is_memory_removal_command(matched_verbatim)
+                    or is_memory_removal_command(clean_body)
+                ):
+                    raise HTTPException(
+                        400,
+                        "Memory removal requests must use memory__request_removal (approval-gated) instead of updating an active memory.",
+                    )
                 # C2, M15 & N-H1: Active memory edits require a fresh verbatim quote strictly NEWER than the existing row
                 # in a clean run (zero untrusted reads or teammate room notes), and bind BOTH title and body to the quote!
                 if agent_tainted or verified_msg is None or not matched_verbatim or verified_msg["created_at"] <= row["created_at"]:

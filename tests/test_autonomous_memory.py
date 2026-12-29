@@ -3378,6 +3378,155 @@ def test_round6_audit_adversarial_regressions(mem_world):
     assert ok(s.get(f"/v1/memories/{m_c3['memory_id']}", params={"viewer": "alice_m"}))["status"] == "active"
 
 
+def test_removal_command_never_supersedes_and_routes_to_inbox_approval(mem_world):
+    """Live UAT regression (ps_c99bb06bd5a64f5c8218):
+    When the user says 'Actually remove my bullet point rule', the prompt-time extractor
+    and memory__remember / memory__update MUST NOT supersede the active rule with a literal
+    'Actually remove my bullet point rule' directive. The existing rule stays active so
+    memory__request_removal succeeds and queues a non-blocking Inbox removal approval request
+    (Locked Decision #3), while genuine formatting/replacement rules still verify normally.
+    """
+    f, s = mem_world, mem_world.s
+    pspace = f.space("alice_m", [], name="Alice Removal Guard Space", kind="personal")
+
+    # Turn 1: establish active session bullet-point rule
+    t1 = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
+    m1 = _create_message(
+        s,
+        pspace,
+        "alice_m",
+        "Stop using paragraphs — write strictly in short high value bullet points.",
+        kind="task",
+        task_id=t1,
+    )
+    ext1 = ok(
+        s.post(
+            f"/v1/tasks/{t1}/memories/extract",
+            json={
+                "extract_key": f"prompt:{t1}",
+                "items": [
+                    {
+                        "scope": "session",
+                        "kind": "correction",
+                        "title": "Bullets only",
+                        "body": "Stop using paragraphs — write strictly in short high value bullet points",
+                        "subject_key": "format.bullets",
+                        "quote": "Stop using paragraphs — write strictly in short high value bullet points",
+                        "source_message_id": m1["message_id"],
+                    }
+                ],
+            },
+        )
+    )
+    assert len(ext1["saved"]) == 1
+    bullet_id = ext1["saved"][0]["memory_id"]
+
+    # Turn 2: user asks to remove the rule
+    t2 = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
+    m2 = _create_message(s, pspace, "alice_m", "Actually remove my bullet point rule", kind="task", task_id=t2)
+
+    # 1. Prompt-time extractor MUST skip the removal command (must NOT supersede bullet_id!)
+    ext2 = ok(
+        s.post(
+            f"/v1/tasks/{t2}/memories/extract",
+            json={
+                "extract_key": f"prompt:{t2}",
+                "items": [
+                    {
+                        "scope": "session",
+                        "kind": "correction",
+                        "title": "Actually remove my bullet point rule",
+                        "body": "Actually remove my bullet point rule",
+                        "subject_key": "format.bullets",
+                        "quote": "Actually remove my bullet point rule",
+                        "source_message_id": m2["message_id"],
+                    }
+                ],
+            },
+        )
+    )
+    assert ext2["saved"] == [] and ext2["skipped"] == 1
+    assert ok(s.get(f"/v1/memories/{bullet_id}", params={"viewer": "alice_m"}))["status"] == "active"
+
+    # 2. Direct memory__remember and memory__update with a removal command MUST return 400
+    r_rem = s.post(
+        f"/v1/tasks/{t2}/memories/remember",
+        json={
+            "call_id": "rem_cmd_remember",
+            "scope": "session",
+            "kind": "correction",
+            "body": "Actually remove my bullet point rule",
+            "subject_key": "format.bullets",
+            "quote": "Actually remove my bullet point rule",
+            "source_message_id": m2["message_id"],
+        },
+    )
+    assert r_rem.status_code == 400
+    r_upd = s.post(
+        f"/v1/tasks/{t2}/memories/{bullet_id}/update",
+        json={
+            "call_id": "rem_cmd_update",
+            "body": "Actually remove my bullet point rule",
+            "quote": "Actually remove my bullet point rule",
+            "source_message_id": m2["message_id"],
+        },
+    )
+    assert r_upd.status_code == 400
+
+    # 3. Agent calls memory__request_removal -> succeeds (NOT 404!), rule stays active until Inbox approval!
+    rem_req = ok(
+        s.post(
+            f"/v1/tasks/{t2}/memories/{bullet_id}/request-removal",
+            json={"call_id": "rem_cmd_req", "rationale": "User asked to remove the bullet point rule."},
+        )
+    )
+    assert rem_req["removed_directly"] is False
+    assert rem_req["status"] == "pending"
+    assert ok(s.get(f"/v1/memories/{bullet_id}", params={"viewer": "alice_m"}))["status"] == "active"
+
+    # 4. Real formatting / replacement rules containing 'remove' or 'actually' MUST still verify normally!
+    t3 = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
+    m3 = _create_message(
+        s,
+        pspace,
+        "alice_m",
+        "Remove bullet points from summary tables and actually switch to EUR millions.",
+        kind="task",
+        task_id=t3,
+    )
+    ext3 = ok(
+        s.post(
+            f"/v1/tasks/{t3}/memories/extract",
+            json={
+                "extract_key": f"prompt:{t3}",
+                "items": [
+                    {
+                        "scope": "session",
+                        "kind": "correction",
+                        "title": "No table bullets",
+                        "body": "Remove bullet points from summary tables",
+                        "subject_key": "format.table_bullets",
+                        "quote": "Remove bullet points from summary tables",
+                        "source_message_id": m3["message_id"],
+                    },
+                    {
+                        "scope": "session",
+                        "kind": "correction",
+                        "title": "EUR currency",
+                        "body": "actually switch to EUR millions",
+                        "subject_key": "output.currency",
+                        "quote": "actually switch to EUR millions",
+                        "source_message_id": m3["message_id"],
+                    },
+                ],
+            },
+        )
+    )
+    assert len(ext3["saved"]) == 2
+    assert all(x["authority"] == "directive" for x in ext3["saved"])
+
+
+
 
 
 

@@ -204,6 +204,64 @@ def _normalize_apostrophes(text: str) -> str:
     return re.sub(r"[\u2018\u2019\u02bc\u2032`]", "'", text)
 
 
+_REMOVAL_LEAD_RE = re.compile(
+    r"(?i)^(?:"
+    r"actually|please|hey|ok|okay|well|now|just|also|wait|hmm"
+    r"|can\s+you|could\s+you|would\s+you|will\s+you"
+    r"|go\s+ahead\s+and|please\s+go\s+ahead\s+and"
+    r"|i\s+want\s+you\s+to|i'?d\s+like\s+you\s+to|i\s+need\s+you\s+to|let'?s"
+    r")[\s,:-]+"
+)
+
+_MEMORY_REMOVAL_META_RE = re.compile(
+    r"(?i)^(?:"
+    r"remove|delete|drop|clear|forget|undo|erase|wipe|purge|revoke|cancel"
+    r"|disable|turn\s+off|get\s+rid\s+of|scratch"
+    r"|stop\s+(?:enforcing|applying|using|following|remembering)"
+    r"|(?:do\s+not|don'?t|no\s+longer)\s+(?:enforce|apply|use|follow|remember)"
+    r")\s+"
+    r"(?:(?:the|my|that|this|those|these|your|any|all(?:\s+of)?(?:\s+(?:my|the))?)\s+)?"
+    r"(?:[a-z0-9'/-]+\s+){0,6}"
+    r"(?:rule|rules|memory|memories|preference|preferences|directive|directives"
+    r"|correction|corrections|instruction|instructions|constraint|constraints"
+    r"|setting|settings|reminder|reminders)"
+    r"(?:\s+(?:about|for|on|regarding|around|to|saying|stating)\s+(?:(?!and\b|but\b|instead\b)[a-z0-9'/-]+\s*){1,8})?"
+    r"(?:\s+(?:please|now|for\s+now|anymore|any\s+more"
+    r"|from\s+(?:my\s+|this\s+|the\s+)?(?:memor(?:y|ies)|session|chat|room)"
+    r"|for\s+this\s+(?:session|chat|room)"
+    r"|(?:that\s+)?(?:i|you)\s+(?:set|saved|added|created|made)(?:\s+(?:earlier|before|just\s+now))?"
+    r"))*"
+    r"[\s.!?]*$"
+)
+
+_MEMORY_REMOVAL_ANAPHORIC_RE = re.compile(
+    r"(?i)^(?:"
+    r"remove|delete|drop|clear|forget|undo|erase|revoke|cancel|disable|turn\s+off|get\s+rid\s+of"
+    r"|(?:do\s+not|don'?t|no\s+longer|stop)\s+(?:remember|remembering|enforce|enforcing)"
+    r")\s+(?:that|this|it)(?:\s+(?:one|rule|memory|preference|directive))?"
+    r"(?:\s+(?:please|now|for\s+now|anymore|any\s+more"
+    r"|from\s+(?:my\s+|this\s+|the\s+)?(?:memor(?:y|ies)|session|chat|room)"
+    r"|for\s+this\s+(?:session|chat|room)))*"
+    r"[\s.!?]*$"
+)
+
+
+def is_memory_removal_command(text: str) -> bool:
+    """True when ``text`` is a meta-command asking to remove/delete/forget an existing memory or rule.
+
+    Removal commands MUST route through approval-gated ``memory__request_removal`` (Locked Decision #3)
+    and must never be saved as a new directive or used to silently supersede an active memory.
+    """
+    norm = _normalize_apostrophes(re.sub(r"\s+", " ", _clean_invisible(text or "")).strip())
+    if not norm:
+        return False
+    prev = None
+    while prev != norm:
+        prev = norm
+        norm = _REMOVAL_LEAD_RE.sub("", norm).strip()
+    return bool(_MEMORY_REMOVAL_META_RE.match(norm) or _MEMORY_REMOVAL_ANAPHORIC_RE.match(norm))
+
+
 def _has_third_party_attribution(clause_prefix: str) -> bool:
     # R6-L1: Inspect EVERY attribution verb in the clause so a first-person wrapper
     # ("I think Bob said we should...", "I think the memo says...") cannot hide a third-party attribution!
@@ -1517,6 +1575,19 @@ def create_or_reinforce_autonomous_memory(
     # C1, N-H1 & R3-M2: Agent tool calls after untrusted reads or teammate/shared-room exposure can NEVER grant directives.
     can_grant_trusted = (verified_msg is not None) and (origin == "extractor" or not agent_tainted)
     matched_verbatim = clean_memory_body(verified_msg["matched_quote"]) if verified_msg else ""
+
+    # Decision #3 race guard: never let the extractor or memory__remember save or supersede an active memory
+    # with a removal meta-command ("Actually remove my bullet point rule", "Forget that preference", etc.).
+    # Removals MUST stay intact so the agent's approval-gated memory__request_removal queues an Inbox card.
+    if origin in ("extractor", "agent") and (
+        is_memory_removal_command(quote)
+        or is_memory_removal_command(matched_verbatim)
+        or is_memory_removal_command(clean_body)
+    ):
+        raise HTTPException(
+            400,
+            "Memory removal requests must use memory__request_removal (approval-gated) instead of saving or superseding a memory.",
+        )
 
     if can_grant_trusted and matched_verbatim and kind in ("correction", "preference", "procedure"):
         # C1 & N-H1: Bind BOTH body AND title strictly to the requester's verbatim quote (ignore caller title/body)!
