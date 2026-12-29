@@ -80,8 +80,13 @@ def _joinable_rooms(conn, space: dict, rooms: dict[str, Room]) -> set[str]:
         r["space_id"]
         for r in conn.execute(
             """select s.space_id, s.admission, s.barriers || array(
-                        select distinct p.barrier from space_member m join principal p using (principal_id)
-                        where m.space_id = s.space_id and p.barrier is not null) as barriers
+                        select distinct b from (
+                          select pb.barrier as b from space_member m join principal_barrier pb using (principal_id)
+                          where m.space_id = s.space_id
+                          union
+                          select p.barrier as b from space_member m join principal p using (principal_id)
+                          where m.space_id = s.space_id and p.barrier is not null
+                        ) u) as barriers
                from space s where s.space_id = any(%s) and s.kind = 'division'""",
             (list(rooms),),
         ).fetchall()

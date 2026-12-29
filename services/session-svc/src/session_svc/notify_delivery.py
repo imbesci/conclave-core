@@ -318,8 +318,8 @@ def _restricted(conn, label_ids: list[int]) -> bool:
     """Any label that asks something of its reader. A label we can't find counts as one."""
     if not label_ids:
         return False
-    rows = conn.execute("select all_of, any_of from label where label_id = any(%s)", (label_ids,)).fetchall()
-    return len(rows) != len(set(label_ids)) or any(x["all_of"] or x["any_of"] for x in rows)
+    rows = conn.execute("select all_of, any_of, none_of from label where label_id = any(%s)", (label_ids,)).fetchall()
+    return len(rows) != len(set(label_ids)) or any(x["all_of"] or x["any_of"] or x.get("none_of") for x in rows)
 
 
 def body_may_leave(conn, space_id: str | None, label_ids: list[int], allow_body: bool) -> bool:

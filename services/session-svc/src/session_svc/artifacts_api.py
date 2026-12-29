@@ -242,9 +242,11 @@ def _scan_text_variants(text: str, extra_regex: str) -> str | None:
             return "artifact refused: output contains a credential or private key pattern"
         if extra_regex:
             try:
-                if re.search(extra_regex, v, re.IGNORECASE | re.DOTALL):
+                from .config_common import compile_safe_regex
+
+                if compile_safe_regex(extra_regex, case_sensitive=False, dot_nl=True).search(v):
                     return "artifact refused: output matched platform export_deny_regex policy"
-            except re.error:
+            except Exception:
                 return "artifact refused: malformed platform export_deny_regex"
     return None
 
@@ -453,13 +455,21 @@ def _sanitize_content(conn, render_mode: str, content: str, *metadata_fields: st
 
 
 def _task_taint_labels(conn, task: dict, space: dict) -> list[int]:
-    """Compute authoritative high-water-mark labels for a task from read_log (never trusts caller labels)."""
+    """Compute authoritative high-water-mark labels for a task from read_log + prompt + room admission (P1-C3)."""
+    from .content_guard import space_admission_labels
+
     rows = conn.execute(
         "select distinct label_id from read_log where root_task_id = %s order by label_id",
         (task["root_task_id"],),
     ).fetchall()
     lids = {int(r["label_id"]) for r in rows}
+    for pm in conn.execute(
+        "select label_ids from message where task_id = %s and kind = 'task'",
+        (task["root_task_id"],),
+    ).fetchall():
+        lids |= {int(x) for x in (pm.get("label_ids") or [])}
     lids |= set(_division_upload_labels(conn, space))
+    lids |= set(space_admission_labels(conn, space))
     if not lids:
         lids.add(int(intern_label(conn, Label.of([], []))))
     return sorted(lids)
@@ -625,6 +635,8 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
             ).fetchone()
             if not art:
                 raise HTTPException(404, "unknown artifact")
+            if art.get("classification_state", "ready") != "ready":
+                raise HTTPException(404, "unknown artifact")
             if space["kind"] == "private" and (art["epoch"] < min_ep or art["epoch"] > task["epoch"]):
                 raise HTTPException(404, "unknown artifact")
             if not label_set_readable(art["label_ids"], permitted):
@@ -696,8 +708,25 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 body.description,
                 body.summary,
             )
+            from .content_guard import classify_and_check_room_content
+
             lids = _task_taint_labels(conn, task, space)
-            if not label_set_readable(lids, permitted):
+            lids = classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=None,
+                texts=[body.title, body.name or "", body.description, body.summary, content],
+                existing_label_ids=lids,
+                epoch=int(task["epoch"]),
+                enforce_actor=False,
+                enforce_epoch=True,
+                enforce_epoch_on_existing=False,
+                include_space_admission=True,
+            )
+            # R3-6: Reload epoch permitted labels after classification (which may have newly interned a permitted label).
+            ep_after = epoch_info(conn, space["space_id"], int(task["epoch"]))
+            permitted_after = set(ep_after["permitted_label_ids"]) if ep_after else set()
+            if not label_set_readable(lids, permitted_after):
                 raise HTTPException(403, "task taint labels exceed current room epoch")
 
             series_id: str | None = None
@@ -846,7 +875,7 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 "select * from artifact where artifact_id = %s and space_id = %s and deleted_at is null",
                 (artifact_id, space["space_id"]),
             ).fetchone()
-            if not parent:
+            if not parent or parent.get("classification_state", "ready") != "ready":
                 raise HTTPException(404, "unknown artifact")
             if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > task["epoch"]):
                 raise HTTPException(404, "unknown artifact")
@@ -909,10 +938,26 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 raise HTTPException(400, "artifact title cannot be empty")
             new_title = (body.title or parent["title"] or parent["name"]).strip()[:160]
             content, sha = _sanitize_content(conn, render_mode, updated, new_title, body.summary)
+            from .content_guard import classify_and_check_room_content
             from .viewer_access import effective_thread_visibility
 
             lids = sorted(set(_task_taint_labels(conn, task, space)) | set(parent["label_ids"] or []))
-            if not label_set_readable(lids, permitted):
+            lids = classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=None,
+                texts=[new_title, body.summary, content],
+                existing_label_ids=lids,
+                epoch=int(task["epoch"]),
+                enforce_actor=False,
+                enforce_epoch=True,
+                enforce_epoch_on_existing=False,
+                include_space_admission=True,
+            )
+            # R3-6: Reload epoch permitted labels after classification.
+            ep_after = epoch_info(conn, space["space_id"], int(task["epoch"]))
+            permitted_after = set(ep_after["permitted_label_ids"]) if ep_after else set()
+            if not label_set_readable(lids, permitted_after):
                 raise HTTPException(403, "revised artifact taint labels exceed current room epoch")
             rev_epoch = min(int(task["epoch"]), int(parent["epoch"])) if space["kind"] == "private" else int(task["epoch"])
             rev_epoch, lids, root_id = effective_thread_visibility(
@@ -1089,9 +1134,10 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                        meta, label_ids, created_at
                 from artifact
                 where space_id = %s and series_id = %s and epoch >= %s and deleted_at is null
+                  and (classification_state = 'ready' or uploaded_by = %s)
                 order by version desc, created_at desc
                 """,
-                (space_id, art["series_id"], min_ep),
+                (space_id, art["series_id"], min_ep, viewer),
             ).fetchall()
             visible_v_rows = [r for r in v_rows if label_set_readable(r["label_ids"], mine)]
             visible_ids = {r["artifact_id"] for r in visible_v_rows}

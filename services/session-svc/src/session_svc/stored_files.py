@@ -145,6 +145,8 @@ def save_artifact(
     caller has already checked it. ``message`` posts the file to the room with that text; ``{version}`` in it becomes the version number.
     """
     from .artifacts_api import infer_mime_type, infer_render_mode
+    from .content_guard import chunk_texts_for_hash, classify_and_check_room_content, normalized_text_sha256
+    from .epochs import epoch_info
     from .uploads import _division_upload_labels
 
     if space.get("archived_at") is not None:
@@ -154,11 +156,89 @@ def save_artifact(
 
     space_id = space["space_id"]
     epoch = version_epoch(space, int(revises["epoch"])) if revises is not None else int(space["current_epoch"])
-    lids = sorted({*label_ids, *_division_upload_labels(conn, space), *((revises or {}).get("label_ids") or [])})
-    if not label_set_readable(lids, viewer_permitted(conn, saved_by)):
+    name = clean_name(file.name, (revises or {}).get("name") or "file")
+    title = title or (revises or {}).get("title") or name
+    sha = str(file.meta.get("raw_sha256") or "")
+    chunk_texts = chunk_texts_for_hash(file.chunks or [])
+    raw_sheets = file.meta.get("sheets")
+    sheet_names = [str(x) for x in raw_sheets if isinstance(x, str)] if isinstance(raw_sheets, list) else []
+    scan_texts = [
+        name,
+        title,
+        note or "",
+        message or "",
+        inline_content or "",
+        *sheet_names,
+        *chunk_texts,
+    ]
+    text_hash = normalized_text_sha256(
+        [inline_content or "", *chunk_texts]
+    )
+
+    # P2-C2, P2-C3, P2-M6: Inherit labels & block no_reshare from prior copies (exact SHA-256 or extracted text hash)
+    # in this space or any other room the actor can read.
+    prior_hash_labels: set[int] = set()
+    actor_perm = viewer_permitted(conn, saved_by)
+    if sha:
+        prior_rows = conn.execute(
+            """select space_id, label_ids, meta from artifact
+               where content_sha256 = %s and content_sha256 <> ''""",
+            (sha,),
+        ).fetchall()
+        for pr in prior_rows:
+            prior_hash_labels |= {int(x) for x in (pr["label_ids"] or [])}
+            pm = pr["meta"] if isinstance(pr["meta"], dict) else {}
+            if pm.get("no_reshare") or pm.get("released"):
+                msg = (
+                    "Compliance-released items cannot be re-uploaded into this room."
+                    if (pr["space_id"] == space_id or label_set_readable(pr["label_ids"] or [], actor_perm))
+                    else "This content is restricted and cannot be shared in this room."
+                )
+                raise HTTPException(403, msg)
+    if text_hash:
+        prior_txt_rows = conn.execute(
+            """select space_id, label_ids, meta from artifact
+               where text_sha256 = %s""",
+            (text_hash,),
+        ).fetchall()
+        for pr in prior_txt_rows:
+            prior_hash_labels |= {int(x) for x in (pr["label_ids"] or [])}
+            pm = pr["meta"] if isinstance(pr["meta"], dict) else {}
+            if pm.get("no_reshare") or pm.get("released"):
+                msg = (
+                    "Compliance-released items cannot be re-uploaded into this room."
+                    if (pr["space_id"] == space_id or label_set_readable(pr["label_ids"] or [], actor_perm))
+                    else "This content is restricted and cannot be shared in this room."
+                )
+                raise HTTPException(403, msg)
+
+    # When revising an existing in-room artifact, pre-existing labels stay monotonically attached (actor-checked)
+    # while ANY newly classified DLP/MIP labels or newly introduced prior-hash labels are strictly epoch-checked!
+    base_existing = sorted({*label_ids, *_division_upload_labels(conn, space), *((revises or {}).get("label_ids") or [])})
+    if prior_hash_labels - set(base_existing):
+        ep_info = epoch_info(conn, space_id, epoch)
+        ep_perm = set(ep_info["permitted_label_ids"]) if ep_info else set()
+        if not label_set_readable(sorted(prior_hash_labels - set(base_existing)), ep_perm):
+            raise HTTPException(403, "This content is restricted and cannot be shared in this room.")
+
+    meta_mips = file.meta.get("sensitivity_labels")
+    mip_labels = [str(s) for s in meta_mips if isinstance(s, str)] if isinstance(meta_mips, list) else []
+    lids = classify_and_check_room_content(
+        conn,
+        space=space,
+        actor=saved_by,
+        texts=scan_texts,
+        sensitivity_labels=mip_labels,
+        existing_label_ids=sorted(set(base_existing) | prior_hash_labels),
+        epoch=epoch,
+        enforce_actor=True,
+        enforce_epoch=True,
+        enforce_epoch_on_existing=False,
+        include_space_admission=True,
+    )
+    if not label_set_readable(lids, actor_perm):
         raise HTTPException(403, "you can't save a file built from sources you can't read")
 
-    name = clean_name(file.name, (revises or {}).get("name") or "file")
     kind = file.kind.strip().lower()
     render_mode = infer_render_mode(kind, name)
     mime = infer_mime_type(render_mode, name)
@@ -170,21 +250,27 @@ def save_artifact(
         conn.execute("select artifact_id from artifact where series_id = %s for update", (series_id,))
         top = conn.execute("select max(version) as v from artifact where series_id = %s", (series_id,)).fetchone()
         version = int(top["v"] or 1) + 1
-    title = title or (revises or {}).get("title") or name
     meta = {**file.meta, **({"save_note": note.strip()} if note.strip() else {}), **({"source": source} if source else {})}
+    # P2-H5 / P2-N6: Deferred uploads stay uploader-only until background DLP finishes; inline uploads with
+    # no_text, truncation, or unreadable pages are quarantined ('failed') as uploader-only too.
+    incomplete_read = bool(
+        file.meta.get("no_text") or file.meta.get("truncated") or file.meta.get("unreadable_pages")
+    )
+    classification_state = "pending" if file.text_pending else ("failed" if incomplete_read else "ready")
     conn.execute("select set_config('conclave.actor', %s, true)", (saved_by,))
     conn.execute(
         """
         insert into artifact (
             artifact_id, space_id, epoch, task_id, label_ids, uri, kind, name, size_bytes, uploaded_by, page_count,
-            meta, series_id, version, parent_artifact_id, title, mime_type, content_sha256, render_mode, inline_content
+            meta, series_id, version, parent_artifact_id, title, mime_type, content_sha256, render_mode, inline_content,
+            classification_state, text_sha256
         )
-        values (%s, %s, %s, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        values (%s, %s, %s, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
         (
             artifact_id, space_id, epoch, lids, uri, kind, name, file.size_bytes, saved_by, file.page_count,
             json.dumps(meta), series_id, version, revises["artifact_id"] if revises else None, title, mime,
-            str(file.meta.get("raw_sha256") or ""), render_mode, inline_content,
+            sha, render_mode, inline_content, classification_state, text_hash,
         ),
     )
     store_text(

@@ -117,8 +117,13 @@ class CoreClient:
     async def task_sources(self, task_id: str) -> list[dict[str, Any]]:
         return await self._get(f"{self.session_url}/v1/tasks/{task_id}/sources")
 
-    async def intern_label(self, all_of: list[str] | None = None, any_of: list[str] | None = None) -> int:
-        body = {"all_of": all_of or [], "any_of": any_of or []}
+    async def intern_label(
+        self,
+        all_of: list[str] | None = None,
+        any_of: list[str] | None = None,
+        none_of: list[str] | None = None,
+    ) -> int:
+        body = {"all_of": all_of or [], "any_of": any_of or [], "none_of": none_of or []}
         return (await self._post(f"{self.policy_url}/v1/labels:intern", body))["label_id"]
 
     async def flow_allowed(self, label_ids: list[int], readers: list[str]) -> bool:

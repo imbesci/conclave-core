@@ -34,7 +34,9 @@ from .artifacts_api import _scan_inline_dlp, _task_taint_labels
 from .comments_api import comment_labels, load_comments
 from .comments_api import for_agent as comments_for_agent
 from .config_api import check_tool_policy_allowed
+from .content_guard import classify_and_check_room_content
 from .diagram_live import MAX_POINTER_COORD, diagram_hub
+from .epochs import epoch_info
 from .helpers import _principal
 from .live import hub, strip_internal
 from .room_files import active_task, log_reads
@@ -771,9 +773,18 @@ def room_for_new_diagram(
     if space.get("archived_at") is not None:
         raise HTTPException(409, "this session is archived")
     _scan_diagram_dlp(conn, raw_input=raw_input, doc=doc, extra=extra)
-    lids = sorted({*_division_upload_labels(conn, space), *label_ids})
-    if not label_set_readable(lids, mine):
-        raise HTTPException(403, "you can't create a diagram in this space with your current access")
+    corpus = dm.dlp_scan_corpus(raw_input=raw_input, canonical_doc=doc, extra=extra)
+    lids = classify_and_check_room_content(
+        conn,
+        space=space,
+        actor=person,
+        texts=corpus,
+        existing_label_ids={*_division_upload_labels(conn, space), *label_ids},
+        enforce_actor=True,
+        enforce_epoch=True,
+        enforce_epoch_on_existing=False,
+        include_space_admission=False,
+    )
     return space, mem, mine, lids
 
 
@@ -1052,7 +1063,19 @@ def build_diagrams_router(db: Database) -> APIRouter:
                     lid_set.update(live_row["vis_labels"] or [])
                     if space["kind"] == "private":
                         target_epoch = min(target_epoch, int(live_row["vis_epoch"]))
-                lids = sorted(lid_set)
+                save_corpus = dm.dlp_scan_corpus(raw_input=raw_client, canonical_doc=doc, extra=(save_note,))
+                lids = classify_and_check_room_content(
+                    conn,
+                    space=space,
+                    actor=body.saved_by,
+                    texts=save_corpus,
+                    existing_label_ids=lid_set,
+                    epoch=target_epoch,
+                    enforce_actor=True,
+                    enforce_epoch=True,
+                    enforce_epoch_on_existing=False,
+                    include_space_admission=False,
+                )
 
             if not label_set_readable(lids, mine) or (space["kind"] == "private" and target_epoch < min_ep):
                 raise HTTPException(403, "you can't save a diagram built from sources you can't read")
@@ -1186,13 +1209,23 @@ def build_diagrams_router(db: Database) -> APIRouter:
             # Also scan merged room elements so secrets split across separate live ops are caught (H1).
             _scan_diagram_dlp(conn, elements=merged, context="diagram edit")
 
-            next_labels = sorted(
-                set(live_state["vis_labels"] or [])
-                | set(true_latest["label_ids"] or [])
-                | set(_division_upload_labels(conn, space))
+            live_corpus = dm.dlp_scan_corpus(raw_input=raw_els, elements=merged)
+            next_labels = classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=body.principal_id,
+                texts=live_corpus,
+                existing_label_ids=(
+                    set(live_state["vis_labels"] or [])
+                    | set(true_latest["label_ids"] or [])
+                    | set(_division_upload_labels(conn, space))
+                ),
+                epoch=int(live_state["vis_epoch"]),
+                enforce_actor=True,
+                enforce_epoch=True,
+                enforce_epoch_on_existing=False,
+                include_space_admission=False,
             )
-            if not label_set_readable(next_labels, mine):
-                raise HTTPException(403, "your current access does not permit live editing this diagram")
 
             merged_json = json.dumps(merged, ensure_ascii=False, separators=(",", ":"))
             if len(merged_json.encode("utf-8")) > MAX_DIAGRAM_BYTES:
@@ -1576,8 +1609,23 @@ def build_diagrams_router(db: Database) -> APIRouter:
             except dm.DiagramProblems as exc:
                 raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
             _scan_diagram_dlp(conn, raw_input=raw_body, doc=doc, extra=(body.note,))
-            lids = sorted(set(_task_taint_labels(conn, task, space)))
-            if not label_set_readable(lids, permitted):
+            base_lids = sorted(set(_task_taint_labels(conn, task, space)))
+            lids = classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=None,
+                texts=dm.dlp_scan_corpus(raw_input=raw_body, canonical_doc=doc, extra=(body.note,)),
+                existing_label_ids=base_lids,
+                epoch=int(task["epoch"]),
+                enforce_actor=False,
+                enforce_epoch=True,
+                enforce_epoch_on_existing=False,
+                include_space_admission=False,
+            )
+            # R3-6: Reload epoch permitted labels after classification (which may have newly interned a permitted label).
+            ep_after = epoch_info(conn, space["space_id"], int(task["epoch"]))
+            permitted_after = set(ep_after["permitted_label_ids"]) if ep_after else set()
+            if not label_set_readable(lids, permitted_after):
                 raise HTTPException(403, "task labels exceed current room epoch")
             eff_epoch, lids, root_id = effective_thread_visibility(
                 conn, space, epoch=int(task["epoch"]), label_ids=lids, task=task
@@ -1853,12 +1901,27 @@ def build_diagrams_router(db: Database) -> APIRouter:
                 raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
 
             _scan_diagram_dlp(conn, raw_input=raw_body, doc=doc, extra=(body.note,))
-            lids = sorted(
+            base_lids = sorted(
                 set(_task_taint_labels(conn, task, space))
                 | set(true_latest["label_ids"] or [])
                 | set(extra_live_labels)
             )
-            if not label_set_readable(lids, permitted):
+            lids = classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=None,
+                texts=dm.dlp_scan_corpus(raw_input=raw_body, canonical_doc=doc, extra=(body.note,)),
+                existing_label_ids=base_lids,
+                epoch=int(task["epoch"]),
+                enforce_actor=False,
+                enforce_epoch=True,
+                enforce_epoch_on_existing=False,
+                include_space_admission=False,
+            )
+            # R3-6: Reload epoch permitted labels after classification (which may have newly interned a permitted label).
+            ep_after = epoch_info(conn, space["space_id"], int(task["epoch"]))
+            permitted_after = set(ep_after["permitted_label_ids"]) if ep_after else set()
+            if not label_set_readable(lids, permitted_after):
                 raise HTTPException(403, "task labels exceed current room epoch")
             upd_epoch = (
                 min(

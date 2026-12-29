@@ -200,6 +200,8 @@ ROLE_CHECK_ALLOWLIST: dict[tuple[str, str], str] = {
     ("POST", "/v1/entitlements/reconcile"): "compliance entitlement reconciliation",
     ("POST", "/v1/auth/entra-sync"): "IdP JIT user/role sync",
     ("POST", "/v1/principals"): "service-authenticated principal seed/upsert",
+    ("POST", "/v1/groups"): "group creation/DLP rule update (service or divisions.manage/compliance admin)",
+    ("POST", "/v1/spaces"): "room creation checks compliance permission before permitting multi-group admission outside creator groups",
     ("GET", "/v1/principals/{principal_id}"): "service-authenticated principal profile lookup",
     ("GET", "/scim/v2/Users"): "SCIM user list",
     ("POST", "/scim/v2/Users"): "SCIM user create",
@@ -273,6 +275,8 @@ EXEMPT_ROUTES: dict[tuple[str, str], str] = {
     ("GET", "/v1/auth/evictions/stream"): "cluster-wide auth cache eviction SSE stream for edge replicas",
     ("POST", "/v1/entitlements/events"): "IdP/HR entitlement event ingestion",
     ("POST", "/v1/principals"): "service-authenticated principal seed/upsert",
+    ("POST", "/v1/groups"): "group creation/DLP rule update (service or divisions.manage/compliance admin)",
+    ("POST", "/v1/spaces"): "room creation checks compliance permission before permitting multi-group admission outside creator groups",
     ("GET", "/v1/principals/{principal_id}"): "service-authenticated principal profile lookup",
     ("GET", "/v1/roles/{principal_id}"): "service-authenticated role lookup",
     # Space/wall-crossing lifecycle mutations (use _admit/authorize_join or explicit dual-principal active checks)

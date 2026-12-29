@@ -11,12 +11,15 @@ from pathlib import Path
 from typing import Any
 
 from conclave_db import Database
+from conclave_labels import Label, Mode, label_set_readable
+from conclave_policy import effective_label_mode, intern_label
 from conclave_service import EdgeOrCoreCaller, ServiceIdentity, new_id, require_caller_roles
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .config_common import connector_permits_space, latest_platform_config
+from .epochs import epoch_info
 from .permissions import require_permission
 from .viewer_access import require_active_principal
 
@@ -402,11 +405,41 @@ def build_secrets_router(db: Database) -> APIRouter:
         return {"server_id": server_id, "has_secret": False, "secret_hint": ""}
 
     @router.get("/v1/internal/connector-secrets/{server_id}")
-    def get_internal_connector_secret(server_id: str, caller: ServiceIdentity = _AGENTS_WORKER_OR_CORE) -> dict:
-        """Strictly internal secret fetch for conclave-agents-worker ONLY (never exposed to edge/data/sandbox)."""
+    def get_internal_connector_secret(
+        server_id: str, task_id: str, caller: ServiceIdentity = _AGENTS_WORKER_OR_CORE
+    ) -> dict:
+        """Strictly internal secret fetch for conclave-agents-worker ONLY (task_id required, P2-M11, P2-C4)."""
         if caller.name in ("edge", "conclave-edge-api", "data", "sandbox", "conclave-sandbox-mcp"):
             raise HTTPException(403, f"service {caller.name!r} is not authorized to read connector secrets")
         with db.tx() as conn:
+            task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
+            if not task or task["status"] != "running":
+                return {"configured": False, "token": "", "blocked_reason": "task_not_running"}
+            space = conn.execute(
+                "select space_id, kind, division_id from space where space_id = %s", (task["space_id"],)
+            ).fetchone()
+            if not space:
+                return {"configured": False, "token": "", "blocked_reason": "unknown_space"}
+            pc = latest_platform_config(conn)
+            if server_id in (pc.get("disabled_servers") or []):
+                return {"configured": False, "token": "", "blocked_reason": "server_disabled"}
+            cc = conn.execute("select * from connector_config where server_id = %s", (server_id,)).fetchone()
+            if not cc or not cc.get("enabled"):
+                return {"configured": False, "token": "", "blocked_reason": "connector_unavailable"}
+            if not connector_permits_space(cc, space["space_id"], space.get("division_id")):
+                return {"configured": False, "token": "", "blocked_reason": "space_not_permitted"}
+            if cc.get("auth_type") != "user_oauth" and not cc.get("label_groups") and not cc.get("is_public_data"):
+                return {"configured": False, "token": "", "blocked_reason": "connector_unclassified"}
+            if cc.get("label_groups"):
+                conn_lid = intern_label(conn, Label.of(all_of=sorted(cc["label_groups"])))
+                ep = epoch_info(conn, task["space_id"], int(task["epoch"]))
+                if not ep or not label_set_readable([conn_lid], set(ep["permitted_label_ids"])):
+                    return {"configured": False, "token": "", "blocked_reason": "connector_label_not_permitted"}
+            if not any(
+                p == f"{server_id}.*" or p == "*" or p.startswith(f"{server_id}.")
+                for p in (task.get("scope") or [])
+            ):
+                return {"configured": False, "token": "", "blocked_reason": "outside_task_scope"}
             row = load_secret(conn, "connector", connector_id=server_id)
         if not row:
             return {"configured": False, "token": ""}
@@ -572,7 +605,7 @@ def build_secrets_router(db: Database) -> APIRouter:
             if not person or not person.get("active", True) or person.get("is_service"):
                 return {"configured": False, "token": "", "blocked_reason": "principal_ineligible"}
             space = conn.execute(
-                "select space_id, kind, division_id from space where space_id = %s", (task["space_id"],)
+                "select space_id, kind, division_id, label_mode from space where space_id = %s", (task["space_id"],)
             ).fetchone()
             if not space:
                 return {"configured": False, "token": "", "blocked_reason": "unknown_space"}
@@ -584,19 +617,76 @@ def build_secrets_router(db: Database) -> APIRouter:
             ).fetchone()
             if not cc or not cc.get("enabled") or cc.get("auth_type") != "user_oauth":
                 return {"configured": False, "token": "", "blocked_reason": "connector_unavailable"}
+            if not connector_permits_space(cc, space["space_id"], space.get("division_id")):
+                return {"configured": False, "token": "", "blocked_reason": "space_not_permitted"}
+            if cc.get("label_groups"):
+                conn_lid = intern_label(conn, Label.of(all_of=sorted(cc["label_groups"])))
+                ep = epoch_info(conn, space["space_id"], int(task["epoch"]))
+                if not ep or not label_set_readable([conn_lid], set(ep["permitted_label_ids"])):
+                    return {"configured": False, "token": "", "blocked_reason": "connector_label_not_permitted"}
+            if space["kind"] != "personal" and not cc.get("allow_shared_room_reads"):
+                return {"configured": False, "token": "", "blocked_reason": "personal_space_only"}
+            if space["kind"] == "division":
+                # Division spaces have open declared audiences where future joiners do not have OAuth tokens
+                # intersected at read time; never permit single-user OAuth reads into division rooms.
+                return {"configured": False, "token": "", "blocked_reason": "shared_room_oauth_requires_private_room"}
             if not any(
                 p == f"{server_id}.*" or p == "*" or p.startswith(f"{server_id}.")
                 for p in (task.get("scope") or [])
             ):
                 return {"configured": False, "token": "", "blocked_reason": "outside_task_scope"}
-            if not connector_permits_space(cc, space["space_id"], space.get("division_id")):
-                return {"configured": False, "token": "", "blocked_reason": "space_not_permitted"}
-            if space["kind"] != "personal" and not cc.get("allow_shared_room_reads"):
-                return {"configured": False, "token": "", "blocked_reason": "personal_space_only"}
+            now = datetime.now(UTC)
+            if space["kind"] == "private":
+                active_members = [
+                    r["principal_id"]
+                    for r in conn.execute(
+                        """select m.principal_id from space_member m join principal p using (principal_id)
+                           where m.space_id = %s and p.active and not p.is_service
+                           order by m.principal_id""",
+                        (space["space_id"],),
+                    ).fetchall()
+                ]
+                if len(active_members) > 1:
+                    if cc.get("access_mode") != "read_only" or not (cc.get("read_only_tools") or []):
+                        return {
+                            "configured": False,
+                            "token": "",
+                            "blocked_reason": "shared_room_oauth_requires_read_allowlist",
+                        }
+                    if effective_label_mode(conn, space) == Mode.STRICT:
+                        return {"configured": False, "token": "", "blocked_reason": "strict_mode_disallows_shared_oauth"}
+                member_rows: dict[str, dict] = {}
+                for pid in active_members:
+                    mrow = load_secret(conn, "connector_user", connector_id=server_id, principal_id=pid)
+                    if not mrow:
+                        reason = "not_connected" if pid == principal_id else "all_members_must_connect"
+                        return {"configured": False, "token": "", "blocked_reason": reason}
+                    if mrow.get("expires_at") is not None and mrow["expires_at"] <= now:
+                        reason = "token_expired" if pid == principal_id else "all_members_must_connect"
+                        return {"configured": False, "token": "", "blocked_reason": reason}
+                    member_rows[pid] = mrow
+                if principal_id not in member_rows:
+                    return {"configured": False, "token": "", "blocked_reason": "not_connected"}
+                tokens_by_member: dict[str, str] = {}
+                try:
+                    for pid, mrow in member_rows.items():
+                        tokens_by_member[pid] = decrypt_connector_user_secret(
+                            server_id, pid, mrow["ciphertext"], mrow["nonce"]
+                        )
+                except Exception as exc:
+                    raise HTTPException(500, "stored user connector secret could not be decrypted") from exc
+                if len(tokens_by_member) > 1:
+                    return {
+                        "configured": True,
+                        "token": tokens_by_member[principal_id],
+                        "tokens_by_member": tokens_by_member,
+                    }
+                return {"configured": True, "token": tokens_by_member[principal_id]}
+
             row = load_secret(conn, "connector_user", connector_id=server_id, principal_id=principal_id)
             if not row:
                 return {"configured": False, "token": "", "blocked_reason": "not_connected"}
-            if row.get("expires_at") is not None and row["expires_at"] <= datetime.now(UTC):
+            if row.get("expires_at") is not None and row["expires_at"] <= now:
                 return {"configured": False, "token": "", "blocked_reason": "token_expired"}
         try:
             token = decrypt_connector_user_secret(server_id, principal_id, row["ciphertext"], row["nonce"])

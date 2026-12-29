@@ -274,7 +274,7 @@ def _domain_event_causation(conn, rows: list[dict]) -> dict[int, tuple[int, str,
                    where exists (
                      select 1 from read_log l
                      where l.root_task_id = t.task_id
-                       and (l.server <> 'memory' or coalesce((l.evidence->>'untrusted')::boolean, false) = true)
+                       and (l.server not in ('memory', 'prompt') or coalesce((l.evidence->>'untrusted')::boolean, false) = true)
                    )""",
                 (unsure,),
             ).fetchall()
@@ -1172,7 +1172,7 @@ def build_event_bus_router(db: Database) -> APIRouter:
                 """select exists (
                      select 1 from read_log
                      where root_task_id = %s
-                       and (server <> 'memory' or coalesce((evidence->>'untrusted')::boolean, false) = true)
+                       and (server not in ('memory', 'prompt') or coalesce((evidence->>'untrusted')::boolean, false) = true)
                    ) as u""",
                 (task["root_task_id"],),
             ).fetchone()

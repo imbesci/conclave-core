@@ -388,13 +388,29 @@ def build_questions_router(db: Database) -> APIRouter:
             task, q = _locked(conn, question_id)
             q = _close_if_over(conn, task, q)
             if q["status"] == "pending":
-                space = conn.execute("select archived_at, closed_by from space where space_id = %s", (q["space_id"],)).fetchone()
+                space = conn.execute("select * from space where space_id = %s", (q["space_id"],)).fetchone()
                 if space["archived_at"] is not None:
                     raise HTTPException(409, "this room is closed" if space["closed_by"] else "this session is archived")
                 try:
                     given = read_answer(q["spec"], body.answer)
                 except BadAnswer as exc:
                     raise _refuse(422, "invalid_answer", exc.reason, question=exc.question_id) from exc
+                from .content_guard import classify_and_check_room_content, extract_text_values
+                from .room_files import log_reads
+
+                ans_lids = classify_and_check_room_content(
+                    conn,
+                    space=space,
+                    actor=body.principal_id,
+                    texts=extract_text_values(given),
+                    existing_label_ids=[],
+                    epoch=int(task["epoch"]),
+                    enforce_actor=True,
+                    enforce_epoch=True,
+                    include_space_admission=True,
+                )
+                if ans_lids:
+                    log_reads(conn, task, "prompt", [(question_id, ans_lids, {})])
                 q = _record_answer(conn, task, q, body.principal_id, given, "card")
             else:
                 same = False
@@ -423,11 +439,28 @@ def build_questions_router(db: Database) -> APIRouter:
             task, q = _locked(conn, seen["question_id"])
             if _close_if_over(conn, task, q)["status"] != "pending" or q["status"] != "pending":
                 return {"closed": False}
-            if conn.execute("select archived_at from space where space_id = %s", (q["space_id"],)).fetchone()["archived_at"]:
+            space = conn.execute("select * from space where space_id = %s", (q["space_id"],)).fetchone()
+            if space["archived_at"]:
                 return {"closed": False}
             text = clean(body.text, lines=True)
             if not text:
                 return {"closed": False}
+            from .content_guard import classify_and_check_room_content
+            from .room_files import log_reads
+
+            ans_lids = classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=body.author,
+                texts=[text],
+                existing_label_ids=[],
+                epoch=int(task["epoch"]),
+                enforce_actor=True,
+                enforce_epoch=True,
+                include_space_admission=True,
+            )
+            if ans_lids:
+                log_reads(conn, task, "prompt", [(q["question_id"], ans_lids, {})])
             _record_answer(conn, task, q, body.author, {"message": text}, "message")
         return {"closed": True, "question_id": q["question_id"]}
 

@@ -26,6 +26,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstr
 
 from .approval_engine import CONFIRM_TOOLS, call_digest
 from .artifacts_api import _scan_inline_dlp
+from .content_guard import classify_and_check_room_content
 from .diagrams_api import DIAGRAM_KIND, copy_diagram, room_for_diagram_copy
 from .epochs import epoch_info
 from .features import disabled_tools_for_task, is_feature_enabled
@@ -279,7 +280,7 @@ def _carry_reads(conn, source: dict, room: dict, run: dict) -> None:
     """The brief comes from what the source run read, so the new run starts out as if it had read that too: with the same
     labels, the rooms it came from, and outside content still counted as such."""
     outside = conn.execute(
-        """select exists (select 1 from read_log where root_task_id = %s and (server not in ('memory', 'history')
+        """select exists (select 1 from read_log where root_task_id = %s and (server not in ('memory', 'history', 'prompt')
              or coalesce((evidence ->> 'untrusted')::boolean, false))) as u""",
         (source["root_task_id"],),
     ).fetchone()["u"]
@@ -415,7 +416,7 @@ def _grid_find(conn, ask: Ask) -> dict:
         if old := [f for f in chosen if not f["usable"]]:
             raise HTTPException(
                 409, f"agents can't read {_old_files(conn, ask, room, old)}, uploaded before the newest member joined: "
-                "upload again what should be included",
+                "promote them to the current room or upload again what should be included",
             )  # fmt: skip
     ids = list(dict.fromkeys(f["artifact_id"] for f in chosen))
     if not ids:
@@ -528,12 +529,23 @@ def _post_card(conn, ask: Ask, plan: dict) -> Proposal:
     else:
         from .send_gate import room_modes
 
-        text, what, labels, source, along = ask.args.text, "A text an agent wrote", ask.labels, ask.space, ""
+        text, what, source, along = ask.args.text, "A text an agent wrote", ask.space, ""
         came_from = rooms_behind(conn, runs=[ask.task["root_task_id"]])
         if any(room_modes(conn, s)["effective"] == "required" for s in (plan["space_id"], source["space_id"])):
             raise HTTPException(409, CHECKED_ONLY)
         if hit := _scan_inline_dlp(conn, text):
             raise HTTPException(400, f"text blocked by data loss prevention policy ({hit})")
+        target_space = _planned(conn, ask, plan)
+        labels = classify_and_check_room_content(
+            conn,
+            space=target_space,
+            actor=ask.who.principal_id,
+            texts=[text],
+            existing_label_ids=ask.labels,
+            enforce_actor=True,
+            enforce_epoch=False,
+            include_space_admission=target_space["kind"] == "private" and bool(target_space.get("admission")),
+        )
     room, seen_by = _in_room(conn, ask, plan, labels)
     if room.get("archived_at") is not None:
         raise HTTPException(404, NO_ROOM)
@@ -550,6 +562,18 @@ def _post(conn, ask: Ask, plan: dict) -> tuple[str, str]:
     if "message_id" in plan:
         return "message", share_answer(conn, plan["message_id"], person, plan["space_id"], {"by_agent": True})["message_id"]
     target = conn.execute("select * from space where space_id = %s for update", (plan["space_id"],)).fetchone()
+    post_labels = classify_and_check_room_content(
+        conn,
+        space=target,
+        actor=person,
+        texts=[ask.args.text],
+        existing_label_ids=ask.labels,
+        enforce_actor=True,
+        enforce_epoch=False,
+        include_space_admission=target["kind"] == "private" and bool(target.get("admission")),
+    )
+    if not readable_by_space(conn, target, post_labels):
+        raise HTTPException(403, NOT_FOR_ALL)
     message_id = new_id("msg")
     body = {
         "text": ask.args.text, "by_agent": True, "shared_by": person,
@@ -561,11 +585,11 @@ def _post(conn, ask: Ask, plan: dict) -> tuple[str, str]:
     conn.execute(
         """insert into message (message_id, space_id, epoch, author, kind, body, label_ids)
            values (%s, %s, %s, %s, 'agent', %s, %s)""",
-        (message_id, target["space_id"], target["current_epoch"], f"agent:{ask.task['agent_role']}", json.dumps(body), ask.labels),
+        (message_id, target["space_id"], target["current_epoch"], f"agent:{ask.task['agent_role']}", json.dumps(body), post_labels),
     )
     hub.publish_space_event(
         target["space_id"], "message", epoch=int(target["current_epoch"]), vis_epoch=int(target["current_epoch"]),
-        vis_labels=ask.labels, conn=conn,
+        vis_labels=post_labels, conn=conn,
     )  # fmt: skip
     return "message", message_id
 
@@ -586,30 +610,52 @@ def _draft_card(conn, ask: Ask, plan: dict) -> Proposal:
         raise HTTPException(422, "a time zone needs a schedule")
     if a.kind == "skill" and (unknown := set(_PLACEHOLDER_RE.findall(a.instructions)) - {i.name for i in a.inputs}):
         raise HTTPException(422, f"list these in inputs, or they stay empty: {', '.join(sorted(unknown))}")
-    if hit := _scan_inline_dlp(conn, "\n".join([a.name, a.description, a.instructions, *(i.label for i in a.inputs)])):
+    draft_texts = [a.name, a.description, a.instructions, *(i.label for i in a.inputs)]
+    if hit := _scan_inline_dlp(conn, "\n".join(draft_texts)):
         raise HTTPException(400, f"text blocked by data loss prevention policy ({hit})")
+    draft_labels = classify_and_check_room_content(
+        conn,
+        space=ask.space,
+        actor=ask.who.principal_id,
+        texts=draft_texts,
+        existing_label_ids=ask.labels,
+        enforce_actor=True,
+        enforce_epoch=False,
+        include_space_admission=False,
+    )
     more = [("What it is for", a.description), ("Asks for", ", ".join(i.label or i.name for i in a.inputs)),
             ("Schedule", f"{a.schedule} ({a.timezone or 'America/New_York'})" if a.schedule else "")]  # fmt: skip
     return Proposal(
         [("Draft", a.kind), ("Name", a.name), *((k, v) for k, v in more if v), ("Who can see it", "Only the person"),
          ("What happens", "It is saved turned off")],
-        a.instructions, plan, labels=ask.labels, rooms=tuple(rooms_behind(conn, runs=[ask.task["root_task_id"]])),
+        a.instructions, plan, labels=draft_labels, rooms=tuple(rooms_behind(conn, runs=[ask.task["root_task_id"]])),
     )  # fmt: skip
 
 
 def _draft(conn, ask: Ask, _plan: dict) -> tuple[str, str]:
     """Always the person's own and turned off. It keeps the labels of what the run has read."""
     a, person = ask.args, ask.who.principal_id
+    draft_texts = [a.name, a.description, a.instructions, *(i.label for i in a.inputs)]
+    draft_labels = classify_and_check_room_content(
+        conn,
+        space=ask.space,
+        actor=person,
+        texts=draft_texts,
+        existing_label_ids=ask.labels,
+        enforce_actor=True,
+        enforce_epoch=False,
+        include_space_admission=False,
+    )
     same = {"actor": person, "name": a.name, "description": a.description, "instructions": a.instructions, "enabled": False}
     if a.kind == "skill":
         # Two saved at the same time, from two sessions, would otherwise pick the same slash command.
         conn.execute("select pg_advisory_xact_lock(hashtext(%s))", (f"conclave.skill_slug:{person}",))
         inputs = [SkillParamDef(name=i.name, label=i.label or i.name, required=i.required) for i in a.inputs]
         skill = SkillCreateIn(**same, scope="personal", slug=free_slug(conn, a.name, person), parameters=inputs)
-        return a.kind, make_skill(conn, skill, label_ids=ask.labels)["skill_id"]
+        return a.kind, make_skill(conn, skill, label_ids=draft_labels)["skill_id"]
     zone = {"timezone": a.timezone} if a.timezone else {}
     triggers = [TriggerSpecIn(kind="cron", cron_expr=a.schedule, **zone)] if a.schedule else []
-    return a.kind, make_workflow(conn, WorkflowIn(**same, scope="user", triggers=triggers), label_ids=ask.labels)["workflow_id"]
+    return a.kind, make_workflow(conn, WorkflowIn(**same, scope="user", triggers=triggers), label_ids=draft_labels)["workflow_id"]
 
 
 # ------------------------------------------------------------------------------------------------ asking and doing

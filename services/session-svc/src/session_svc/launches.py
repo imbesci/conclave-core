@@ -512,6 +512,7 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                                 purpose=row["purpose"],
                                 purpose_ref=row["purpose_ref"],
                                 result_schema=row["result_schema"],
+                                prompt=row["prompt"] if row["purpose"] in ("workflow", "chat") else None,
                             )
                             if row["purpose"] == "workflow":
                                 ev_lids = [int(x) for x in (spec.get("event_label_ids") or [])]

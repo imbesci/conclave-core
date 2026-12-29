@@ -8,7 +8,7 @@ from typing import Any, Literal
 from conclave_contracts import EpochInfo
 from conclave_db import Database
 from conclave_labels import label_set_readable
-from conclave_policy import authorize_join, groups_of, meets_admission, viewer_permitted
+from conclave_policy import authorize_join, effective_platform_label_mode, groups_of, meets_admission, viewer_permitted
 from conclave_service import EdgeOrCoreCaller, ServiceCaller, ServiceIdentity, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from .bridge import disable_bindings_for_removed_member
 from .compliance import expire_wall_crossings, has_active_wall_crossing
 from .config_common import barrier_conflicts, is_valid_barrier
+from .content_guard import check_text_dlp_global, validate_admission_complexity
 from .epochs import epoch_info, members, settle_entitlements, start_new_epoch
 from .file_text import copy_text
 from .helpers import (
@@ -94,7 +95,7 @@ def build_spaces_router(db: Database) -> APIRouter:
 
     @router.post("/v1/spaces/check-invite")
     def check_invite(body: CheckInviteIn, _=EdgeOrCoreCaller) -> dict:
-        """Check Cedar barrier rules and cross-division room policy for a specific invite (never accepts arbitrary colleague lists)."""
+        """Check Cedar barrier rules, deal-room admission, and cross-division room policy for a specific invite."""
         with db.tx() as conn:
             require_active_principal(conn, body.inviter)
             candidate = _principal(conn, body.candidate)
@@ -107,18 +108,21 @@ def build_spaces_router(db: Database) -> APIRouter:
                 barriers = _space_barriers(conn, body.space_id)
                 crossed = has_active_wall_crossing(conn, body.candidate, body.space_id)
                 proposed = [*current_mems, body.candidate]
+                admission = space.get("admission") or []
+                qualifies = (not admission) or meets_admission(groups_of(conn, body.candidate), admission)
             else:
                 # When starting a new room, check ONLY against the inviter (never arbitrary caller-supplied pairs).
                 space = {"space_id": "new-room", "kind": "private", "barriers": []}
                 inv = _principal(conn, body.inviter)
-                barriers = [inv["barrier"]] if inv.get("barrier") else []
+                barriers = list(inv.get("barriers") or ([] if not inv.get("barrier") else [inv["barrier"]]))
                 crossed = False
                 proposed = [body.inviter, body.candidate]
+                qualifies = True
             decision = authorize_join(
                 candidate,
                 space,
                 barriers,
-                True,
+                qualifies,
                 has_wall_crossing=crossed,
                 conflict_pairs=barrier_conflicts(conn),
             )
@@ -142,6 +146,8 @@ def build_spaces_router(db: Database) -> APIRouter:
             extra_members = [m for m in body.members if m != body.created_by]
             if extra_members:
                 raise HTTPException(400, "personal sessions cannot include other members")
+            if body.admission:
+                raise HTTPException(400, "personal sessions cannot have an admission policy")
             clean_name = (body.name or "").strip()[:120] or "New session"
             title_custom = clean_name.lower() not in ("new session", "my workspace")
             title_source = "user" if title_custom else "default"
@@ -157,8 +163,14 @@ def build_spaces_router(db: Database) -> APIRouter:
 
         if body.kind == "division" and (not body.admission or any(not alt for alt in body.admission)):
             raise HTTPException(400, "division space admission alternatives cannot be empty")
+        if body.kind == "private" and body.admission:
+            if any(not alt or any(not str(g).strip() for g in alt) for alt in body.admission):
+                raise HTTPException(400, "private room admission alternatives cannot be empty")
         if any(not is_valid_barrier(b) for b in body.barriers):
             raise HTTPException(400, "invalid barrier compartment identifier")
+        clean_admission = [sorted({str(g).strip() for g in alt if str(g).strip()}) for alt in body.admission]
+        if clean_admission:
+            validate_admission_complexity(clean_admission)
         space_id = body.space_id or new_id("sp")
         with db.tx() as conn:
             if body.space_id and conn.execute(
@@ -166,6 +178,40 @@ def build_spaces_router(db: Database) -> APIRouter:
             ).fetchone():
                 raise HTTPException(409, "space_id already exists")
             initial_members = list(dict.fromkeys([body.created_by, *body.members]))
+            # B3: settle entitlements for creator & ALL initial members in ONE sorted list lock!
+            settle_entitlements(conn, initial_members)
+            if body.kind == "private" and clean_admission:
+                # P1-H8 / M3: strict-mode (explicit OR inherited from division/platform) private rooms cannot support
+                # multi-alternative DNF admission.
+                from conclave_labels import Mode
+                from conclave_policy import effective_label_mode
+
+                eff_mode = effective_label_mode(
+                    conn, {"division_id": body.division_id, "label_mode": body.label_mode}
+                )
+                if eff_mode == Mode.STRICT and len(clean_admission) > 1:
+                    raise HTTPException(
+                        400,
+                        "strict-mode private rooms support a single admission group clause; multiple alternatives are not permitted",
+                    )
+                wanted_groups = sorted({g for alt in clean_admission for g in alt})
+                known_groups = {
+                    r["group_id"]
+                    for r in conn.execute(
+                        "select group_id from acg_group where group_id = any(%s)", (wanted_groups,)
+                    ).fetchall()
+                }
+                from .permissions import can
+
+                is_barrier_mgr = can(conn, body.created_by, "barriers.manage")
+                creator_groups = groups_of(conn, body.created_by) if not is_barrier_mgr else known_groups
+                # L1 & P1-H5: Return identical neutral 403 for BOTH unknown groups and unheld groups
+                # so non-compliance creators cannot probe either group existence OR deal membership!
+                if (set(wanted_groups) - known_groups) or (not is_barrier_mgr and not (set(wanted_groups) <= creator_groups)):
+                    raise HTTPException(
+                        403,
+                        {"error": "admission_denied", "reason": "invalid or unauthorized admission policy"},
+                    )
             if body.kind == "private":
                 cross_ok, cross_reason = check_cross_division_room_allowed(conn, initial_members)
                 if not cross_ok:
@@ -178,7 +224,7 @@ def build_spaces_router(db: Database) -> APIRouter:
                     body.kind,
                     body.name,
                     body.created_by,
-                    json.dumps(body.admission),
+                    json.dumps(clean_admission),
                     body.barriers,
                     body.division_id,
                     body.label_mode,
@@ -189,6 +235,8 @@ def build_spaces_router(db: Database) -> APIRouter:
                 _admit(conn, space, pid)
                 conn.execute("insert into space_member values (%s, %s, 1)", (space_id, pid))
             info = start_new_epoch(conn, space, None)
+            # P2-H4: screen room name against group DLP patterns (after epoch exists so deal-room names pass inside their own deal room!).
+            check_text_dlp_global(conn, actor=body.created_by, texts=[body.name], allowed_space=space)
             _event(conn, space_id, info["epoch"], f"Space created by {body.created_by}")
         return {"space_id": space_id, "epoch": info["epoch"]}
 
@@ -216,9 +264,9 @@ def build_spaces_router(db: Database) -> APIRouter:
             if target_body.get("released") or target_body.get("no_reshare"):
                 raise HTTPException(403, "Compliance-released items marked no-reshare cannot be forked.")
 
-            div_labels = _division_upload_labels(conn, source) if source["kind"] == "division" else []
+            div_labels = _division_upload_labels(conn, source)
             if div_labels and not label_set_readable(div_labels, mine):
-                raise HTTPException(403, "insufficient entitlements to fork this division space")
+                raise HTTPException(403, "insufficient entitlements to fork this space")
 
             custom_name = (body.name or "").strip()[:120]
             if custom_name:
@@ -255,11 +303,12 @@ def build_spaces_router(db: Database) -> APIRouter:
                     (src_vmodes["mode"], body.actor, new_space_id),
                 )
 
-            # 1. Copy visible artifacts up to target timestamp (preserving versions, chunks, and IFC labels).
+            # 1. Copy visible, classification-ready artifacts up to target timestamp (B5/N1: never fork pending/failed!).
             src_artifacts = conn.execute(
                 """
                 select * from artifact
                 where space_id = %s and epoch >= %s and created_at <= %s and deleted_at is null
+                  and classification_state = 'ready'
                 order by created_at asc, version asc, artifact_id asc
                 """,
                 (space_id, min_epoch, target["created_at"]),
@@ -279,9 +328,10 @@ def build_spaces_router(db: Database) -> APIRouter:
                     insert into artifact (
                         artifact_id, space_id, epoch, task_id, label_ids, uri, kind, name, size_bytes,
                         uploaded_by, page_count, meta, series_id, version, parent_artifact_id,
-                        title, mime_type, content_sha256, render_mode, inline_content, created_at
+                        title, mime_type, content_sha256, render_mode, inline_content,
+                        classification_state, text_sha256, created_at
                     )
-                    values (%s, %s, 1, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    values (%s, %s, 1, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         new_art_id,
@@ -302,6 +352,8 @@ def build_spaces_router(db: Database) -> APIRouter:
                         art.get("content_sha256") or "",
                         art.get("render_mode") or "",
                         art.get("inline_content"),
+                        art.get("classification_state") or "ready",
+                        art.get("text_sha256"),
                         art["created_at"],
                     ),
                 )
@@ -520,6 +572,7 @@ def build_spaces_router(db: Database) -> APIRouter:
                 cleaned = body.name.strip()[:120]
                 if not cleaned:
                     raise HTTPException(400, "session name cannot be empty")
+                check_text_dlp_global(conn, actor=body.actor, texts=[cleaned], allowed_space=space)
                 new_name = cleaned
                 new_custom = True
                 new_source = "user"
@@ -673,6 +726,9 @@ def build_spaces_router(db: Database) -> APIRouter:
                 (principal_id,),
             ).fetchall()
             joinable = []
+            from conclave_policy import barriers_of
+
+            person_with_barriers = {**dict(person), "barriers": barriers_of(conn, principal_id)}
             for r in candidates:
                 qualifies = meets_admission(groups, r["admission"])
                 if not qualifies:
@@ -680,7 +736,7 @@ def build_spaces_router(db: Database) -> APIRouter:
                 barriers = _space_barriers(conn, r["space_id"])
                 crossed = has_active_wall_crossing(conn, principal_id, r["space_id"])
                 if not authorize_join(
-                    person,
+                    person_with_barriers,
                     r,
                     barriers,
                     qualifies,

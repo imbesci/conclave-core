@@ -235,17 +235,13 @@ def viewer_divisions(conn, viewer: str, person: dict[str, Any] | None = None) ->
         spaces_by_div.setdefault(sp["division_id"], []).append(dict(sp))
 
     def _barrier_ok_for_space(sp: dict[str, Any], qualifies: bool) -> bool:
-        barriers = [
-            r["barrier"]
-            for r in conn.execute(
-                "select p.barrier from space_member m join principal p using (principal_id) where m.space_id = %s",
-                (sp["space_id"],),
-            ).fetchall()
-            if r["barrier"]
-        ]
+        from conclave_policy import barriers_of, space_member_barriers
+
+        barriers = space_member_barriers(conn, sp["space_id"])
         crossed = has_active_wall_crossing(conn, viewer, sp["space_id"])
+        person_b = {**dict(person), "barriers": barriers_of(conn, viewer)}
         return authorize_join(
-            person, sp, barriers, qualifies, has_wall_crossing=crossed, conflict_pairs=conflicts
+            person_b, sp, barriers, qualifies, has_wall_crossing=crossed, conflict_pairs=conflicts
         ).allowed
 
     for d in conn.execute("select division_id, group_ids from division").fetchall():

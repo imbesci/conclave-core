@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 import json
 import os
@@ -10,6 +11,7 @@ import socket
 from typing import Any
 from urllib.parse import urlparse
 
+import re2
 from conclave_contracts import CHILD_DENIED_TOOLS, server_of_tool, tool_matches
 from conclave_policy import (
     authorize_join,
@@ -225,13 +227,258 @@ def _is_internal_system_caller(identity: ServiceIdentity, actor: str) -> bool:
     return True
 
 
+_RE2_UNICODE_SPACE = r"\t\n\x0b\x0c\r \x1c-\x1f\x{0085}\p{Z}"
+_RE2_UNICODE_WORD = r"\p{L}\p{M}\p{N}_"
+_RE2_EMPTY_BOUND_RE = re.compile(r"^\{,\d+\}")
+
+
+def _group_repeats(pattern: str, open_pos: int) -> bool:
+    """True if the group opening at ``open_pos`` is followed by a repeating quantifier (*, +, {) (R5-4)."""
+    depth, j, in_cls, cls_first, n = 0, open_pos, False, False, len(pattern)
+    while j < n:
+        c = pattern[j]
+        if c == "\\":
+            j += 2
+            cls_first = False
+            continue
+        if in_cls:
+            if c == "]" and not cls_first:
+                in_cls = False
+            elif c == "^" and cls_first:
+                pass
+            else:
+                cls_first = False
+        elif c == "[":
+            in_cls = True
+            cls_first = True
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return j + 1 < n and pattern[j + 1] in "*+{"
+        j += 1
+    return False
+
+
+def _enclosing_open_paren(pattern: str, pos: int) -> int:
+    """Return index of the innermost unclosed ``(`` enclosing ``pos`` (respecting ``[...]`` and escapes, R6-2), or -1."""
+    stack: list[int] = []
+    in_cls = False
+    cls_first = False
+    j = 0
+    while j < pos:
+        c = pattern[j]
+        if c == "\\":
+            j += 2
+            cls_first = False
+            continue
+        if in_cls:
+            if c == "]" and not cls_first:
+                in_cls = False
+            elif c == "^" and cls_first:
+                pass
+            else:
+                cls_first = False
+        elif c == "[":
+            in_cls = True
+            cls_first = True
+        elif c == "(":
+            stack.append(j)
+        elif c == ")" and stack:
+            stack.pop()
+        j += 1
+    return stack[-1] if stack else -1
+
+
+def _is_branch_start_edge(pattern: str, pos: int) -> bool:
+    """True when ``pos`` is preceded only by start-of-pattern, top/enclosing ``|``, ``^``, non-repeating group openers, or inline flags."""
+    i = pos
+    while i > 0:
+        if pattern[i - 1] == "^":
+            i -= 1
+            continue
+        if i >= 3 and pattern[i - 3 : i] == "(?:":
+            if _group_repeats(pattern, i - 3):
+                return False
+            i -= 3
+            continue
+        if pattern[i - 1] == "(":
+            if _group_repeats(pattern, i - 1):
+                return False
+            i -= 1
+            continue
+        m = re.search(r"\(\?[imsU-]+\)$", pattern[:i])
+        if m:
+            i = m.start()
+            continue
+        if pattern[i - 1] == "|":
+            # Reject escaped literal `\|` (R5-4).
+            if (i - 1 - len(pattern[: i - 1].rstrip("\\"))) % 2 == 1:
+                return False
+            # Jump out to the enclosing '(' of this alternation using forward character-class-aware scan (R6-2).
+            open_idx = _enclosing_open_paren(pattern, i - 1)
+            if open_idx < 0:
+                return True  # top-level alternation
+            # Continue verifying from this enclosing '(' / '(?:' so repeating-group check runs on it too (R5-4).
+            i = open_idx + 3 if pattern[open_idx : open_idx + 3] == "(?:" else open_idx + 1
+            continue
+        return False
+    return True
+
+
+def _is_branch_end_edge(pattern: str, end_pos: int) -> bool:
+    """True when ``end_pos`` is followed only by end-of-pattern, top/enclosing ``|``, ``$``, or unquantified ``)``."""
+    i = end_pos
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "$":
+            i += 1
+            continue
+        if ch == ")":
+            if i + 1 < n and pattern[i + 1] in ("*", "+", "?", "{"):
+                return False
+            i += 1
+            continue
+        if ch == "|":
+            # Jump out to the enclosing ')' of this alternation (or end of pattern if top-level).
+            depth = 0
+            j = i + 1
+            in_cls = False
+            while j < n:
+                if pattern[j] == "\\":
+                    j += 2
+                    continue
+                if in_cls:
+                    if pattern[j] == "]":
+                        in_cls = False
+                    j += 1
+                    continue
+                if pattern[j] == "[":
+                    in_cls = True
+                elif pattern[j] == "(":
+                    depth += 1
+                elif pattern[j] == ")":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                j += 1
+            if j >= n:
+                return True  # top-level alternation
+            i = j  # continue verifying this closing ')' (and no quantifier after it)
+            continue
+        return False
+    return True
+
+
+def _translate_regex_for_re2(pattern: str) -> str:
+    """Translate Python-style Unicode regex shorthands (\\s, \\w, \\d, edge \\b) into full Unicode RE2 syntax (R4-N1).
+
+    Rejects mid-pattern \\b, \\B, {,n} shorthands, and unsupported \\S/\\W inside character classes with re2.error
+    so patterns never silently fail open under RE2's ASCII-only shorthand semantics.
+    """
+    out: list[str] = []
+    in_class = False
+    class_first = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                out.append(ch)
+                i += 1
+                continue
+            nxt = pattern[i + 1]
+            if in_class:
+                class_first = False
+                if nxt == "s":
+                    out.append(_RE2_UNICODE_SPACE)
+                elif nxt == "w":
+                    out.append(_RE2_UNICODE_WORD)
+                elif nxt == "d":
+                    out.append(r"\p{Nd}")
+                elif nxt == "D":
+                    out.append(r"\P{Nd}")
+                elif nxt in ("S", "W"):
+                    raise re2.error(f"\\{nxt} inside a character class is not supported with Unicode RE2")
+                else:
+                    out.append(ch + nxt)
+                i += 2
+                continue
+            # Outside character class
+            if nxt == "s":
+                out.append(f"[{_RE2_UNICODE_SPACE}]")
+            elif nxt == "S":
+                out.append(f"[^{_RE2_UNICODE_SPACE}]")
+            elif nxt == "w":
+                out.append(f"[{_RE2_UNICODE_WORD}]")
+            elif nxt == "W":
+                out.append(f"[^{_RE2_UNICODE_WORD}]")
+            elif nxt == "d":
+                out.append(r"\p{Nd}")
+            elif nxt == "D":
+                out.append(r"\P{Nd}")
+            elif nxt == "B":
+                raise re2.error("\\B is not supported with Unicode RE2")
+            elif nxt == "b":
+                at_start = _is_branch_start_edge(pattern, i)
+                at_end = _is_branch_end_edge(pattern, i + 2)
+                if at_start and at_end:
+                    raise re2.error("standalone \\b is not supported")
+                if at_start:
+                    out.append(f"(?:^|[^{_RE2_UNICODE_WORD}])")
+                elif at_end:
+                    out.append(f"(?:$|[^{_RE2_UNICODE_WORD}])")
+                else:
+                    raise re2.error("mid-pattern \\b is not supported; use \\b only at pattern or alternation edges")
+            else:
+                out.append(ch + nxt)
+            i += 2
+            continue
+        if in_class:
+            if ch == "]" and not class_first:
+                in_class = False
+            elif ch == "^" and class_first:
+                pass  # `[^]` still treats the next `]` as literal
+            else:
+                class_first = False
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            class_first = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "{" and _RE2_EMPTY_BOUND_RE.match(pattern[i:]):
+            raise re2.error("quantifier shorthand {,n} is not supported; write {0,n} instead")
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+@functools.lru_cache(maxsize=1024)
+def compile_safe_regex(pattern: str, *, case_sensitive: bool = False, dot_nl: bool = False):
+    """Compile an admin/user-supplied regex using linear-time Google RE2 with full Unicode shorthands (R3-4, R4-N1)."""
+    translated = _translate_regex_for_re2(pattern)
+    opts = re2.Options()
+    opts.case_sensitive = case_sensitive
+    opts.dot_nl = dot_nl
+    opts.log_errors = False
+    opts.max_mem = 8 * 1024 * 1024
+    return re2.compile(translated, opts)
+
+
 def _validate_regex(pattern: str, field_name: str, *, max_len: int = 500) -> None:
     if len(pattern) > max_len:
         raise HTTPException(400, f"{field_name} exceeds maximum length ({max_len})")
     try:
-        re.compile(pattern)
-    except re.error as exc:
-        raise HTTPException(400, f"invalid regex in {field_name}: {exc}") from exc
+        compile_safe_regex(pattern, case_sensitive=False)
+    except re2.error as exc:
+        raise HTTPException(400, f"invalid or unsupported regex in {field_name}: {exc}") from exc
 
 
 def _validate_arg_rules(arg_rules: dict[str, Any]) -> None:
@@ -275,18 +522,14 @@ def can_view_playbook(conn, pb: dict, viewer: str) -> bool:
         ).fetchone():
             return True
         if sp["kind"] == "division":
+            from conclave_policy import barriers_of, space_member_barriers
+
             qualifies = meets_admission(groups_of(conn, viewer), sp["admission"])
-            barriers = [
-                r["barrier"]
-                for r in conn.execute(
-                    "select p.barrier from space_member m join principal p using (principal_id) where m.space_id = %s",
-                    (sp["space_id"],),
-                ).fetchall()
-                if r["barrier"]
-            ]
+            barriers = space_member_barriers(conn, sp["space_id"])
             crossed = has_active_wall_crossing(conn, viewer, sp["space_id"])
+            person_b = {**dict(person), "barriers": barriers_of(conn, viewer)}
             if qualifies and authorize_join(
-                person, sp, barriers, qualifies, has_wall_crossing=crossed, conflict_pairs=barrier_conflicts(conn)
+                person_b, sp, barriers, qualifies, has_wall_crossing=crossed, conflict_pairs=barrier_conflicts(conn)
             ).allowed:
                 return True
         return False
@@ -446,14 +689,14 @@ def check_tool_policy_allowed(
     )
     if cd_denial:
         return cd_denial
-    # Enforce platform export DLP deny regex on outbound arguments sent to external custom connectors (F3).
+    # Enforce platform export DLP deny regex on outbound arguments sent to external custom connectors (F3, R3-4 RE2).
     if server not in _BUILTIN_MCP_SERVERS and args and (pc.get("export_deny_regex") or "").strip():
         try:
-            serialized = json.dumps(args, sort_keys=True, default=str)
-            if re.search(pc["export_deny_regex"], serialized):
+            serialized = json.dumps(args, sort_keys=True, default=str, ensure_ascii=False)
+            if compile_safe_regex(pc["export_deny_regex"], case_sensitive=False, dot_nl=True).search(serialized):
                 return "arguments matched platform export DLP deny policy"
-        except re.error:
-            pass
+        except Exception:
+            return "arguments blocked: malformed platform export DLP deny policy"
     return None
 
 
@@ -531,6 +774,7 @@ def latest_platform_config(conn) -> dict:
             "disabled_servers": [],
             "disabled_tools": [],
             "export_deny_regex": "",
+            "unrestricted_sensitivity_labels": [],
             "verification_floor": "off",
             "system_prompts": {},
             "model_pools": DEFAULT_MODEL_POOLS,

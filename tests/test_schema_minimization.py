@@ -87,7 +87,7 @@ def test_a_secret_goes_with_what_it_belongs_to_and_is_never_inherited(w):
     # A connector's bearer token, and a person's own sign-in to another.
     api, mail = f"api_{w.tag}", f"mail_{w.tag}"
     base = {"actor": w.boss, "display_name": "Fees", "url": "https://fees.example.com/mcp"}
-    ok(w.s.post("/v1/connectors", json={**base, "server_id": api, "auth_type": "bearer_secret"}))
+    ok(w.s.post("/v1/connectors", json={**base, "server_id": api, "auth_type": "bearer_secret", "is_public_data": True}))
     ok(w.s.post("/v1/connectors", json={**base, "server_id": mail, "auth_type": "user_oauth", "url": "https://mail.example.com/mcp"}))
     put = ok(w.s.put(f"/v1/connectors/{api}/secret", json={"actor": w.boss, "token": "bearer-token-0123456789abcd"}))
     assert (put["server_id"], put["has_secret"], put["secret_hint"]) == (api, True, "…abcd")
@@ -100,7 +100,7 @@ def test_a_secret_goes_with_what_it_belongs_to_and_is_never_inherited(w):
         ok(w.s.delete(f"/v1/connectors/{sid}", params={"actor": w.boss}))
     assert kept("connector", connector_id=api) == 0 and kept("connector_user", connector_id=mail) == 0
     # Made again under the same name, it starts with no secret.
-    again = ok(w.s.post("/v1/connectors", json={**base, "server_id": api, "auth_type": "bearer_secret"}))
+    again = ok(w.s.post("/v1/connectors", json={**base, "server_id": api, "auth_type": "bearer_secret", "is_public_data": True}))
     assert not again["has_secret"]
     ok(w.s.delete(f"/v1/connectors/{api}", params={"actor": w.boss}))
 

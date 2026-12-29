@@ -117,6 +117,20 @@ def _decide_approval_in_tx(
     if allow:
         require_passed_approval(conn, row, task)
     clean_reason = reason.strip()[:1000] if isinstance(reason, str) and reason.strip() else None
+    if clean_reason:
+        from .content_guard import classify_and_check_room_content
+
+        sp_row = _space(conn, task["space_id"], for_update=False)
+        classify_and_check_room_content(
+            conn,
+            space=sp_row,
+            actor=principal_id,
+            texts=[clean_reason],
+            existing_label_ids=[],
+            epoch=int(task["epoch"]),
+            enforce_actor=True,
+            enforce_epoch=True,
+        )
     stages = list(row.get("stages") or [])
     idx = int(row.get("current_stage") or 0)
     if not stages:

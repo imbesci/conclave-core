@@ -181,14 +181,14 @@ def test_dynamic_connectors_secrets_refresh_scope_cedar_and_write_approval(apps,
         assert s.delete("/v1/connectors/crm", params={"actor": "cfg_plat"}).status_code == 400
 
         # Omitting auth_type for an external connector defaults to 'none' rather than leaking internal broker JWTs (F5).
-        def_ext = ok(s.post("/v1/connectors", json={"actor": "cfg_plat", "server_id": "ext_def", "display_name": "Ext Default", "url": mcp_url}), 200)
+        def_ext = ok(s.post("/v1/connectors", json={"actor": "cfg_plat", "server_id": "ext_def", "display_name": "Ext Default", "url": mcp_url, "is_public_data": True}), 200)
         assert def_ext["auth_type"] == "none"
         assert s.delete("/v1/connectors/ext_def", params={"actor": "cfg_plat"}).status_code == 200
 
         # Register a read_write bearer_secret dynamic connector scoped to div_credit.
         ns_base = {
             "actor": "cfg_plat", "server_id": "netsuite", "display_name": "NetSuite ERP", "url": mcp_url,
-            "access_mode": "read_write", "auth_type": "bearer_secret", "enabled": True,
+            "access_mode": "read_write", "auth_type": "bearer_secret", "is_public_data": True, "enabled": True,
             "rollout_scope": "divisions", "allowed_divisions": ["div_credit"],
         }
         reg = ok(s.post("/v1/connectors", json={

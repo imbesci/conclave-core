@@ -160,6 +160,7 @@ def build_room_files_router(db) -> APIRouter:
                 from space_file_chunk c join artifact a on a.artifact_id = c.artifact_id
                 where c.space_id = %(space)s and c.epoch >= %(low)s and c.epoch <= %(high)s
                   and a.deleted_at is null
+                  and a.classification_state = 'ready'
                   and a.label_ids <@ %(permitted)s::int[]
                   {scenario_clause}
                   and (%(art)s::text is null or c.artifact_id = %(art)s) {{where}}
@@ -210,10 +211,11 @@ def build_room_files_router(db) -> APIRouter:
                         select 1 from artifact a
                         where a.artifact_id = %s and a.space_id = %s and a.epoch >= %s and a.epoch <= %s
                           and a.deleted_at is null
+                          and (a.classification_state = 'ready' or a.uploaded_by = %s)
                           and a.label_ids <@ %s::int[]
                           {scenario_clause}
                         """,
-                        (args["art"], space["space_id"], min_epoch, task["epoch"], sorted(permitted)),
+                        (args["art"], space["space_id"], min_epoch, task["epoch"], task["requested_by"], sorted(permitted)),
                     ).fetchone()
                 )
                 if visible_art:
@@ -234,7 +236,8 @@ def build_room_files_router(db) -> APIRouter:
             art = conn.execute(
                 """
                 select * from artifact
-                where artifact_id = %s and space_id = %s and epoch >= %s and epoch <= %s and deleted_at is null
+                where artifact_id = %s and space_id = %s and epoch >= %s and epoch <= %s
+                  and deleted_at is null and classification_state = 'ready'
                 """,
                 (body.artifact_id, space["space_id"], min_epoch, task["epoch"]),
             ).fetchone()
@@ -315,6 +318,7 @@ def build_room_files_router(db) -> APIRouter:
                 from artifact a left join file_text f using (artifact_id)
                 where a.space_id = %(space)s and a.uploaded_by is not null and a.kind <> 'scenario'
                   and a.deleted_at is null
+                  and a.classification_state = 'ready'
                   and a.epoch >= %(low)s and a.epoch <= %(high)s
                   and a.label_ids <@ %(permitted)s::int[]
                   and (%(only)s::text is null or a.artifact_id = %(only)s)

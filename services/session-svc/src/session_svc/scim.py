@@ -17,12 +17,22 @@ from typing import Any
 
 import psycopg
 from conclave_db import Database
+from conclave_policy import barriers_of
 from conclave_service import EdgeOrCoreCaller, require_caller_roles
 from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 
-from .config_common import IS_COMPLIANCE_SQL
+from .config_common import IS_COMPLIANCE_SQL, is_valid_barrier
 from .epochs import start_new_epoch
+from .helpers import (
+    _DESK_BARRIERS,
+    assert_no_self_conflicting_barriers,
+    conflicting_barriers_for,
+    group_add_is_revocation,
+    seed_legacy_scalar_barrier,
+    sync_principal_barriers,
+    table_barriers_of,
+)
 
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
@@ -124,7 +134,103 @@ ScimCaller = Depends(require_scim_or_core)
 _SCIM_PERSON = f"select principal.*, {IS_COMPLIANCE_SQL} as is_compliance from principal"
 
 
-def _scim_user_resource(p: dict, groups: list[str]) -> dict:
+def _normalize_scim_barriers(barrier_val: Any = None, barriers_val: Any = None) -> list[str]:
+    out: set[str] = set()
+    if barrier_val is not None:
+        if not isinstance(barrier_val, str) or not is_valid_barrier(barrier_val):
+            raise HTTPException(400, f"invalid barrier class {barrier_val!r}")
+        if barrier_val.strip():
+            out.add(barrier_val.strip().lower())
+    if barriers_val is not None:
+        if not isinstance(barriers_val, list):
+            raise HTTPException(400, "barriers must be a list of strings")
+        for raw in barriers_val:
+            if not isinstance(raw, str) or not raw.strip() or not is_valid_barrier(raw):
+                raise HTTPException(400, f"invalid barrier class {raw!r}")
+            out.add(raw.strip().lower())
+    return sorted(out)
+
+
+def _sync_scim_barriers(conn, pid: str, desired: list[str], *, op: str = "replace") -> bool:
+    """Apply SCIM add/remove/replace barrier mutations while preserving acl_push & entra deal walls (B1, M1, L4)."""
+    from .helpers import act_as
+
+    act_as(conn, "scim")
+    seed_legacy_scalar_barrier(conn, pid)
+    prior = table_barriers_of(conn, pid)
+    norm_op = (op or "replace").strip().lower()
+    desired_set = {b.strip().lower() for b in desired if b and b.strip()}
+    if norm_op == "add":
+        # R4-N5: Adding a desk barrier (public/private) via SCIM PATCH displaces conflicting directory/manual
+        # desk rows (never acl_push and never opposing deal walls).
+        desk_adds = desired_set & _DESK_BARRIERS
+        displaced_desks: set[str] = set()
+        if desk_adds:
+            conflicts = conflicting_barriers_for(conn, desk_adds) & _DESK_BARRIERS
+            if conflicts:
+                rows = conn.execute(
+                    "select lower(btrim(barrier)) as b, source from principal_barrier where principal_id = %s",
+                    (pid,),
+                ).fetchall()
+                for r in rows:
+                    if str(r["b"]) in conflicts and str(r["source"]) in ("entra", "scim", "manual", "legacy"):
+                        displaced_desks.add(str(r["b"]))
+        effective_prior = (
+            table_barriers_of(conn, pid, exclude_sources=("entra", "scim", "manual", "legacy"))
+            | {b for b in prior if b not in displaced_desks}
+        )
+        assert_no_self_conflicting_barriers(conn, effective_prior | desired_set, prior_barriers=prior)
+        if displaced_desks:
+            conn.execute(
+                """delete from principal_barrier
+                   where principal_id = %s and barrier = any(%s) and source = any(%s)""",
+                (pid, sorted(displaced_desks), ["entra", "scim", "manual", "legacy"]),
+            )
+        for b in sorted(desired_set):
+            conn.execute(
+                """insert into principal_barrier (principal_id, barrier, source)
+                   values (%s, %s, 'scim')
+                   on conflict (principal_id, barrier, source) do nothing""",
+                (pid, b),
+            )
+        return table_barriers_of(conn, pid) != prior
+    if norm_op == "remove":
+        if desired_set:
+            desk_rems = sorted(desired_set & _DESK_BARRIERS)
+            other_rems = sorted(desired_set - _DESK_BARRIERS)
+            if desk_rems:
+                # R4-N5: Removing a desk barrier also clears peer-directory Entra desk row so remove+add desk move works.
+                conn.execute(
+                    """delete from principal_barrier
+                       where principal_id = %s and barrier = any(%s) and source = any(%s)""",
+                    (pid, desk_rems, ["scim", "entra", "manual", "legacy"]),
+                )
+            if other_rems:
+                conn.execute(
+                    """delete from principal_barrier
+                       where principal_id = %s and barrier = any(%s) and source = any(%s)""",
+                    (pid, other_rems, ["scim", "manual", "legacy"]),
+                )
+        else:
+            conn.execute(
+                "delete from principal_barrier where principal_id = %s and source = any(%s)",
+                (pid, ["scim", "legacy"]),
+            )
+        return table_barriers_of(conn, pid) != prior
+    # Default: replace SCIM/legacy rows and displace conflicting Entra desk rows (H1), preserving acl_push & manual walls (L-c).
+    _prior, changed = sync_principal_barriers(
+        conn,
+        pid,
+        sorted(desired_set),
+        source="scim",
+        replace_sources=("scim", "legacy"),
+        displace_sources=("entra",),
+    )
+    return changed
+
+
+def _scim_user_resource(p: dict, groups: list[str], barriers: list[str] | None = None) -> dict:
+    b_list = sorted(barriers) if barriers is not None else ([p["barrier"]] if p.get("barrier") else [])
     res: dict[str, Any] = {
         "schemas": [SCIM_USER_SCHEMA, CONCLAVE_EXT_SCHEMA],
         "id": p["principal_id"],
@@ -134,6 +240,7 @@ def _scim_user_resource(p: dict, groups: list[str]) -> dict:
         "groups": [{"value": g} for g in groups],
         CONCLAVE_EXT_SCHEMA: {
             "barrier": p.get("barrier"),
+            "barriers": b_list,
             "canAct": bool(p.get("can_act", True)),
             "isCompliance": bool(p.get("is_compliance", False)),
         },
@@ -156,6 +263,7 @@ class ReconcilePrincipal(BaseModel):
     principal_id: str
     display_name: str
     barrier: str | None = None
+    barriers: list[str] | None = None
     can_act: bool = True
     is_compliance: bool = False
     active: bool = True
@@ -389,7 +497,7 @@ def build_scim_router(
                         (p["principal_id"],),
                     ).fetchall()
                 ]
-                resources.append(_scim_user_resource(p, gs))
+                resources.append(_scim_user_resource(p, gs, sorted(barriers_of(conn, p["principal_id"]))))
         return {"schemas": [SCIM_LIST_SCHEMA], "totalResults": len(resources), "Resources": resources}
 
     def _upsert_scim_user(body: dict, *, path_principal_id: str | None = None) -> dict:
@@ -444,8 +552,8 @@ def build_scim_router(
                     ).fetchone()
                     if other_upn:
                         raise HTTPException(409, "userName is already bound to a different principal")
-                # Preserve existing barrier/can_act/is_compliance when SCIM PUT omits the Conclave extension (never lift a wall).
-                barrier = ext["barrier"] if "barrier" in ext else (prior["barrier"] if prior else None)
+                # Preserve existing barriers/can_act/is_compliance when SCIM PUT omits the Conclave extension.
+                has_barrier_update = "barriers" in ext or "barrier" in ext
                 can_act = (
                     _parse_scim_bool(ext["canAct"], "canAct")
                     if "canAct" in ext
@@ -459,25 +567,43 @@ def build_scim_router(
                 # B4 + N1: Allow authoritative SCIM PUT/POST to bind or correct external_oid only before first Entra sign-in.
                 effective_oid = ext_oid if ext_oid is not None else (prior["external_oid"] if prior else None)
                 effective_upn = norm_upn or (prior.get("upn") if prior else None)
+                # Do NOT overwrite principal.barrier ahead of _sync_scim_barriers; DB trigger maintains the scalar mirror (P1-C1/C2).
                 conn.execute(
-                    """insert into principal (principal_id, display_name, barrier, can_act, active, external_oid, upn)
-                       values (%s, %s, %s, %s, %s, %s, %s)
+                    """insert into principal (principal_id, display_name, can_act, active, external_oid, upn)
+                       values (%s, %s, %s, %s, %s, %s)
                        on conflict (principal_id) do update
-                         set display_name = excluded.display_name, barrier = excluded.barrier,
+                         set display_name = excluded.display_name,
                              can_act = excluded.can_act,
                              active = excluded.active,
                              external_oid = excluded.external_oid,
                              upn = coalesce(excluded.upn, principal.upn)""",
-                    (pid, display_name, barrier, can_act, active, effective_oid, effective_upn),
+                    (pid, display_name, can_act, active, effective_oid, effective_upn),
                 )
                 ensure_personal_space(conn, pid)
+                barrier_changed = False
                 if not active:
+                    # R4-N3 / R5-3: Deactivate leavers FIRST so a stale/malformed barrier never keeps a leaver active,
+                    # then still persist valid barriers in an inner savepoint so inactive pre-hires keep their walls!
                     _deactivate_user(conn, pid)
+                    if has_barrier_update:
+                        try:
+                            with conn.transaction():
+                                desired_barriers = _normalize_scim_barriers(ext.get("barrier"), ext.get("barriers"))
+                                _sync_scim_barriers(conn, pid, desired_barriers, op="replace")
+                        except HTTPException as exc:
+                            # R6-1: Only tolerate barrier errors when actively deactivating an existing active leaver!
+                            # New pre-hires and already-inactive accounts with invalid/conflicting walls must fail closed.
+                            if prior is None or not prior["active"]:
+                                raise
+                            log.warning("leaver barrier sync skipped for %s: %s", pid, exc.detail)
                 else:
+                    if has_barrier_update:
+                        desired_barriers = _normalize_scim_barriers(ext.get("barrier"), ext.get("barriers"))
+                        barrier_changed = _sync_scim_barriers(conn, pid, desired_barriers, op="replace")
                     if prior is not None:
                         _rotate_personal_on_reactivation(conn, pid, was_inactive=not bool(prior["active"]))
                     _sync_compliance_role(conn, pid, is_compliance)
-                    if prior is not None and prior["barrier"] != barrier:
+                    if prior is not None and barrier_changed:
                         rescope_principal(conn, pid, "revocation", barrier_changed=True)
                 p = conn.execute(f"{_SCIM_PERSON} where principal_id = %s", (pid,)).fetchone()
                 gs = [
@@ -486,9 +612,10 @@ def build_scim_router(
                         "select group_id from principal_group where principal_id = %s order by group_id", (pid,)
                     ).fetchall()
                 ]
+                bs = sorted(barriers_of(conn, pid))
         except psycopg.errors.UniqueViolation as exc:
             raise HTTPException(409, "principal identity conflicts with an existing account") from exc
-        return _scim_user_resource(p, gs)
+        return _scim_user_resource(p, gs, bs)
 
     @router.post("/scim/v2/Users", status_code=201)
     def create_user(body: dict, _=ScimCaller) -> dict:
@@ -511,7 +638,8 @@ def build_scim_router(
                     (pid,),
                 ).fetchall()
             ]
-        return _scim_user_resource(p, gs)
+            bs = sorted(barriers_of(conn, pid))
+        return _scim_user_resource(p, gs, bs)
 
     @router.delete("/scim/v2/Users/{principal_id}", status_code=204)
     def delete_user(principal_id: str, _=ScimCaller) -> None:
@@ -544,18 +672,41 @@ def build_scim_router(
             ).fetchone()
             if not p:
                 raise HTTPException(404, "unknown user")
-            prior_barrier = p["barrier"]
+            prior_barriers = set(barriers_of(conn, pid))
             currently_active = bool(p["active"])
-            barrier_changed = False
 
-            def _apply_ext(ext: dict) -> None:
-                nonlocal barrier_changed
-                if "barrier" in ext:
-                    conn.execute(
-                        "update principal set barrier = %s where principal_id = %s",
-                        (ext["barrier"], pid),
-                    )
-                    barrier_changed = barrier_changed or (ext["barrier"] != prior_barrier)
+            # R5-5: Check whether this PATCH explicitly deactivates the user so a conflicting/malformed barrier
+            # in any operation order can never roll back a leaver's deactivation!
+            final_active = currently_active
+            saw_active_false = False
+            for op in ops:
+                low_p = str(op.get("path") or "").lower()
+                v_p = op.get("value")
+                if low_p == "active":
+                    final_active = _parse_scim_bool(v_p, "active")
+                    if not final_active:
+                        saw_active_false = True
+                elif not low_p and isinstance(v_p, dict) and "active" in v_p:
+                    final_active = _parse_scim_bool(v_p["active"], "active")
+                    if not final_active:
+                        saw_active_false = True
+            deactivating_patch = currently_active and saw_active_false and not final_active
+
+            def _apply_patch_barrier(raw_b: Any, raw_bs: Any, patch_op: str) -> None:
+                if deactivating_patch:
+                    try:
+                        with conn.transaction():
+                            desired_b = _normalize_scim_barriers(raw_b, raw_bs)
+                            _sync_scim_barriers(conn, pid, desired_b, op=patch_op)
+                    except HTTPException as exc:
+                        log.warning("scim patch barrier skipped for deactivating user %s: %s", pid, exc.detail)
+                else:
+                    desired_b = _normalize_scim_barriers(raw_b, raw_bs)
+                    _sync_scim_barriers(conn, pid, desired_b, op=patch_op)
+
+            def _apply_ext(ext: dict, patch_op: str = "replace") -> None:
+                if "barriers" in ext or "barrier" in ext:
+                    _apply_patch_barrier(ext.get("barrier"), ext.get("barriers"), patch_op)
                 if "canAct" in ext:
                     can_act_v = _parse_scim_bool(ext["canAct"], "canAct")
                     conn.execute(
@@ -566,6 +717,7 @@ def build_scim_router(
                     _sync_compliance_role(conn, pid, _parse_scim_bool(ext["isCompliance"], "isCompliance"))
 
             for op in ops:
+                patch_op = str(op.get("op") or "replace").strip().lower()
                 path = str(op.get("path") or "")
                 low = path.lower()
                 val = op.get("value")
@@ -644,23 +796,18 @@ def build_scim_router(
                             "update principal set display_name = %s where principal_id = %s",
                             (val["displayName"], pid),
                         )
-                    if "barrier" in val:
-                        conn.execute(
-                            "update principal set barrier = %s where principal_id = %s",
-                            (val["barrier"], pid),
-                        )
-                        barrier_changed = barrier_changed or (val["barrier"] != prior_barrier)
+                    if "barriers" in val or "barrier" in val:
+                        _apply_patch_barrier(val.get("barrier"), val.get("barriers"), patch_op)
                     if isinstance(val.get(CONCLAVE_EXT_SCHEMA), dict):
-                        _apply_ext(val[CONCLAVE_EXT_SCHEMA])
+                        _apply_ext(val[CONCLAVE_EXT_SCHEMA], patch_op)
                 elif low in ("displayname", "name.formatted") and isinstance(val, str):
                     conn.execute(
                         "update principal set display_name = %s where principal_id = %s", (val, pid)
                     )
+                elif low.endswith(":barriers") or low == "barriers":
+                    _apply_patch_barrier(None, val if val is not None else [], patch_op)
                 elif low.endswith(":barrier") or low == "barrier":
-                    conn.execute(
-                        "update principal set barrier = %s where principal_id = %s", (val, pid)
-                    )
-                    barrier_changed = barrier_changed or (val != prior_barrier)
+                    _apply_patch_barrier(val, None, patch_op)
                 elif low.endswith(":iscompliance"):
                     _sync_compliance_role(conn, pid, _parse_scim_bool(val, "isCompliance"))
                 elif low.endswith(":canact"):
@@ -670,8 +817,8 @@ def build_scim_router(
                         (can_act_v, pid),
                     )
                 elif isinstance(val, dict) and isinstance(val.get(CONCLAVE_EXT_SCHEMA), dict):
-                    _apply_ext(val[CONCLAVE_EXT_SCHEMA])
-            if barrier_changed:
+                    _apply_ext(val[CONCLAVE_EXT_SCHEMA], patch_op)
+            if set(barriers_of(conn, pid)) != prior_barriers:
                 rescope_principal(conn, pid, "revocation", barrier_changed=True)
             p = conn.execute(f"{_SCIM_PERSON} where principal_id = %s", (pid,)).fetchone()
             gs = [
@@ -681,7 +828,8 @@ def build_scim_router(
                     (pid,),
                 ).fetchall()
             ]
-        return _scim_user_resource(p, gs)
+            bs = sorted(barriers_of(conn, pid))
+        return _scim_user_resource(p, gs, bs)
 
     @router.get("/scim/v2/Groups")
     def list_groups(_=ScimCaller) -> dict:
@@ -751,8 +899,9 @@ def build_scim_router(
                         (pid, gid),
                     )
                     added_pids.append(pid)
+            add_reason = "revocation" if group_add_is_revocation(conn, [gid]) else "entitlement_added"
             for pid in added_pids:
-                rescope_principal(conn, pid, "entitlement_added")
+                rescope_principal(conn, pid, add_reason)
             g = conn.execute("select * from acg_group where group_id = %s", (gid,)).fetchone()
             ms = [
                 r["principal_id"]
@@ -877,7 +1026,11 @@ def build_scim_router(
                                 "insert into entitlement_event (principal_id, group_id, op) values (%s, %s, 'add')",
                                 (pid, group_id),
                             )
-                            rescope_principal(conn, pid, "entitlement_added")
+                            rescope_principal(
+                                conn,
+                                pid,
+                                "revocation" if group_add_is_revocation(conn, [group_id]) else "entitlement_added",
+                            )
                 elif action == "remove":
                     pids: list[str] = []
                     if 'value eq "' in path:
@@ -939,7 +1092,11 @@ def build_scim_router(
                             "insert into entitlement_event (principal_id, group_id, op) values (%s, %s, 'add')",
                             (pid, group_id),
                         )
-                        rescope_principal(conn, pid, "entitlement_added")
+                        rescope_principal(
+                            conn,
+                            pid,
+                            "revocation" if group_add_is_revocation(conn, [group_id]) else "entitlement_added",
+                        )
             ms = [
                 r["principal_id"]
                 for r in conn.execute(
@@ -957,6 +1114,7 @@ def build_scim_router(
         added_memberships: list[dict] = []
         removed_memberships: list[dict] = []
         rescoped: list[dict] = []
+        errors: list[dict] = []
         with db.tx() as conn:
             for item in body.principals:
                 _reject_service_principal(conn, item.principal_id)
@@ -968,76 +1126,179 @@ def build_scim_router(
                     (rec_pids,),
                 ).fetchall()
             for item in body.principals:
-                prior = conn.execute(
-                    "select barrier, active from principal where principal_id = %s", (item.principal_id,)
-                ).fetchone()
-                prior_groups = (
-                    {
-                        r["group_id"]
-                        for r in conn.execute(
-                            "select group_id from principal_group where principal_id = %s",
-                            (item.principal_id,),
-                        ).fetchall()
-                    }
-                    if prior
-                    else set()
-                )
-                conn.execute(
-                    """insert into principal (principal_id, display_name, barrier, can_act, active)
-                       values (%s, %s, %s, %s, %s)
-                       on conflict (principal_id) do update
-                         set display_name = excluded.display_name, barrier = excluded.barrier,
-                             can_act = excluded.can_act, active = excluded.active""",
-                    (
-                        item.principal_id,
-                        item.display_name,
-                        item.barrier,
-                        item.can_act,
-                        item.active,
-                    ),
-                )
-                ensure_personal_space(conn, item.principal_id)
-                if not item.active:
-                    rescoped.extend(_deactivate_user(conn, item.principal_id))
-                    continue
-                _sync_compliance_role(conn, item.principal_id, item.is_compliance)
-                desired = set(item.groups)
-                to_remove = sorted(prior_groups - desired)
-                to_add = sorted(desired - prior_groups)
-                for gid in to_remove:
-                    conn.execute(
-                        "delete from principal_group where principal_id = %s and group_id = %s",
-                        (item.principal_id, gid),
-                    )
-                    conn.execute(
-                        "insert into entitlement_event (principal_id, group_id, op) values (%s, %s, 'remove')",
-                        (item.principal_id, gid),
-                    )
-                    removed_memberships.append({"principal_id": item.principal_id, "group_id": gid})
-                for gid in to_add:
-                    conn.execute(
-                        "insert into principal_group values (%s, %s) on conflict do nothing",
-                        (item.principal_id, gid),
-                    )
-                    conn.execute(
-                        "insert into entitlement_event (principal_id, group_id, op) values (%s, %s, 'add')",
-                        (item.principal_id, gid),
-                    )
-                    added_memberships.append({"principal_id": item.principal_id, "group_id": gid})
-                barrier_changed = prior is not None and prior["barrier"] != item.barrier
-                if to_remove or barrier_changed:
-                    rescoped.extend(
-                        rescope_principal(
-                            conn, item.principal_id, "revocation", barrier_changed=barrier_changed
+                item_added: list[dict] = []
+                item_removed: list[dict] = []
+                item_rescoped: list[dict] = []
+                try:
+                    # H1 / R4-N3 / R4-N4 / R5-2: Isolate each principal in its own SAVEPOINT. Apply deactivation and
+                    # group removals FIRST, then sync barriers BEFORE any grant (to_add / compliance_admin) so a
+                    # refused barrier NEVER grants deal access or creates/reactivates an unbarred principal!
+                    with conn.transaction():
+                        prior = conn.execute(
+                            "select barrier, active, can_act from principal where principal_id = %s", (item.principal_id,)
+                        ).fetchone()
+                        prior_groups = (
+                            {
+                                r["group_id"]
+                                for r in conn.execute(
+                                    "select group_id from principal_group where principal_id = %s",
+                                    (item.principal_id,),
+                                ).fetchall()
+                            }
+                            if prior
+                            else set()
                         )
+                        # R6-4: Preserve prior can_act until barrier sync succeeds so a refused wall never grants can_act=True!
+                        init_can_act = (
+                            bool(prior["can_act"]) and bool(item.can_act)
+                            if prior is not None and item.active
+                            else item.can_act
+                        )
+                        conn.execute(
+                            """insert into principal (principal_id, display_name, can_act, active)
+                               values (%s, %s, %s, %s)
+                               on conflict (principal_id) do update
+                                 set display_name = excluded.display_name,
+                                     can_act = excluded.can_act, active = excluded.active""",
+                            (
+                                item.principal_id,
+                                item.display_name,
+                                init_can_act,
+                                item.active,
+                            ),
+                        )
+                        ensure_personal_space(conn, item.principal_id)
+                        if not item.active:
+                            item_rescoped.extend(_deactivate_user(conn, item.principal_id))
+                            # Record any barrier conflict or malformed barrier without rolling back deactivation (R4-N3, R5-3).
+                            # R6-1: New/already-inactive users with bad walls roll back instead of saving an unwalled account!
+                            try:
+                                with conn.transaction():
+                                    desired_barriers = _normalize_scim_barriers(item.barrier, item.barriers)
+                                    _sync_scim_barriers(conn, item.principal_id, desired_barriers, op="replace")
+                            except HTTPException as exc:
+                                if prior is None or not prior["active"]:
+                                    raise
+                                log.warning(
+                                    "reconcile barrier error for deactivated principal %s: %s",
+                                    item.principal_id,
+                                    exc.detail,
+                                )
+                                errors.append(
+                                    {
+                                        "principal_id": item.principal_id,
+                                        "status": exc.status_code,
+                                        "detail": exc.detail,
+                                    }
+                                )
+                        else:
+                            desired = set(item.groups)
+                            to_remove = sorted(prior_groups - desired)
+                            to_add = sorted(desired - prior_groups)
+                            for gid in to_remove:
+                                conn.execute(
+                                    "delete from principal_group where principal_id = %s and group_id = %s",
+                                    (item.principal_id, gid),
+                                )
+                                conn.execute(
+                                    "insert into entitlement_event (principal_id, group_id, op) values (%s, %s, 'remove')",
+                                    (item.principal_id, gid),
+                                )
+                                item_removed.append({"principal_id": item.principal_id, "group_id": gid})
+                            # R5-2: Sync barriers BEFORE granting new groups, can_act=True, or compliance_admin!
+                            barrier_changed = False
+                            barrier_failed = False
+                            try:
+                                with conn.transaction():
+                                    desired_barriers = _normalize_scim_barriers(item.barrier, item.barriers)
+                                    barrier_changed = _sync_scim_barriers(
+                                        conn, item.principal_id, desired_barriers, op="replace"
+                                    )
+                            except HTTPException as exc:
+                                # New hire or reactivation with refused/invalid barrier must roll back completely!
+                                if prior is None or not prior["active"]:
+                                    raise
+                                # Existing active user: keep revocations above, but NEVER grant new groups/roles/can_act!
+                                to_add = []
+                                barrier_failed = True
+                                log.warning(
+                                    "reconcile barrier conflict for principal %s: %s",
+                                    item.principal_id,
+                                    exc.detail,
+                                )
+                                errors.append(
+                                    {
+                                        "principal_id": item.principal_id,
+                                        "status": exc.status_code,
+                                        "detail": exc.detail,
+                                    }
+                                )
+                            if not barrier_failed and item.can_act != init_can_act:
+                                conn.execute(
+                                    "update principal set can_act = %s where principal_id = %s",
+                                    (item.can_act, item.principal_id),
+                                )
+                            if not (barrier_failed and item.is_compliance):
+                                _sync_compliance_role(conn, item.principal_id, item.is_compliance)
+                            added_now: list[str] = []
+                            for gid in to_add:
+                                try:
+                                    with conn.transaction():
+                                        conn.execute(
+                                            "insert into principal_group values (%s, %s) on conflict do nothing",
+                                            (item.principal_id, gid),
+                                        )
+                                        conn.execute(
+                                            "insert into entitlement_event (principal_id, group_id, op) values (%s, %s, 'add')",
+                                            (item.principal_id, gid),
+                                        )
+                                    added_now.append(gid)
+                                    item_added.append({"principal_id": item.principal_id, "group_id": gid})
+                                except psycopg.IntegrityError:
+                                    # R4-N4: Unknown group must not roll back group removals or other principals.
+                                    log.warning(
+                                        "reconcile unknown group %s for principal %s", gid, item.principal_id
+                                    )
+                                    errors.append(
+                                        {
+                                            "principal_id": item.principal_id,
+                                            "status": 400,
+                                            "detail": f"unknown group {gid!r}",
+                                        }
+                                    )
+                            add_is_rev = group_add_is_revocation(conn, added_now)
+                            if to_remove or (prior is not None and barrier_changed) or add_is_rev:
+                                item_rescoped.extend(
+                                    rescope_principal(
+                                        conn,
+                                        item.principal_id,
+                                        "revocation",
+                                        barrier_changed=bool(prior is not None and barrier_changed),
+                                    )
+                                )
+                            elif added_now:
+                                item_rescoped.extend(rescope_principal(conn, item.principal_id, "entitlement_added"))
+                except HTTPException as exc:
+                    log.warning("reconcile failed for principal %s: %s", item.principal_id, exc.detail)
+                    errors.append(
+                        {"principal_id": item.principal_id, "status": exc.status_code, "detail": exc.detail}
                     )
-                elif to_add:
-                    rescoped.extend(rescope_principal(conn, item.principal_id, "entitlement_added"))
+                    continue
+                except psycopg.IntegrityError as exc:
+                    log.warning("reconcile integrity error for principal %s: %s", item.principal_id, exc)
+                    errors.append(
+                        {"principal_id": item.principal_id, "status": 400, "detail": "invalid principal or group reference"}
+                    )
+                    continue
+                added_memberships.extend(item_added)
+                removed_memberships.extend(item_removed)
+                rescoped.extend(item_rescoped)
         return {
             "checked": len(body.principals),
             "added": added_memberships,
             "removed": removed_memberships,
             "rescoped": rescoped,
+            "errors": errors,
         }
 
     return router

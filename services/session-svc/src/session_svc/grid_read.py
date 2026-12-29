@@ -30,12 +30,21 @@ class Reader:
     ceiling: int = 2**31 - 1
 
     def args(self, grid_id: str, **more: Any) -> dict[str, Any]:
-        return {"grid": grid_id, "floor": self.floor, "ceiling": self.ceiling, "labels": self.labels, **more}
+        return {
+            "grid": grid_id,
+            "floor": self.floor,
+            "ceiling": self.ceiling,
+            "labels": self.labels,
+            "viewer": self.principal_id,
+            **more,
+        }
 
 
 VISIBLE_ROWS = """
     from grid_row r join artifact a on a.artifact_id = r.artifact_id
     where r.grid_id = %(grid)s and r.epoch between %(floor)s and %(ceiling)s and a.epoch between %(floor)s and %(ceiling)s
+      and a.deleted_at is null
+      and (a.classification_state = 'ready' or (%(viewer)s <> '' and a.uploaded_by = %(viewer)s))
       and r.label_ids <@ %(labels)s::int[] and a.label_ids <@ %(labels)s::int[]
 """
 

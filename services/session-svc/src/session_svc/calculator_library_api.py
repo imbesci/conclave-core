@@ -935,6 +935,15 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             change_note = lib.clean_single_line(body.change_note, 500) or "Initial version"
 
             _scan_doc_dlp(conn, doc, clean_title, clean_desc, clean_when, change_note)
+            from .content_guard import classify_text_to_label_ids, extract_text_values
+
+            calc_dlp_lids = classify_text_to_label_ids(
+                conn, [*extract_text_values(doc), clean_title, clean_desc, clean_when, clean_cat, change_note, *tags]
+            )
+            if calc_dlp_lids:
+                if not label_set_readable(calc_dlp_lids, viewer_permitted(conn, body.actor)):
+                    raise HTTPException(403, "This content is restricted and cannot be saved here.")
+                carried_labels = sorted(set(carried_labels) | set(calc_dlp_lids))
 
             desired_slug = body.slug.strip() if body.slug and body.slug.strip() else lib.slugify_title(clean_title)
             _raw, sha = lib.document_digest(doc)
@@ -1219,6 +1228,46 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 raise HTTPException(409, conflict)
 
             _scan_doc_dlp(conn, {}, next_title, next_desc, next_when, next_cat)
+            from .content_guard import (
+                check_text_dlp_global,
+                classify_and_check_room_content,
+                classify_text_to_label_ids,
+                match_group_dlp_patterns,
+            )
+
+            patch_texts = [next_title, next_desc, next_when, next_cat, *next_tags]
+            patch_extra_lids: list[int] = []
+            if is_personal:
+                dlp_lids = classify_text_to_label_ids(conn, patch_texts)
+                if dlp_lids:
+                    if not label_set_readable(dlp_lids, viewer_permitted(conn, body.actor)):
+                        raise HTTPException(403, "This content is restricted and cannot be saved here.")
+                    patch_extra_lids = dlp_lids
+            elif calc["scope"] == "space" and calc.get("space_id"):
+                sp_row = conn.execute("select * from space where space_id = %s", (calc["space_id"],)).fetchone()
+                if sp_row:
+                    patch_extra_lids = classify_and_check_room_content(
+                        conn,
+                        space=sp_row,
+                        actor=body.actor,
+                        texts=patch_texts,
+                        existing_label_ids=calc.get("label_ids") or [],
+                        epoch=int(sp_row["current_epoch"]),
+                        enforce_actor=True,
+                        enforce_epoch=True,
+                        enforce_epoch_on_existing=False,
+                    )
+            elif calc["scope"] == "group" and calc.get("group_id"):
+                dlp_lids = classify_text_to_label_ids(conn, patch_texts)
+                if dlp_lids:
+                    if not label_set_readable(dlp_lids, viewer_permitted(conn, body.actor)):
+                        raise HTTPException(403, "This content is restricted and cannot be saved here.")
+                    matched = match_group_dlp_patterns(conn, patch_texts)
+                    if not (matched <= {calc["group_id"]}):
+                        raise HTTPException(403, "This content is restricted and cannot be saved in this scope.")
+                    patch_extra_lids = dlp_lids
+            else:
+                check_text_dlp_global(conn, texts=patch_texts, actor=body.actor)
 
             conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))
             try:
@@ -1227,6 +1276,8 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     update calculator_def
                     set slug = %s, title = %s, description = %s, when_to_use = %s, category = %s,
                         tags = %s, agent_discoverable = %s, required_for = %s, status = %s, updated_by = %s,
+                        label_ids = (select coalesce(array_agg(distinct x order by x), '{}'::int[])
+                                     from unnest(calculator_def.label_ids || %s::int[]) as x),
                         updated_at = now()
                     where calc_id = %s
                     returning *
@@ -1242,6 +1293,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                         next_required,
                         next_status,
                         body.actor,
+                        patch_extra_lids,
                         calc_id,
                     ),
                 ).fetchone()
@@ -1316,6 +1368,21 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             )
             change_note = lib.clean_single_line(body.change_note, 500)
             _scan_doc_dlp(conn, doc, change_note, next_when, next_cat)
+            from .content_guard import classify_text_to_label_ids, extract_text_values
+
+            ver_dlp_lids = classify_text_to_label_ids(
+                conn, [*extract_text_values(doc), change_note, next_when, next_cat, *next_tags]
+            )
+            if ver_dlp_lids:
+                if not label_set_readable(ver_dlp_lids, viewer_permitted(conn, body.actor)):
+                    raise HTTPException(403, "This content is restricted and cannot be saved here.")
+                conn.execute(
+                    """update calculator_def
+                       set label_ids = (select coalesce(array_agg(distinct x order by x), '{}'::int[])
+                                        from unnest(calculator_def.label_ids || %s::int[]) as x)
+                       where calc_id = %s""",
+                    (ver_dlp_lids, calc_id),
+                )
 
             top = conn.execute(
                 "select coalesce(max(version), 0) as v from calculator_def_version where calc_id = %s",
@@ -1684,6 +1751,46 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             ):  # fmt: skip
                 raise HTTPException(409, conflict)
             _scan_doc_dlp(conn, doc, src["title"], src.get("description") or "", when_to_use, rationale, *required_for)
+            from .content_guard import (
+                check_text_dlp_global,
+                classify_and_check_room_content,
+                classify_text_to_label_ids,
+                extract_text_values,
+                match_group_dlp_patterns,
+            )
+
+            promo_texts = [
+                *extract_text_values(doc),
+                src["title"],
+                src.get("description") or "",
+                when_to_use,
+                category,
+                rationale,
+                *tags,
+                *required_for,
+            ]
+            if target_scope == "space" and target_space_row is not None:
+                classify_and_check_room_content(
+                    conn,
+                    space=target_space_row,
+                    actor=body.actor,
+                    texts=promo_texts,
+                    existing_label_ids=src.get("label_ids") or [],
+                    epoch=int(target_space_row["current_epoch"]),
+                    enforce_actor=True,
+                    enforce_epoch=True,
+                    enforce_epoch_on_existing=True,
+                )
+            elif target_scope == "group" and target_group_id:
+                dlp_lids = classify_text_to_label_ids(conn, promo_texts)
+                if dlp_lids:
+                    if not label_set_readable(dlp_lids, viewer_permitted(conn, body.actor)):
+                        raise HTTPException(403, "This content is restricted and cannot be promoted here.")
+                    matched = match_group_dlp_patterns(conn, promo_texts)
+                    if not (matched <= {target_group_id}):
+                        raise HTTPException(403, "This content is restricted and cannot be promoted to this group.")
+            else:
+                check_text_dlp_global(conn, texts=promo_texts, actor=body.actor)
 
             _raw, sha = lib.document_digest(doc)
             policy = lib.resolve_approval_policy(conn, target_scope, target_division_id)
@@ -1921,6 +2028,26 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 )
 
             clean_reason = lib.clean_single_line(body.reason, 1000) or None
+            if clean_reason:
+                from .content_guard import check_text_dlp_global, classify_and_check_room_content
+
+                if row.get("target_scope") == "space" and row.get("target_space_id"):
+                    sp_row = conn.execute(
+                        "select * from space where space_id = %s", (row["target_space_id"],)
+                    ).fetchone()
+                    if sp_row:
+                        classify_and_check_room_content(
+                            conn,
+                            space=sp_row,
+                            actor=body.principal_id,
+                            texts=[clean_reason],
+                            existing_label_ids=[],
+                            epoch=int(sp_row["current_epoch"]),
+                            enforce_actor=True,
+                            enforce_epoch=True,
+                        )
+                else:
+                    check_text_dlp_global(conn, texts=[clean_reason], actor=body.principal_id)
             stages, outcome, next_idx = advance_stage_decision(
                 row["stages"] or [],
                 int(row["current_stage"] or 0),

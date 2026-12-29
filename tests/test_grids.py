@@ -516,7 +516,14 @@ def test_bad_requests_are_refused(cf, world, room):
 def test_an_export_keeps_the_labels_of_what_went_into_it(cf, world):
     s, ann, dan, label = cf.s, world["ann"], world["dan"], world["falcon_label"]
     space = cf.space(ann, [dan], name="Deal")
-    secret = upload(s, space, ann, "Falcon.pdf")
+    falcon_doc = {
+        "chunks": [
+            {"page": 1, "text": "FALCON RESTRICTED CREDIT AGREEMENT. Governed by the laws of the State of New York."},
+            {"page": 2, "text": "Falcon Leverage Ratio shall not exceed 4.50 to 1.00. Maturity Date is June 30, 2029."},
+        ],
+        "page_count": 2,
+    }
+    secret = upload(s, space, ann, "Falcon.pdf", **falcon_doc)
     grid = make(s, space, ann, [secret, upload(s, space, ann, "Open.pdf")])
     work(s)
     cf.sql("update artifact set label_ids = %s where artifact_id = %s", [label], secret)
@@ -567,7 +574,7 @@ def test_a_division_grid_carries_the_divisions_label(cf, world):
     s, ann, tag = cf.s, world["ann"], world["tag"]
     s.post("/v1/divisions", json={"division_id": f"div_{tag}", "name": "Credit", "admission": [[f"credit_{tag}"]], "created_by": ann})
     space = cf.space(ann, [world["dan"]], name="Credit", kind="division", admission=[[f"credit_{tag}"]])
-    grid = make(s, space, ann, [upload(s, space, ann, "A.pdf")], [LAW])
+    grid = make(s, space, ann, [upload(s, space, ann, "A.pdf", **loan(leverage=f"4.{tag}"))], [LAW])
     work(s)
     with cf.tx() as conn:
         labels = [
@@ -582,7 +589,10 @@ def test_a_division_grid_carries_the_divisions_label(cf, world):
 def test_hidden_rows_and_columns_cannot_be_changed_counted_or_dropped_from_taint(cf, world):
     s = cf.s
     _, lbl_sec, alice, bob, rm = _secret_pair(cf)
-    art_pub1, art_sec, art_pub2, art_new = [upload(s, rm, alice, n) for n in ("pub1.pdf", "sec.pdf", "pub2.pdf", "new.pdf")]
+    art_pub1 = upload(s, rm, alice, "pub1.pdf")
+    art_sec = upload(s, rm, alice, "sec.pdf", **loan(leverage=f"9.{uuid.uuid4().hex[:4]}"))
+    art_pub2 = upload(s, rm, alice, "pub2.pdf")
+    art_new = upload(s, rm, alice, "new.pdf")
     grid = make(
         s, rm, alice, [art_pub1, art_sec, art_pub2],
         [{"title": "PublicQ", "question": "Public?", "answer_type": "text"}, {"title": "SecretQ", "question": "Secret?", "answer_type": "text"}],
@@ -625,7 +635,7 @@ def test_hidden_rows_and_columns_cannot_be_changed_counted_or_dropped_from_taint
 
     # (e) grids.list and grids.read taint read_log with visible rows' restricted labels
     rm2 = cf.space(alice, name="Deal")
-    art_r2_pub, art_r2_sec = upload(s, rm2, alice, "pub.pdf"), upload(s, rm2, alice, "sec.pdf")
+    art_r2_pub, art_r2_sec = upload(s, rm2, alice, "pub.pdf"), upload(s, rm2, alice, "sec.pdf", **loan(leverage=f"8.{uuid.uuid4().hex[:4]}"))
     g2 = make(s, rm2, alice, [art_r2_pub, art_r2_sec], [{"title": "Q", "question": "Q?", "answer_type": "text"}])
     with cf.tx() as conn:
         conn.execute("update artifact set label_ids = %s where artifact_id = %s", ([lbl_sec], art_r2_sec))

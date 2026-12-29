@@ -4,18 +4,31 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import secrets
 from typing import Literal
 
 from conclave_db import Database
-from conclave_service import EdgeOrCoreCaller, ServiceCaller
+from conclave_policy import barriers_of
+from conclave_service import EdgeOrCoreCaller, ServiceCaller, ServiceIdentity
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from .config_api import principal_roles
-from .config_common import IS_COMPLIANCE_SQL, is_valid_barrier
-from .helpers import _advisory_lock_key, _ensure_personal_space, _rescope_principal_spaces
+from .config_common import IS_COMPLIANCE_SQL, _validate_regex, compile_safe_regex, is_valid_barrier
+from .helpers import (
+    _advisory_lock_key,
+    _ensure_personal_space,
+    _rescope_principal_spaces,
+    act_as,
+    assert_no_self_conflicting_barriers,
+    group_add_is_revocation,
+    rescope_principals_batch,
+    seed_legacy_scalar_barrier,
+    sync_principal_barriers,
+    table_barriers_of,
+)
 from .jobs import periodic
 from .live import AUTH_EVICT_CHANNEL, hub
 from .permissions import permissions_of
@@ -25,12 +38,16 @@ class GroupIn(BaseModel):
     group_id: str
     display_name: str
     allow_release: bool = False  # fail-closed: only explicitly marked non-barrier groups may be released
+    dlp_patterns: list[str] | None = Field(default=None, max_length=100)
+    sensitivity_labels: list[str] | None = Field(default=None, max_length=100)
+    actor: str | None = Field(default=None, max_length=120)
 
 
 class PrincipalIn(BaseModel):
     principal_id: str
     display_name: str
     barrier: str | None = None
+    barriers: list[str] | None = None
     can_act: bool = True
     is_compliance: bool = False
     groups: list[str] = Field(default_factory=list)
@@ -48,6 +65,7 @@ class EntraSyncIn(BaseModel):
     upn: str | None = Field(default=None, max_length=240)
     acg_groups: list[str] = Field(default_factory=list, max_length=2000)
     barrier: str | None = None
+    barriers: list[str] | None = None
     sync_barrier: bool = False
     roles: list[EntraRoleSpec] = Field(default_factory=list, max_length=50)
     sync_roles: bool = False
@@ -157,25 +175,164 @@ def cleanup_expired_entra_group_cache(conn) -> int:
     return len(rows)
 
 
+def _normalize_barriers(barrier: str | None, barriers: list[str] | None) -> list[str]:
+    """Validate and deduplicate single + multi-deal barrier names into canonical lowercase sorted form."""
+    out: set[str] = set()
+    if barrier is not None:
+        if not is_valid_barrier(barrier):
+            raise HTTPException(400, f"invalid barrier class {barrier!r}")
+        out.add(barrier.strip().lower())
+    if barriers is not None:
+        for raw in barriers:
+            if not isinstance(raw, str) or not raw.strip() or not is_valid_barrier(raw):
+                raise HTTPException(400, f"invalid barrier class {raw!r}")
+            out.add(raw.strip().lower())
+    return sorted(out)
+
+
 class EntitlementEvent(BaseModel):
     principal_id: str
-    group_id: str
-    op: Literal["add", "remove"]
+    group_id: str | None = None
+    barrier: str | None = None
+    op: Literal["add", "remove", "add_barrier", "remove_barrier"]
+
+
+class BatchEntitlementsIn(BaseModel):
+    events: list[EntitlementEvent] = Field(default_factory=list, max_length=2000)
+
+
+def _validate_entitlement_event(ev: EntitlementEvent) -> None:
+    if ev.principal_id.startswith("svc:"):
+        raise HTTPException(403, "service principals cannot hold IdP groups or barriers")
+    if ev.op in ("add", "remove"):
+        if not (ev.group_id and ev.group_id.strip()):
+            raise HTTPException(400, f"group_id is required for op={ev.op!r}")
+    else:
+        if not (ev.barrier and ev.barrier.strip()) or not is_valid_barrier(ev.barrier):
+            raise HTTPException(400, f"valid barrier is required for op={ev.op!r}")
+
+
+def _apply_entitlement_event(conn, ev: EntitlementEvent) -> dict[str, bool]:
+    """Apply one group or barrier mutation inside an already-locked transaction."""
+    pid = ev.principal_id
+    if ev.op == "add":
+        gid = (ev.group_id or "").strip()
+        ins = conn.execute(
+            "insert into principal_group values (%s, %s) on conflict do nothing returning principal_id",
+            (pid, gid),
+        ).fetchone()
+        if ins is not None:
+            conn.execute(
+                "insert into entitlement_event (principal_id, group_id, op) values (%s, %s, 'add')",
+                (pid, gid),
+            )
+            is_rev = group_add_is_revocation(conn, [gid])
+            return {"changed": True, "revocation": is_rev, "barrier_added": False, "barrier_removed": False}
+        return {"changed": False, "revocation": False, "barrier_added": False, "barrier_removed": False}
+    if ev.op == "remove":
+        gid = (ev.group_id or "").strip()
+        deleted = conn.execute(
+            "delete from principal_group where principal_id = %s and group_id = %s returning principal_id",
+            (pid, gid),
+        ).fetchone()
+        if deleted is not None:
+            conn.execute(
+                "insert into entitlement_event (principal_id, group_id, op) values (%s, %s, 'remove')",
+                (pid, gid),
+            )
+            return {"changed": True, "revocation": True, "barrier_added": False, "barrier_removed": False}
+        return {"changed": False, "revocation": False, "barrier_added": False, "barrier_removed": False}
+    b = (ev.barrier or "").strip().lower()
+    seed_legacy_scalar_barrier(conn, pid)
+    cur = table_barriers_of(conn, pid)
+    if ev.op == "add_barrier":
+        assert_no_self_conflicting_barriers(conn, cur | {b}, prior_barriers=cur)
+        conn.execute(
+            """insert into principal_barrier (principal_id, barrier, source)
+               values (%s, %s, 'acl_push')
+               on conflict (principal_id, barrier, source) do nothing""",
+            (pid, b),
+        )
+        effective_added = b not in cur
+        return {
+            "changed": effective_added,
+            "revocation": effective_added,
+            "barrier_added": effective_added,
+            "barrier_removed": False,
+        }
+    conn.execute(
+        "delete from principal_barrier where principal_id = %s and barrier = %s and source = any(%s)",
+        (pid, b, ["acl_push", "manual", "legacy"]),
+    )
+    after = table_barriers_of(conn, pid)
+    effective_removed = b in cur and b not in after
+    return {
+        "changed": effective_removed,
+        "revocation": False,
+        "barrier_added": False,
+        "barrier_removed": effective_removed,
+    }
 
 
 def build_principals_router(db: Database) -> APIRouter:
     router = APIRouter()
 
-    @router.post("/v1/groups")
-    def upsert_group(body: GroupIn, _=EdgeOrCoreCaller) -> dict:
-        db.execute(
-            """insert into acg_group (group_id, display_name, allow_release) values (%s, %s, %s)
-               on conflict (group_id) do update
-                 set display_name = excluded.display_name, allow_release = excluded.allow_release""",
-            body.group_id,
-            body.display_name,
-            body.allow_release,
+    @router.get("/v1/groups")
+    def list_groups(_=EdgeOrCoreCaller) -> list[dict]:
+        return db.all(
+            "select group_id, display_name, allow_release, dlp_patterns, sensitivity_labels from acg_group order by group_id"
         )
+
+    @router.post("/v1/groups")
+    def upsert_group(body: GroupIn, caller: ServiceIdentity = EdgeOrCoreCaller) -> dict:
+        clean_patterns: list[str] | None = None
+        if body.dlp_patterns is not None:
+            from .content_guard import _fold_dlp_pattern, _nfkc_preserve_regex
+
+            clean_patterns = []
+            for pat in body.dlp_patterns:
+                p = pat.strip()
+                if not p:
+                    continue
+                _validate_regex(p, "dlp_patterns", max_len=300)
+                # Also validate NFKC and folded forms so patterns like [ｦ-ﾟ] cannot save and then silently fail to compile.
+                _validate_regex(_nfkc_preserve_regex(p), "dlp_patterns", max_len=600)
+                _validate_regex(_fold_dlp_pattern(p), "dlp_patterns", max_len=600)
+                if compile_safe_regex(p, case_sensitive=False).search(""):
+                    raise HTTPException(400, "dlp_patterns entries must not match empty text")
+                clean_patterns.append(p)
+        clean_labels: list[str] | None = None
+        if body.sensitivity_labels is not None:
+            clean_labels = sorted({s.strip() for s in body.sensitivity_labels if s and s.strip()})
+        with db.tx() as conn:
+            if body.actor:
+                from .permissions import require_permission
+
+                require_permission(conn, body.actor, "barriers.manage")
+                act_as(conn, body.actor)
+            elif caller.name in ("edge", "conclave-edge-api"):
+                raise HTTPException(403, "actor is required to modify group rules")
+            else:
+                act_as(conn, "system")
+            # Preserve omitted dlp_patterns / sensitivity_labels on conflict so reseeding never wipes rules (P2-H11).
+            conn.execute(
+                """insert into acg_group (group_id, display_name, allow_release, dlp_patterns, sensitivity_labels)
+                   values (%s, %s, %s, coalesce(%s::text[], '{}'::text[]), coalesce(%s::text[], '{}'::text[]))
+                   on conflict (group_id) do update
+                     set display_name = excluded.display_name,
+                         allow_release = excluded.allow_release,
+                         dlp_patterns = case when %s then excluded.dlp_patterns else acg_group.dlp_patterns end,
+                         sensitivity_labels = case when %s then excluded.sensitivity_labels else acg_group.sensitivity_labels end""",
+                (
+                    body.group_id,
+                    body.display_name,
+                    body.allow_release,
+                    clean_patterns,
+                    clean_labels,
+                    clean_patterns is not None,
+                    clean_labels is not None,
+                ),
+            )
         return {"ok": True}
 
 
@@ -183,8 +340,7 @@ def build_principals_router(db: Database) -> APIRouter:
     def upsert_principal(body: PrincipalIn, _=EdgeOrCoreCaller) -> dict:
         if body.principal_id.startswith("svc:"):
             raise HTTPException(403, "service principals cannot be modified via /v1/principals")
-        if body.barrier is not None and not is_valid_barrier(body.barrier):
-            raise HTTPException(400, f"invalid barrier class {body.barrier!r}")
+        desired_barriers = _normalize_barriers(body.barrier, body.barriers)
         with db.tx() as conn:
             # Global lock order (M3): lock spaces in ascending space_id order FIRST, then principal FOR NO KEY UPDATE!
             conn.execute(
@@ -208,13 +364,17 @@ def build_principals_router(db: Database) -> APIRouter:
                 if prior
                 else set()
             )
+            # Do not clobber principal.barrier ahead of sync_principal_barriers; DB trigger derives the scalar mirror (P1-C1).
             conn.execute(
                 """
-                insert into principal (principal_id, display_name, barrier, can_act) values (%s, %s, %s, %s)
+                insert into principal (principal_id, display_name, can_act) values (%s, %s, %s)
                 on conflict (principal_id) do update
-                  set display_name = excluded.display_name, barrier = excluded.barrier, can_act = excluded.can_act
+                  set display_name = excluded.display_name, can_act = excluded.can_act
                 """,
-                (body.principal_id, body.display_name, body.barrier, body.can_act),
+                (body.principal_id, body.display_name, body.can_act),
+            )
+            _prior_barriers, barrier_changed = sync_principal_barriers(
+                conn, body.principal_id, desired_barriers, source="manual", replace_sources=("manual", "legacy")
             )
             # `is_compliance` is the compliance_admin role, given or taken here.
             if body.is_compliance:
@@ -247,8 +407,8 @@ def build_principals_router(db: Database) -> APIRouter:
                         "insert into entitlement_event (principal_id, group_id, op) values (%s, %s, 'add')",
                         (body.principal_id, gid),
                     )
-                barrier_changed = prior["barrier"] != body.barrier
-                if removed or barrier_changed:
+                added_is_rev = group_add_is_revocation(conn, added)
+                if removed or barrier_changed or added_is_rev:
                     _rescope_principal_spaces(
                         conn, body.principal_id, "revocation", barrier_changed=barrier_changed
                     )
@@ -296,6 +456,7 @@ def build_principals_router(db: Database) -> APIRouter:
             ).fetchone()
             if not row:
                 raise HTTPException(404, "unknown principal")
+            row["barriers"] = sorted(barriers_of(conn, principal_id))
             row["roles"] = principal_roles(conn, principal_id)
             row["permissions"] = permissions_of(conn, principal_id)
             return row
@@ -322,8 +483,7 @@ def build_principals_router(db: Database) -> APIRouter:
             raise HTTPException(403, "service principals cannot authenticate via Entra ID")
         if not ext_oid:
             raise HTTPException(401, "external_oid is required for Entra ID sign-in")
-        if body.sync_barrier and not is_valid_barrier(body.barrier):
-            raise HTTPException(400, f"invalid barrier class {body.barrier!r}")
+        synced_barriers = _normalize_barriers(body.barrier, body.barriers) if body.sync_barrier else []
 
         # Deterministic advisory locks prevent first-sign-in unique collisions and concurrent sync races without
         # taking `FOR UPDATE` on `principal` (which would deadlock against `task` FK `FOR KEY SHARE` locks).
@@ -397,8 +557,10 @@ def build_principals_router(db: Database) -> APIRouter:
                     raise HTTPException(403, "service principals cannot authenticate via Entra ID")
                 if not prior.get("active", True):
                     raise HTTPException(403, "account is inactive")
-                # H2: Never allow Entra token sync to clear an existing non-null barrier to NULL.
-                if body.sync_barrier and prior.get("barrier") and body.barrier is None:
+                seed_legacy_scalar_barrier(conn, pid)
+                prior_barriers = table_barriers_of(conn, pid)
+                # H2: Never allow Entra token sync to clear an existing non-empty barrier set to empty.
+                if body.sync_barrier and prior_barriers and not synced_barriers:
                     raise HTTPException(403, "cannot clear an existing information barrier via Entra token sync")
                 prior_groups = {
                     r["group_id"]
@@ -406,10 +568,31 @@ def build_principals_router(db: Database) -> APIRouter:
                         "select group_id from principal_group where principal_id = %s", (pid,)
                     ).fetchall()
                 }
-                new_barrier = body.barrier if body.sync_barrier else prior.get("barrier")
+                # P1-C2 / R3-H1 / R3-L-c: Entra replaces ('entra', 'legacy') and displaces conflicting SCIM/manual
+                # desk barriers while preserving acl_push walls and hand-set manual deal walls!
+                from .helpers import effective_barriers_after_directory_sync
+
+                if body.sync_barrier:
+                    preserved_barriers, _d_dir, _d_man = effective_barriers_after_directory_sync(
+                        conn,
+                        pid,
+                        set(synced_barriers),
+                        replace_sources=("entra", "legacy"),
+                        displace_sources=("scim",),
+                    )
+                    new_barriers = sorted(preserved_barriers | set(synced_barriers))
+                    assert_no_self_conflicting_barriers(conn, set(new_barriers), prior_barriers=prior_barriers)
+                else:
+                    new_barriers = sorted(prior_barriers)
+                new_barrier = new_barriers[0] if new_barriers else None
             else:
+                prior_barriers = set()
                 prior_groups = set()
-                new_barrier = body.barrier if body.sync_barrier else None
+                new_barriers = synced_barriers if body.sync_barrier else []
+                if body.sync_barrier:
+                    assert_no_self_conflicting_barriers(conn, set(new_barriers))
+                new_barrier = new_barriers[0] if new_barriers else None
+            act_as(conn, "entra")
 
             requested_groups = {g.strip() for g in body.acg_groups if g and g.strip()}
             if requested_groups:
@@ -431,7 +614,7 @@ def build_principals_router(db: Database) -> APIRouter:
             ignored_groups = sorted(requested_groups - valid_groups)
             removed = sorted(prior_groups - valid_groups)
             added = sorted(valid_groups - prior_groups)
-            barrier_changed = bool(prior is not None and body.sync_barrier and prior.get("barrier") != new_barrier)
+            barrier_changed = bool(prior is not None and body.sync_barrier and prior_barriers != set(new_barriers))
 
             desired_roles: set[tuple[str, str]] = set()
             if body.sync_roles:
@@ -576,11 +759,20 @@ def build_principals_router(db: Database) -> APIRouter:
                 if prior is None:
                     conn.execute(
                         """
-                        insert into principal (principal_id, display_name, barrier, can_act, active, external_oid, upn, last_entra_iat)
-                        values (%s, %s, %s, true, true, %s, %s, %s)
+                        insert into principal (principal_id, display_name, can_act, active, external_oid, upn, last_entra_iat)
+                        values (%s, %s, true, true, %s, %s, %s)
                         """,
-                        (pid, clean_name, new_barrier, ext_oid, norm_upn, body.token_iat),
+                        (pid, clean_name, ext_oid, norm_upn, body.token_iat),
                     )
+                    if body.sync_barrier and synced_barriers:
+                        sync_principal_barriers(
+                            conn,
+                            pid,
+                            synced_barriers,
+                            source="entra",
+                            replace_sources=("entra", "legacy"),
+                            displace_sources=("scim",),
+                        )
                 else:
                     last_iat = int(prior.get("last_entra_iat") or 0)
                     next_iat = max(last_iat, body.token_iat)
@@ -594,10 +786,10 @@ def build_principals_router(db: Database) -> APIRouter:
                             raise HTTPException(
                                 409, "user principal name is already bound to a different principal"
                             )
-                    # Zero audit noise: only UPDATE principal when at least one column actually changes.
+                    # Zero audit noise: only UPDATE principal when at least one non-barrier column actually changes.
+                    # Barrier mirror is maintained deterministically by trg_sync_principal_barrier_scalar (P1-C1/C2).
                     if (
                         prior["display_name"] != clean_name
-                        or prior.get("barrier") != new_barrier
                         or prior.get("external_oid") != ext_oid
                         or prior.get("upn") != next_upn
                         or next_iat != last_iat
@@ -607,14 +799,22 @@ def build_principals_router(db: Database) -> APIRouter:
                             """
                             update principal
                                set display_name = %s,
-                                   barrier = %s,
                                    external_oid = %s,
                                    upn = %s,
                                    last_entra_iat = %s,
                                    entry_denied = false
                              where principal_id = %s
                             """,
-                            (clean_name, new_barrier, ext_oid, next_upn, next_iat, pid),
+                            (clean_name, ext_oid, next_upn, next_iat, pid),
+                        )
+                    if body.sync_barrier:
+                        sync_principal_barriers(
+                            conn,
+                            pid,
+                            synced_barriers,
+                            source="entra",
+                            replace_sources=("entra", "legacy"),
+                            displace_sources=("scim",),
                         )
 
                 if removed or added or (prior is None and valid_groups):
@@ -656,7 +856,8 @@ def build_principals_router(db: Database) -> APIRouter:
 
                 rescoped: list[dict] = []
                 if needs_rescope:
-                    if removed or barrier_changed:
+                    added_is_rev = group_add_is_revocation(conn, added)
+                    if removed or barrier_changed or added_is_rev:
                         rescoped = _rescope_principal_spaces(
                             conn, pid, "revocation", barrier_changed=barrier_changed, stamp_entitlement_ts=False
                         )
@@ -950,10 +1151,10 @@ def build_principals_router(db: Database) -> APIRouter:
 
     @router.post("/v1/entitlements/events")
     def entitlement_event(body: EntitlementEvent, _=EdgeOrCoreCaller) -> dict:
-        """Apply a group change and re-scope every space the person is in. Revocations cancel pinned work."""
-        if body.principal_id.startswith("svc:"):
-            raise HTTPException(403, "service principals cannot hold IdP groups")
+        """Apply a group or barrier change and re-scope every space the person is in. Revocations cancel pinned work."""
+        _validate_entitlement_event(body)
         with db.tx() as conn:
+            act_as(conn, "acl_push")
             # Global lock order: lock spaces FIRST (sorted space_id), then lock principal FOR NO KEY UPDATE.
             conn.execute(
                 """select s.space_id from space s join space_member m using (space_id)
@@ -964,24 +1165,85 @@ def build_principals_router(db: Database) -> APIRouter:
                 "select is_service from principal where principal_id = %s for no key update",
                 (body.principal_id,),
             ).fetchone()
-            if p and p.get("is_service"):
-                raise HTTPException(403, "service principals cannot hold IdP groups")
-            conn.execute(
-                "insert into entitlement_event (principal_id, group_id, op) values (%s, %s, %s)",
-                (body.principal_id, body.group_id, body.op),
-            )
-            if body.op == "add":
-                conn.execute(
-                    "insert into principal_group values (%s, %s) on conflict do nothing",
-                    (body.principal_id, body.group_id),
+            if not p:
+                raise HTTPException(404, f"unknown principal {body.principal_id!r}")
+            if p.get("is_service"):
+                raise HTTPException(403, "service principals cannot hold IdP groups or barriers")
+            res = _apply_entitlement_event(conn, body)
+            barrier_changed = res["barrier_added"] or res["barrier_removed"]
+            if res["changed"]:
+                reason = "revocation" if res["revocation"] else "entitlement_added"
+                changed = _rescope_principal_spaces(
+                    conn, body.principal_id, reason, barrier_changed=barrier_changed
                 )
             else:
-                conn.execute(
-                    "delete from principal_group where principal_id = %s and group_id = %s",
-                    (body.principal_id, body.group_id),
-                )
-            reason = "revocation" if body.op == "remove" else "entitlement_added"
-            changed = _rescope_principal_spaces(conn, body.principal_id, reason)
+                changed = []
         return {"changed": changed}
+
+    @router.post("/v1/entitlements/batch")
+    def batch_entitlement_events(body: BatchEntitlementsIn, _=EdgeOrCoreCaller) -> dict:
+        """Atomically apply a batch of group and barrier ACL pushes across multiple principals and rescope once per space."""
+        if not body.events:
+            return {"applied": 0, "changed": []}
+        for ev in body.events:
+            _validate_entitlement_event(ev)
+        pids = sorted({ev.principal_id for ev in body.events})
+        gids = sorted({ev.group_id.strip() for ev in body.events if ev.op in ("add", "remove") and ev.group_id})
+        with db.tx() as conn:
+            act_as(conn, "acl_push")
+            # Global lock order (M3): lock ALL affected spaces in ascending space_id order FIRST,
+            # then lock ALL affected principals in ascending principal_id order FOR NO KEY UPDATE!
+            conn.execute(
+                """select s.space_id from space s
+                   where exists (select 1 from space_member m where m.space_id = s.space_id and m.principal_id = any(%s))
+                   order by s.space_id for update""",
+                (pids,),
+            ).fetchall()
+            p_rows = conn.execute(
+                "select principal_id, is_service from principal where principal_id = any(%s) order by principal_id for no key update",
+                (pids,),
+            ).fetchall()
+            by_pid = {r["principal_id"]: r for r in p_rows}
+            missing_p = [pid for pid in pids if pid not in by_pid]
+            if missing_p:
+                raise HTTPException(404, f"unknown principals: {', '.join(missing_p)}")
+            for pid in pids:
+                if by_pid[pid].get("is_service"):
+                    raise HTTPException(403, f"service principal {pid!r} cannot hold IdP groups or barriers")
+            if gids:
+                known_g = {
+                    r["group_id"]
+                    for r in conn.execute(
+                        "select group_id from acg_group where group_id = any(%s)", (gids,)
+                    ).fetchall()
+                }
+                missing_g = [g for g in gids if g not in known_g]
+                if missing_g:
+                    raise HTTPException(400, f"unknown groups: {', '.join(missing_g)}")
+
+            flags: dict[str, dict[str, bool]] = {
+                pid: {"changed": False, "revocation": False, "added": False, "barrier_added": False, "barrier_removed": False}
+                for pid in pids
+            }
+            applied_count = 0
+            for ev in body.events:
+                res = _apply_entitlement_event(conn, ev)
+                if not res["changed"]:
+                    continue
+                applied_count += 1
+                f = flags[ev.principal_id]
+                f["changed"] = True
+                if res["revocation"]:
+                    f["revocation"] = True
+                elif ev.op == "add":
+                    f["added"] = True
+                if res["barrier_added"]:
+                    f["barrier_added"] = True
+                    f["revocation"] = True
+                if res["barrier_removed"]:
+                    f["barrier_removed"] = True
+
+            all_changed = rescope_principals_batch(conn, flags)
+        return {"applied": applied_count, "changed": all_changed}
 
     return router

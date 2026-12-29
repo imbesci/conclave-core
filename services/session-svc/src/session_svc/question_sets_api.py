@@ -51,17 +51,49 @@ def set_labels(conn, set_ids: list[str], reader: Reader) -> list[int]:
 
 
 def _where_kept(conn, body: SetIn) -> tuple[int | None, list[int]]:
-    """The epoch and labels a set gets from the space it is shared with; ``(None, [])`` for a private one."""
+    """The epoch and labels a set gets from the space it is shared with (plus DLP labels for personal sets)."""
+    from .content_guard import classify_and_check_room_content, classify_text_to_label_ids, extract_text_values
+
     if "\x00" in body.name + body.description:
         raise HTTPException(400, "Text can't contain NUL characters.")
+    q_texts = [
+        body.name,
+        body.description,
+        *(
+            t
+            for q in body.questions
+            for t in (
+                q.title,
+                q.question,
+                q.guidance,
+                *(q.options or []),
+                *(extract_text_values(q.flag_rule.model_dump()) if q.flag_rule else ()),
+            )
+        ),
+    ]
     if body.space_id is None:
-        return None, []
+        dlp_lids = classify_text_to_label_ids(conn, q_texts)
+        if dlp_lids and not label_set_readable(dlp_lids, viewer_permitted(conn, body.actor)):
+            raise HTTPException(403, "This content is restricted and cannot be saved here.")
+        return None, dlp_lids
     from .viewer_access import room_scope
 
     space, _min_epoch, _mine = room_scope(conn, body.space_id, body.actor, not_member_detail="You're not in that space.")
     labels = _division_upload_labels(conn, space)
     if labels and not label_set_readable(labels, viewer_permitted(conn, body.actor)):
         raise HTTPException(403, "You don't have the access this space's files need.")
+    labels = classify_and_check_room_content(
+        conn,
+        space=space,
+        actor=body.actor,
+        texts=q_texts,
+        existing_label_ids=labels,
+        epoch=int(space["current_epoch"]),
+        enforce_actor=True,
+        enforce_epoch=True,
+        enforce_epoch_on_existing=False,
+        include_space_admission=True,
+    )
     return int(space["current_epoch"]), labels
 
 
@@ -92,7 +124,7 @@ def build_question_sets_router(db: Database) -> APIRouter:
                    left join space s on s.space_id = q.space_id
                    left join space_member m on m.space_id = q.space_id and m.principal_id = %(me)s
                    left join principal p on p.principal_id = q.owner_id
-                   where (q.space_id is null and q.owner_id = %(me)s)
+                   where (q.space_id is null and q.owner_id = %(me)s and q.label_ids <@ %(labels)s::int[])
                       or (m.principal_id is not null and (s.kind <> 'private' or q.epoch >= m.joined_epoch)
                           and q.label_ids <@ %(labels)s::int[])
                    order by q.updated_at desc limit 200""",

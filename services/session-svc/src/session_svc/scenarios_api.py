@@ -29,6 +29,8 @@ from . import scenario_words as words
 from . import scenario_xlsx as xlsx
 from .artifacts_api import _scan_inline_dlp, _task_taint_labels
 from .config_api import check_tool_policy_allowed
+from .content_guard import classify_and_check_room_content
+from .epochs import epoch_info
 from .evidence import HeaderContext, match_quote, source_text
 from .grid_checks import FileText, find_quote, value_in, wrong_currency
 from .helpers import _principal
@@ -815,9 +817,19 @@ def room_for_new_calculator(
     if own_document:
         require_user_authoring_enabled(conn, person, space_id=space_id)
     _scan_doc_dlp(conn, doc)
-    lids = sorted({*_division_upload_labels(conn, space), *label_ids})
-    if not label_set_readable(lids, mine):
-        raise HTTPException(403, "you can't create a calculator in this space with your current access")
+    texts: list[str] = []
+    _collect_strings(doc, texts)
+    lids = classify_and_check_room_content(
+        conn,
+        space=space,
+        actor=person,
+        texts=texts,
+        existing_label_ids={*_division_upload_labels(conn, space), *label_ids},
+        enforce_actor=True,
+        enforce_epoch=True,
+        enforce_epoch_on_existing=False,
+        include_space_admission=False,
+    )
     return space, mem, mine, lids
 
 
@@ -1123,12 +1135,23 @@ def build_scenarios_router(db: Database) -> APIRouter:
             model = sm.load(doc)
             _scan_doc_dlp(conn, doc, body.note)
 
-            lids = sorted({*(parent["label_ids"] or []), *_division_upload_labels(conn, space)})
-            if not label_set_readable(lids, mine):
-                raise HTTPException(403, "you can't save a version built from sources you can't read")
+            texts: list[str] = [body.note] if body.note else []
+            _collect_strings(doc, texts)
+            target_epoch = version_epoch(space, int(parent["epoch"]))
+            lids = classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=body.saved_by,
+                texts=texts,
+                existing_label_ids=set(parent["label_ids"] or []) | set(_division_upload_labels(conn, space)),
+                epoch=target_epoch,
+                enforce_actor=True,
+                enforce_epoch=True,
+                enforce_epoch_on_existing=False,
+                include_space_admission=False,
+            )
 
             parent_meta = parent["meta"] if isinstance(parent["meta"], dict) else {}
-            target_epoch = version_epoch(space, int(parent["epoch"]))
             art = _insert_scenario_version(
                 conn,
                 space=space,
@@ -1343,8 +1366,25 @@ def build_scenarios_router(db: Database) -> APIRouter:
             warnings = [*warnings, *src_warnings]
             _scan_doc_dlp(conn, doc, body.note)
             model = sm.load(doc)
-            lids = sorted(set(_task_taint_labels(conn, task, space)) | extra_labels | lib_labels)
-            if not label_set_readable(lids, permitted):
+            base_lids = sorted(set(_task_taint_labels(conn, task, space)) | extra_labels | lib_labels)
+            sc_texts: list[str] = [body.note] if body.note else []
+            _collect_strings(doc, sc_texts)
+            lids = classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=None,
+                texts=sc_texts,
+                existing_label_ids=base_lids,
+                epoch=int(task["epoch"]),
+                enforce_actor=False,
+                enforce_epoch=True,
+                enforce_epoch_on_existing=False,
+                include_space_admission=False,
+            )
+            # R3-6: Reload epoch permitted labels after classification (which may have newly interned a permitted label).
+            ep_after = epoch_info(conn, space["space_id"], int(task["epoch"]))
+            permitted_after = set(ep_after["permitted_label_ids"]) if ep_after else set()
+            if not label_set_readable(lids, permitted_after):
                 raise HTTPException(403, "task labels exceed current room epoch")
             eff_epoch, lids, root_id = effective_thread_visibility(
                 conn, space, epoch=int(task["epoch"]), label_ids=lids, task=task
@@ -1555,8 +1595,25 @@ def build_scenarios_router(db: Database) -> APIRouter:
             warnings = [*warnings, *src_warnings]
             _scan_doc_dlp(conn, doc, body.note)
             model = sm.load(doc)
-            lids = sorted(set(_task_taint_labels(conn, task, space)) | set(parent["label_ids"] or []) | extra_labels)
-            if not label_set_readable(lids, permitted):
+            base_lids = sorted(set(_task_taint_labels(conn, task, space)) | set(parent["label_ids"] or []) | extra_labels)
+            sc_texts: list[str] = [body.note] if body.note else []
+            _collect_strings(doc, sc_texts)
+            lids = classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=None,
+                texts=sc_texts,
+                existing_label_ids=base_lids,
+                epoch=int(task["epoch"]),
+                enforce_actor=False,
+                enforce_epoch=True,
+                enforce_epoch_on_existing=False,
+                include_space_admission=False,
+            )
+            # R3-6: Reload epoch permitted labels after classification (which may have newly interned a permitted label).
+            ep_after = epoch_info(conn, space["space_id"], int(task["epoch"]))
+            permitted_after = set(ep_after["permitted_label_ids"]) if ep_after else set()
+            if not label_set_readable(lids, permitted_after):
                 raise HTTPException(403, "task labels exceed current room epoch")
             upd_epoch = min(int(task["epoch"]), int(parent["epoch"])) if space["kind"] == "private" else int(task["epoch"])
             eff_epoch, lids, root_id = effective_thread_visibility(

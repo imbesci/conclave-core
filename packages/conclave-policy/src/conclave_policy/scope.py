@@ -106,9 +106,9 @@ def viewer_permitted(conn: psycopg.Connection, viewer: str) -> frozenset[int]:
     # The rule of ``readable_by`` for one person, where the per-person and strict modes agree. It is asked on every room
     # read, so the indexes on ``label`` answer it instead of the whole catalog being loaded.
     rows = conn.execute(
-        """select label_id from label where any_of && %(groups)s and all_of <@ %(groups)s
+        """select label_id from label where any_of && %(groups)s and all_of <@ %(groups)s and not (none_of && %(groups)s)
            union all
-           select label_id from label where any_of = '{}' and all_of <@ %(groups)s""",
+           select label_id from label where any_of = '{}' and all_of <@ %(groups)s and not (none_of && %(groups)s)""",
         {"groups": sorted(groups_of(conn, viewer))},
     ).fetchall()
     return frozenset(int(r["label_id"]) for r in rows)

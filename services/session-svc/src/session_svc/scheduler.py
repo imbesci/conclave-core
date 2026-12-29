@@ -69,7 +69,8 @@ def ensure_scheduler_principal(
 ) -> str:
     """Idempotently provision an isolated, read-only non-human service principal for one division space."""
     pid = service_principal_id(space_id)
-    barrier = barriers[0] if barriers else "public"
+    norm_barriers = sorted({b.strip().lower() for b in (barriers or []) if b and b.strip()}) or ["public"]
+    primary_barrier = norm_barriers[0]
     display = f"{division_id.title()} Brief Scheduler ({space_id})" if division_id else f"Brief Scheduler ({space_id})"
     conn.execute(
         """
@@ -78,8 +79,20 @@ def ensure_scheduler_principal(
         on conflict (principal_id) do update
           set can_act = false, active = true, is_service = true, barrier = excluded.barrier
         """,
-        (pid, display, barrier),
+        (pid, display, primary_barrier),
     )
+    # Keep principal_barrier synchronized with ALL space barriers (not just barriers[0]).
+    conn.execute(
+        "delete from principal_barrier where principal_id = %s and not (barrier = any(%s))",
+        (pid, norm_barriers),
+    )
+    for b in norm_barriers:
+        conn.execute(
+            """insert into principal_barrier (principal_id, barrier, source)
+               values (%s, %s, 'manual')
+               on conflict (principal_id, barrier, source) do nothing""",
+            (pid, b),
+        )
     conn.execute("delete from principal_group where principal_id = %s", (pid,))
     conn.execute("delete from principal_role where principal_id = %s", (pid,))
     return pid

@@ -95,47 +95,144 @@ def why_not_approve(
     return "You added or edited this file, so someone else has to approve it." if mine_edit else None
 
 
-def approvals_of(conn, kind: Kind, subject_id: str, sha: str, viewer: str, mine: set[int]) -> list[dict]:
+def viewer_can_see_verification_sources(
+    conn, space: dict, check: dict | None, viewer: str, *, task: dict | None = None
+) -> bool:
+    """True only if ``viewer`` may see underlying source quotes/refs for ``check`` in ``space`` (R3-H3, R4-N2)."""
+    if not check:
+        return False
+    if space["kind"] != "private":
+        return True
+    mem = conn.execute(
+        "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+        (space["space_id"], viewer),
+    ).fetchone()
+    if not mem:
+        return False
+    min_ep = int(mem["joined_epoch"])
+    if int(check["epoch"]) < min_ep:
+        return False
+    if task and int(task["epoch"]) < min_ep:
+        return False
+    if check.get("root_task_id"):
+        rt = conn.execute("select epoch from task where task_id = %s", (check["root_task_id"],)).fetchone()
+        if rt and int(rt["epoch"]) < min_ep:
+            return False
+    return True
+
+
+def approvals_of(
+    conn,
+    kind: Kind,
+    subject_id: str,
+    sha: str,
+    viewer: str,
+    mine: set[int],
+    *,
+    space: dict | None = None,
+) -> list[dict]:
     rows = conn.execute(
-        """select d.desk_approval_id, d.approved_by, p.display_name as approved_by_name, d.note, d.created_at, d.label_ids
+        """select d.desk_approval_id, d.approved_by, p.display_name as approved_by_name, d.note, d.created_at,
+                  d.label_ids, d.epoch, d.space_id
            from desk_approval d join principal p on p.principal_id = d.approved_by
            where d.subject_kind = %s and d.subject_id = %s and d.withdrawn_at is null and d.content_sha256 = %s
            order by d.created_at limit 50""",
         (kind, subject_id, sha),
     ).fetchall()
+    # R4-N6: Never expose pre-join sign-off notes in private rooms to newcomers.
+    min_ep = 0
+    sp = space
+    if sp is None and rows:
+        sp = conn.execute("select space_id, kind from space where space_id = %s", (rows[0]["space_id"],)).fetchone()
+    if sp and sp["kind"] == "private":
+        mem = conn.execute(
+            "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+            (sp["space_id"], viewer),
+        ).fetchone()
+        if not mem:
+            return []
+        min_ep = int(mem["joined_epoch"])
     return [
-        {**{k: v for k, v in r.items() if k != "label_ids"}, "mine": r["approved_by"] == viewer}
+        {**{k: v for k, v in r.items() if k not in ("label_ids", "epoch", "space_id")}, "mine": r["approved_by"] == viewer}
         for r in rows
-        if label_set_readable(r["label_ids"], mine)
+        if label_set_readable(r["label_ids"], mine) and int(r["epoch"]) >= min_ep
     ]
 
 
-def reports_of(conn, message_id: str, mine: set[int] | None = None, *, viewer: str | None = None) -> list[dict]:
-    """Reports on an answer that ``mine`` (and ``viewer``'s calculator scopes) may read."""
+def reports_of(
+    conn,
+    message_id: str,
+    mine: set[int] | None = None,
+    *,
+    viewer: str | None = None,
+    space: dict | None = None,
+    can_see_sources: bool | None = None,
+) -> list[dict]:
+    """Reports on an answer that ``mine`` (and ``viewer``'s calculator/epoch scopes) may read (R4-N2, R5-1, R5-6)."""
     from .viewer_access import check_calculators_readable
 
     rows = conn.execute(
         """select r.report_id, r.claim_n, r.server, r.object_ref, r.quote, r.reason, r.reported_by,
-                  p.display_name as reported_by_name, r.created_at, r.label_ids
+                  p.display_name as reported_by_name, r.created_at, r.label_ids, r.space_id, r.task_id, r.epoch
            from citation_report r join principal p on p.principal_id = r.reported_by
            where r.message_id = %s order by r.created_at limit 100""",
         (message_id,),
     ).fetchall()
     if mine is None:
-        return [{k: v for k, v in r.items() if k != "label_ids"} for r in rows]
+        return [{k: v for k, v in r.items() if k not in ("label_ids", "space_id", "task_id", "epoch")} for r in rows]
     chk = current_check(conn, "message", message_id)
     chk_readable = chk is None or (
         label_set_readable(chk["label_ids"], mine)
         and (viewer is None or check_calculators_readable(conn, chk["check_id"], viewer))
     )
+    sp = space
+    m_row = None
+    if viewer is not None:
+        if sp is None:
+            m_row = conn.execute("select space_id, task_id from message where message_id = %s", (message_id,)).fetchone()
+            if m_row:
+                sp = conn.execute("select space_id, kind from space where space_id = %s", (m_row["space_id"],)).fetchone()
+        else:
+            m_row = conn.execute("select task_id from message where message_id = %s", (message_id,)).fetchone()
+    # R5-6: Filter out pre-join reports in private rooms so free-text report reasons cannot leak to newcomers.
+    min_ep = 0
+    if viewer is not None and sp and sp["kind"] == "private":
+        mem = conn.execute(
+            "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+            (sp["space_id"], viewer),
+        ).fetchone()
+        if not mem:
+            return []
+        min_ep = int(mem["joined_epoch"])
+    if can_see_sources is None and viewer is not None:
+        t_row = (
+            conn.execute("select epoch from task where task_id = %s", (m_row["task_id"],)).fetchone()
+            if m_row and m_row.get("task_id")
+            else None
+        )
+        if sp and sp["kind"] == "private":
+            if chk is not None:
+                can_see_sources = viewer_can_see_verification_sources(conn, sp, chk, viewer, task=t_row)
+            else:
+                can_see_sources = bool(not t_row or int(t_row["epoch"]) >= min_ep)
+        else:
+            can_see_sources = True
+    hide_sources = can_see_sources is False
     out = []
     for r in rows:
         if not label_set_readable(r["label_ids"], mine):
             continue
+        if int(r["epoch"]) < min_ep:
+            continue
         # Also protect existing pre-fix rows created before check labels were stamped onto citation_report.
         if r["claim_n"] is not None and not chk_readable:
             continue
-        out.append({k: v for k, v in r.items() if k != "label_ids"})
+        item = {k: v for k, v in r.items() if k not in ("label_ids", "space_id", "task_id", "epoch")}
+        if hide_sources:
+            item["quote"] = ""
+            item["server"] = ""
+            item["object_ref"] = ""
+        out.append(item)
     return out
 
 
@@ -163,7 +260,7 @@ def build_signoff_router(db: Database) -> APIRouter:
             row, space, mine, sha = _subject(conn, subject_kind, subject_id, viewer)
             why = why_not_approve(conn, subject_kind, row, viewer, space=space, mine=mine)
             return {
-                "approvals": approvals_of(conn, subject_kind, subject_id, sha, viewer, mine),
+                "approvals": approvals_of(conn, subject_kind, subject_id, sha, viewer, mine, space=space),
                 "can_approve": why is None,
                 "why_not": why,
             }
@@ -197,6 +294,7 @@ def build_signoff_router(db: Database) -> APIRouter:
                    where subject_kind = %s and subject_id = %s and withdrawn_at is null and content_sha256 <> %s""",
                 (body.subject_kind, body.subject_id, sha),
             )
+            from .content_guard import classify_and_check_room_content
             from .viewer_access import effective_thread_visibility
 
             dsk_epoch, dsk_labels, _rid = (
@@ -205,6 +303,17 @@ def build_signoff_router(db: Database) -> APIRouter:
                 )
                 if body.subject_kind == "message"
                 else (int(row["epoch"]), list(row["label_ids"] or []), None)
+            )
+            dsk_labels = classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=body.principal_id,
+                texts=[note],
+                existing_label_ids=dsk_labels,
+                epoch=dsk_epoch,
+                enforce_actor=True,
+                enforce_epoch=True,
+                enforce_epoch_on_existing=False,
             )
             conn.execute(
                 """insert into desk_approval (desk_approval_id, subject_kind, subject_id, series_id, space_id, epoch,
@@ -216,7 +325,9 @@ def build_signoff_router(db: Database) -> APIRouter:
                     dsk_labels, sha, body.principal_id, note,
                 ),
             )  # fmt: skip
-            return {"approvals": approvals_of(conn, body.subject_kind, body.subject_id, sha, body.principal_id, mine)}
+            return {
+                "approvals": approvals_of(conn, body.subject_kind, body.subject_id, sha, body.principal_id, mine, space=space)
+            }
 
     @router.post("/v1/desk-approvals/{desk_approval_id}/withdraw")
     def withdraw(desk_approval_id: str, body: WithdrawIn, _=EdgeOrCoreCaller) -> dict:
@@ -258,6 +369,17 @@ def build_signoff_router(db: Database) -> APIRouter:
                 and label_set_readable(check["label_ids"], mine)
                 and check_calculators_readable(conn, check["check_id"], body.principal_id)
             )
+            task_row = (
+                conn.execute("select epoch from task where task_id = %s", (msg["task_id"],)).fetchone()
+                if msg.get("task_id")
+                else None
+            )
+            # R5-1: Pass None when there is no check so reports_of evaluates the private-room task-epoch guard!
+            can_see_sources = (
+                viewer_can_see_verification_sources(conn, space, check, body.principal_id, task=task_row)
+                if check is not None
+                else None
+            )
             if body.claim_n is not None:
                 claim = chk_ok and conn.execute(
                     "select evidence from content_claim where check_id = %s and n = %s", (check["check_id"], body.claim_n)
@@ -265,7 +387,8 @@ def build_signoff_router(db: Database) -> APIRouter:
                 if not claim:
                     raise HTTPException(404, "unknown claim")
                 report_labels.update(check["label_ids"] or [])
-                if ev is None and claim["evidence"]:
+                # R4-N2: Never copy hidden pre-join evidence into a report filed by a viewer who cannot see sources!
+                if ev is None and can_see_sources and claim["evidence"]:
                     ev = EvidenceRef(**claim["evidence"][0])
             elif (
                 ev is not None
@@ -273,10 +396,22 @@ def build_signoff_router(db: Database) -> APIRouter:
                 and _evidence_in_check(conn, check["check_id"], ev)
             ):
                 report_labels.update(check["label_ids"] or [])
+            from .content_guard import classify_and_check_room_content
             from .viewer_access import effective_thread_visibility
 
             rpt_epoch, sorted_labels, _rid = effective_thread_visibility(
                 conn, space, epoch=int(msg["epoch"]), label_ids=report_labels, source_message=msg
+            )
+            sorted_labels = classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=body.principal_id,
+                texts=[reason],
+                existing_label_ids=sorted_labels,
+                epoch=rpt_epoch,
+                enforce_actor=True,
+                enforce_epoch=True,
+                enforce_epoch_on_existing=False,
             )
             conn.execute(
                 """insert into citation_report (report_id, message_id, task_id, space_id, epoch, label_ids, claim_n, server,
@@ -308,6 +443,10 @@ def build_signoff_router(db: Database) -> APIRouter:
                     group_key=f"citation:{msg['message_id']}",
                     group_title="{n} citations reported as wrong",
                 )
-            return {"reports": reports_of(conn, msg["message_id"], mine, viewer=body.principal_id)}
+            return {
+                "reports": reports_of(
+                    conn, msg["message_id"], mine, viewer=body.principal_id, space=space, can_see_sources=can_see_sources
+                )
+            }
 
     return router

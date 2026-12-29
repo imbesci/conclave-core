@@ -13,11 +13,13 @@ import json
 from collections.abc import Iterable
 from typing import Any, Literal
 
+import psycopg
 from conclave_db import Database
 from conclave_service import EdgeOrCoreCaller, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from .content_guard import chunk_texts_for_hash, reclassify_artifact_content
 from .events import emit
 from .helpers import _space
 from .live import hub
@@ -190,6 +192,11 @@ def build_file_text_router(db: Database) -> APIRouter:
                 (MAX_ATTEMPTS, STALE_SECONDS),
             ).fetchall():
                 conn.execute("delete from space_file_chunk where artifact_id = %s", (lost["artifact_id"],))
+                # R3-8: Never downgrade an already-'ready' file to 'failed' if a stale re-read is abandoned.
+                conn.execute(
+                    "update artifact set classification_state = 'failed' where artifact_id = %s and classification_state <> 'ready'",
+                    (lost["artifact_id"],),
+                )
                 _announce(conn, lost, "failed")
                 hub.publish_space_event(
                     lost["space_id"],
@@ -245,49 +252,147 @@ def build_file_text_router(db: Database) -> APIRouter:
     @router.post("/v1/file-text/{artifact_id}/sections")
     def append_sections(artifact_id: str, body: AppendIn, _=EdgeOrCoreCaller) -> dict:
         """Add the next batch. Sending the same batch twice adds it once. An empty batch just says "still reading"."""
-        with db.tx() as conn:
-            row, art = _claimed(conn, artifact_id, body.claim)
-            if body.from_ord > row["sections"]:
-                raise HTTPException(409, "a batch is missing")
-            total = max(row["sections"], body.from_ord + len(body.sections))
-            if total > MAX_SECTIONS:
-                raise HTTPException(413, "too many sections")
-            _insert_sections(conn, art, [s.model_dump() for s in body.sections], start=body.from_ord)
-            for lay in body.layouts:
-                conn.execute(
-                    """insert into file_page_layout (artifact_id, page, lines) values (%s, %s, %s)
-                       on conflict (artifact_id, page) do update set lines = excluded.lines""",
-                    (artifact_id, lay.page, json.dumps(lay.lines).replace("\\u0000", "")),
-                )
-            conn.execute(
-                "update file_text set sections = %s, pages_read = %s, claimed_at = now() where artifact_id = %s",
-                (total, max(row["pages_read"], body.pages_read), artifact_id),
-            )
-            return {"sections": total}
+        # R3-M-b: Retry briefly on transient Postgres deadlocks against concurrent promotion/writes.
+        for _attempt in range(3):
+            try:
+                with db.tx() as conn:
+                    row, art = _claimed(conn, artifact_id, body.claim)
+                    if body.from_ord > row["sections"]:
+                        raise HTTPException(409, "a batch is missing")
+                    total = max(row["sections"], body.from_ord + len(body.sections))
+                    if total > MAX_SECTIONS:
+                        raise HTTPException(413, "too many sections")
+                    _insert_sections(conn, art, [s.model_dump() for s in body.sections], start=body.from_ord)
+                    if body.sections:
+                        batch_texts = chunk_texts_for_hash(body.sections)
+                        # Keep classification_state='pending' until finish_file screens all sections across batch boundaries (P2-H5).
+                        new_labels, changed, _ep_ok = reclassify_artifact_content(
+                            conn,
+                            art,
+                            texts=batch_texts,
+                            mark_ready_if_permitted=False,
+                            compute_text_hash=False,
+                        )
+                        if changed:
+                            art = {**dict(art), "label_ids": new_labels}
+                            hub.publish_space_event(
+                                art["space_id"],
+                                "file_text",
+                                epoch=art["epoch"],
+                                vis_epoch=art["epoch"],
+                                vis_labels=new_labels,
+                                conn=conn,
+                            )
+                    for lay in body.layouts:
+                        conn.execute(
+                            """insert into file_page_layout (artifact_id, page, lines) values (%s, %s, %s)
+                               on conflict (artifact_id, page) do update set lines = excluded.lines""",
+                            (artifact_id, lay.page, json.dumps(lay.lines).replace("\\u0000", "")),
+                        )
+                    conn.execute(
+                        "update file_text set sections = %s, pages_read = %s, claimed_at = now() where artifact_id = %s",
+                        (total, max(row["pages_read"], body.pages_read), artifact_id),
+                    )
+                    return {"sections": total}
+            except psycopg.errors.DeadlockDetected:
+                if _attempt == 2:
+                    raise
+        raise HTTPException(500, "unexpected retry exhaustion")
 
     @router.post("/v1/file-text/{artifact_id}/finish")
     def finish_file(artifact_id: str, body: FinishIn, _=EdgeOrCoreCaller) -> dict:
-        with db.tx() as conn:
-            row, art = _claimed(conn, artifact_id, body.claim)
-            state = "ready" if row["sections"] else "no_text"
-            conn.execute(
-                """update file_text set state = %s, notice = %s, claim = null, finished_at = now() where artifact_id = %s""",
-                (state, _clean(body.notice), artifact_id),
-            )
-            conn.execute(
-                "update artifact set page_count = coalesce(%s, page_count), meta = meta || %s::jsonb where artifact_id = %s",
-                (body.page_count, json.dumps(body.meta).replace("\\u0000", ""), artifact_id),
-            )
-            _announce(conn, art, state)
-            hub.publish_space_event(
-                art["space_id"],
-                "file_text",
-                epoch=art["epoch"],
-                vis_epoch=art["epoch"],
-                vis_labels=art["label_ids"],
-                conn=conn,
-            )
-            return {"state": state}
+        # R3-M-b: Retry briefly on transient Postgres deadlocks against concurrent promotion/writes.
+        for _attempt in range(3):
+            try:
+                with db.tx() as conn:
+                    row, art = _claimed(conn, artifact_id, body.claim)
+                    meta_mips = body.meta.get("sensitivity_labels") if isinstance(body.meta, dict) else None
+                    mip_list = [str(s) for s in meta_mips if isinstance(s, str)] if isinstance(meta_mips, list) else []
+                    raw_sheets = body.meta.get("sheets") if isinstance(body.meta, dict) else None
+                    sheet_names = [str(x) for x in raw_sheets if isinstance(x, str)] if isinstance(raw_sheets, list) else []
+                    # Re-scan ALL extracted chunks together (catching cross-batch splits) + sheet names + MIP sensitivity labels!
+                    all_chunks = conn.execute(
+                        "select heading, text from space_file_chunk where artifact_id = %s order by ord",
+                        (artifact_id,),
+                    ).fetchall()
+                    # R3-3: Canonical interleaved chunk text helper matching uploads.py & stored_files.py!
+                    all_texts = chunk_texts_for_hash(all_chunks)
+                    state = "ready" if row["sections"] else "no_text"
+                    incomplete_meta = bool(
+                        isinstance(body.meta, dict)
+                        and (body.meta.get("no_text") or body.meta.get("truncated") or body.meta.get("unreadable_pages"))
+                    )
+                    was_ready = (art.get("classification_state") or "") == "ready"
+                    complete_read = state == "ready" and not incomplete_meta
+                    try:
+                        # Only promote classification_state to 'ready' when full text was actually extracted AND permitted (P2-H5, P2-N6).
+                        # Unreadable/no_text/truncated initial reads stay uploader-only ('failed'). If re-reading an already-'ready'
+                        # file finds no text/truncation WITHOUT discovering unpermitted labels, keep it 'ready' (P2-N7).
+                        new_labels, changed, ep_permitted = reclassify_artifact_content(
+                            conn,
+                            art,
+                            texts=all_texts,
+                            extra_scan_texts=sheet_names,
+                            sensitivity_labels=mip_list,
+                            mark_ready_if_permitted=(complete_read or was_ready),
+                        )
+                        if changed:
+                            art = {**dict(art), "label_ids": new_labels}
+                        if not complete_read and ep_permitted and not was_ready:
+                            conn.execute(
+                                "update artifact set classification_state = 'failed' where artifact_id = %s",
+                                (artifact_id,),
+                            )
+                    except HTTPException:
+                        # Unmapped MIP sensitivity label discovered during async extraction -> quarantine & fail closed.
+                        # Share fail_file's shared-URI guard so forked copies never lose their underlying bytes (P2-H6).
+                        shared = conn.execute(
+                            "select 1 from artifact where uri = %s and artifact_id <> %s limit 1", (art["uri"], artifact_id)
+                        ).fetchone()
+                        conn.execute("delete from space_file_chunk where artifact_id = %s", (artifact_id,))
+                        conn.execute(
+                            """update file_text set state = 'failed', claim = null, finished_at = now(),
+                                      sections = 0, pages_read = 0,
+                                      error = 'This content is restricted and cannot be shared in this room.'
+                               where artifact_id = %s""",
+                            (artifact_id,),
+                        )
+                        conn.execute(
+                            "update artifact set uri = '', classification_state = 'failed' where artifact_id = %s",
+                            (artifact_id,),
+                        )
+                        _announce(conn, art, "failed")
+                        hub.publish_space_event(
+                            art["space_id"],
+                            "file_text",
+                            epoch=art["epoch"],
+                            vis_epoch=art["epoch"],
+                            vis_labels=art["label_ids"],
+                            conn=conn,
+                        )
+                        return {"state": "failed", "delete_bytes": not shared}
+                    conn.execute(
+                        """update file_text set state = %s, notice = %s, claim = null, finished_at = now() where artifact_id = %s""",
+                        (state, _clean(body.notice), artifact_id),
+                    )
+                    conn.execute(
+                        "update artifact set page_count = coalesce(%s, page_count), meta = meta || %s::jsonb where artifact_id = %s",
+                        (body.page_count, json.dumps(body.meta).replace("\\u0000", ""), artifact_id),
+                    )
+                    _announce(conn, art, state)
+                    hub.publish_space_event(
+                        art["space_id"],
+                        "file_text",
+                        epoch=art["epoch"],
+                        vis_epoch=art["epoch"],
+                        vis_labels=art["label_ids"],
+                        conn=conn,
+                    )
+                    return {"state": state}
+            except psycopg.errors.DeadlockDetected:
+                if _attempt == 2:
+                    raise
+        raise HTTPException(500, "unexpected retry exhaustion")
 
     @router.post("/v1/file-text/{artifact_id}/fail")
     def fail_file(artifact_id: str, body: FailIn, _=EdgeOrCoreCaller) -> dict:
@@ -306,7 +411,16 @@ def build_file_text_router(db: Database) -> APIRouter:
                     "select 1 from artifact where uri = %s and artifact_id <> %s limit 1", (art["uri"], artifact_id)
                 ).fetchone()
                 if body.discard:
-                    conn.execute("update artifact set uri = '' where artifact_id = %s", (artifact_id,))
+                    conn.execute(
+                        "update artifact set uri = '', classification_state = 'failed' where artifact_id = %s",
+                        (artifact_id,),
+                    )
+                elif (art.get("classification_state") or "") != "ready":
+                    # P2-N7: Do not downgrade an already-'ready' file to 'failed' on a transient re-read failure.
+                    conn.execute(
+                        "update artifact set classification_state = 'failed' where artifact_id = %s",
+                        (artifact_id,),
+                    )
                 _announce(conn, art, "failed")
                 hub.publish_space_event(
                     art["space_id"],
@@ -405,7 +519,11 @@ def build_file_text_router(db: Database) -> APIRouter:
     def read_again(space_id: str, artifact_id: str, body: ReadAgainIn, _=EdgeOrCoreCaller) -> dict:
         """Queue a file to be read again, after a failure or when only part of it was read."""
         with db.tx() as conn:
-            art = readable_file(conn, _space(conn, space_id), artifact_id, body.viewer)
+            space = _space(conn, space_id)
+            art = readable_file(conn, space, artifact_id, body.viewer)
+            # P2-N7: Only the uploader can queue a re-read so other members cannot hide someone else's file.
+            if art.get("uploaded_by") != body.viewer:
+                raise HTTPException(403, "Only the uploader can re-read this file.")
             if not art["uploaded_by"] or not art["uri"]:
                 raise HTTPException(409, "This file wasn't kept, so it can't be read again. Upload it again instead.")
             conn.execute(

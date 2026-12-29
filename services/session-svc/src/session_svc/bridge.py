@@ -1378,11 +1378,24 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                 text = str(signed.get("text") or signed.get("prompt") or "").strip()
                 if not text or len(text) > 4000:
                     raise HTTPException(400, "text must be 1..4000 characters")
+                # P2-H3: Screen inbound Slack/Teams bridge messages & prompts against room DLP & admission rules!
+                from .content_guard import classify_and_check_room_content
+
+                bridge_labels = classify_and_check_room_content(
+                    conn,
+                    space=space,
+                    actor=principal_id,
+                    texts=[text],
+                    epoch=int(space["current_epoch"]),
+                    enforce_actor=True,
+                    enforce_epoch=True,
+                    include_space_admission=True,
+                )
                 if action == "message":
                     msg_id = new_id("msg")
                     conn.execute(
-                        """insert into message (message_id, space_id, epoch, author, kind, body)
-                           values (%s, %s, %s, %s, 'chat', %s)""",
+                        """insert into message (message_id, space_id, epoch, author, kind, body, label_ids)
+                           values (%s, %s, %s, %s, 'chat', %s, %s)""",
                         (
                             msg_id,
                             space_id,
@@ -1391,9 +1404,16 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                             json.dumps(
                                 {"text": text, "via_bridge": provider, "channel": binding["external_channel_name"]}
                             ),
+                            bridge_labels,
                         ),
                     )
-                    hub.publish_space_event(space_id, "message", epoch=int(space["current_epoch"]), conn=conn)
+                    hub.publish_space_event(
+                        space_id,
+                        "message",
+                        epoch=int(space["current_epoch"]),
+                        vis_labels=bridge_labels or None,
+                        conn=conn,
+                    )
                     res = {
                         "ok": True,
                         "action": "message",

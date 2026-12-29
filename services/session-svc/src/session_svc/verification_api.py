@@ -16,7 +16,14 @@ from .claims import PASSING, split_claims
 from .model_quality import PERIODS, model_quality
 from .permissions import can, require_permission
 from .send_gate import accept_claim, check_again, gate_view
-from .signoff_api import approvals_of, build_signoff_router, clean, reports_of, why_not_approve
+from .signoff_api import (
+    approvals_of,
+    build_signoff_router,
+    clean,
+    reports_of,
+    viewer_can_see_verification_sources,
+    why_not_approve,
+)
 from .verification import (
     check_message,
     check_summary,
@@ -117,7 +124,13 @@ def answer_state(conn, space: dict, msg: dict, viewer: str, mine: set[int], *, f
         if state["status"] == "none" and checkable and young and wants_check(conn, task):
             state["status"], checkable = "queued", False  # the job picks new answers up a moment later
     state["can_check"] = checkable and space["archived_at"] is None
-    claims = claims_of(conn, check["check_id"]) if check and state["status"] in ("done", "failed", "checking") else []
+    # R3-H3 / R4-N2: Never leak verbatim quotes/artifact_ids/pages from pre-join or unpromoted sources!
+    can_see_sources = viewer_can_see_verification_sources(conn, space, check, viewer, task=task)
+    claims = (
+        claims_of(conn, check["check_id"], with_sources=can_see_sources)
+        if check and state["status"] in ("done", "failed", "checking")
+        else []
+    )
     if state["status"] == "checking":
         # Expose Stage-1 deterministic rule progress immediately while the checker agent works on the rest.
         state["total"] = len(claims)
@@ -148,9 +161,11 @@ def answer_state(conn, space: dict, msg: dict, viewer: str, mine: set[int], *, f
         for c in claims
         if state["status"] in ("done", "checking") and c["end"] > c["start"]
     ]
-    state["approvals"] = approvals_of(conn, "message", msg["message_id"], sha, viewer, mine)
+    state["approvals"] = approvals_of(conn, "message", msg["message_id"], sha, viewer, mine, space=space)
     state["can_approve"] = why_not_approve(conn, "message", msg, viewer, space=space, mine=mine) is None
-    state["reports"] = reports_of(conn, msg["message_id"], mine, viewer=viewer)
+    state["reports"] = reports_of(
+        conn, msg["message_id"], mine, viewer=viewer, space=space, can_see_sources=can_see_sources if check else None
+    )
     return state
 
 

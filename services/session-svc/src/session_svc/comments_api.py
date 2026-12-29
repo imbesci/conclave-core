@@ -15,6 +15,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .anchors import anchor_json, normalize_anchor
+from .content_guard import classify_and_check_room_content
 from .live import hub
 from .mentions import parse_mentions, room_people, who_can_see
 from .notify import notify
@@ -223,7 +224,18 @@ def build_comments_router(db: Database) -> APIRouter:
                     raise HTTPException(400, "comment anchor metadata exceeds 1 KB limit")
             text = body.body.strip()
             people, _role = parse_mentions(text, room_people(conn, space_id))
-            sorted_labels = sorted(labels)
+            sorted_labels = classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=body.author,
+                texts=[text],
+                existing_label_ids=labels,
+                epoch=comment_epoch,
+                enforce_actor=True,
+                enforce_epoch=True,
+                enforce_epoch_on_existing=False,
+                include_space_admission=False,
+            )
             conn.execute("select set_config('conclave.actor', %s, true)", (body.author,))
             row = conn.execute(
                 """
@@ -260,10 +272,27 @@ def build_comments_router(db: Database) -> APIRouter:
                 if c["author"] != body.actor:
                     raise HTTPException(403, "only the person who wrote this comment can change it")
                 text = body.body.strip()
+                edit_epoch = (
+                    min(version_epoch(space, int(art["epoch"])), int(c["epoch"]))
+                    if space["kind"] == "private"
+                    else int(space["current_epoch"])
+                )
+                updated_labels = classify_and_check_room_content(
+                    conn,
+                    space=space,
+                    actor=body.actor,
+                    texts=[text],
+                    existing_label_ids=set(c["label_ids"] or []) | set(art["label_ids"] or []),
+                    epoch=edit_epoch,
+                    enforce_actor=True,
+                    enforce_epoch=True,
+                    enforce_epoch_on_existing=False,
+                    include_space_admission=False,
+                )
                 people, _role = parse_mentions(text, room_people(conn, space_id))
                 row = conn.execute(
-                    "update artifact_comment set body = %s, mentions = %s, edited_at = now() where comment_id = %s returning *",
-                    (text, people, comment_id),
+                    "update artifact_comment set body = %s, mentions = %s, label_ids = %s, edited_at = now() where comment_id = %s returning *",
+                    (text, people, updated_labels, comment_id),
                 ).fetchone()
                 _tell(conn, space, art, row, [p for p in people if p not in (c["mentions"] or [])])
             else:
@@ -291,7 +320,7 @@ def build_comments_router(db: Database) -> APIRouter:
                 if space["kind"] == "private"
                 else int(space["current_epoch"])
             )
-            ev_labels = sorted(set(c["label_ids"] or []) | set(art["label_ids"] or []))
+            ev_labels = sorted(set(row["label_ids"] or []) | set(art["label_ids"] or []))
             hub.publish_space_event(
                 space_id, "comment", epoch=ev_epoch, vis_epoch=ev_epoch, vis_labels=ev_labels, conn=conn
             )

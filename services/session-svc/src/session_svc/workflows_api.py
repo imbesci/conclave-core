@@ -371,6 +371,7 @@ def launch_workflow_run(
     chain_depth: int,
     untrusted: bool,
     manual_input: str = "",
+    manual_actor: str | None = None,
 ) -> dict:
     """Create a ``workflow_run`` and queue it on ``agent_launch`` so the Temporal launcher executes it."""
     if wf["scope"] == "template":
@@ -418,6 +419,23 @@ def launch_workflow_run(
         event_label_ids = [int(lid) for ev in bus_events_by_id(conn, event_ids) for lid in ev["label_ids"]]
     # An agent that wrote it from labelled information counts for the run as if it had read that itself.
     event_label_ids = sorted({*event_label_ids, *wf["label_ids"]})
+    # N2: Screen manual workflow input against group DLP rules and attach resulting labels before queuing!
+    if manual_input and manual_input.strip():
+        from .content_guard import classify_and_check_room_content
+
+        input_labels = classify_and_check_room_content(
+            conn,
+            space=space,
+            actor=manual_actor,
+            texts=[manual_input],
+            existing_label_ids=event_label_ids,
+            epoch=int(space["current_epoch"]),
+            enforce_actor=bool(manual_actor and not str(manual_actor).startswith("svc:")),
+            enforce_epoch=True,
+            enforce_epoch_on_existing=False,
+            include_space_admission=(space["kind"] == "private" and bool(space.get("admission"))),
+        )
+        event_label_ids = sorted(set(event_label_ids) | set(input_labels))
 
     run_id = new_id("wfr")
     conn.execute(
@@ -519,7 +537,7 @@ def finalize_workflow_run(
             """select exists (
                  select 1 from read_log
                  where root_task_id = %s
-                   and (server <> 'memory' or coalesce((evidence->>'untrusted')::boolean, false) = true)
+                   and (server not in ('memory', 'prompt') or coalesce((evidence->>'untrusted')::boolean, false) = true)
                ) as u""",
             (task_id,),
         ).fetchone()
@@ -643,6 +661,28 @@ def make_workflow(conn, body: WorkflowIn, *, label_ids: list[int] | None = None)
         run_as = "space_service"
         approver_mode = body.approver_mode if body.approver_mode in ("division_admin", "space_member") else "division_admin"
 
+    from .content_guard import check_text_dlp_global, classify_and_check_room_content
+
+    wf_texts = [body.name.strip(), body.description.strip(), body.instructions]
+    wf_labels = list(label_ids or [])
+    if space_id:
+        sp_row = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
+        if sp_row:
+            wf_labels = classify_and_check_room_content(
+                conn,
+                space=sp_row,
+                actor=body.actor,
+                texts=wf_texts,
+                existing_label_ids=wf_labels,
+                epoch=int(sp_row["current_epoch"]),
+                enforce_actor=True,
+                enforce_epoch=True,
+                enforce_epoch_on_existing=False,
+                include_space_admission=(sp_row["kind"] == "private" and bool(sp_row.get("admission"))),
+            )
+    else:
+        check_text_dlp_global(conn, texts=wf_texts, actor=body.actor)
+
     wid = new_id("wf")
     row = conn.execute(
         """
@@ -674,7 +714,7 @@ def make_workflow(conn, body: WorkflowIn, *, label_ids: list[int] | None = None)
             body.token_budget,
             body.enabled,
             body.actor,
-            label_ids or [],
+            wf_labels,
         ),
     ).fetchone()
     trigs = _replace_triggers(conn, wid, trig_specs)
@@ -738,6 +778,30 @@ def build_workflows_router(db: Database) -> APIRouter:
                 and not body.enabled
                 and bool(made_for_whom(conn, "workflow", [workflow_id]))
             )
+            from .content_guard import check_text_dlp_global, classify_and_check_room_content
+
+            next_name = body.name.strip() if body.name is not None else wf["name"]
+            next_desc = body.description.strip() if body.description is not None else wf["description"]
+            next_instr = body.instructions if body.instructions is not None else wf["instructions"]
+            wf_texts = [next_name, next_desc, next_instr]
+            extra_lids: list[int] = []
+            if wf.get("space_id"):
+                sp_row = conn.execute("select * from space where space_id = %s", (wf["space_id"],)).fetchone()
+                if sp_row:
+                    extra_lids = classify_and_check_room_content(
+                        conn,
+                        space=sp_row,
+                        actor=body.actor,
+                        texts=wf_texts,
+                        existing_label_ids=wf.get("label_ids") or [],
+                        epoch=int(sp_row["current_epoch"]),
+                        enforce_actor=True,
+                        enforce_epoch=True,
+                        enforce_epoch_on_existing=False,
+                        include_space_admission=(sp_row["kind"] == "private" and bool(sp_row.get("admission"))),
+                    )
+            else:
+                check_text_dlp_global(conn, texts=wf_texts, actor=body.actor)
             row = conn.execute(
                 """
                 update workflow_agent
@@ -752,6 +816,8 @@ def build_workflows_router(db: Database) -> APIRouter:
                     thinking_level = coalesce(%s, thinking_level),
                     token_budget = coalesce(%s, token_budget),
                     enabled = coalesce(%s, enabled),
+                    label_ids = (select coalesce(array_agg(distinct x order by x), '{}'::int[])
+                                 from unnest(workflow_agent.label_ids || %s::int[]) as x),
                     version = version + %s,
                     updated_at = now()
                 where workflow_id = %s
@@ -769,6 +835,7 @@ def build_workflows_router(db: Database) -> APIRouter:
                     body.thinking_level,
                     body.token_budget,
                     body.enabled,
+                    extra_lids,
                     0 if still_draft else 1,
                     workflow_id,
                 ),
@@ -951,6 +1018,7 @@ def build_workflows_router(db: Database) -> APIRouter:
                 chain_depth=0,
                 untrusted=manual_untrusted,
                 manual_input=body.input,
+                manual_actor=body.actor,
             )
         return run
 
@@ -1109,7 +1177,7 @@ def build_workflows_router(db: Database) -> APIRouter:
                 """select exists (
                      select 1 from read_log
                      where root_task_id = %s
-                       and (server <> 'memory' or coalesce((evidence->>'untrusted')::boolean, false) = true)
+                       and (server not in ('memory', 'prompt') or coalesce((evidence->>'untrusted')::boolean, false) = true)
                    ) as u""",
                 (task["root_task_id"],),
             ).fetchone()

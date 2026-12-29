@@ -172,13 +172,27 @@ def build_monitors_router(db: Database) -> APIRouter:
                         definition, [(r["subject"], r["figure"], unpack(r)) for r in draft["readings"]]
                     )
             mon_epoch = epoch if space["kind"] == "private" else int(space["current_epoch"])
+            from .content_guard import classify_and_check_room_content, extract_text_values
+
+            final_labels = classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=body.created_by,
+                texts=extract_text_values(definition),
+                existing_label_ids=sorted(labels),
+                epoch=mon_epoch,
+                enforce_actor=True,
+                enforce_epoch=True,
+                enforce_epoch_on_existing=False,
+                include_space_admission=True,
+            )
             m = create_monitor(
                 conn, space=space, definition=definition, tell_people=people, created_by=body.created_by,
-                epoch=mon_epoch, label_ids=sorted(labels),
+                epoch=mon_epoch, label_ids=final_labels,
                 source_message_id=body.message_id,
             )  # fmt: skip
             if found and task_id:
-                start_from(conn, m, found, task_id=task_id, epoch=mon_epoch, labels=sorted(labels))
+                start_from(conn, m, found, task_id=task_id, epoch=mon_epoch, labels=final_labels)
             if len(found) < len(m["subjects"]) * len(m["figures"]):
                 m = conn.execute("select * from monitor where monitor_id = %s for update", (m["monitor_id"],)).fetchone()
                 start_check(conn, m, "first")
@@ -210,11 +224,32 @@ def build_monitors_router(db: Database) -> APIRouter:
             stop_check(conn, monitor_id)
             m, scope, space = _editable(conn, monitor_id, body.actor)
             definition = clean_definition(body, old=m)
+            from .content_guard import classify_and_check_room_content, extract_text_values
+
+            next_labels = classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=body.actor,
+                texts=extract_text_values(definition),
+                existing_label_ids=m["label_ids"],
+                epoch=int(m["epoch"]),
+                enforce_actor=True,
+                enforce_epoch=True,
+                enforce_epoch_on_existing=False,
+            )
             people = clean_people(conn, m["space_id"], body.tell_people, m["created_by"])
             new_cells = {(s["id"], f["id"]) for s in definition["subjects"] for f in definition["figures"]} - {
                 (s["id"], f["id"]) for s in m["subjects"] for f in m["figures"]
             }
             m = update_definition(conn, m, definition, people)
+            if set(next_labels) - set(m["label_ids"] or []):
+                m = conn.execute(
+                    """update monitor set label_ids = (
+                           select coalesce(array_agg(distinct x order by x), '{}'::int[])
+                           from unnest(monitor.label_ids || %s::int[]) as x
+                       ) where monitor_id = %s returning *""",
+                    (next_labels, monitor_id),
+                ).fetchone()
             if body.restart:
                 conn.execute("update monitor set baseline_at = now(), tripped = '{}' where monitor_id = %s", (monitor_id,))
             # One may have started in the moment before the lock; its result would be for the old definition.
@@ -313,19 +348,52 @@ def build_monitors_router(db: Database) -> APIRouter:
 
     def _share(conn, m: dict, space: dict) -> None:
         """Let people who joined a private room later see this monitor, from now on: older readings stay hidden."""
+        from .content_guard import classify_and_check_room_content, extract_text_values
+
         info = epoch_info(conn, m["space_id"], space["current_epoch"])
         if not label_set_readable(m["label_ids"], set(info["permitted_label_ids"])):
             raise HTTPException(409, "it was set up from material that not everyone here can read")
+        scanned = classify_and_check_room_content(
+            conn,
+            space=space,
+            actor=None,
+            texts=extract_text_values(
+                {"title": m.get("title"), "subjects": m.get("subjects"), "figures": m.get("figures"), "notes": m.get("notes")}
+            ),
+            existing_label_ids=m["label_ids"],
+            epoch=int(space["current_epoch"]),
+            enforce_actor=False,
+            enforce_epoch=True,
+            enforce_epoch_on_existing=True,
+            include_space_admission=True,
+        )
         conn.execute(
-            "update monitor set epoch = %s, updated_at = now() where monitor_id = %s",
-            (space["current_epoch"], m["monitor_id"]),
+            """update monitor set epoch = %s,
+                      label_ids = (select coalesce(array_agg(distinct x order by x), '{}'::int[])
+                                   from unnest(monitor.label_ids || %s::int[]) as x),
+                      updated_at = now()
+               where monitor_id = %s""",
+            (space["current_epoch"], scanned, m["monitor_id"]),
         )
 
     # -------------------------------------------------------------- the filled-in form
     @router.post("/v1/spaces/{space_id}/monitor-drafts", status_code=201)
     def draft(space_id: str, body: DraftIn, _=EdgeOrCoreCaller) -> dict:
+        from .content_guard import classify_and_check_room_content
+
         with db.tx() as conn:
             scope, space = viewer_in(conn, space_id, body.requested_by)
+            classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=body.requested_by,
+                texts=[body.request],
+                existing_label_ids=[],
+                epoch=int(space["current_epoch"]),
+                enforce_actor=True,
+                enforce_epoch=True,
+                include_space_admission=True,
+            )
             return draft_out(
                 start_draft(conn, space=space, scope=scope, request=body.request.strip(), message_id=body.message_id)
             )
@@ -349,7 +417,7 @@ def build_monitors_router(db: Database) -> APIRouter:
         return bool(
             conn.execute(
                 """select 1 from read_log where root_task_id = %s and server <> all(%s)
-                     and (server not in ('memory', 'history') or coalesce((evidence->>'untrusted')::boolean, false))
+                     and (server not in ('memory', 'history', 'prompt') or coalesce((evidence->>'untrusted')::boolean, false))
                    limit 1""",
                 (task["root_task_id"], list(besides)),
             ).fetchone()

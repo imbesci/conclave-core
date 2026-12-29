@@ -46,6 +46,7 @@ from .platform_making import build_platform_making_router
 from .platform_tools import build_platform_tools_router
 from .preferences_api import build_preferences_router
 from .principals_api import build_principals_router
+from .promote_api import build_promote_router
 from .questions_api import build_questions_router
 from .realtime_api import build_realtime_router
 from .reviews_api import build_reviews_router
@@ -90,6 +91,7 @@ app = create_app("session-svc", ready=lambda: db.check(), lifespan=_lifespan)
 app.include_router(build_principals_router(db))
 app.include_router(build_preferences_router(db))
 app.include_router(build_spaces_router(db))
+app.include_router(build_promote_router(db))
 app.include_router(build_citations_router(db))
 app.include_router(build_tasks_router(db))
 app.include_router(build_messages_router(db))

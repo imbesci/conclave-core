@@ -23,8 +23,13 @@ def members(conn: psycopg.Connection, space_id: str) -> list[str]:
 def settle_entitlements(conn: psycopg.Connection, principal_ids: list[str]) -> None:
     """Wait for changes of these people's groups that are being saved, and hold off new ones until this is saved. A
     change locks the person's spaces first, so it can't see a join that isn't saved yet. The caller holds the space."""
+    if isinstance(principal_ids, (str, bytes)):
+        raise TypeError("settle_entitlements expects a list of principal IDs, not a string")
+    ids = sorted({str(p) for p in principal_ids if p})
+    if not ids:
+        return
     conn.execute(
-        "select 1 from principal where principal_id = any(%s) order by principal_id for share", (sorted(principal_ids),)
+        "select 1 from principal where principal_id = any(%s) order by principal_id for share", (ids,)
     ).fetchall()
 
 

@@ -22,6 +22,11 @@ from pydantic import BaseModel, Field
 
 from .artifacts_api import effective_render_mode, infer_mime_type, infer_render_mode, refuse_if_newer
 from .config_api import check_tool_policy_allowed
+from .content_guard import (
+    classify_and_check_room_content,
+    extract_text_values,
+    space_admission_labels,
+)
 from .epochs import epoch_info
 from .helpers import LEFT_BY_UNFINISHED_CHILD, _principal, _space
 from .live import hub
@@ -320,11 +325,17 @@ def shareable_answer(conn, message_id: str, shared_by: str, target_space_id: str
         source_message=src,
     )
     needs_ver, _check_labels, inherited_labels = message_provenance_details(conn, src)
-    copy_labels = sorted(set(eff_labels) | inherited_labels)
+    src_adm_labels = (
+        set(space_admission_labels(conn, src_space))
+        if src_space["kind"] == "private" and src_space.get("admission")
+        else set()
+    )
+    copy_labels = sorted(set(eff_labels) | inherited_labels | src_adm_labels)
     target = _space(conn, target_space_id, for_update=True)
     target_epoch = epoch_info(conn, target["space_id"], target["current_epoch"])
     permitted = set(target_epoch["permitted_label_ids"]) if target_epoch else set()
-    if not label_set_readable(copy_labels, permitted):
+
+    def _raise_share_blocked() -> None:
         prompt = None
         if src["task_id"]:
             prow = conn.execute(
@@ -341,6 +352,27 @@ def shareable_answer(conn, message_id: str, shared_by: str, target_space_id: str
                 "prompt": prompt,
             },
         )
+
+    if not label_set_readable(copy_labels, permitted):
+        _raise_share_blocked()
+    # P1-C3: Also screen the full answer body against group DLP rules and attach target room admission labels!
+    try:
+        copy_labels = classify_and_check_room_content(
+            conn,
+            space=target,
+            actor=shared_by,
+            texts=extract_text_values(src.get("body")),
+            existing_label_ids=copy_labels,
+            epoch=int(target["current_epoch"]),
+            enforce_actor=True,
+            enforce_epoch=True,
+            enforce_epoch_on_existing=True,
+            include_space_admission=True,
+        )
+    except HTTPException as exc:
+        if exc.status_code == 403:
+            _raise_share_blocked()
+        raise
     return src, src_space, target, copy_labels, needs_ver
 
 
@@ -457,6 +489,23 @@ def build_messages_router(db: Database) -> APIRouter:
                             msg_epoch = min(msg_epoch, int(art["epoch"]))
                     if attached:
                         msg_body["attachments"] = attached
+                # Screen ALL text fields in human chat / task body (text, prompt, rendered_prompt, etc. — P2-H2/P1-M)
+                # against group DLP rules and attach deal-bound private-room labels.
+                is_service_author = str(body.author or "").startswith("svc:")
+                include_priv_adm = space["kind"] == "private" and bool(space.get("admission"))
+                classified = classify_and_check_room_content(
+                    conn,
+                    space=space,
+                    actor=None if is_service_author else body.author,
+                    texts=extract_text_values(msg_body),
+                    existing_label_ids=msg_labels,
+                    epoch=msg_epoch,
+                    enforce_actor=not is_service_author,
+                    enforce_epoch=True,
+                    enforce_epoch_on_existing=False,
+                    include_space_admission=include_priv_adm,
+                )
+                msg_labels |= set(classified)
             if body.kind == "task" and body.task_id and msg_body.get("skill_id"):
                 msg_labels |= _started_from_skill(conn, body.task_id, space_id, str(msg_body["skill_id"]))
             msg_epoch, label_ids_sorted, _rid = effective_thread_visibility(
@@ -477,6 +526,29 @@ def build_messages_router(db: Database) -> APIRouter:
                     body.thread_root_id,
                 ),
             )
+            # P1-C3: Seed prompt & deal-room admission labels into task read_log so answers/artifacts/memories inherit taint!
+            if body.kind == "task" and body.task_id:
+                t_row = conn.execute(
+                    "select task_id, root_task_id from task where task_id = %s and space_id = %s",
+                    (body.task_id, space_id),
+                ).fetchone()
+                include_priv_adm = space["kind"] == "private" and bool(space.get("admission"))
+                seed_lids = set(label_ids_sorted) | (
+                    set(space_admission_labels(conn, space)) if include_priv_adm else set()
+                )
+                if t_row and seed_lids:
+                    already = {
+                        int(r["label_id"])
+                        for r in conn.execute(
+                            "select distinct label_id from read_log where root_task_id = %s",
+                            (t_row["root_task_id"],),
+                        ).fetchall()
+                    }
+                    missing_seed = sorted(seed_lids - already)
+                    if missing_seed:
+                        from .room_files import log_reads
+
+                        log_reads(conn, t_row, "prompt", [(message_id, missing_seed, {})])
             if body.thread_root_id and body.kind in ("chat", "task"):
                 conn.execute(
                     """insert into thread_read (principal_id, space_id, thread_root_id, last_read_at)
@@ -703,6 +775,28 @@ def build_messages_router(db: Database) -> APIRouter:
                 if body.task_id
                 else None
             )
+            # P1-C3: Union task read_log + prompt labels + room admission + metadata DLP onto agent-created artifacts!
+            if art_task is not None:
+                from .helpers import _context_label_set
+
+                lids = sorted(set(lids) | set(_context_label_set(conn, art_task)))
+                for pm in conn.execute(
+                    "select label_ids from message where task_id = %s and kind = 'task'",
+                    (art_task["root_task_id"],),
+                ).fetchall():
+                    lids = sorted(set(lids) | {int(x) for x in (pm.get("label_ids") or [])})
+            lids = classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=None,
+                texts=[body.name, title, *extract_text_values(body.meta)],
+                existing_label_ids=lids,
+                epoch=art_epoch,
+                enforce_actor=False,
+                enforce_epoch=True,
+                enforce_epoch_on_existing=False,
+                include_space_admission=True,
+            )
             art_epoch, lids, root_id = effective_thread_visibility(
                 conn, space, epoch=art_epoch, label_ids=lids, task=art_task
             )
@@ -802,6 +896,9 @@ def build_messages_router(db: Database) -> APIRouter:
                         raise HTTPException(404, "unknown artifact")
                 if not label_set_readable(row["label_ids"], set(ep["permitted_label_ids"])):
                     raise HTTPException(404, "unknown artifact")
+                # P2-H5: Sandbox/agent tasks must NEVER load pending or failed unclassified files!
+                if row.get("classification_state", "ready") != "ready":
+                    raise HTTPException(404, "unknown artifact")
                 # Pass2-#13: Enforce room_files kill-switch on sandbox load_data artifact reads too!
                 if (
                     row.get("uploaded_by") is not None
@@ -825,9 +922,10 @@ def build_messages_router(db: Database) -> APIRouter:
             rows = conn.execute(
                 f"""select a.* from artifact a left join task t on t.task_id = a.task_id
                     where a.space_id = %s and a.epoch >= %s and a.deleted_at is null
+                      and (a.classification_state = 'ready' or a.uploaded_by = %s)
                       and not {LEFT_BY_UNFINISHED_CHILD}
                     order by a.created_at desc""",
-                (space_id, min_epoch),
+                (space_id, min_epoch, viewer),
             ).fetchall()
             visible_rows = [r for r in rows if label_set_readable(r["label_ids"], mine)]
             visible_ids = {r["artifact_id"] for r in visible_rows}

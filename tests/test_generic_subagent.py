@@ -42,7 +42,7 @@ def test_it_has_the_connectors_its_lead_was_given_at_run_time(cf, world, generic
     server = cf.uid("erp")
     ok(cf.s.post("/v1/connectors", json={
         "actor": world["ann"], "server_id": server, "display_name": "ERP", "enabled": True,
-        "url": "https://erp.example.com/mcp", "auth_type": "none",
+        "url": "https://erp.example.com/mcp", "auth_type": "none", "is_public_data": True,
     }))  # fmt: skip
     try:
         root = cf.task(world["room"], world["ann"])

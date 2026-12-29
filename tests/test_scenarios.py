@@ -812,11 +812,10 @@ def test_remove_room_calculator_blocks_all_agent_and_human_surfaces_and_enforces
         201,
     )
     m3_v2 = ok(_save(s, m3_v1["scenario_id"], world["ben"], defaults={"rate_shock": 50}), 201)
-    # Remove and re-add Ben so v1 is pre-join, then advance only v2 into Ben's current epoch.
+    # Remove and re-add Ben so v1 is pre-join, then promote only v2 into current epoch.
     ok(s.delete(f"/v1/spaces/{m3_room}/members/{world['ben']}", params={"removed_by": world["ana"]}), 200)
     _add_member(s, m3_room, world["ben"], world["ana"])
-    cur_ep = cf.sql("select current_epoch from space where space_id = %s", m3_room)[0]["current_epoch"]
-    cf.sql("update artifact set epoch = %s where artifact_id = %s", cur_ep, m3_v2["scenario_id"])
+    ok(s.post(f"/v1/spaces/{m3_room}/promote", json={"actor": world["ana"], "kind": "artifact", "item_id": m3_v2["scenario_id"]}), 200)
     # Ben sees only v2 (which Ben saved), yet Cy is still canonical creator -> Ben cannot remove!
     assert _get(s, m3_v2["scenario_id"], world["ben"])["can_remove"] is False
     assert s.delete(f"/v1/scenarios/{m3_v2['scenario_id']}", params={"actor": world["ben"]}).status_code == 403
@@ -867,6 +866,70 @@ def test_remove_room_calculator_blocks_all_agent_and_human_surfaces_and_enforces
     assert _get(s, div_sc["scenario_id"], div_admin)["can_remove"] is True
     assert s.delete(f"/v1/scenarios/{div_sc['scenario_id']}", params={"actor": world["ben"]}).status_code == 403
     assert ok(s.delete(f"/v1/scenarios/{div_sc['scenario_id']}", params={"actor": div_admin}), 200)["removed"] is True
+
+
+def test_promote_message_and_thread_with_removed_calculator_attachment(cf, world):
+    """H3: Promoting a pre-join message or thread that had a removed calculator card succeeds,
+    strips the stale card, leaves the calculator removed, and preserves its IFC labels."""
+    s = cf.s
+    room = cf.space(world["ana"], name="Promote Removed Calc Room")
+    sc = ok(
+        s.post(
+            f"/v1/spaces/{room}/scenarios",
+            json={"created_by": world["ana"], "template_id": "rate-shock", "title": "Pre-join Calc", "post_message": True},
+        ),
+        201,
+    )
+    msgs = ok(s.get(f"/v1/spaces/{room}/messages", params={"viewer": world["ana"]}), 200)
+    card_msg = next(
+        m
+        for m in msgs
+        if any(a.get("artifact_id") == sc["scenario_id"] for a in ((m.get("body") or {}).get("attachments") or []))
+    )
+    # Remove the calculator, then add Ben (advancing epoch).
+    ok(s.delete(f"/v1/scenarios/{sc['scenario_id']}", params={"actor": world["ana"]}), 200)
+    _add_member(s, room, world["ben"], world["ana"])
+
+    # Promoting the message succeeds, drops the stale removed attachment card, and preserves L5 history suppression.
+    res = ok(
+        s.post(
+            f"/v1/spaces/{room}/promote",
+            json={"actor": world["ana"], "kind": "message", "item_id": card_msg["message_id"]},
+        ),
+        200,
+    )
+    assert res["promoted"] is True and sc["scenario_id"] not in res.get("promoted_ids", [])
+    ben_msg = ok(s.get(f"/v1/spaces/{room}/messages/{card_msg['message_id']}", params={"viewer": world["ben"]}), 200)
+    assert not (ben_msg.get("body") or {}).get("attachments")
+    # Removed calculator stays soft-deleted and still stays out of task history after promotion.
+    assert s.get(f"/v1/scenarios/{sc['scenario_id']}", params={"viewer": world["ben"]}).status_code == 404
+    prom_tid = cf.task(room, world["ben"])["task_id"]
+    prom_hist = ok(s.get(f"/v1/tasks/{prom_tid}/history"), 200)["turns"]
+    assert not any("Pre-join Calc" in t.get("text", "") for t in prom_hist)
+
+    # IFC preservation: if a removed attachment carried lbl_secret (which Ben lacks), promoting the message is STILL blocked!
+    room2 = cf.space(world["ana"], name="Promote Secret Removed Calc Room")
+    sc2 = ok(
+        s.post(
+            f"/v1/spaces/{room2}/scenarios",
+            json={"created_by": world["ana"], "template_id": "rate-shock", "title": "Secret Pre-join Calc", "post_message": True},
+        ),
+        201,
+    )
+    msgs2 = ok(s.get(f"/v1/spaces/{room2}/messages", params={"viewer": world["ana"]}), 200)
+    card_msg2 = next(
+        m
+        for m in msgs2
+        if any(a.get("artifact_id") == sc2["scenario_id"] for a in ((m.get("body") or {}).get("attachments") or []))
+    )
+    cf.sql("update artifact set label_ids = %s where artifact_id = %s", [world["lbl_secret"]], sc2["scenario_id"])
+    ok(s.delete(f"/v1/scenarios/{sc2['scenario_id']}", params={"actor": world["ana"]}), 200)
+    _add_member(s, room2, world["ben"], world["ana"])
+    r_blocked = s.post(
+        f"/v1/spaces/{room2}/promote",
+        json={"actor": world["ana"], "kind": "message", "item_id": card_msg2["message_id"]},
+    )
+    assert r_blocked.status_code == 403
 
 
 def test_concurrent_save_and_remove_never_resurrects_calculator(cf, world):

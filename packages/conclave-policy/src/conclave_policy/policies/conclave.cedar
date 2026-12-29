@@ -18,9 +18,10 @@ when { principal.barrier == "public" && resource.barriers.contains("private") &&
 forbid (principal, action == Action::"JoinSpace", resource)
 when { context.barrier_conflict && !context.has_wall_crossing };
 
-// Division spaces admit only people who meet the declared admission policy (evaluated in code, passed in context).
+// Spaces with a declared admission policy (division spaces and deal-bound private rooms) admit only
+// people who meet that policy (evaluated in code, passed in context; true when no admission policy is set).
 forbid (principal, action == Action::"JoinSpace", resource)
-when { resource.kind == "division" && !context.meets_admission };
+when { !context.meets_admission };
 
 // Read-only tools are open to anyone working in the space.
 permit (principal, action == Action::"UseTool", resource)

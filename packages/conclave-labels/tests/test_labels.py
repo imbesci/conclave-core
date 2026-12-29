@@ -25,6 +25,7 @@ labels = st.builds(
     Label,
     st.frozensets(st.sampled_from(GROUPS), max_size=3),
     st.frozensets(st.sampled_from(GROUPS), max_size=3),
+    st.frozensets(st.sampled_from(GROUPS), max_size=2),
 )
 catalogs = st.dictionaries(st.integers(1, 500), labels, max_size=40)
 audiences = st.lists(group_sets, min_size=1, max_size=5)
@@ -42,10 +43,15 @@ def test_worked_example_from_the_design():
         Label.of(all_of=["1", "3"]): (False, False),
         Label.of(any_of=["3", "4"]): (True, False),
         Label.of(all_of=["2"], any_of=["3", "4"]): (True, False),
+        Label.of(all_of=["1"], none_of=["5"]): (True, True),
+        Label.of(all_of=["1"], none_of=["3"]): (False, False),
+        Label.of(all_of=["1"], none_of=["4"]): (False, False),
     }
     for label, (per_person, strict_expected) in cases.items():
         assert readable_by_audience(label, room) is per_person, label
         assert readable_by_audience(label, strict) is strict_expected, label
+    # Declared division audiences always reject non-empty none_of (future joiners may hold excluded groups).
+    assert not readable_by_audience(Label.of(all_of=["1"], none_of=["5"]), Audience.declared([["1"]]))
 
 
 def test_empty_audience_reads_nothing():

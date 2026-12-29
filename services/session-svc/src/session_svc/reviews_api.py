@@ -606,7 +606,22 @@ def build_reviews_router(db: Database) -> APIRouter:
                     blocks, partial = blocks[:n], True
                     break
             review_id = new_id("rvw")
+            from .content_guard import classify_and_check_room_content
+
             labels = sorted({*(art["label_ids"] or []), *source_labels, *comment_labels(comments)})
+            # N2: Screen review instruction against group DLP rules and room admission before storing/queuing!
+            labels = classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=body.actor,
+                texts=[body.instruction],
+                existing_label_ids=labels,
+                epoch=epoch,
+                enforce_actor=True,
+                enforce_epoch=True,
+                enforce_epoch_on_existing=False,
+                include_space_admission=(space["kind"] == "private" and bool(space.get("admission"))),
+            )
             conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))
             try:
                 with conn.transaction():
@@ -862,6 +877,23 @@ def build_reviews_router(db: Database) -> APIRouter:
                         blocked = _scan_inline_dlp(conn, content, art.get("title") or "")
                         if blocked:
                             raise HTTPException(403, blocked)
+                    # P2-C3: Also enforce group DLP & room flow checks on review-applied text before storing!
+                    from .content_guard import classify_and_check_room_content
+
+                    sp = conn.execute("select * from space where space_id = %s", (art["space_id"],)).fetchone()
+                    if sp:
+                        classify_and_check_room_content(
+                            conn,
+                            space=sp,
+                            actor=r.get("requested_by"),
+                            texts=[art.get("title") or "", content],
+                            existing_label_ids=art.get("label_ids") or [],
+                            epoch=int(art["epoch"]),
+                            enforce_actor=bool(r.get("requested_by")),
+                            enforce_epoch=True,
+                            enforce_epoch_on_existing=False,
+                            include_space_admission=True,
+                        )
                 except HTTPException as exc:
                     if exc.status_code == 403:
                         raise HTTPException(422, exc.detail) from exc

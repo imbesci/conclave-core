@@ -7,7 +7,13 @@ import json
 import logging
 from typing import Any
 
-from conclave_policy import authorize_join, groups_of, meets_admission
+from conclave_policy import (
+    authorize_join,
+    barriers_of,
+    groups_of,
+    meets_admission,
+    space_member_barriers,
+)
 from conclave_service import new_id, require_caller_roles
 from fastapi import HTTPException
 
@@ -27,6 +33,338 @@ log = logging.getLogger("conclave.session")
 LEFT_BY_UNFINISHED_CHILD = "(t.parent_task_id is not null and t.status in ('failed', 'cancelled'))"
 
 
+def group_add_is_revocation(conn, group_ids) -> bool:
+    """Return True if gaining any group in ``group_ids`` matches a ``label.none_of`` exclusion (P1-H7)."""
+    clean = sorted({str(g).strip() for g in group_ids if g and str(g).strip()})
+    if not clean:
+        return False
+    row = conn.execute(
+        "select exists (select 1 from label where none_of && %s::text[]) as hit",
+        (clean,),
+    ).fetchone()
+    return bool(row and row["hit"])
+
+
+def seed_legacy_scalar_barrier(conn, pid: str) -> None:
+    """Ensure any legacy ``principal.barrier`` scalar value is present in ``principal_barrier`` before mutating it."""
+    row = conn.execute(
+        "select lower(btrim(barrier)) as b from principal where principal_id = %s",
+        (pid,),
+    ).fetchone()
+    if row and row["b"]:
+        conn.execute(
+            """insert into principal_barrier (principal_id, barrier, source)
+               select %s, %s, 'legacy'
+               where not exists (
+                 select 1 from principal_barrier
+                 where principal_id = %s and lower(btrim(barrier)) = %s
+               )
+               on conflict (principal_id, barrier, source) do nothing""",
+            (pid, row["b"], pid, row["b"]),
+        )
+
+
+def assert_no_self_conflicting_barriers(
+    conn, barriers: set[str], *, prior_barriers: set[str] | None = None
+) -> None:
+    """Reject introducing a conflicting ethical barrier pair on the same principal (M4: allow unchanged pre-existing pairs)."""
+    if len(barriers) < 2:
+        return
+    conflicts = barrier_conflicts(conn)
+    prior_norm = {b.strip().lower() for b in (prior_barriers or ()) if b and b.strip()}
+    norm = sorted({b.strip().lower() for b in barriers if b and b.strip()})
+    for i, a in enumerate(norm):
+        for b in norm[i + 1 :]:
+            pair = (a, b) if a < b else (b, a)
+            if pair in conflicts:
+                if prior_norm and a in prior_norm and b in prior_norm:
+                    continue
+                raise HTTPException(
+                    409,
+                    f"principal cannot hold conflicting ethical barriers ({a}, {b}) simultaneously",
+                )
+
+
+def table_barriers_of(
+    conn, pid: str, *, sources: tuple[str, ...] | None = None, exclude_sources: tuple[str, ...] | None = None
+) -> set[str]:
+    """Read barriers strictly from ``principal_barrier`` (never from the trigger-derived scalar mirror)."""
+    if sources is not None:
+        rows = conn.execute(
+            "select lower(btrim(barrier)) as b from principal_barrier where principal_id = %s and source = any(%s)",
+            (pid, list(sources)),
+        ).fetchall()
+    elif exclude_sources is not None:
+        rows = conn.execute(
+            "select lower(btrim(barrier)) as b from principal_barrier where principal_id = %s and not (source = any(%s))",
+            (pid, list(exclude_sources)),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "select lower(btrim(barrier)) as b from principal_barrier where principal_id = %s",
+            (pid,),
+        ).fetchall()
+    return {str(r["b"]) for r in rows if r["b"]}
+
+
+_DESK_BARRIERS = frozenset({"public", "private"})
+
+
+def conflicting_barriers_for(conn, desired_set: set[str]) -> set[str]:
+    """Return all barrier names declared in ``barrier_conflict`` against any barrier in ``desired_set``."""
+    if not desired_set:
+        return set()
+    conflicts = barrier_conflicts(conn)
+    norm = {b.strip().lower() for b in desired_set if b and b.strip()}
+    out: set[str] = set()
+    for a, b in conflicts:
+        if a in norm:
+            out.add(b)
+        if b in norm:
+            out.add(a)
+    return out - norm
+
+
+def effective_barriers_after_directory_sync(
+    conn,
+    pid: str,
+    desired_set: set[str],
+    *,
+    replace_sources: tuple[str, ...],
+    displace_sources: tuple[str, ...] = (),
+) -> tuple[set[str], set[str], set[str]]:
+    """Compute ``(preserved_barriers, displaced_from_other_dir, displaced_manual_desks)`` for a directory sync (H1, L-c).
+
+    - Replaces rows owned by ``replace_sources`` (e.g. ``('entra', 'legacy')`` or ``('scim', 'legacy')``).
+    - Displaces ONLY conflicting barriers from ``displace_sources`` (the peer directory: SCIM vs Entra),
+      plus conflicting ``public``/``private`` desk rows from ``manual`` (preserving all hand-set deal walls!).
+    - NEVER displaces ``acl_push`` walls or non-conflicting barriers from any other source.
+    """
+    rows = conn.execute(
+        "select lower(btrim(barrier)) as b, source from principal_barrier where principal_id = %s",
+        (pid,),
+    ).fetchall()
+    conflicts = conflicting_barriers_for(conn, desired_set)
+    owned = set(replace_sources)
+    displace = set(displace_sources)
+    preserved: set[str] = set()
+    displaced_dir: set[str] = set()
+    displaced_manual_desk: set[str] = set()
+    for r in rows:
+        b, src = str(r["b"]), str(r["source"])
+        if not b or src in owned:
+            continue
+        if src in displace and b in _DESK_BARRIERS and b in conflicts and (desired_set & _DESK_BARRIERS):
+            displaced_dir.add(b)
+            continue
+        if src == "manual" and b in _DESK_BARRIERS and b in conflicts and (desired_set & _DESK_BARRIERS):
+            displaced_manual_desk.add(b)
+            continue
+        preserved.add(b)
+    return preserved, displaced_dir, displaced_manual_desk
+
+
+def sync_principal_barriers(
+    conn,
+    pid: str,
+    desired: list[str],
+    *,
+    source: str = "manual",
+    replace_sources: tuple[str, ...] | None = None,
+    displace_sources: tuple[str, ...] = (),
+) -> tuple[set[str], bool]:
+    """Source-scoped synchronization of ``principal_barrier`` (P1-C1, P1-C2, P1-H9, R3-H1, R3-L-c).
+
+    - Reads the prior set exclusively from ``principal_barrier`` (after migrating any legacy scalar).
+    - Preserves rows owned by other sources (``acl_push`` deal walls and hand-set ``manual`` deal walls survive).
+    - When ``displace_sources`` is set (Entra <-> SCIM), lets the latest directory source displace a conflicting
+      desk barrier from the peer directory (and conflicting manual ``public``/``private``) while ``acl_push``
+      conflicts still fail closed with 409.
+    - Unconditionally inserts every desired barrier; the DB trigger maintains ``principal.barrier``.
+    """
+    seed_legacy_scalar_barrier(conn, pid)
+    prior_all = table_barriers_of(conn, pid)
+    owned = replace_sources if replace_sources is not None else (source,)
+    desired_set = {b.strip().lower() for b in desired if b and b.strip()}
+    if displace_sources:
+        preserved, displaced_dir, displaced_manual_desk = effective_barriers_after_directory_sync(
+            conn, pid, desired_set, replace_sources=owned, displace_sources=displace_sources
+        )
+    else:
+        preserved = table_barriers_of(conn, pid, exclude_sources=owned)
+        displaced_dir, displaced_manual_desk = set(), set()
+    resulting = preserved | desired_set
+    assert_no_self_conflicting_barriers(conn, resulting, prior_barriers=prior_all)
+
+    # Remove only stale rows owned by `owned` that are no longer desired.
+    if desired_set:
+        conn.execute(
+            """delete from principal_barrier
+               where principal_id = %s and source = any(%s) and not (barrier = any(%s))""",
+            (pid, list(owned), sorted(desired_set)),
+        )
+    else:
+        conn.execute(
+            "delete from principal_barrier where principal_id = %s and source = any(%s)",
+            (pid, list(owned)),
+        )
+    # Displace conflicting peer-directory barriers (e.g. Entra moving public->private clears stale SCIM public, H1).
+    if displaced_dir and displace_sources:
+        conn.execute(
+            """delete from principal_barrier
+               where principal_id = %s and source = any(%s) and barrier = any(%s)""",
+            (pid, list(displace_sources), sorted(displaced_dir)),
+        )
+    if displaced_manual_desk:
+        conn.execute(
+            """delete from principal_barrier
+               where principal_id = %s and source = 'manual' and barrier = any(%s)""",
+            (pid, sorted(displaced_manual_desk)),
+        )
+    # Unconditionally insert every desired barrier under this writer's own `source` (composite PK B1).
+    for b in sorted(desired_set):
+        conn.execute(
+            """insert into principal_barrier (principal_id, barrier, source)
+               values (%s, %s, %s)
+               on conflict (principal_id, barrier, source) do nothing""",
+            (pid, b, source),
+        )
+    after_all = table_barriers_of(conn, pid)
+    return prior_all, after_all != prior_all
+
+
+def rescope_principals_batch(
+    conn,
+    principal_flags: dict[str, dict[str, bool]],
+    *,
+    stamp_entitlement_ts: bool = True,
+) -> list[dict]:
+    """Rescope every space touched by a batch of changed principals at most ONCE per space."""
+    active_pids = sorted(pid for pid, f in principal_flags.items() if f.get("changed"))
+    if not active_pids:
+        return []
+    changed: list[dict] = []
+    # 1. Fetch all affected spaces in deterministic lock order (already locked by caller).
+    spaces = conn.execute(
+        """select s.* from space s
+           where exists (
+             select 1 from space_member m where m.space_id = s.space_id and m.principal_id = any(%s)
+           )
+           order by s.space_id for update""",
+        (active_pids,),
+    ).fetchall()
+    # Map space_id -> list of active changed member pids in that space.
+    members_rows = conn.execute(
+        "select space_id, principal_id from space_member where principal_id = any(%s)",
+        (active_pids,),
+    ).fetchall()
+    by_space: dict[str, list[str]] = {}
+    for r in members_rows:
+        by_space.setdefault(r["space_id"], []).append(r["principal_id"])
+
+    people: dict[str, dict] = {}
+    groups_map: dict[str, set[str]] = {}
+    for pid in active_pids:
+        raw_p = conn.execute("select * from principal where principal_id = %s", (pid,)).fetchone()
+        if raw_p:
+            people[pid] = {**dict(raw_p), "barriers": barriers_of(conn, pid)}
+        groups_map[pid] = groups_of(conn, pid)
+
+    from .bridge import disable_bindings_for_removed_member
+    from .viewer_access import cancel_member_work_in_space
+
+    for space in spaces:
+        sid = space["space_id"]
+        admission = space.get("admission") or []
+        member_pids = sorted(set(by_space.get(sid, [])))
+        space_reason: str | None = None
+        any_evicted = False
+
+        for pid in member_pids:
+            f = principal_flags[pid]
+            person = people.get(pid)
+            p_groups = groups_map.get(pid, set())
+            b_changed = bool(f.get("barrier_added") or f.get("barrier_removed"))
+            other_barriers = space_member_barriers(conn, sid, exclude=pid)
+
+            if space["kind"] == "division":
+                qualifies = meets_admission(p_groups, admission)
+                barrier_ok = True
+                if b_changed and person:
+                    crossed = has_active_wall_crossing(conn, pid, sid)
+                    barrier_ok = authorize_join(
+                        person,
+                        space,
+                        other_barriers,
+                        qualifies,
+                        has_wall_crossing=crossed,
+                        conflict_pairs=barrier_conflicts(conn),
+                    ).allowed
+                if not qualifies or not barrier_ok:
+                    conn.execute(
+                        "delete from space_member where space_id = %s and principal_id = %s",
+                        (sid, pid),
+                    )
+                    disable_bindings_for_removed_member(conn, sid, pid)
+                    cancel_member_work_in_space(conn, sid, pid)
+                    changed.append({"space_id": sid, "removed": True, "principal_id": pid})
+                continue
+
+            if space["kind"] == "private" and person:
+                qualifies = (not admission) or meets_admission(p_groups, admission)
+                barrier_ok = True
+                if b_changed:
+                    crossed = has_active_wall_crossing(conn, pid, sid)
+                    barrier_ok = authorize_join(
+                        person,
+                        space,
+                        other_barriers,
+                        qualifies,
+                        has_wall_crossing=crossed,
+                        conflict_pairs=barrier_conflicts(conn),
+                    ).allowed
+                if not qualifies or not barrier_ok:
+                    conn.execute(
+                        "delete from space_member where space_id = %s and principal_id = %s",
+                        (sid, pid),
+                    )
+                    disable_bindings_for_removed_member(conn, sid, pid)
+                    cancel_member_work_in_space(conn, sid, pid)
+                    any_evicted = True
+                    space_reason = "revocation"
+                    continue
+
+            if f.get("revocation"):
+                space_reason = "revocation"
+            elif space_reason is None:
+                space_reason = "entitlement_added"
+
+        if space["kind"] == "division":
+            continue
+        if space_reason is not None:
+            info = start_new_epoch(conn, space, space_reason)
+            if space_reason == "revocation":
+                _event(
+                    conn,
+                    sid,
+                    info["epoch"],
+                    "Access changed · running tasks stopped and agents restarted",
+                )
+            entry: dict[str, Any] = {"space_id": sid, "epoch": info["epoch"]}
+            if any_evicted:
+                entry["removed"] = True
+            changed.append(entry)
+
+    if stamp_entitlement_ts:
+        for pid in active_pids:
+            conn.execute(
+                "update principal set entitlements_updated_at = now() where principal_id = %s",
+                (pid,),
+            )
+            evict_entra_group_cache(conn, principal_id=pid)
+    return changed
+
+
 def _rescope_principal_spaces(
     conn,
     principal_id: str,
@@ -37,11 +375,13 @@ def _rescope_principal_spaces(
 ) -> list[dict]:
     """Re-scope every space a person belongs to after an entitlement or barrier change.
 
-    Locks spaces in deterministic ``space_id`` order to prevent deadlocks, and re-checks Cedar barriers on BOTH
-    division AND private rooms when a person's barrier class changes (H1).
+    Locks spaces in deterministic ``space_id`` order to prevent deadlocks, and re-checks Cedar barriers and
+    admission policies on BOTH division spaces AND deal-bound private rooms (H1).
     """
     changed: list[dict] = []
-    person = conn.execute("select * from principal where principal_id = %s", (principal_id,)).fetchone()
+    raw_person = conn.execute("select * from principal where principal_id = %s", (principal_id,)).fetchone()
+    person = {**dict(raw_person), "barriers": barriers_of(conn, principal_id)} if raw_person else None
+    p_groups = groups_of(conn, principal_id)
     spaces = conn.execute(
         """select s.* from space s join space_member m using (space_id)
            where m.principal_id = %s
@@ -49,16 +389,10 @@ def _rescope_principal_spaces(
         (principal_id,),
     ).fetchall()
     for space in spaces:
-        other_barriers = [
-            r["barrier"]
-            for r in conn.execute(
-                "select p.barrier from space_member m join principal p using (principal_id) where m.space_id = %s and m.principal_id <> %s",
-                (space["space_id"], principal_id),
-            ).fetchall()
-            if r["barrier"]
-        ]
+        other_barriers = space_member_barriers(conn, space["space_id"], exclude=principal_id)
+        admission = space.get("admission") or []
         if space["kind"] == "division":
-            qualifies = meets_admission(groups_of(conn, principal_id), space["admission"])
+            qualifies = meets_admission(p_groups, admission)
             barrier_ok = True
             if barrier_changed and person:
                 crossed = has_active_wall_crossing(conn, principal_id, space["space_id"])
@@ -82,16 +416,20 @@ def _rescope_principal_spaces(
                 cancel_member_work_in_space(conn, space["space_id"], principal_id)
                 changed.append({"space_id": space["space_id"], "removed": True})
             continue
-        if space["kind"] == "private" and barrier_changed and person:
-            crossed = has_active_wall_crossing(conn, principal_id, space["space_id"])
-            if not authorize_join(
-                person,
-                space,
-                other_barriers,
-                True,
-                has_wall_crossing=crossed,
-                conflict_pairs=barrier_conflicts(conn),
-            ).allowed:
+        if space["kind"] == "private" and person:
+            qualifies = (not admission) or meets_admission(p_groups, admission)
+            barrier_ok = True
+            if barrier_changed:
+                crossed = has_active_wall_crossing(conn, principal_id, space["space_id"])
+                barrier_ok = authorize_join(
+                    person,
+                    space,
+                    other_barriers,
+                    qualifies,
+                    has_wall_crossing=crossed,
+                    conflict_pairs=barrier_conflicts(conn),
+                ).allowed
+            if not qualifies or not barrier_ok:
                 from .bridge import disable_bindings_for_removed_member
                 from .viewer_access import cancel_member_work_in_space
 
@@ -189,18 +527,11 @@ def _principal(conn, principal_id: str) -> dict:
     row = conn.execute("select * from principal where principal_id = %s", (principal_id,)).fetchone()
     if not row:
         raise HTTPException(404, f"unknown principal {principal_id}")
-    return row
+    return {**dict(row), "barriers": barriers_of(conn, principal_id)}
 
 
 def _space_barriers(conn, space_id: str) -> list[str]:
-    return [
-        r["barrier"]
-        for r in conn.execute(
-            "select p.barrier from space_member m join principal p using (principal_id) where m.space_id = %s",
-            (space_id,),
-        ).fetchall()
-        if r["barrier"]
-    ]
+    return space_member_barriers(conn, space_id)
 
 
 def check_cross_division_room_allowed(
@@ -241,7 +572,7 @@ def check_cross_division_room_allowed(
 
 
 def _admit(conn, space: dict, principal_id: str) -> None:
-    """Admission: active user check + Cedar barrier rules (with active wall-crossings) + declared division admission."""
+    """Admission: active user check + Cedar barrier rules (with active wall-crossings) + declared space admission."""
     person = _principal(conn, principal_id)
     if person.get("is_service"):
         raise HTTPException(
@@ -252,11 +583,11 @@ def _admit(conn, space: dict, principal_id: str) -> None:
             403, {"error": "admission_denied", "principal_id": principal_id, "reason": "account is inactive"}
         )
     barriers = _space_barriers(conn, space["space_id"])
-    qualifies = (
-        meets_admission(groups_of(conn, principal_id), space["admission"])
-        if space["kind"] == "division"
-        else True
-    )
+    admission = space.get("admission") or []
+    if space.get("kind") == "division":
+        qualifies = meets_admission(groups_of(conn, principal_id), admission)
+    else:
+        qualifies = (not admission) or meets_admission(groups_of(conn, principal_id), admission)
     crossed = has_active_wall_crossing(conn, principal_id, space["space_id"])
     decision = authorize_join(
         person,

@@ -407,6 +407,9 @@ def visible_artifact_scope(
         raise HTTPException(404, "unknown artifact") if exc.status_code == 404 else exc from None
     if art["epoch"] < min_epoch or not label_set_readable(art["label_ids"], mine):
         raise HTTPException(404, "unknown artifact")
+    # P2-H5: Pending/failed deferred uploads are visible ONLY to their uploader until security classification finishes!
+    if (art.get("classification_state") or "ready") != "ready" and art.get("uploaded_by") != viewer:
+        raise HTTPException(404, "unknown artifact")
     return art, space, min_epoch, mine
 
 

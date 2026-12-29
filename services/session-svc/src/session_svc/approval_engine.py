@@ -170,16 +170,16 @@ def content_blocked(conn, approval: dict, principal_id: str, *, task: dict | Non
 
 def _walled_off(conn, space_id: str, principal_id: str) -> bool:
     """Whether an information barrier stands between this person and a room they aren't in."""
+    from conclave_policy import barriers_of, has_barrier_conflict
+
     from .helpers import _space_barriers
 
     space = conn.execute("select barriers from space where space_id = %s", (space_id,)).fetchone()
     if not space:
         return False
-    person = conn.execute("select barrier from principal where principal_id = %s", (principal_id,)).fetchone()
-    mine = (person["barrier"] or "").strip().lower()
-    room = {str(b).strip().lower() for b in [*(space["barriers"] or []), *_space_barriers(conn, space_id)] if b}
-    pairs = barrier_conflicts(conn)
-    return any((mine, b) in pairs or (b, mine) in pairs for b in room)
+    mine = barriers_of(conn, principal_id)
+    room = [*(space["barriers"] or []), *_space_barriers(conn, space_id)]
+    return has_barrier_conflict(mine, room, barrier_conflicts(conn))
 
 
 def _may_act(conn, principal_id: str) -> bool:
@@ -346,7 +346,7 @@ def _groups_touched_by_labels(conn, label_ids: list[int]) -> set[str]:
     if not label_ids:
         return set()
     rows = conn.execute(
-        "select distinct gid from label cross join lateral unnest(all_of || any_of) as gid where label_id = any(%s)",
+        "select distinct gid from label cross join lateral unnest(all_of || any_of || none_of) as gid where label_id = any(%s)",
         (label_ids,),
     ).fetchall()
     return {r["gid"] for r in rows}
@@ -387,9 +387,11 @@ def _arg_rules_match(arg_rules: dict[str, Any], args: dict[str, Any]) -> bool:
     if arg_rules.get("subject_regex"):
         subj = str(args.get("subject", ""))
         try:
-            if not re.search(str(arg_rules["subject_regex"]), subj, re.IGNORECASE):
+            from .config_common import compile_safe_regex
+
+            if not compile_safe_regex(str(arg_rules["subject_regex"]), case_sensitive=False).search(subj):
                 return False
-        except re.error:
+        except Exception:
             return True  # fail-closed on malformed stored regex
     return True
 
@@ -751,13 +753,12 @@ def can_decide_approval_stage(conn, approval: dict, principal_id: str) -> tuple[
             if not approval.get("authorized_by") and not p.get("can_act", False):
                 return False, "your account does not have permission to authorize actions"
             # Enforce barrier separation for division_admin deciding a service-workflow approval (M6).
-            p_barrier = (p.get("barrier") or "").strip().lower()
+            from conclave_policy import barriers_of, has_barrier_conflict
+
+            p_barriers = barriers_of(conn, principal_id)
             sp_barriers = [str(b).strip().lower() for b in (task_row.get("space_barriers") or []) if b]
-            if p_barrier and sp_barriers:
-                conflicts = barrier_conflicts(conn)
-                for sb in sp_barriers:
-                    if (p_barrier, sb) in conflicts or (sb, p_barrier) in conflicts:
-                        return False, "ethical barrier conflict prevents deciding this approval"
+            if has_barrier_conflict(p_barriers, sp_barriers, barrier_conflicts(conn)):
+                return False, "ethical barrier conflict prevents deciding this approval"
         return True, None
     return False, f"unknown approval stage role {role!r}"
 
@@ -1130,7 +1131,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 """select exists (
                      select 1 from read_log
                      where root_task_id = %s
-                       and (server not in ('memory', 'history') or coalesce((evidence->>'untrusted')::boolean, false) = true)
+                       and (server not in ('memory', 'history', 'prompt') or coalesce((evidence->>'untrusted')::boolean, false) = true)
                    ) as u""",
                 (task["root_task_id"],),
             ).fetchone()
@@ -1140,7 +1141,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 """select exists (
                      select 1 from read_log
                      where root_task_id = %s
-                       and (server <> 'memory' or coalesce((evidence->>'untrusted')::boolean, false) = true)
+                       and (server not in ('memory', 'prompt') or coalesce((evidence->>'untrusted')::boolean, false) = true)
                    ) as u""",
                 (task["root_task_id"],),
             ).fetchone()

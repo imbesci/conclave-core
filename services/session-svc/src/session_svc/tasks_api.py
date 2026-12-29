@@ -148,12 +148,25 @@ class TaskIn(BaseModel):
     agent_role: str
     parent_task_id: str | None = None
     title: str | None = Field(default=None, max_length=120, description="What a lead calls the work it hands over")
+    prompt: str | None = Field(default=None, max_length=120_000, description="Optional prompt text to screen & taint before launch")
     thread_root_id: str | None = None
     allowed_tools: list[str] | None = None
     source_artifact_ids: list[str] = Field(default_factory=list, max_length=MAX_ATTACHED_ARTIFACTS)
     source_taint_label_ids: list[int] = Field(default_factory=list, max_length=200)
     check_answer: bool = Field(default=False, description="Check the answer's figures against its sources when it lands")
     can_ask: bool = Field(default=False, description="Somebody is in the conversation, in an app that can show a question")
+
+
+class SteerScreenIn(BaseModel):
+    author: str = Field(min_length=1, max_length=120)
+    text: str = Field(min_length=1, max_length=120_000)
+
+
+_INTERNAL_READ_SERVERS = frozenset({
+    "store1", "docs", "crm", "actions", "sandbox", "conclave", "monitors", "event_bus",
+    "room_files", "memory", "history", "artifacts", "diagrams", "scenarios", "grids", "skills",
+    "workflow_state", "digest", "events", "prompt", "steer",
+})
 
 
 def _create_task_in_tx(
@@ -164,6 +177,7 @@ def _create_task_in_tx(
     requested_by: str | None = None,
     parent_task_id: str | None = None,
     title: str | None = None,
+    prompt: str | None = None,
     thread_root_id: str | None = None,
     allowed_tools: list[str] | None = None,
     source_artifact_ids: list[str] | None = None,
@@ -276,6 +290,30 @@ def _create_task_in_tx(
                     p == f"{sid}.*" or p == "*" or p.startswith(f"{sid}.") for p in div_ceiling
                 ):
                     continue
+                if cc.get("auth_type") != "user_oauth":
+                    # P2-C4 / P2-N11: Unclassified non-OAuth custom connectors (including broker_jwt) fail closed!
+                    if not cc.get("label_groups") and not cc.get("is_public_data"):
+                        continue
+                if cc.get("label_groups"):
+                    conn_lid = intern_label(conn, Label.of(all_of=sorted(cc["label_groups"])))
+                    ep_now = epoch_info(conn, space_id, epoch)
+                    if not ep_now or not label_set_readable([conn_lid], set(ep_now["permitted_label_ids"])):
+                        continue
+                if cc.get("auth_type") == "user_oauth":
+                    if space["kind"] == "division":
+                        continue
+                    if space["kind"] == "private":
+                        active_m_cnt = conn.execute(
+                            """select count(*)::int as n from space_member m join principal p using (principal_id)
+                               where m.space_id = %s and p.active and not p.is_service""",
+                            (space_id,),
+                        ).fetchone()["n"]
+                        if active_m_cnt > 1 and (
+                            not cc.get("allow_shared_room_reads")
+                            or cc.get("access_mode") != "read_only"
+                            or not (cc.get("read_only_tools") or [])
+                        ):
+                            continue
                 scope_set.add(f"{sid}.*")
         scope = sorted(scope_set)
         if allowed_tools:
@@ -286,6 +324,30 @@ def _create_task_in_tx(
                     scope.append(wf_tool)
             scope.sort()
         root = None
+    # P1-C3 / P2-H1: Screen prompt & title BEFORE creating the task (zero leak window before launch!)
+    # and collect prompt + room admission labels to seed into read_log right after insert.
+    prompt_taint_labels: list[int] = []
+    if not parent_task_id:
+        from .content_guard import classify_and_check_room_content, space_admission_labels
+
+        include_priv_adm = space["kind"] == "private" and bool(space.get("admission"))
+        screen_texts = [t for t in (prompt, title) if isinstance(t, str) and t.strip()]
+        if screen_texts:
+            prompt_labels = classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=None if requester.get("is_service") else requested_by,
+                texts=screen_texts,
+                epoch=int(epoch),
+                enforce_actor=not requester.get("is_service"),
+                enforce_epoch=True,
+                include_space_admission=include_priv_adm,
+            )
+            prompt_taint_labels = sorted(
+                set(prompt_labels) | (set(space_admission_labels(conn, space)) if include_priv_adm else set())
+            )
+        elif include_priv_adm:
+            prompt_taint_labels = sorted(set(space_admission_labels(conn, space)))
     task_id = new_id("t")
     conn.execute(
         """
@@ -312,6 +374,8 @@ def _create_task_in_tx(
             can_ask and not parent_task_id and purpose == "chat" and not requester.get("is_service"),
         ),
     )
+    if prompt_taint_labels and not parent_task_id:
+        log_reads(conn, {"task_id": task_id, "root_task_id": task_id}, "prompt", [("prompt", prompt_taint_labels, {})])
     # C1 & C2: Atomically validate and record read_log taint for any attached/referenced source artifacts
     # (and their visible open comments) INSIDE the task-creation transaction so there is zero race window
     # and zero label laundering!
@@ -436,15 +500,55 @@ def _create_task_in_tx(
 
 
 def _post_task_message_in_tx(
-    conn, *, space_id: str, epoch: int, author: str, task_id: str, body: dict, label_ids: list[int] | None = None
+    conn,
+    *,
+    space_id: str,
+    epoch: int,
+    author: str,
+    task_id: str,
+    body: dict,
+    label_ids: list[int] | None = None,
+    seed_read_log: bool = True,
 ) -> str:
+    from .content_guard import classify_and_check_room_content, extract_text_values, space_admission_labels
+
+    sp_row = _space(conn, space_id, for_update=False)
+    is_service_author = str(author or "").startswith("svc:")
+    include_priv_adm = sp_row["kind"] == "private" and bool(sp_row.get("admission"))
+    classified = classify_and_check_room_content(
+        conn,
+        space=sp_row,
+        actor=None if is_service_author else author,
+        texts=extract_text_values(body),
+        existing_label_ids=label_ids or [],
+        epoch=epoch,
+        enforce_actor=not is_service_author,
+        enforce_epoch=True,
+        enforce_epoch_on_existing=False,
+        include_space_admission=include_priv_adm,
+    )
+    if seed_read_log:
+        t_row = conn.execute("select task_id, root_task_id from task where task_id = %s", (task_id,)).fetchone()
+        if t_row:
+            taint = set(classified) | (set(space_admission_labels(conn, sp_row)) if include_priv_adm else set())
+            if taint:
+                already = {
+                    int(r["label_id"])
+                    for r in conn.execute(
+                        "select distinct label_id from read_log where root_task_id = %s",
+                        (t_row["root_task_id"],),
+                    ).fetchall()
+                }
+                missing = sorted(taint - already)
+                if missing:
+                    log_reads(conn, t_row, "prompt", [("prompt", missing, {})])
     message_id = new_id("msg")
     conn.execute(
         """insert into message (message_id, space_id, epoch, author, kind, body, task_id, label_ids)
            values (%s, %s, %s, %s, 'task', %s, %s, %s)""",
-        (message_id, space_id, epoch, author, json.dumps(body), task_id, label_ids or []),
+        (message_id, space_id, epoch, author, json.dumps(body), task_id, classified),
     )
-    hub.publish_space_event(space_id, "message", epoch=epoch, task_id=task_id, vis_labels=label_ids or None, conn=conn)
+    hub.publish_space_event(space_id, "message", epoch=epoch, task_id=task_id, vis_labels=classified or None, conn=conn)
     return message_id
 
 
@@ -452,10 +556,11 @@ def start_chat_run(
     conn, space_id: str, person: str, prompt: str, about: dict[str, Any], *, label_ids: list[int] | None = None
 ) -> dict:
     """Start the lead on ``prompt`` as if ``person`` had asked it in the room, for a request that didn't come from the web app."""
-    task = _create_task_in_tx(conn, agent_role="lead", space_id=space_id, requested_by=person)
+    task = _create_task_in_tx(conn, agent_role="lead", space_id=space_id, requested_by=person, prompt=prompt)
     message_id = _post_task_message_in_tx(
         conn, space_id=space_id, epoch=task["epoch"], author=person, task_id=task["task_id"], label_ids=label_ids,
         body={"prompt": prompt, "role": "lead", **about},
+        seed_read_log=not bool(about.get("by_agent")),
     )  # fmt: skip
     # The agents service picks this up with the features' queued runs. The task exists already, so the row starts out
     # claimed long ago: the next claim hands it over at once, and a failed start is reported instead of tried again.
@@ -715,6 +820,7 @@ def build_tasks_router(db: Database) -> APIRouter:
                 requested_by=body.requested_by,
                 parent_task_id=body.parent_task_id,
                 title=body.title,
+                prompt=body.prompt,
                 thread_root_id=body.thread_root_id,
                 allowed_tools=body.allowed_tools,
                 source_artifact_ids=body.source_artifact_ids,
@@ -722,6 +828,33 @@ def build_tasks_router(db: Database) -> APIRouter:
                 check_answer=body.check_answer,
                 can_ask=body.can_ask,
             )
+
+    @router.post("/v1/tasks/{task_id}/steer:screen")
+    def screen_steer(task_id: str, body: SteerScreenIn, _=AppCaller) -> dict:
+        """Screen live steer/follow-up text against room DLP & admission rules and taint read_log (P2-H3)."""
+        from .content_guard import classify_and_check_room_content, space_admission_labels
+
+        with db.tx() as conn:
+            task = _task(conn, task_id)
+            if task["status"] != "running":
+                raise HTTPException(409, f"cannot steer task in status {task['status']}")
+            space, _min_ep, _mine = room_scope(
+                conn, task["space_id"], body.author, not_member_status=403, not_member_detail="not a member"
+            )
+            labels = classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=body.author,
+                texts=[body.text],
+                epoch=int(task["epoch"]),
+                enforce_actor=True,
+                enforce_epoch=True,
+                include_space_admission=True,
+            )
+            taint = sorted(set(labels) | set(space_admission_labels(conn, space)))
+            if taint:
+                log_reads(conn, task, "steer", [("steer", taint, {})])
+            return {"allowed": True, "label_ids": taint}
 
 
     @router.get("/v1/tasks/{task_id}", response_model=TaskRecord)
@@ -990,17 +1123,56 @@ def build_tasks_router(db: Database) -> APIRouter:
         """Data servers (and external MCP connectors) report reads: label high-water mark, taint, and citation evidence."""
         with db.tx() as conn:
             task = _task(conn, task_id)
+            cc = conn.execute(
+                "select enabled, auth_type, label_groups, is_public_data from connector_config where server_id = %s",
+                (body.server,),
+            ).fetchone()
+            is_custom_server = body.server not in _INTERNAL_READ_SERVERS
+            if is_custom_server:
+                # P2-M12 & P2-C4: Fail closed if connector was deleted/disabled mid-run OR lacks explicit classification!
+                if not cc or not cc.get("enabled"):
+                    raise HTTPException(403, "connector is no longer available")
+                if cc.get("auth_type") != "user_oauth":
+                    if not cc.get("label_groups") and not cc.get("is_public_data"):
+                        raise HTTPException(403, "connector data classification is required")
+            connector_lids: list[int] = []
+            if cc and cc.get("label_groups"):
+                connector_lids.append(int(intern_label(conn, Label.of(all_of=sorted(cc["label_groups"])))))
+            if cc and cc.get("auth_type") == "user_oauth":
+                sp_row = conn.execute("select kind from space where space_id = %s", (task["space_id"],)).fetchone()
+                if sp_row and sp_row["kind"] == "division":
+                    raise HTTPException(403, "per-user OAuth connectors cannot be used in division spaces")
+                if sp_row and sp_row["kind"] in ("personal", "private"):
+                    ep = epoch_info(conn, task["space_id"], int(task["epoch"]))
+                    parts = sorted(set(ep["participants"])) if (ep and ep.get("participants")) else [task["requested_by"]]
+                    user_groups = [f"user:{p}" for p in parts if not str(p).startswith("svc:")]
+                    if user_groups:
+                        connector_lids.append(int(intern_label(conn, Label.of(any_of=user_groups))))
             public_lid: int | None = None
             rows_to_insert = []
             for i in body.items:
-                lid = i.label_id
-                if lid is None:
+                ev_json = _cap_evidence(i.evidence)
+                lids_for_item: list[int] = []
+                if i.label_id is not None:
+                    lids_for_item.append(int(i.label_id))
+                for clid in connector_lids:
+                    if clid not in lids_for_item:
+                        lids_for_item.append(clid)
+                if not lids_for_item:
                     if public_lid is None:
                         public_lid = intern_label(conn, Label())
-                    lid = public_lid
-                rows_to_insert.append(
-                    (task_id, task["root_task_id"], lid, body.server, i.object_ref, _cap_evidence(i.evidence))
-                )
+                    lids_for_item.append(public_lid)
+                for idx, lid in enumerate(lids_for_item):
+                    rows_to_insert.append(
+                        (
+                            task_id,
+                            task["root_task_id"],
+                            lid,
+                            body.server,
+                            i.object_ref,
+                            ev_json if idx == 0 else "{}",
+                        )
+                    )
             with conn.cursor() as cur:
                 cur.executemany(
                     "insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence) values (%s, %s, %s, %s, %s, %s)",
@@ -1017,7 +1189,7 @@ def build_tasks_router(db: Database) -> APIRouter:
                 """select exists (
                      select 1 from read_log
                      where root_task_id = %s
-                       and (server not in ('memory', 'history') or coalesce((evidence->>'untrusted')::boolean, false) = true)
+                       and (server not in ('memory', 'history', 'prompt') or coalesce((evidence->>'untrusted')::boolean, false) = true)
                    ) as tainted""",
                 (task["root_task_id"],),
             ).fetchone()
@@ -1076,6 +1248,33 @@ def build_tasks_router(db: Database) -> APIRouter:
                     409, {"error": "task_not_deliverable", "reason": "task was cancelled or revoked"}
                 )
             label_ids = _context_label_set(conn, task)
+            # P1-C3: Union prompt message labels, deal-room admission labels, and any DLP-matched labels on the answer
+            # itself into read_log and label_ids BEFORE delivery flow checks!
+            from .content_guard import classify_and_check_room_content, extract_text_values, space_admission_labels
+
+            include_priv_adm = space["kind"] == "private" and bool(space.get("admission"))
+            delivery_extra: set[int] = set(space_admission_labels(conn, space)) if include_priv_adm else set()
+            for pm in conn.execute(
+                "select label_ids from message where task_id = %s and kind = 'task'", (task_id,)
+            ).fetchall():
+                delivery_extra |= {int(x) for x in (pm.get("label_ids") or [])}
+            if not payload.failed:
+                dlp_lids = classify_and_check_room_content(
+                    conn,
+                    space=space,
+                    actor=None,
+                    texts=extract_text_values(payload.body),
+                    existing_label_ids=set(label_ids) | delivery_extra,
+                    epoch=int(task["epoch"]),
+                    enforce_actor=False,
+                    enforce_epoch=False,
+                    include_space_admission=include_priv_adm,
+                )
+                delivery_extra |= set(dlp_lids)
+            missing_lids = sorted(delivery_extra - set(label_ids))
+            if missing_lids:
+                log_reads(conn, task, "prompt", [("delivery", missing_lids, {})])
+                label_ids = sorted(set(label_ids) | set(missing_lids))
             eff_epoch, eff_labels, tr_id = effective_thread_visibility(
                 conn, space, epoch=int(task["epoch"]), label_ids=label_ids, task=root
             )

@@ -58,17 +58,32 @@ def _separate(conn, a: str, b: str) -> list[dict]:
     spaces = conn.execute(
         """select s.* from space s
            where s.kind <> 'personal' and (
-             select count(distinct lower(p.barrier)) from space_member m join principal p using (principal_id)
-             where m.space_id = s.space_id and lower(p.barrier) in (%s, %s)) = 2
+             select count(distinct side) from (
+               select lower(btrim(pb.barrier)) as side
+               from space_member m join principal_barrier pb using (principal_id)
+               where m.space_id = s.space_id and lower(btrim(pb.barrier)) in (%s, %s)
+               union
+               select lower(btrim(p.barrier)) as side
+               from space_member m join principal p using (principal_id)
+               where m.space_id = s.space_id and p.barrier is not null and lower(btrim(p.barrier)) in (%s, %s)
+             ) u
+           ) = 2
            order by s.space_id for update of s""",
-        (a, b),
+        (a, b, a, b),
     ).fetchall()
     changed: list[dict] = []
     for space in spaces:
         rows = conn.execute(
-            """select m.principal_id, lower(p.barrier) as side from space_member m join principal p using (principal_id)
-               where m.space_id = %s and lower(p.barrier) in (%s, %s) order by m.principal_id""",
-            (space["space_id"], a, b),
+            """select distinct m.principal_id, side from (
+                 select m.principal_id, lower(btrim(pb.barrier)) as side
+                 from space_member m join principal_barrier pb using (principal_id)
+                 where m.space_id = %s and lower(btrim(pb.barrier)) in (%s, %s)
+                 union
+                 select m.principal_id, lower(btrim(p.barrier)) as side
+                 from space_member m join principal p using (principal_id)
+                 where m.space_id = %s and p.barrier is not null and lower(btrim(p.barrier)) in (%s, %s)
+               ) m order by m.principal_id""",
+            (space["space_id"], a, b, space["space_id"], a, b),
         ).fetchall()
         sides = {side: [r["principal_id"] for r in rows if r["side"] == side] for side in (a, b)}
         stays = next((side for side, who in sides.items() if space["created_by"] in who), None)
@@ -317,28 +332,28 @@ def build_compliance_router(db: Database) -> APIRouter:
                     (wc["space_id"], wc["principal_id"]),
                 ).fetchone()
                 if space and not already:
+                    from conclave_policy import barriers_of, space_member_barriers
+
+                    from .epochs import settle_entitlements
+
+                    # B3: Settle entitlements BEFORE reading principal/groups/barriers so concurrent revocations cannot race!
+                    settle_entitlements(conn, [wc["principal_id"]])
                     person = conn.execute(
                         "select * from principal where principal_id = %s", (wc["principal_id"],)
                     ).fetchone()
                     if not person or person.get("is_service") or not person.get("active", True):
                         return updated
-                    barriers = [
-                        r["barrier"]
-                        for r in conn.execute(
-                            "select p.barrier from space_member m join principal p using (principal_id) where m.space_id = %s",
-                            (space["space_id"],),
-                        ).fetchall()
-                        if r["barrier"]
-                    ]
-                    qualifies = (
-                        meets_admission(groups_of(conn, wc["principal_id"]), space["admission"])
-                        if space["kind"] == "division"
-                        else True
-                    )
+                    person_b = {**dict(person), "barriers": barriers_of(conn, wc["principal_id"])}
+                    barriers = space_member_barriers(conn, space["space_id"])
+                    admission = space.get("admission") or []
+                    if space["kind"] == "division":
+                        qualifies = meets_admission(groups_of(conn, wc["principal_id"]), admission)
+                    else:
+                        qualifies = (not admission) or meets_admission(groups_of(conn, wc["principal_id"]), admission)
                     from .config_common import barrier_conflicts
 
                     if authorize_join(
-                        person,
+                        person_b,
                         space,
                         barriers,
                         qualifies,
@@ -405,7 +420,7 @@ def build_compliance_router(db: Database) -> APIRouter:
             """
             select distinct g.group_id
             from label l
-            cross join lateral unnest(l.all_of || l.any_of) as gid
+            cross join lateral unnest(l.all_of || l.any_of || l.none_of) as gid
             join acg_group g on g.group_id = gid
             where l.label_id = any(%s) and g.allow_release = false
             order by g.group_id
@@ -493,7 +508,7 @@ def build_compliance_router(db: Database) -> APIRouter:
                 for r in rows:
                     if r["original_label_ids"]:
                         r["label_details"] = conn.execute(
-                            "select label_id, all_of, any_of from label where label_id = any(%s) order by label_id",
+                            "select label_id, all_of, any_of, none_of from label where label_id = any(%s) order by label_id",
                             (r["original_label_ids"],),
                         ).fetchall()
                     else:
@@ -781,9 +796,13 @@ def build_compliance_router(db: Database) -> APIRouter:
             label_map: dict[int, dict] = {}
             if comp_view and target_labels:
                 for lr in conn.execute(
-                    "select label_id, all_of, any_of from label where label_id = any(%s)", (target_labels,)
+                    "select label_id, all_of, any_of, none_of from label where label_id = any(%s)", (target_labels,)
                 ).fetchall():
-                    label_map[lr["label_id"]] = {"all_of": lr["all_of"], "any_of": lr["any_of"]}
+                    label_map[lr["label_id"]] = {
+                        "all_of": lr["all_of"],
+                        "any_of": lr["any_of"],
+                        "none_of": lr["none_of"],
+                    }
 
             if root_task_id:
                 tasks = conn.execute(
@@ -833,9 +852,13 @@ def build_compliance_router(db: Database) -> APIRouter:
                     all_lids = sorted({r["label_id"] for r in reads})
                     if all_lids:
                         for lr in conn.execute(
-                            "select label_id, all_of, any_of from label where label_id = any(%s)", (all_lids,)
+                            "select label_id, all_of, any_of, none_of from label where label_id = any(%s)", (all_lids,)
                         ).fetchall():
-                            label_map[lr["label_id"]] = {"all_of": lr["all_of"], "any_of": lr["any_of"]}
+                            label_map[lr["label_id"]] = {
+                                "all_of": lr["all_of"],
+                                "any_of": lr["any_of"],
+                                "none_of": lr["none_of"],
+                            }
                 for r in reads:
                     if not comp_view and r["label_id"] not in mine:
                         continue
@@ -1051,7 +1074,19 @@ def build_compliance_router(db: Database) -> APIRouter:
                 (a, b, body.description.strip(), body.actor),
             ).fetchone()
             changed = _separate(conn, a, b)
-        return {**row, "spaces_changed": changed}
+            # M4: Report any principals who currently hold both conflicting barriers so compliance can remediate them.
+            holders = [
+                r["principal_id"]
+                for r in conn.execute(
+                    """select principal_id from principal_barrier
+                       where lower(btrim(barrier)) in (%s, %s)
+                       group by principal_id
+                       having count(distinct lower(btrim(barrier))) >= 2
+                       order by principal_id""",
+                    (a, b),
+                ).fetchall()
+            ]
+        return {**row, "spaces_changed": changed, "conflicting_principals": holders}
 
     @router.delete("/v1/barriers/conflicts")
     def delete_barrier_conflict(actor: str, barrier_a: str, barrier_b: str, _=EdgeOrCoreCaller) -> dict:

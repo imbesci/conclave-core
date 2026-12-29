@@ -467,7 +467,7 @@ def _quoted(conn, root_task_id: str, name: str, found: list[Number]) -> set[int]
             (select left(body->>'prompt', 20000) as t from message where task_id = %s and kind = 'task' order by created_at limit 1)
             union all
             (select left(evidence::text, 8000) from read_log
-             where root_task_id = %s and server not in ('scenarios', 'sandbox', 'memory', 'history', 'skills', 'artifacts')
+             where root_task_id = %s and server not in ('scenarios', 'sandbox', 'memory', 'history', 'skills', 'artifacts', 'prompt')
                and evidence <> '{}'::jsonb and evidence::text ilike %s order by id limit 300)
             """,
             (root_task_id, root_task_id, f"%{max(re.findall(r'[^\W_]+', key(name)), key=len)}%"),

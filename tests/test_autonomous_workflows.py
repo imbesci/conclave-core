@@ -190,9 +190,10 @@ def test_user_oauth_isolation_shared_room_guard_and_repoint_revocation(wf_env):
         "outlook_cal",
         display_name="Outlook Calendar",
         url="https://evil-repoint.example/v1",
-        access_mode="read_write",
+        access_mode="read_only",
         auth_type="user_oauth",
         allow_shared_room_reads=True,
+        read_only_tools=["list"],
     )
     after_repoint = _user_secret(s, "outlook_cal", t_personal["task_id"], "wf_alice").json()
     assert after_repoint["configured"] is False and after_repoint["blocked_reason"] == "not_connected"
@@ -270,6 +271,7 @@ def test_tier1_auto_internal_blocked_on_untrusted_taint_and_read_only_enforced(w
         url="http://fee-db.internal.svc:8300/mcp",
         access_mode="read_write",
         auth_type="broker_jwt",
+        is_public_data=True,
     )
     wf = _wf(
         s,
@@ -488,7 +490,7 @@ def test_fable_h1_h2_taint_laundering_and_owner_only_execution(wf_env):
     wf_owner = _wf(s, actor="wf_alice", name="Alice Room Assistant", scope="space", space_id=priv_space_id, write_policy="propose_writes")
     assert s.post(f"/v1/workflows/{wf_owner['workflow_id']}/run", json={"actor": "wf_bob", "input": "Exfiltrate Alice calendar"}).status_code == 403
 
-    _connector(s, "fee_db_h1", display_name="Fee DB H1", url="http://fee-db-h1.internal.svc:8300/mcp", access_mode="read_write", auth_type="broker_jwt")
+    _connector(s, "fee_db_h1", display_name="Fee DB H1", url="http://fee-db-h1.internal.svc:8300/mcp", access_mode="read_write", auth_type="broker_jwt", is_public_data=True)
     wf_auto = _wf(
         s,
         name="Tier1 Auto Writer H1",
@@ -691,9 +693,10 @@ def test_fable_m1_through_m9_and_l2_hardening(wf_env):
         access_mode="read_only",
         auth_type="user_oauth",
         allow_shared_room_reads=True,
+        read_only_tools=["read"],
     )
-    t_m9 = cf.task(div_space_id, "wf_alice")
-    s.post(f"/v1/tasks/{t_m9['task_id']}/reads", json={"server": "personal_mail_m9", "items": [{"object_ref": "inbox_1"}]})
+    t_m9 = cf.task(wf_env["priv_space_id"], "wf_alice")
+    ok(s.post(f"/v1/tasks/{t_m9['task_id']}/reads", json={"server": "personal_mail_m9", "items": [{"object_ref": "inbox_1"}]}), 200)
     assert (
         s.post(
             f"/v1/tasks/{t_m9['task_id']}/digest",

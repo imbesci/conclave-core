@@ -13,16 +13,22 @@ How a file's text is read and stored is in ``file_text``; how agents search and 
 
 from __future__ import annotations
 
-import itertools
 import json
 from typing import Any, Literal
 
-from conclave_labels import Label, label_set_readable
-from conclave_policy import intern_label, viewer_permitted
+from conclave_labels import label_set_readable
+from conclave_policy import viewer_permitted
 from conclave_service import EdgeOrCoreCaller, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from .content_guard import (
+    _intern_label,
+    chunk_texts_for_hash,
+    classify_and_check_room_content,
+    normalized_text_sha256,
+    space_admission_labels,
+)
 from .file_text import (
     MAX_FILE_BYTES,
     MAX_INLINE_SECTIONS,
@@ -39,48 +45,9 @@ MAX_FILES_LISTED = 200
 MAX_KNOWN_HASHES = 1_000
 
 
-def _intern_label(conn, all_of: list[str], any_of: list[str]) -> int:
-    return int(intern_label(conn, Label.of(all_of, any_of)))
-
-
 def _division_upload_labels(conn, space: dict) -> list[int]:
-    """Attach the division's declared admission label(s) to files uploaded into a division space.
-
-    Converts DNF admission (e.g. ``[[A], [B, C]]``) into equivalent conjunctive labels (``any_of=[A,B]`` AND
-    ``any_of=[A,C]``) so every member who satisfies any admission alternative can read the upload and no outsider can.
-    """
-    if space["kind"] != "division":
-        return []
-    admission = [sorted(set(alt)) for alt in (space.get("admission") or []) if isinstance(alt, list) and alt]
-    if not admission:
-        return []
-    if len(admission) == 1:
-        return [_intern_label(conn, admission[0], [])]
-    if all(len(alt) == 1 for alt in admission):
-        return [_intern_label(conn, [], [alt[0] for alt in admission])]
-    # Exact DNF -> CNF conversion via Cartesian product when compact (<= 16 clauses).
-    prod_size = 1
-    for alt in admission:
-        prod_size *= len(alt)
-    if prod_size <= 16:
-        clauses: list[tuple[str, ...]] = []
-        seen: set[tuple[str, ...]] = set()
-        for combo in itertools.product(*admission):
-            clause = tuple(sorted(set(combo)))
-            if clause not in seen:
-                seen.add(clause)
-                clauses.append(clause)
-        # Drop any clause that is a strict superset of another (absorption law).
-        minimal = [c for c in clauses if not any(set(other) < set(c) for other in clauses)]
-        return [_intern_label(conn, [], list(c)) for c in minimal]
-    # Fallback for very large DNF: common intersection if non-empty, else union any_of (never empty).
-    common = set(admission[0])
-    for alt in admission[1:]:
-        common &= set(alt)
-    if common:
-        return [_intern_label(conn, sorted(common), [])]
-    union_groups = sorted({g for alt in admission for g in alt})
-    return [_intern_label(conn, [], union_groups)]
+    """Attach declared admission label(s) to uploads in division spaces and deal-bound private rooms."""
+    return space_admission_labels(conn, space)
 
 
 def _escape_ilike(val: str) -> str:
@@ -112,6 +79,9 @@ class SpaceUploadIn(BaseModel):
     skip_known: bool = False  # if the room already has this exact file, return that one instead of adding a copy
     post_message: bool = True
     caption: str | None = Field(default=None, max_length=2000)
+    label_groups: list[str] = Field(default_factory=list, max_length=50)
+    source_any_of_groups: list[str] = Field(default_factory=list, max_length=100)
+    sensitivity_labels: list[str] = Field(default_factory=list, max_length=50)
 
 
 class KnownFilesIn(BaseModel):
@@ -128,9 +98,11 @@ def known_files(conn, space: dict, viewer: str, sha256s: list[str]) -> dict[str,
     rows = conn.execute(
         """select a.artifact_id, a.name, a.label_ids, a.content_sha256 from artifact a left join file_text f using (artifact_id)
            where a.space_id = %s and a.content_sha256 = any(%s) and a.content_sha256 <> '' and a.epoch >= %s
-             and a.uploaded_by is not null and coalesce(f.state, 'ready') <> 'failed'
+             and a.uploaded_by is not null and a.deleted_at is null
+             and (a.classification_state = 'ready' or a.uploaded_by = %s)
+             and coalesce(f.state, 'ready') <> 'failed'
            order by a.created_at""",
-        (space["space_id"], sha256s, _room_file_min_epoch(conn, space)),
+        (space["space_id"], sha256s, _room_file_min_epoch(conn, space), viewer),
     ).fetchall()
     mine = viewer_permitted(conn, viewer) if rows else set()
     out: dict[str, dict] = {}
@@ -157,34 +129,122 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
             space, _min_epoch, _mine = room_scope(
                 conn, space_id, body.uploaded_by, not_member_status=403, not_member_detail="not a member"
             )
-            label_ids = _division_upload_labels(conn, space)
-            if label_ids and not label_set_readable(label_ids, viewer_permitted(conn, body.uploaded_by)):
-                raise HTTPException(403, "uploader lacks space label entitlements")
             from .artifacts_api import infer_mime_type, infer_render_mode
 
             sha = str(body.meta.get("raw_sha256") or "")
-            if body.skip_known and sha:
-                # Two copies of one file arriving together must not both be added.
+            # R3-3: Use canonical interleaved chunk text helper matching file_text & stored_files.
+            interleaved_chunks = chunk_texts_for_hash(body.chunks)
+            text_hash = normalized_text_sha256(interleaved_chunks)
+            prior_labels: set[int] = set()
+            prior_chunk_texts: list[str] = []
+            if sha:
+                # Two copies of one file arriving together must not race, and prior copies ANYWHERE in the firm
+                # (regardless of the uploader's current clearance, P2-N12) cannot have their labels stripped.
                 conn.execute("select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"{space_id}:{sha}",))
+                prior_rows = conn.execute(
+                    """select artifact_id, space_id, label_ids, meta from artifact
+                       where content_sha256 = %s and content_sha256 <> ''""",
+                    (sha,),
+                ).fetchall()
+                for pr in prior_rows:
+                    prior_labels |= set(pr["label_ids"] or [])
+                    pm = pr["meta"] if isinstance(pr["meta"], dict) else {}
+                    if pm.get("no_reshare") or pm.get("released"):
+                        msg = (
+                            "Compliance-released items cannot be re-uploaded into this room."
+                            if (pr["space_id"] == space_id or label_set_readable(pr["label_ids"] or [], _mine))
+                            else "This content is restricted and cannot be shared in this room."
+                        )
+                        raise HTTPException(403, msg)
+                if prior_rows and (body.text_pending or not body.chunks):
+                    crows = conn.execute(
+                        """select heading, text from space_file_chunk
+                           where artifact_id = any(%s) order by ord""",
+                        ([pr["artifact_id"] for pr in prior_rows],),
+                    ).fetchall()
+                    for cr in crows:
+                        if cr.get("heading"):
+                            prior_chunk_texts.append(cr["heading"])
+                        if cr.get("text"):
+                            prior_chunk_texts.append(cr["text"])
+            if text_hash:
+                prior_txt = conn.execute(
+                    """select space_id, label_ids, meta from artifact
+                       where text_sha256 = %s""",
+                    (text_hash,),
+                ).fetchall()
+                for pr in prior_txt:
+                    prior_labels |= set(pr["label_ids"] or [])
+                    pm = pr["meta"] if isinstance(pr["meta"], dict) else {}
+                    if pm.get("no_reshare") or pm.get("released"):
+                        msg = (
+                            "Compliance-released items cannot be re-uploaded into this room."
+                            if (pr["space_id"] == space_id or label_set_readable(pr["label_ids"] or [], _mine))
+                            else "This content is restricted and cannot be shared in this room."
+                        )
+                        raise HTTPException(403, msg)
+
+            meta_mips = body.meta.get("sensitivity_labels")
+            all_mips = [
+                *body.sensitivity_labels,
+                *(meta_mips if isinstance(meta_mips, list) else []),
+            ]
+            raw_sheets = body.meta.get("sheets")
+            sheet_names = [str(x) for x in raw_sheets if isinstance(x, str)] if isinstance(raw_sheets, list) else []
+            scan_texts = [
+                filename,
+                body.caption or "",
+                *sheet_names,
+                *interleaved_chunks,
+                *prior_chunk_texts,
+            ]
+            label_ids = classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=body.uploaded_by,
+                texts=scan_texts,
+                sensitivity_labels=all_mips,
+                explicit_groups=body.label_groups,
+                source_any_of_groups=body.source_any_of_groups,
+                existing_label_ids=prior_labels,
+                include_space_admission=True,
+            )
+            if body.skip_known and sha:
                 known = known_files(conn, space, body.uploaded_by, [sha]).get(sha)
                 if known:
+                    # P2-M7: Never discard newly supplied explicit/folder/MIP/DLP labels on a skip_known hit!
+                    if label_ids:
+                        conn.execute(
+                            """update artifact
+                                  set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1)
+                                where artifact_id = %s""",
+                            (label_ids, known["artifact_id"]),
+                        )
                     return {**known, "space_id": space_id, "already_here": True}
             artifact_id = new_id("art")
             epoch = int(space["current_epoch"])
             rmode = infer_render_mode(body.kind, filename)
             mime = infer_mime_type(rmode, filename)
+            # P2-H5 / P2-N6: Deferred uploads stay hidden until background DLP finishes; inline uploads whose text
+            # extraction yielded no_text, truncation, or unreadable pages are quarantined ('failed') as uploader-only.
+            incomplete_read = bool(
+                body.meta.get("no_text") or body.meta.get("truncated") or body.meta.get("unreadable_pages")
+            )
+            classification_state = "pending" if body.text_pending else ("failed" if incomplete_read else "ready")
             conn.execute("select set_config('conclave.actor', %s, true)", (body.uploaded_by,))
             conn.execute(
                 """
                 insert into artifact (
                     artifact_id, space_id, epoch, task_id, label_ids, uri, kind, name, size_bytes,
-                    uploaded_by, page_count, meta, series_id, version, title, mime_type, content_sha256, render_mode
+                    uploaded_by, page_count, meta, series_id, version, title, mime_type, content_sha256,
+                    render_mode, classification_state, text_sha256
                 )
-                values (%s, %s, %s, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s)
+                values (%s, %s, %s, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     artifact_id, space_id, epoch, label_ids, body.uri, body.kind, filename, body.size_bytes,
-                    body.uploaded_by, body.page_count, json.dumps(body.meta), artifact_id, filename, mime, sha, rmode,
+                    body.uploaded_by, body.page_count, json.dumps(body.meta), artifact_id, filename, mime, sha,
+                    rmode, classification_state, text_hash,
                 ),
             )
             state = store_text(
@@ -286,10 +346,12 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
             seen = """
                 from artifact a left join file_text f using (artifact_id)
                 where a.space_id = %(space)s and a.uploaded_by is not null and a.inline_content is null
+                  and a.deleted_at is null
+                  and (a.classification_state = 'ready' or a.uploaded_by = %(viewer)s)
                   and a.epoch >= %(floor)s and a.label_ids <@ %(readable)s::int[]
             """
             args = {
-                "space": space_id, "floor": floor, "readable": readable, "state": state, "limit": limit, "offset": offset,
+                "space": space_id, "viewer": viewer, "floor": floor, "readable": readable, "state": state, "limit": limit, "offset": offset,
                 "q": f"%{_escape_ilike(q.strip()[:200].replace(chr(0), ''))}%",
             }  # fmt: skip
             counts = {

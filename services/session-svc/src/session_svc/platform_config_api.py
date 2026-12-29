@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 import time
 from typing import Any, Literal
 from urllib.parse import urlparse, urlunparse
@@ -89,6 +90,7 @@ class PlatformConfigIn(BaseModel):
     max_concurrent_subagents: int | None = Field(default=None, ge=1, le=10)
     lead_thinking_level: ThinkingLevel | None = None
     subagent_thinking_level: ThinkingLevel | None = None
+    unrestricted_sensitivity_labels: list[str] | None = Field(default=None, max_length=100)
     base_version: int | None = None  # the version the form was filled from
 
 
@@ -103,6 +105,9 @@ class ConnectorIn(BaseModel):
     auth_type: Literal["broker_jwt", "bearer_secret", "user_oauth", "none"] | None = None
     oauth_config: dict[str, Any] = Field(default_factory=dict)
     allow_shared_room_reads: bool = False
+    label_groups: list[str] | None = Field(default=None, max_length=50)
+    is_public_data: bool | None = None
+    read_only_tools: list[str] | None = Field(default=None, max_length=200)
     enabled: bool = True
     rollout_scope: Literal["global", "divisions", "spaces"] = "global"
     allowed_divisions: list[str] = Field(default_factory=list)
@@ -445,12 +450,27 @@ def build_platform_config_router(db: Database) -> APIRouter:
                     else cur["max_concurrent_subagents"],
                     "lead_thinking_level": body.lead_thinking_level or cur["lead_thinking_level"],
                     "subagent_thinking_level": body.subagent_thinking_level or cur["subagent_thinking_level"],
+                    "unrestricted_sensitivity_labels": sorted(
+                        {s.strip() for s in body.unrestricted_sensitivity_labels if s and s.strip()}
+                    )
+                    if body.unrestricted_sensitivity_labels is not None
+                    else list(cur.get("unrestricted_sensitivity_labels") or []),
                 },
                 changed_by=body.actor,
                 reason=body.reason,
             )
             # Tightening platform default_label_mode to strict immediately rotates all open epochs.
             if new_mode == "strict" and cur["default_label_mode"] != "strict":
+                bad_priv = conn.execute(
+                    """select space_id from space
+                       where kind = 'private' and archived_at is null
+                         and jsonb_array_length(admission) > 1"""
+                ).fetchall()
+                if bad_priv:
+                    raise HTTPException(
+                        409,
+                        "cannot tighten platform to strict mode while private rooms with multiple admission alternatives exist",
+                    )
                 for sp in conn.execute("select * from space order by space_id for update").fetchall():
                     start_new_epoch(conn, sp, "revocation")
         return platform_settings_view(row)
@@ -549,9 +569,67 @@ def build_platform_config_router(db: Database) -> APIRouter:
             if not _is_internal_system_caller(caller, body.actor):
                 require_permission(conn, body.actor, "connectors.manage")
             prev = conn.execute(
-                "select url, auth_type from connector_config where server_id = %s for update",
+                """select url, auth_type, label_groups, is_public_data, read_only_tools
+                   from connector_config where server_id = %s for update""",
                 (sid,),
             ).fetchone()
+            # P2-C4: Preserve existing classification & read_only_tools when omitted on edit (e.g. toggling enabled).
+            if body.label_groups is not None:
+                clean_label_groups = sorted({g.strip() for g in body.label_groups if g and g.strip()})
+            else:
+                clean_label_groups = list(prev.get("label_groups") or []) if prev else []
+            if body.is_public_data is not None:
+                eff_is_public = bool(body.is_public_data)
+            else:
+                eff_is_public = bool(prev.get("is_public_data")) if prev else False
+            if body.read_only_tools is not None:
+                clean_ro_tools: list[str] = []
+                for raw_rt in body.read_only_tools:
+                    rt = raw_rt.strip()
+                    if not rt:
+                        continue
+                    if "*" in rt or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,120}", rt):
+                        raise HTTPException(400, f"invalid read_only_tools entry {raw_rt!r} (no wildcards)")
+                    leaf = rt.split(".", 1)[-1] if rt.startswith(f"{sid}.") else rt
+                    if "." in leaf:
+                        raise HTTPException(400, f"read_only_tools entry {raw_rt!r} must belong to {sid!r}")
+                    if leaf not in clean_ro_tools:
+                        clean_ro_tools.append(leaf)
+            else:
+                clean_ro_tools = list(prev.get("read_only_tools") or []) if prev else []
+
+            if clean_label_groups and eff_is_public:
+                raise HTTPException(400, "connector cannot set both label_groups and is_public_data=true")
+            # P2-C4 / P2-N11: Every non-OAuth custom connector (bearer_secret, broker_jwt, none) MUST declare
+            # either label_groups OR is_public_data=true — never silently treated as public!
+            if sid not in _BUILTIN_MCP_SERVERS and eff_auth_type != "user_oauth":
+                if not clean_label_groups and not eff_is_public:
+                    raise HTTPException(
+                        400,
+                        "custom non-OAuth connectors must set either label_groups or is_public_data=true",
+                    )
+            # P2-C1: Shared-room user_oauth connectors must be read_only with an explicit admin read_only_tools allowlist!
+            if eff_auth_type == "user_oauth" and body.allow_shared_room_reads:
+                if body.access_mode != "read_only":
+                    raise HTTPException(
+                        400,
+                        "user_oauth connectors with allow_shared_room_reads must use access_mode='read_only'",
+                    )
+                if not clean_ro_tools:
+                    raise HTTPException(
+                        400,
+                        "user_oauth connectors with allow_shared_room_reads require an explicit read_only_tools allowlist",
+                    )
+            if clean_label_groups:
+                known_g = {
+                    r["group_id"]
+                    for r in conn.execute(
+                        "select group_id from acg_group where group_id = any(%s)", (clean_label_groups,)
+                    ).fetchall()
+                }
+                missing_g = sorted(set(clean_label_groups) - known_g)
+                if missing_g:
+                    raise HTTPException(400, "unknown group in label_groups")
             # Prevent write-only secret exfiltration via URL repointing or auth_type switching (F5).
             if prev:
                 origin_changed = bool(prev.get("url")) and connector_url_origin(prev["url"]) != connector_url_origin(clean_url)
@@ -609,11 +687,11 @@ def build_platform_config_router(db: Database) -> APIRouter:
                 """
                 insert into connector_config (
                   server_id, display_name, url, description, instructions, access_mode, auth_type,
-                  oauth_config, allow_shared_room_reads,
+                  oauth_config, allow_shared_room_reads, label_groups, is_public_data, read_only_tools,
                   enabled, rollout_scope, allowed_divisions, allowed_spaces, replay_safe_tools,
                   timeout_seconds, catalog_version, updated_by
                 )
-                values (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, 1, %s)
+                values (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, %s)
                 on conflict (server_id) do update
                   set display_name = excluded.display_name,
                       url = excluded.url,
@@ -623,6 +701,9 @@ def build_platform_config_router(db: Database) -> APIRouter:
                       auth_type = excluded.auth_type,
                       oauth_config = excluded.oauth_config,
                       allow_shared_room_reads = excluded.allow_shared_room_reads,
+                      label_groups = excluded.label_groups,
+                      is_public_data = excluded.is_public_data,
+                      read_only_tools = excluded.read_only_tools,
                       enabled = excluded.enabled,
                       rollout_scope = excluded.rollout_scope,
                       allowed_divisions = excluded.allowed_divisions,
@@ -643,6 +724,9 @@ def build_platform_config_router(db: Database) -> APIRouter:
                     eff_auth_type,
                     json.dumps(clean_oauth),
                     bool(body.allow_shared_room_reads),
+                    clean_label_groups,
+                    eff_is_public,
+                    clean_ro_tools,
                     body.enabled,
                     body.rollout_scope,
                     body.allowed_divisions,

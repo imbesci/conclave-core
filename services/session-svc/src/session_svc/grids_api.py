@@ -127,9 +127,34 @@ def _no_nul(*values: str) -> None:
 
 # ------------------------------------------------------------------ building a grid
 def add_columns(conn, grid: dict, space: dict, reader: Reader, questions: list[Question], set_ids: list[str]) -> list[str]:
+    from .content_guard import classify_and_check_room_content, extract_text_values
+
     labels = sorted({*grid["label_ids"], *set_labels(conn, set_ids, reader)})
     if not readable_by_space(conn, space, labels):
         raise HTTPException(403, "Those questions come from a space whose members aren't all here, so they can't be used in this one.")
+    q_texts = [
+        t
+        for q in questions
+        for t in (
+            q.title,
+            q.question,
+            q.guidance,
+            *(q.options or []),
+            *(extract_text_values(q.flag_rule.model_dump()) if q.flag_rule else ()),
+        )
+    ]
+    labels = classify_and_check_room_content(
+        conn,
+        space=space,
+        actor=reader.principal_id,
+        texts=q_texts,
+        existing_label_ids=labels,
+        epoch=int(grid["epoch"]),
+        enforce_actor=True,
+        enforce_epoch=True,
+        enforce_epoch_on_existing=False,
+        include_space_admission=True,
+    )
     visible_n = len(columns_of(conn, grid["grid_id"], reader))
     if visible_n + len(questions) > MAX_COLUMNS:
         raise HTTPException(409, f"A grid can have up to {MAX_COLUMNS} questions.")
@@ -251,7 +276,21 @@ def make_grid(
     conn, space_id: str, person: str, title: str, questions: list[Question], *, artifact_ids: list[str],
     set_ids: list[str] | None = None, label_ids: list[int] | None = None,
 ) -> dict:  # fmt: skip
+    from .content_guard import classify_and_check_room_content
+
     space, reader, labels = grid_room(conn, space_id, person, label_ids or [])
+    labels = classify_and_check_room_content(
+        conn,
+        space=space,
+        actor=person,
+        texts=[title],
+        existing_label_ids=labels,
+        epoch=int(space["current_epoch"]),
+        enforce_actor=True,
+        enforce_epoch=True,
+        enforce_epoch_on_existing=False,
+        include_space_admission=True,
+    )
     act_as(conn, person)
     grid = conn.execute(
         """insert into grid (grid_id, space_id, epoch, label_ids, title, created_by)
@@ -342,10 +381,29 @@ def build_grids_router(db: Database) -> APIRouter:
 
     @router.patch("/v1/grids/{grid_id}")
     def rename_grid(grid_id: str, body: GridPatch, _=EdgeOrCoreCaller) -> dict:
+        from .content_guard import classify_and_check_room_content
+
         _no_nul(body.title)
         with db.tx() as conn:
-            grid, _space_row, _reader = open_grid(conn, grid_id, body.actor, lock=True)
-            conn.execute("update grid set title = %s where grid_id = %s", (body.title.strip(), grid_id))
+            grid, space_row, _reader = open_grid(conn, grid_id, body.actor, lock=True)
+            next_labels = classify_and_check_room_content(
+                conn,
+                space=space_row,
+                actor=body.actor,
+                texts=[body.title],
+                existing_label_ids=grid["label_ids"],
+                epoch=int(grid["epoch"]),
+                enforce_actor=True,
+                enforce_epoch=True,
+                enforce_epoch_on_existing=False,
+            )
+            conn.execute(
+                """update grid set title = %s,
+                          label_ids = (select coalesce(array_agg(distinct x order by x), '{}'::int[])
+                                       from unnest(grid.label_ids || %s::int[]) as x)
+                   where grid_id = %s""",
+                (body.title.strip(), next_labels, grid_id),
+            )
             _changed(conn, grid)
             return {"grid_id": grid_id, "title": body.title.strip()}
 
@@ -440,18 +498,39 @@ def build_grids_router(db: Database) -> APIRouter:
     @router.patch("/v1/grids/{grid_id}/columns/{column_id}")
     def edit_question(grid_id: str, column_id: str, body: ColumnPatch, _=EdgeOrCoreCaller) -> dict:
         """Change a question. Flags are worked out again at once; answers stay until someone asks it again."""
+        from .content_guard import classify_and_check_room_content, extract_text_values
+
         q = body.question
         with db.tx() as conn:
-            grid, _space_row, reader = open_grid(conn, grid_id, body.actor, lock=True)
+            grid, space_row, reader = open_grid(conn, grid_id, body.actor, lock=True)
             old = _column(conn, grid_id, column_id, reader)
             if (q.answer_type, q.unit) != (old["answer_type"], old["unit"]):
                 raise HTTPException(409, "The kind of answer and its unit can't be changed. Add a new question instead.")
+            col_labels = classify_and_check_room_content(
+                conn,
+                space=space_row,
+                actor=body.actor,
+                texts=[
+                    q.title,
+                    q.question,
+                    q.guidance,
+                    *(q.options or []),
+                    *(extract_text_values(q.flag_rule.model_dump()) if q.flag_rule else ()),
+                ],
+                existing_label_ids=old["label_ids"],
+                epoch=int(old["epoch"]),
+                enforce_actor=True,
+                enforce_epoch=True,
+                enforce_epoch_on_existing=False,
+            )
             column = conn.execute(
                 """update grid_column set title = %s, question = %s, options = %s, guidance = %s, flag_rule = %s,
+                          label_ids = (select coalesce(array_agg(distinct x order by x), '{}'::int[])
+                                       from unnest(grid_column.label_ids || %s::int[]) as x),
                           updated_by = %s, updated_at = now() where column_id = %s returning *""",
                 (
                     q.title, q.question, q.options, q.guidance, json.dumps(q.flag_rule.model_dump()) if q.flag_rule else None,
-                    body.actor, column_id,
+                    col_labels, body.actor, column_id,
                 ),
             ).fetchone()  # fmt: skip
             visible_rows = _visible_ids(conn, grid_id, reader, None)
@@ -624,10 +703,29 @@ def build_grids_router(db: Database) -> APIRouter:
             else:
                 said = Checked(theirs["stated"], theirs["value"], theirs["display"], evidence=theirs["evidence"],
                                agent_flag=theirs["agent_flag"], check_flag=theirs["check_flag"])  # fmt: skip
+            from .content_guard import classify_and_check_room_content
+
             record = {"correct": "correction", "confirm": "confirmation", "withdraw": "withdrawal"}[body.action]
+            cell_texts = [
+                body.reason,
+                body.source.quote if body.source else "",
+                *([body.value] if isinstance(body.value, str) else list(body.value)),
+            ]
+            ans_labels = classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=body.actor,
+                texts=cell_texts,
+                existing_label_ids=sorted({*row["label_ids"], *column["label_ids"], *grid["label_ids"]}),
+                epoch=int(space["current_epoch"]),
+                enforce_actor=True,
+                enforce_epoch=True,
+                enforce_epoch_on_existing=False,
+                include_space_admission=True,
+            )
             answer_id = add_answer(
                 conn, row=row, column=column, attempt=cell["attempt"], kind=record, checked=said, by=body.actor,
-                label_ids=sorted({*row["label_ids"], *column["label_ids"], *grid["label_ids"]}),
+                label_ids=ans_labels,
                 epoch=space["current_epoch"], reason=body.reason.strip(),
             )  # fmt: skip
             flag, why = _flag_now(column, {"kind": "agent" if body.action == "withdraw" else record, **vars(said)})

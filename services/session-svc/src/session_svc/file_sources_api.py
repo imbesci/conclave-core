@@ -206,6 +206,7 @@ def build_file_sources_router(db: Database) -> APIRouter:
                 "kind": row["kind"],
                 "name": row["name"],
                 "settings": row["settings"],
+                "allowed_groups": list(row["allowed_groups"] or []),
                 "client_secret": _open(f"file_source:{source_id}", load_secret(conn, "file_source", file_source_id=source_id)),
                 "token": _open(f"file_source:{source_id}:{viewer}", signed),
             }

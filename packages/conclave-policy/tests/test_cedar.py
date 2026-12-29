@@ -30,6 +30,31 @@ def test_division_space_requires_admission():
     assert authorize_join(ANA, space, [], meets_admission=True).allowed
 
 
+def test_deal_bound_private_room_requires_admission():
+    space = {"space_id": "deal_r1", "kind": "private", "barriers": []}
+    assert not authorize_join(ANA, space, [], meets_admission=False).allowed
+    assert authorize_join(ANA, space, [], meets_admission=True).allowed
+
+
+def test_multi_deal_barriers_enforce_all_held_barriers():
+    multi_a = {"principal_id": "ma", "barrier": "deal_a", "barriers": ["public", "deal_a"], "can_act": True}
+    conflicts = {("public", "private"), ("deal_a", "deal_b")}
+    assert not authorize_join(
+        multi_a, room(), member_barriers=["deal_b"], meets_admission=True, conflict_pairs=conflicts
+    ).allowed
+    assert authorize_join(
+        multi_a, room(), member_barriers=["deal_c"], meets_admission=True, conflict_pairs=conflicts
+    ).allowed
+    assert authorize_join(
+        multi_a,
+        room(),
+        member_barriers=["deal_b"],
+        meets_admission=True,
+        has_wall_crossing=True,
+        conflict_pairs=conflicts,
+    ).allowed
+
+
 def test_write_tools_need_a_person_who_can_act():
     assert authorize_tool(VIEWER, "store1.search")
     assert not authorize_tool(VIEWER, "actions.email_send")

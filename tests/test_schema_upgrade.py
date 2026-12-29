@@ -24,7 +24,7 @@ GONE = (
     "bridge_nonce", "chat_event_seen", "notification_unsubscribe", "chat_link_request", "file_source_pending",
     "bus_event",
 )  # fmt: skip
-NEW = ("encrypted_secret", "run_wake", "replay_guard", "ephemeral_token")
+NEW = ("encrypted_secret", "run_wake", "replay_guard", "ephemeral_token", "principal_barrier")
 # The other readers of `domain_event`, and what `_seed_bus` noted of the events before the migrations ran.
 READERS = ("notifications", "monitors", "verification", "launch-outcomes")
 BUS: dict = {}
@@ -77,7 +77,7 @@ def upgraded():
         before = conn.execute("select max(version) as v from platform_config").fetchone()["v"]
     _seed_bus(url)
     applied = apply_migrations(url)
-    assert [name[:4] for name in applied] == [f"{n:04d}" for n in range(51, 64)]
+    assert [name[:4] for name in applied] == [f"{n:04d}" for n in range(51, 66)]
     assert apply_migrations(url) == []
     with psycopg.connect(url, row_factory=dict_row) as conn:
         yield conn, before
@@ -88,7 +88,7 @@ def upgraded():
 def _seed(conn) -> None:
     x = conn.execute
     x("insert into acg_group (group_id, display_name) values ('up_g', 'Up')")
-    x("insert into principal (principal_id, display_name, is_compliance) values ('up_ann', 'Ann', true), ('up_bob', 'Bob', false)")
+    x("insert into principal (principal_id, display_name, barrier, is_compliance) values ('up_ann', 'Ann', 'private', true), ('up_bob', 'Bob', null, false)")
     x("insert into principal (principal_id, display_name, can_act, is_service) values ('up_svc', 'Svc', false, true)")
     x("insert into division (division_id, display_name) values ('up_div', 'Up division')")
 
@@ -311,7 +311,7 @@ SERVICE_MAY = {
 }  # fmt: skip
 
 
-def test_the_tables_are_gone_and_97_remain(upgraded):
+def test_the_tables_are_gone_and_98_remain(upgraded):
     conn, _ = upgraded
     tables = {
         r["table_name"]
@@ -320,7 +320,9 @@ def test_the_tables_are_gone_and_97_remain(upgraded):
                where table_schema = 'public' and table_type = 'BASE TABLE' and table_name <> 'schema_migration'"""
         ).fetchall()
     }
-    assert not tables & set(GONE) and set(NEW) <= tables and len(tables) == 97
+    assert not tables & set(GONE) and set(NEW) <= tables and len(tables) == 98
+    barriers = conn.execute("select principal_id, barrier from principal_barrier order by principal_id, barrier").fetchall()
+    assert barriers == [{"principal_id": "up_ann", "barrier": "private"}]
     views = [r["table_name"] for r in conn.execute("select table_name from information_schema.views where table_schema = 'public'").fetchall()]
     assert sorted(views) == ["principal_permission", "role_holder"]
     columns = {
@@ -631,7 +633,7 @@ def test_a_fresh_database_gets_the_same_tables(apps):
                    where table_schema = 'public' and table_type = 'BASE TABLE' and table_name <> 'schema_migration'"""
             ).fetchall()
         }
-        assert not tables & set(GONE) and set(NEW) <= tables and len(tables) == 97
+        assert not tables & set(GONE) and set(NEW) <= tables and len(tables) == 98
         views = [r["table_name"] for r in conn.execute("select table_name from information_schema.views where table_schema = 'public'").fetchall()]
         assert sorted(views) == ["principal_permission", "role_holder"]
         # No workflow has run yet: its dispatcher starts at the present, and the job that copied events has left no trace.

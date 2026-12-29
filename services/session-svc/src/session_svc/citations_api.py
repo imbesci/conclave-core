@@ -32,7 +32,7 @@ def _task_sources(conn, root_task_id: str) -> list[dict]:
             and object_ref is not null
             and object_ref <> ''
             and object_ref <> 'derived'
-            and server not in ('skills', 'history')
+            and server not in ('skills', 'history', 'prompt')
           order by server, object_ref, (evidence <> '{}'::jsonb) desc, id desc
         ) dedup
         order by (server = 'memory') asc, server asc, object_ref asc
@@ -179,6 +179,190 @@ def _load_citation_evidence(
             if isinstance(ev, dict) and ev:
                 evidence = dict(ev)
                 break
+
+        # P1-H2 / B4: Never reveal quoted evidence from ANY unpromoted (pre-join), deleted, or unclassified
+        # room source (files/artifacts, chunks, memories, messages, grids, monitors, or cross-room conclave citations)!
+        if not allow_comp_override:
+            from .viewer_access import message_visible_in_scope
+
+            src_space_id = space_id
+            src_space = space
+            src_min_epoch = min_epoch
+            ev_from_space = evidence.get("from_space")
+            if isinstance(ev_from_space, str) and ev_from_space.strip() and ev_from_space.strip() != space_id:
+                src_space_id = ev_from_space.strip()
+                src_space = conn.execute("select * from space where space_id = %s", (src_space_id,)).fetchone()
+                if not src_space:
+                    raise HTTPException(404, "citation not found")
+                src_mem = conn.execute(
+                    "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+                    (src_space_id, viewer),
+                ).fetchone()
+                if not src_mem:
+                    raise HTTPException(404, "citation not found")
+                src_min_epoch = int(src_mem["joined_epoch"]) if src_space["kind"] == "private" else 0
+
+            _IN_ROOM_SERVERS = frozenset(
+                {"room_files", "memory", "grids", "conclave", "history", "artifacts", "diagrams", "scenarios", "monitors"}
+            )
+            base_ref = (ref or "").split("#", 1)[0].split(":", 1)[0].strip()
+            referenced_art_ids: set[str] = set()
+            referenced_chunk_ids: set[str] = set()
+            referenced_mem_ids: set[str] = set()
+            referenced_msg_ids: set[str] = set()
+            referenced_grid_ids: set[str] = set()
+            referenced_mon_ids: set[str] = set()
+
+            if srv in ("room_files", "artifacts", "diagrams", "scenarios") and base_ref:
+                if base_ref.startswith("chk_"):
+                    referenced_chunk_ids.add(base_ref)
+                else:
+                    referenced_art_ids.add(base_ref)
+            elif srv in _IN_ROOM_SERVERS and base_ref.startswith("art_"):
+                referenced_art_ids.add(base_ref)
+            elif srv in _IN_ROOM_SERVERS and base_ref.startswith("chk_"):
+                referenced_chunk_ids.add(base_ref)
+            if srv == "memory" and base_ref:
+                referenced_mem_ids.add(base_ref)
+            elif srv in _IN_ROOM_SERVERS and base_ref.startswith("mem_"):
+                referenced_mem_ids.add(base_ref)
+            if srv == "grids" and base_ref:
+                referenced_grid_ids.add(base_ref)
+            elif srv in _IN_ROOM_SERVERS and base_ref.startswith("grd_"):
+                referenced_grid_ids.add(base_ref)
+            if srv in _IN_ROOM_SERVERS and base_ref.startswith("msg_"):
+                referenced_msg_ids.add(base_ref)
+            if srv in _IN_ROOM_SERVERS and base_ref.startswith("mon_"):
+                referenced_mon_ids.add(base_ref)
+
+            ev_buckets: list[tuple[str, set[str]]] = [
+                ("artifact_id", referenced_art_ids),
+                ("memory_id", referenced_mem_ids),
+                ("message_id", referenced_msg_ids),
+                ("grid_id", referenced_grid_ids),
+                ("monitor_id", referenced_mon_ids),
+            ]
+            # Only resolve chunk_id against room-local space_file_chunk for in-room servers (not external `docs` store!).
+            if srv in _IN_ROOM_SERVERS:
+                ev_buckets.append(("chunk_id", referenced_chunk_ids))
+            for key, bucket in ev_buckets:
+                val = evidence.get(key)
+                if isinstance(val, str) and val.strip():
+                    bucket.add(val.strip())
+
+            # For server='conclave' / 'history', extract any room object IDs from compound refs.
+            if srv in ("conclave", "history"):
+                for part in (ref or "").replace(":", " ").replace("/", " ").replace("#", " ").split():
+                    if part.startswith("art_"):
+                        referenced_art_ids.add(part)
+                    elif part.startswith("chk_"):
+                        referenced_chunk_ids.add(part)
+                    elif part.startswith("mem_"):
+                        referenced_mem_ids.add(part)
+                    elif part.startswith("msg_"):
+                        referenced_msg_ids.add(part)
+                    elif part.startswith("grd_"):
+                        referenced_grid_ids.add(part)
+                    elif part.startswith("mon_"):
+                        referenced_mon_ids.add(part)
+
+            if referenced_chunk_ids:
+                chk_rows = conn.execute(
+                    "select chunk_id, artifact_id from space_file_chunk where chunk_id = any(%s)",
+                    (sorted(referenced_chunk_ids),),
+                ).fetchall()
+                by_cid = {c["chunk_id"]: c["artifact_id"] for c in chk_rows}
+                for cid in referenced_chunk_ids:
+                    if cid not in by_cid:
+                        raise HTTPException(404, "citation not found")
+                    referenced_art_ids.add(by_cid[cid])
+
+            if referenced_art_ids:
+                src_arts = conn.execute(
+                    """select artifact_id, epoch, label_ids, deleted_at, classification_state, uploaded_by
+                       from artifact where artifact_id = any(%s) and space_id = %s""",
+                    (sorted(referenced_art_ids), src_space_id),
+                ).fetchall()
+                by_aid = {a["artifact_id"]: a for a in src_arts}
+                for aid in referenced_art_ids:
+                    a = by_aid.get(aid)
+                    if not a or a.get("deleted_at") is not None:
+                        raise HTTPException(404, "citation not found")
+                    if (a.get("classification_state") or "ready") != "ready" and a.get("uploaded_by") != viewer:
+                        raise HTTPException(404, "citation not found")
+                    if int(a["epoch"]) < src_min_epoch or not label_set_readable(a["label_ids"], mine):
+                        raise HTTPException(404, "citation not found")
+
+            if referenced_mem_ids:
+                src_mems = conn.execute(
+                    "select memory_id, epoch, label_ids from memory where memory_id = any(%s) and space_id = %s",
+                    (sorted(referenced_mem_ids), src_space_id),
+                ).fetchall()
+                by_mid = {m["memory_id"]: m for m in src_mems}
+                for mid in referenced_mem_ids:
+                    m = by_mid.get(mid)
+                    if not m or int(m["epoch"]) < src_min_epoch or not label_set_readable(m["label_ids"], mine):
+                        raise HTTPException(404, "citation not found")
+
+            src_task_ep_row = conn.execute(
+                "select epoch from task where task_id = %s", (root_task_id,)
+            ).fetchone()
+            src_task_ep = int(src_task_ep_row["epoch"]) if src_task_ep_row else 0
+
+            # R3-H2: Sandbox Python cell evidence (stdout/code/inputs) from a pre-join task may contain
+            # text from pre-join room files and carries no artifact_id — block when task predates viewer join!
+            if srv == "sandbox" and min_epoch > 0 and src_task_ep < min_epoch:
+                raise HTTPException(404, "citation not found")
+
+            # R3-M-c: Grid citations snapshot answers at read time, including rows later deleted before promotion —
+            # block ANY grid citation from a task that predates the viewer's join epoch!
+            if srv == "grids" and src_min_epoch > 0 and src_task_ep < src_min_epoch:
+                raise HTTPException(404, "citation not found")
+
+            if referenced_grid_ids:
+                src_grids = conn.execute(
+                    "select grid_id, epoch, label_ids from grid where grid_id = any(%s) and space_id = %s",
+                    (sorted(referenced_grid_ids), src_space_id),
+                ).fetchall()
+                by_gid = {g["grid_id"]: g for g in src_grids}
+                for gid in referenced_grid_ids:
+                    g = by_gid.get(gid)
+                    if not g or int(g["epoch"]) < src_min_epoch or not label_set_readable(g["label_ids"], mine):
+                        raise HTTPException(404, "citation not found")
+                    if src_min_epoch > 0 and src_task_ep < src_min_epoch:
+                        raise HTTPException(404, "citation not found")
+
+            if referenced_msg_ids:
+                src_msgs = conn.execute(
+                    """select message_id, space_id, epoch, author, kind, body, label_ids, task_id, thread_root_id, created_at
+                       from message where message_id = any(%s) and space_id = %s""",
+                    (sorted(referenced_msg_ids), src_space_id),
+                ).fetchall()
+                by_msgid = {m["message_id"]: m for m in src_msgs}
+                for msgid in referenced_msg_ids:
+                    m = by_msgid.get(msgid)
+                    if not m or not message_visible_in_scope(conn, src_space, src_min_epoch, mine, m):
+                        raise HTTPException(404, "citation not found")
+
+            if referenced_mon_ids:
+                src_mons = conn.execute(
+                    "select monitor_id, epoch, label_ids from monitor where monitor_id = any(%s) and space_id = %s",
+                    (sorted(referenced_mon_ids), src_space_id),
+                ).fetchall()
+                by_mon = {m["monitor_id"]: m for m in src_mons}
+                for mon_id in referenced_mon_ids:
+                    m = by_mon.get(mon_id)
+                    if not m or int(m["epoch"]) < src_min_epoch or not label_set_readable(m["label_ids"], mine):
+                        raise HTTPException(404, "citation not found")
+
+            # Fail closed for any room-local server whose object_ref could not be resolved to a visible live object
+            # when the citation came from an earlier (pre-join) task epoch!
+            _IN_ROOM_SERVERS = frozenset({"room_files", "memory", "grids", "conclave", "history", "artifacts", "diagrams", "scenarios", "monitors"})
+            if srv in _IN_ROOM_SERVERS and not (
+                referenced_art_ids or referenced_mem_ids or referenced_grid_ids or referenced_msg_ids or referenced_mon_ids
+            ):
+                if src_task_ep < min_epoch:
+                    raise HTTPException(404, "citation not found")
 
         related_artifacts: list[dict[str, Any]] = []
         seen_art_ids: set[str] = set()

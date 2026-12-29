@@ -27,23 +27,57 @@ def barrier_conflicts(conn: psycopg.Connection) -> set[tuple[str, str]]:
     return pairs
 
 
+def barriers_of(conn: psycopg.Connection, principal_id: str) -> list[str]:
+    """All ethical-wall barrier classes held by ``principal_id`` (principal_barrier union principal.barrier)."""
+    rows = conn.execute(
+        """
+        select lower(btrim(barrier)) as b from principal_barrier where principal_id = %s and btrim(barrier) <> ''
+        union
+        select lower(btrim(barrier)) as b from principal
+        where principal_id = %s and barrier is not null and btrim(barrier) <> ''
+        """,
+        (principal_id, principal_id),
+    ).fetchall()
+    return sorted({str(r["b"]) for r in rows if r["b"]})
+
+
+def space_member_barriers(
+    conn: psycopg.Connection, space_id: str, *, exclude: str | None = None
+) -> list[str]:
+    """Distinct barrier classes held by members of ``space_id`` (optionally excluding one principal)."""
+    rows = conn.execute(
+        """
+        select distinct b from (
+          select lower(btrim(pb.barrier)) as b
+          from space_member m join principal_barrier pb using (principal_id)
+          where m.space_id = %s and (%s::text is null or m.principal_id <> %s) and btrim(pb.barrier) <> ''
+          union
+          select lower(btrim(p.barrier)) as b
+          from space_member m join principal p using (principal_id)
+          where m.space_id = %s and (%s::text is null or m.principal_id <> %s)
+            and p.barrier is not null and btrim(p.barrier) <> ''
+        ) x
+        order by b
+        """,
+        (space_id, exclude, exclude, space_id, exclude, exclude),
+    ).fetchall()
+    return [str(r["b"]) for r in rows if r["b"]]
+
+
 def may_stay(conn: psycopg.Connection, principal_id: str, space: dict, *, crossed: bool = False) -> bool:
     """Whether this member could join the space as it is now. ``crossed``: they hold an approved wall-crossing for it."""
     person = conn.execute("select * from principal where principal_id = %s", (principal_id,)).fetchone()
     if not person or not person.get("active", True):
         return False
-    others = [
-        r["barrier"]
-        for r in conn.execute(
-            """select p.barrier from space_member m join principal p using (principal_id)
-               where m.space_id = %s and m.principal_id <> %s""",
-            (space["space_id"], principal_id),
-        ).fetchall()
-        if r["barrier"]
-    ]
-    qualifies = space["kind"] != "division" or meets_admission(groups_of(conn, principal_id), space["admission"])
+    person_with_barriers = {**dict(person), "barriers": barriers_of(conn, principal_id)}
+    others = space_member_barriers(conn, space["space_id"], exclude=principal_id)
+    admission = space.get("admission") or []
+    if space.get("kind") == "division":
+        qualifies = meets_admission(groups_of(conn, principal_id), admission)
+    else:
+        qualifies = (not admission) or meets_admission(groups_of(conn, principal_id), admission)
     return authorize_join(
-        person, space, others, qualifies, has_wall_crossing=crossed, conflict_pairs=barrier_conflicts(conn)
+        person_with_barriers, space, others, qualifies, has_wall_crossing=crossed, conflict_pairs=barrier_conflicts(conn)
     ).allowed
 
 

@@ -148,6 +148,16 @@ def build_room_closing_router(db: Database) -> APIRouter:
             if space.get("held_at") is not None:
                 raise HTTPException(409, "this room is on legal hold, so it can't be reopened. Ask Compliance")
             if space.get("closed_by") is not None:
+                # R3-L-a: Enforce the same strict multi-alternative private room check on reopen as on creation (M3).
+                if space["kind"] == "private" and len(space.get("admission") or []) > 1:
+                    from conclave_labels import Mode
+                    from conclave_policy import effective_label_mode
+
+                    if effective_label_mode(conn, space) == Mode.STRICT:
+                        raise HTTPException(
+                            409,
+                            "cannot reopen a strict-mode private room with multiple admission alternatives",
+                        )
                 conn.execute("update space set archived_at = null, closed_by = null where space_id = %s", (space_id,))
                 name = _principal(conn, body.actor)["display_name"]
                 _event(conn, space_id, space["current_epoch"], f"{name} reopened this room.")

@@ -561,8 +561,13 @@ def _can_open_sources(conn, check: dict, viewer: str) -> bool:
     ).fetchone()
     if not mem:
         return False
-    if space["kind"] == "private" and check["epoch"] < mem["joined_epoch"]:
-        return False
+    if space["kind"] == "private":
+        if check["epoch"] < mem["joined_epoch"]:
+            return False
+        if check.get("root_task_id"):
+            rt = conn.execute("select epoch from task where task_id = %s", (check["root_task_id"],)).fetchone()
+            if rt and int(rt["epoch"]) < int(mem["joined_epoch"]):
+                return False
     from .viewer_access import check_calculators_readable
 
     return label_set_readable(check["label_ids"], viewer_permitted(conn, viewer)) and check_calculators_readable(

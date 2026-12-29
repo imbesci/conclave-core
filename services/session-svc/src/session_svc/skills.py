@@ -26,6 +26,12 @@ from pydantic import BaseModel, Field
 from .compliance import expire_wall_crossings, has_active_wall_crossing
 from .config_api import check_tool_policy_allowed
 from .config_common import barrier_conflicts
+from .content_guard import (
+    check_text_dlp_global,
+    classify_text_to_label_ids,
+    extract_text_values,
+    match_group_dlp_patterns,
+)
 from .helpers import act_as, made_for_whom
 from .permissions import can, permission_scopes, require_permission
 from .room_files import active_task, log_reads
@@ -98,17 +104,13 @@ def _viewer_divisions(conn, viewer: str, person: dict | None = None) -> set[str]
         qualifies = meets_admission(g, sp["admission"] or [])
         if not qualifies:
             continue
-        barriers = [
-            r["barrier"]
-            for r in conn.execute(
-                "select p.barrier from space_member m join principal p using (principal_id) where m.space_id = %s",
-                (sp["space_id"],),
-            ).fetchall()
-            if r["barrier"]
-        ]
+        from conclave_policy import barriers_of, space_member_barriers
+
+        barriers = space_member_barriers(conn, sp["space_id"])
         crossed = has_active_wall_crossing(conn, viewer, sp["space_id"])
+        person_b = {**dict(person), "barriers": barriers_of(conn, viewer)}
         if authorize_join(
-            person, sp, barriers, qualifies, has_wall_crossing=crossed, conflict_pairs=barrier_conflicts(conn)
+            person_b, sp, barriers, qualifies, has_wall_crossing=crossed, conflict_pairs=barrier_conflicts(conn)
         ).allowed:
             divs.add(sp["division_id"])
     return divs
@@ -332,12 +334,17 @@ def make_skill(conn, body: SkillCreateIn, *, label_ids: list[int] | None = None)
     person = _require_active(conn, body.actor)
     owner_id: str | None = None
     div_id: str | None = None
+    skill_texts = [clean_name, clean_desc, clean_instr, *tags, *extract_text_values(params_json)]
+    skill_lids = list(label_ids or [])
     if body.scope == "global":
         require_permission(conn, body.actor, "skills.manage")
+        check_text_dlp_global(conn, texts=skill_texts, actor=body.actor)
     elif body.scope == "division":
         if not body.division_id:
             raise HTTPException(400, "division_id is required for division skills")
-        div = conn.execute("select division_id from division where division_id = %s", (body.division_id,)).fetchone()
+        div = conn.execute(
+            "select division_id, group_ids from division where division_id = %s", (body.division_id,)
+        ).fetchone()
         if not div:
             raise HTTPException(404, "unknown division")
         if body.division_id not in _viewer_divisions(conn, body.actor, person):
@@ -349,9 +356,23 @@ def make_skill(conn, body: SkillCreateIn, *, label_ids: list[int] | None = None)
                 403,
                 f"slug '/{slug}' is reserved by a global skill; division_admin or platform_admin approval is required to override it",
             )
+        div_groups = set(div.get("group_ids") or [])
+        dlp_lids = classify_text_to_label_ids(conn, skill_texts)
+        if dlp_lids:
+            if not label_set_readable(dlp_lids, viewer_permitted(conn, body.actor)):
+                raise HTTPException(403, "This content is restricted and cannot be saved here.")
+            matched = match_group_dlp_patterns(conn, skill_texts)
+            if not (len(div_groups) == 1 and matched <= div_groups):
+                raise HTTPException(403, "This content is restricted and cannot be saved in this division.")
+            skill_lids = sorted(set(skill_lids) | set(dlp_lids))
         div_id = body.division_id
     else:
         owner_id = body.actor
+        dlp_lids = classify_text_to_label_ids(conn, skill_texts)
+        if dlp_lids:
+            if not label_set_readable(dlp_lids, viewer_permitted(conn, body.actor)):
+                raise HTTPException(403, "This content is restricted and cannot be saved here.")
+            skill_lids = sorted(set(skill_lids) | set(dlp_lids))
 
     act_as(conn, body.actor)
     try:
@@ -379,7 +400,7 @@ def make_skill(conn, body: SkillCreateIn, *, label_ids: list[int] | None = None)
                 body.enabled,
                 body.actor,
                 body.actor,
-                label_ids or [],
+                skill_lids,
             ),
         ).fetchone()
     except Exception as exc:
@@ -531,25 +552,47 @@ def build_skills_router(db, _space_fn) -> APIRouter:
                     raise HTTPException(400, "skill instructions cannot be blank")
             else:
                 instr = sk["instructions"]
-            params = (
-                json.dumps(_validate_params(body.parameters))
-                if body.parameters is not None
-                else json.dumps(sk["parameters"] or [])
-            )
+            params_obj = _validate_params(body.parameters) if body.parameters is not None else (sk["parameters"] or [])
+            params = json.dumps(params_obj)
             role = body.preferred_role if body.preferred_role is not None else sk["preferred_role"]
             kind = body.kind if body.kind is not None else sk["kind"]
             tags = _clean_tags(body.tags) if body.tags is not None else list(sk["tags"] or [])
             enabled = body.enabled if body.enabled is not None else bool(sk["enabled"])
+            skill_texts = [name, desc, instr, *tags, *extract_text_values(params_obj)]
+            extra_lids: list[int] = []
+            if sk["scope"] == "global":
+                check_text_dlp_global(conn, texts=skill_texts, actor=body.actor)
+            elif sk["scope"] == "division":
+                div = conn.execute(
+                    "select group_ids from division where division_id = %s", (sk["division_id"],)
+                ).fetchone()
+                div_groups = set((div or {}).get("group_ids") or [])
+                dlp_lids = classify_text_to_label_ids(conn, skill_texts)
+                if dlp_lids:
+                    if not label_set_readable(dlp_lids, viewer_permitted(conn, body.actor)):
+                        raise HTTPException(403, "This content is restricted and cannot be saved here.")
+                    matched = match_group_dlp_patterns(conn, skill_texts)
+                    if not (len(div_groups) == 1 and matched <= div_groups):
+                        raise HTTPException(403, "This content is restricted and cannot be saved in this division.")
+                    extra_lids = dlp_lids
+            else:
+                dlp_lids = classify_text_to_label_ids(conn, skill_texts)
+                if dlp_lids:
+                    if not label_set_readable(dlp_lids, viewer_permitted(conn, body.actor)):
+                        raise HTTPException(403, "This content is restricted and cannot be saved here.")
+                    extra_lids = dlp_lids
             conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))
             row = conn.execute(
                 """
                 update skill
                 set name = %s, description = %s, instructions = %s, parameters = %s,
-                    preferred_role = %s, kind = %s, tags = %s, enabled = %s, updated_by = %s, updated_at = now()
+                    preferred_role = %s, kind = %s, tags = %s, enabled = %s, updated_by = %s, updated_at = now(),
+                    label_ids = (select coalesce(array_agg(distinct x order by x), '{}'::int[])
+                                 from unnest(skill.label_ids || %s::int[]) as x)
                 where skill_id = %s
                 returning *
                 """,
-                (name, desc, instr, params, role, kind, tags, enabled, body.actor, skill_id),
+                (name, desc, instr, params, role, kind, tags, enabled, body.actor, extra_lids, skill_id),
             ).fetchone()
             out = dict(row)
             out["can_manage"] = True
@@ -633,7 +676,12 @@ def build_skills_router(db, _space_fn) -> APIRouter:
                 return []
             # Every run sees this list, and it isn't logged as read. A name or description can come from what an agent had
             # read, so such a skill is left out unless anybody may read that. The person can still start it themselves.
-            anybody = {r["label_id"] for r in conn.execute("select label_id from label where any_of = '{}' and all_of = '{}'").fetchall()}
+            anybody = {
+                r["label_id"]
+                for r in conn.execute(
+                    "select label_id from label where any_of = '{}' and all_of = '{}' and none_of = '{}'"
+                ).fetchall()
+            }
             skills = [s for s in _task_visible_skills(conn, task, space, permitted) if set(s["label_ids"]) <= anybody]
             return [
                 {

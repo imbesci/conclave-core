@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from .compliance import expire_wall_crossings
 from .config_api import check_tool_policy_allowed
+from .content_guard import classify_and_check_room_content, space_admission_labels
 from .epochs import epoch_info
 from .helpers import _AgentsOrCoreCaller, _context_label_set, _principal, _space, _task, rooms_behind
 from .house_calculators import text_with_notes
@@ -22,7 +23,7 @@ from .live import hub
 from .permissions import can
 from .questions import question_turn
 from .room_files import log_reads
-from .uploads import _division_upload_labels, _room_file_min_epoch
+from .uploads import _room_file_min_epoch
 from .viewer_access import message_visible_in_scope, room_scope, thread_root_visible
 
 
@@ -212,7 +213,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
                             """select exists (
                                  select 1 from read_log
                                  where root_task_id = %s
-                                   and (server not in ('memory', 'history') or coalesce((evidence->>'untrusted')::boolean, false) = true)
+                                   and (server not in ('memory', 'history', 'prompt') or coalesce((evidence->>'untrusted')::boolean, false) = true)
                                ) as u""",
                             (st["root_task_id"],),
                         ).fetchone()
@@ -230,18 +231,24 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     raise HTTPException(404, "unknown task")
                 from .viewer_access import effective_thread_visibility
 
+                prompt_lids: set[int] = set()
+                for pm in conn.execute(
+                    "select label_ids from message where task_id = %s and kind = 'task'",
+                    (task["root_task_id"],),
+                ).fetchall():
+                    prompt_lids |= {int(x) for x in (pm.get("label_ids") or [])}
                 epoch, labels, _rid = effective_thread_visibility(
                     conn,
                     space,
                     epoch=int(task["epoch"]),
-                    label_ids=set(labels) | set(_context_label_set(conn, task)),
+                    label_ids=set(labels) | set(_context_label_set(conn, task)) | prompt_lids,
                     task=task,
                 )
                 ut = conn.execute(
                     """select exists (
                          select 1 from read_log
                          where root_task_id = %s
-                           and (server not in ('memory', 'history') or coalesce((evidence->>'untrusted')::boolean, false) = true)
+                           and (server not in ('memory', 'history', 'prompt') or coalesce((evidence->>'untrusted')::boolean, false) = true)
                        ) as u""",
                     (task["root_task_id"],),
                 ).fetchone()
@@ -249,10 +256,20 @@ def build_memory_history_router(db: Database) -> APIRouter:
             else:
                 epoch = int(space["current_epoch"])
 
-            # Pass2-#16: Always attach division admission labels on ALL pin paths in a division space!
-            if space["kind"] == "division":
-                div_labels = _division_upload_labels(conn, space)
-                labels = sorted(set(labels) | set(div_labels))
+            # Always attach declared admission labels (division spaces and deal-bound private rooms)
+            # and classify memory title/body against group DLP rules (for both manual AND agent/pinned memories — P1-C3).
+            labels = classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=None if creator.get("is_service") else body.created_by,
+                texts=[title, text_body],
+                existing_label_ids=labels,
+                epoch=epoch,
+                enforce_actor=not creator.get("is_service"),
+                enforce_epoch=True,
+                enforce_epoch_on_existing=False,
+                include_space_admission=True,
+            )
 
             if not text_body:
                 raise HTTPException(400, "memory body cannot be empty")
@@ -479,8 +496,8 @@ def build_memory_history_router(db: Database) -> APIRouter:
                 return {"turns": [], "truncated": False}
 
             permitted = set(info["permitted_label_ids"]) if info else set()
-            # HIGH-2: Division room chat carries the division admission label (matching pin/upload semantics).
-            div_labels = _division_upload_labels(conn, space) if space["kind"] == "division" else []
+            # HIGH-2: Division spaces and deal-bound private rooms carry their declared admission label.
+            div_labels = space_admission_labels(conn, space)
             if div_labels:
                 # HIGH-5: Interning may have just extended this epoch; re-read permitted labels before checking.
                 # In strict-mode multi-alternative division spaces, the disjunctive admission label is not permitted
@@ -739,7 +756,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
                               from task ht
                               join read_log rl on rl.root_task_id = ht.root_task_id
                               where ht.task_id = %s
-                                and (rl.server not in ('memory', 'history') or coalesce((rl.evidence->>'untrusted')::boolean, false) = true)
+                                and (rl.server not in ('memory', 'history', 'prompt') or coalesce((rl.evidence->>'untrusted')::boolean, false) = true)
                             ) as u
                             """,
                             (r["task_id"],),
