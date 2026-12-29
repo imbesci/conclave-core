@@ -402,8 +402,13 @@ def delete_stale_memory_embeddings(conn) -> int:
     return len(res)
 
 
+_BACKFILL_LOCK = threading.Lock()
+
+
 def _select_pending_rows(conn, emb: MemoryEmbedder, batch_size: int) -> list[dict[str, Any]]:
     # M7: Never send labelled or untrusted memories to an external embedding API (OpenRouter).
+    # Low-5: Filter missing/stale embeddings in SQL BEFORE limit so already-embedded recent rows
+    # never starve older unembedded rows after a model swap or outage!
     egress_filter = (
         "and coalesce(cardinality(m.label_ids), 0) = 0 and not m.untrusted"
         if emb.is_external_egress
@@ -416,8 +421,9 @@ def _select_pending_rows(conn, emb: MemoryEmbedder, batch_size: int) -> list[dic
         left join memory_embedding e
           on e.memory_id = m.memory_id and e.model_id = %s
         where m.status in ('active', 'candidate')
+          and (e.memory_id is null or e.updated_at < m.updated_at)
           {egress_filter}
-        order by m.updated_at desc
+        order by (e.memory_id is null) desc, m.updated_at desc
         limit %s
         """,
         (emb.model_id, max(1, min(batch_size * 4, 256))),
@@ -437,55 +443,59 @@ def _select_pending_rows(conn, emb: MemoryEmbedder, batch_size: int) -> list[dic
 
 def embed_pending_memories_with_db(db, *, batch_size: int = 24) -> int:
     """Two-phase embedding backfill that NEVER holds a DB transaction open during HTTP calls (M7)."""
-    lock_key = zlib.crc32(b"conclave.job.memory-embeddings")
-    with db.tx() as conn:
-        got = conn.execute("select pg_try_advisory_xact_lock(%s) as ok", (lock_key,)).fetchone()
-        if not got or not got["ok"]:
-            return 0
-        delete_stale_memory_embeddings(conn)
-        emb = resolve_memory_embedder(conn)
-        if emb is None:
-            return 0
-        pending = _select_pending_rows(conn, emb, batch_size)
-    if not pending:
+    if not _BACKFILL_LOCK.acquire(blocking=False):
         return 0
-
-    texts = [
-        memory_embedding_text(r["title"], r["body"], list(r.get("keywords") or []), r.get("subject_key") or "")
-        for r in pending
-    ]
     try:
-        vectors = emb.embed(texts, timeout_seconds=BATCH_EMBED_TIMEOUT_SECONDS)
-    except Exception as exc:
-        log.warning("memory embedding batch skipped (%s): %s", emb.model_id, exc)
-        for r in pending:
-            _mark_backoff_failure(r["memory_id"], r["target_hash"])
-        return 0
+        lock_key = zlib.crc32(b"conclave.job.memory-embeddings")
+        with db.tx() as conn:
+            got = conn.execute("select pg_try_advisory_xact_lock(%s) as ok", (lock_key,)).fetchone()
+            if not got or not got["ok"]:
+                return 0
+            delete_stale_memory_embeddings(conn)
+            emb = resolve_memory_embedder(conn)
+            if emb is None:
+                return 0
+            pending = _select_pending_rows(conn, emb, batch_size)
+        if not pending:
+            return 0
 
-    saved = 0
-    with db.tx() as conn:
-        for row, vec in zip(pending, vectors, strict=True):
-            try:
-                # Re-verify memory still active/candidate before writing.
-                alive = conn.execute(
-                    "select 1 from memory where memory_id = %s and status in ('active', 'candidate')",
-                    (row["memory_id"],),
-                ).fetchone()
-                if not alive:
-                    continue
-                upsert_memory_embedding(
-                    conn,
-                    row["memory_id"],
-                    model_id=emb.model_id,
-                    content_sha256=row["target_hash"],
-                    vector=vec,
-                )
-                _clear_backoff(row["memory_id"], row["target_hash"])
-                saved += 1
-            except ValueError as exc:
-                log.warning("discarding invalid embedding for %s: %s", row["memory_id"], exc)
-                _mark_backoff_failure(row["memory_id"], row["target_hash"])
-    return saved
+        texts = [
+            memory_embedding_text(r["title"], r["body"], list(r.get("keywords") or []), r.get("subject_key") or "")
+            for r in pending
+        ]
+        try:
+            vectors = emb.embed(texts, timeout_seconds=BATCH_EMBED_TIMEOUT_SECONDS)
+        except Exception as exc:
+            log.warning("memory embedding batch skipped (%s): %s", emb.model_id, exc)
+            for r in pending:
+                _mark_backoff_failure(r["memory_id"], r["target_hash"])
+            return 0
+
+        saved = 0
+        with db.tx() as conn:
+            for row, vec in zip(pending, vectors, strict=True):
+                try:
+                    alive = conn.execute(
+                        "select 1 from memory where memory_id = %s and status in ('active', 'candidate')",
+                        (row["memory_id"],),
+                    ).fetchone()
+                    if not alive:
+                        continue
+                    upsert_memory_embedding(
+                        conn,
+                        row["memory_id"],
+                        model_id=emb.model_id,
+                        content_sha256=row["target_hash"],
+                        vector=vec,
+                    )
+                    _clear_backoff(row["memory_id"], row["target_hash"])
+                    saved += 1
+                except ValueError as exc:
+                    log.warning("discarding invalid embedding for %s: %s", row["memory_id"], exc)
+                    _mark_backoff_failure(row["memory_id"], row["target_hash"])
+        return saved
+    finally:
+        _BACKFILL_LOCK.release()
 
 
 def embed_pending_memories(conn, *, batch_size: int = 24) -> int:

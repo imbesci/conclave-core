@@ -334,17 +334,23 @@ create index if not exists memory_change_req_source_idx on memory_change_request
 create index if not exists memory_change_req_task_idx on memory_change_request (source_task_id) where source_task_id is not null;
 
 -- Metadata-only / hash-redacted WORM audit for memory_change_request whenever source_scope is personal/session
--- OR request_kind is remove_active (C3: zero personal/session plaintext in WORM audit, even on publish requests).
+-- OR request_kind is remove_active (C3 & N-M2: zero personal/session plaintext or free-text reason in WORM audit,
+-- including inside stages[*].reason!).
 create or replace function conclave_record_memory_change_audit_event() returns trigger
 language plpgsql as $$
 declare
   src jsonb := case when tg_op = 'DELETE' then to_jsonb(old) else to_jsonb(new) end;
   rid text := coalesce(src ->> 'request_id', '');
   act text := nullif(current_setting('conclave.actor', true), '');
+  clean_stages jsonb;
   payload jsonb;
 begin
   if coalesce(src ->> 'source_scope', '') in ('personal', 'session') or coalesce(src ->> 'request_kind', '') = 'remove_active' then
-    payload := src - 'snapshot_title' - 'snapshot_body' - 'snapshot_keywords' - 'snapshot_subject_key' - 'rationale' - 'decision_reason';
+    select coalesce(jsonb_agg(elem - 'reason'), '[]'::jsonb)
+    into clean_stages
+    from jsonb_array_elements(coalesce(src -> 'stages', '[]'::jsonb)) as elem;
+    payload := (src - 'snapshot_title' - 'snapshot_body' - 'snapshot_keywords' - 'snapshot_subject_key' - 'rationale' - 'decision_reason')
+      || jsonb_build_object('stages', clean_stages);
   else
     payload := src;
   end if;

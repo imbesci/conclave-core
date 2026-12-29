@@ -37,6 +37,7 @@ from .memory_engine import (
     _norm_quote,
     _personal_min_non_revoked_epoch,
     _record_version,
+    _task_read_other_author_space_note,
     add_memory_evidence,
     apply_memory_change_in_tx,
     assert_no_secrets,
@@ -61,6 +62,7 @@ from .memory_engine import (
     rank_memories_hybrid,
     record_memory_read,
     share_barriers_compatible,
+    space_baseline_labels,
     verify_requester_quote,
 )
 from .memory_history_api import _active_task_for_context
@@ -333,6 +335,26 @@ def _check_memory_task_policy(conn, task: dict, space: dict, tool: str) -> None:
     blocked = check_tool_policy_allowed(conn, task, space, tool, check_scope=not is_chat)
     if blocked is not None:
         raise HTTPException(403, blocked)
+
+
+def _maybe_redact_inaccessible_requester_view(conn, rd: dict[str, Any], viewer: str, can_dec: bool) -> dict[str, Any]:
+    """Low-4: If a non-approver requester lost read access to the source memory, blank frozen snapshot fields."""
+    if can_dec or rd.get("requested_by") != viewer:
+        return rd
+    src_mid = rd.get("source_memory_id")
+    if not src_mid:
+        return rd
+    src_mem = conn.execute("select * from memory where memory_id = %s", (src_mid,)).fetchone()
+    if src_mem is None or not can_viewer_read_memory(conn, dict(src_mem), viewer):
+        return {
+            **rd,
+            "snapshot_title": "",
+            "snapshot_body": "",
+            "snapshot_keywords": [],
+            "snapshot_subject_key": "",
+            "rationale": "",
+        }
+    return rd
 
 
 def build_memory_router(db: Database) -> APIRouter:
@@ -937,7 +959,13 @@ def build_memory_router(db: Database) -> APIRouter:
             new_opt_in = mem["shared_room_opt_in"] if body.shared_room_opt_in is None else bool(body.shared_room_opt_in)
             new_valid_until = None if body.clear_valid_until else (body.valid_until if body.valid_until is not None else mem.get("valid_until"))
 
-            content_changed = (new_title != mem["title"]) or (new_body != mem["body"]) or (new_kind != mem["kind"])
+            content_changed = (
+                (new_title != mem["title"])
+                or (new_body != mem["body"])
+                or (new_kind != mem["kind"])
+                or (new_subj != mem["subject_key"])
+                or (new_kws != list(mem.get("keywords") or []))
+            )
             body_changed = (body.body is not None) and (new_body != mem["body"])
 
             # H2: Division directives cannot be unilaterally edited or promoted in place (requires SoD + SHA attestation).
@@ -1259,9 +1287,14 @@ def build_memory_router(db: Database) -> APIRouter:
             act_as(conn, actor)
             conn.execute(
                 """update memory_change_request
-                   set status = 'cancelled', decision_reason = 'memory deleted by user',
+                   set status = 'cancelled', decision_reason = '',
                        snapshot_title = '', snapshot_body = '', snapshot_keywords = '{}',
-                       snapshot_subject_key = '', rationale = '', updated_at = now()
+                       snapshot_subject_key = '', rationale = '',
+                       stages = coalesce(
+                         (select jsonb_agg(elem - 'reason') from jsonb_array_elements(coalesce(stages, '[]'::jsonb)) as elem),
+                         '[]'::jsonb
+                       ),
+                       updated_at = now()
                    where source_memory_id = %s and status = 'pending'""",
                 (memory_id,),
             )
@@ -1349,12 +1382,11 @@ def build_memory_router(db: Database) -> APIRouter:
                 include_exclusions_for_viewer=viewer,
             )
 
-            # Runtime Turn-0 baseline for a new chat turn starts with only the unlabelled floor (or empty set).
-            unlabelled_id = int(intern_label(conn, Label.of([], [])))
+            # Runtime Turn-0 baseline includes unlabelled + room admission labels (N-M1 & M8 exact parity).
             lanes = classify_memory_lanes(
                 conn,
                 eligible,
-                baseline_labels={unlabelled_id},
+                baseline_labels=space_baseline_labels(conn, space),
                 prompt=prompt,
                 autonomous_enabled=auto_on,
                 query_embedding=q_vec,
@@ -1452,12 +1484,19 @@ def build_memory_router(db: Database) -> APIRouter:
                     kind_out = mem_row["kind"]
                 else:
                     # Deleted memory: personal/session/shared rows have NO plaintext in read_log (C3);
-                    # space/division deleted rows are visible only if viewer passed room+label checks above.
+                    # division deleted rows require active division membership (Low-2);
+                    # space deleted rows are visible only if viewer passed room+label checks above.
                     if ev_scope in ("personal", "session", "shared"):
                         if ev.get("owner_id") != viewer and task["requested_by"] != viewer:
                             continue
                         title = "Deleted personal memory" if ev_scope == "personal" else "Deleted session memory"
                         snippet = ""
+                    elif ev_scope == "division":
+                        ev_div = ev.get("division_id")
+                        if not ev_div or ev_div not in member_divisions(conn, viewer):
+                            continue
+                        title = ev.get("title") or "Deleted division memory"
+                        snippet = (ev.get("text") or "")[:240]
                     else:
                         title = ev.get("title") or "Deleted memory"
                         snippet = (ev.get("text") or "")[:240]
@@ -1525,6 +1564,7 @@ def build_memory_router(db: Database) -> APIRouter:
         (including label-raising / untrusted ones); logs read_log taint ONLY for returned matches (M7)."""
         with db.tx() as conn:
             task, space, _info = _active_task_for_context(conn, task_id)
+            _check_memory_task_policy(conn, task, space, "memory.read")
             _check_memory_task_policy(conn, task, space, "memory.search")
             baseline_lids = set(_context_label_set(conn, task))
             allow_egress = not _has_restricted_labels(conn, baseline_lids) and not (space.get("admission") or [])
@@ -1536,6 +1576,7 @@ def build_memory_router(db: Database) -> APIRouter:
         )
         with db.tx() as conn:
             task, space, info = _active_task_for_context(conn, task_id)
+            _check_memory_task_policy(conn, task, space, "memory.read")
             _check_memory_task_policy(conn, task, space, "memory.search")
             permitted = set(info["permitted_label_ids"]) if info else set()
             eligible, _ = eligible_memories_for_context(
@@ -1708,24 +1749,25 @@ def build_memory_router(db: Database) -> APIRouter:
                 else None
             )
             task_untrusted = task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=True)
+            other_author_note_read = _task_read_other_author_space_note(conn, task["root_task_id"], requester)
+            agent_tainted = task_untrusted or other_author_note_read
             matched_verbatim = clean_memory_body(verified_msg["matched_quote"]) if verified_msg else ""
 
             if row["status"] == "active":
-                # C2 + M15: Active memory edits require a fresh verbatim quote strictly NEWER than the existing row
-                # in a clean (non-untrusted) run, and supersede the old row so the user has 1-click Undo!
-                if task_untrusted or verified_msg is None or not matched_verbatim or verified_msg["created_at"] <= row["created_at"]:
+                # C2, M15 & N-H1: Active memory edits require a fresh verbatim quote strictly NEWER than the existing row
+                # in a clean run (zero untrusted reads or teammate room notes), and bind BOTH title and body to the quote!
+                if agent_tainted or verified_msg is None or not matched_verbatim or verified_msg["created_at"] <= row["created_at"]:
                     raise HTTPException(
                         403,
                         "Updating an active memory requires a newer verbatim quote from the requester in a clean run. To retire an active memory, use memory__request_removal.",
                     )
-                # Bind body strictly to the verbatim quote for directives (C1/C2); for active data also bind to verbatim quote
-                # so an agent cannot silently blank or rewrite an active memory into unrelated text!
                 final_body = matched_verbatim
+                final_title = clean_memory_title(matched_verbatim)[:90] or "Saved memory"
                 new_labels = classify_and_check_room_content(
                     conn,
                     space=space,
                     actor=requester,
-                    texts=[clean_title, final_body, *new_kws],
+                    texts=[final_title, final_body, *new_kws],
                     existing_label_ids=sorted(set(row.get("label_ids") or []) | set(verified_msg.get("label_ids") or [])),
                     epoch=int(task["epoch"]),
                     enforce_actor=True,
@@ -1765,7 +1807,7 @@ def build_memory_router(db: Database) -> APIRouter:
                         task["task_id"],
                         verified_msg["message_id"],
                         new_labels,
-                        clean_title,
+                        final_title,
                         final_body,
                         requester,
                         bool(row.get("untrusted", False)),
@@ -1795,21 +1837,21 @@ def build_memory_router(db: Database) -> APIRouter:
                     quote=matched_verbatim,
                     label_ids=new_labels,
                 )
-                if um["scope"] == "personal":
-                    notify(
-                        conn,
-                        [requester],
-                        kind="memory_saved",
-                        title="Personal memory updated",
-                        safe_title="Personal memory updated",
-                        body=f"Updated \"{clean_title}\". Open Memories to review or click Undo.",
-                        severity="info",
-                        space_id=None,
-                        label_ids=new_labels,
-                        source={"kind": "memory", "id": new_mid},
-                        dedupe_key=f"mem_upd:{new_mid}",
-                        link=f"/memories/{new_mid}",
-                    )
+                notif_title = "Personal memory updated" if um["scope"] == "personal" else "Session memory updated"
+                notify(
+                    conn,
+                    [requester],
+                    kind="memory_saved",
+                    title=notif_title,
+                    safe_title=notif_title,
+                    body=f"Updated \"{final_title}\". Open Memories to review or click Undo.",
+                    severity="info",
+                    space_id=None,
+                    label_ids=new_labels,
+                    source={"kind": "memory", "id": new_mid},
+                    dedupe_key=f"mem_upd:{new_mid}",
+                    link=f"/memories/{new_mid}",
+                )
                 out = {
                     "memory_id": um["memory_id"],
                     "superseded_memory_id": memory_id,
@@ -1821,24 +1863,26 @@ def build_memory_router(db: Database) -> APIRouter:
                 _finish_tool_call(conn, task_id, body.call_id, out)
                 return out
 
-            # Candidate edit: union full run labels & propagate untrusted unless body is verbatim from requester quote (C2).
+            # Candidate edit: union full run labels & propagate untrusted unless body is verbatim from requester quote (C2, N-H1).
             body_is_verbatim = bool(
                 verified_msg is not None
-                and not task_untrusted
+                and not agent_tainted
                 and matched_verbatim
                 and _norm_quote(clean_body) == _norm_quote(matched_verbatim)
             )
             if body_is_verbatim:
+                cand_title = clean_memory_title(matched_verbatim)[:90] or "Saved memory"
                 base_labels = sorted(set(row.get("label_ids") or []) | set(verified_msg.get("label_ids") or []))
                 cand_untrusted = bool(row.get("untrusted", False))
             else:
+                cand_title = clean_title
                 base_labels = sorted(set(row.get("label_ids") or []) | set(_context_label_set(conn, task)))
-                cand_untrusted = bool(row.get("untrusted", False) or task_untrusted)
+                cand_untrusted = bool(row.get("untrusted", False) or agent_tainted)
             new_labels = classify_and_check_room_content(
                 conn,
                 space=space,
                 actor=requester,
-                texts=[clean_title, clean_body, *new_kws],
+                texts=[cand_title, clean_body, *new_kws],
                 existing_label_ids=base_labels,
                 epoch=int(task["epoch"]),
                 enforce_actor=True,
@@ -1855,7 +1899,7 @@ def build_memory_router(db: Database) -> APIRouter:
                 where memory_id = %s
                 returning *
                 """,
-                (clean_title, clean_body, new_kws, new_labels, cand_untrusted, requester, memory_id),
+                (cand_title, clean_body, new_kws, new_labels, cand_untrusted, requester, memory_id),
             ).fetchone()
             um = dict(updated)
             _record_version(conn, um, edited_by=requester, change_note=body.rationale or "Agent candidate update")
@@ -2028,8 +2072,8 @@ def build_memory_router(db: Database) -> APIRouter:
                 permitted_label_ids=permitted,
                 thread_root_id=task.get("thread_root_id"),
             )
-            # M3: Never return label-raising corrections whose labels have not entered read_log!
-            baseline_labels = set(_context_label_set(conn, task))
+            # M3 & N-M1: Include room admission labels in Turn-0 floor; never return other label-raising corrections!
+            baseline_labels = set(_context_label_set(conn, task)) | space_baseline_labels(conn, space)
             logged_ids = {
                 r["object_ref"]
                 for r in conn.execute(
@@ -2331,6 +2375,7 @@ def build_memory_router(db: Database) -> APIRouter:
                 rd = dict(r)
                 can_dec, _ = can_decide_memory_change_stage(conn, rd, viewer)
                 if rd["requested_by"] == viewer or can_dec:
+                    rd = _maybe_redact_inaccessible_requester_view(conn, rd, viewer, can_dec)
                     rd["can_decide"] = can_dec
                     out.append(rd)
             return out
@@ -2357,6 +2402,7 @@ def build_memory_router(db: Database) -> APIRouter:
             can_dec, _ = can_decide_memory_change_stage(conn, rd, viewer)
             if rd["requested_by"] != viewer and not can_dec:
                 raise HTTPException(404, "unknown memory change request")
+            rd = _maybe_redact_inaccessible_requester_view(conn, rd, viewer, can_dec)
             rd["can_decide"] = can_dec
             return rd
 
@@ -2398,7 +2444,14 @@ def build_memory_router(db: Database) -> APIRouter:
             ).fetchone()
             if not row:
                 raise HTTPException(404, "unknown memory change request")
-            return dict(row)
+            out = dict(row)
+            # N-M2 & L9: Project stages strictly to workflow-state metadata (never expose free-text reason to Temporal!).
+            out["stages"] = [
+                {"stage": s.get("stage"), "kind": s.get("kind"), "status": s.get("status")}
+                for s in (out.get("stages") or [])
+                if isinstance(s, dict)
+            ]
+            return out
 
     @router.post("/v1/internal/memory-change-requests/{request_id}/notify")
     def internal_notify_memory_change(request_id: str, body: NotifyReminderIn, _=_AgentsOrCoreCaller) -> dict[str, Any]:
