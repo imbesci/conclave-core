@@ -187,13 +187,27 @@ _NEGATION_CLAUSE_RE = re.compile(
     r"|can'?t|cannot|won'?t|wouldn'?t|shouldn'?t|mustn'?t"
     r"|never|stop|avoid|no\s+longer|refrain\s+from"
     r"|(?:is|was|be|are|were|it'?s|that'?s)\s+(?:wrong|incorrect|false|bad|a\s+bad\s+idea|a\s+mistake)"
-    r"|(?:claims?|claimed|alleged|said|says|thinks?|thought|suggested)"
     r")(?:\s+(?!and\b|but\b|or\b|yet\b|so\b)[a-z']+){0,5}\s*$"
+)
+_FIRST_PERSON_SUBJ_RE = re.compile(
+    r"(?i)(?:^|[\s,;(\"'—–-])(?:i|we)(?:\s+(?:just|already|also|still|really|have|had|always))*\s+$"
+)
+_ATTRIB_CLAUSE_RE = re.compile(
+    r"(?i)\b(?:claims?|claimed|alleged|said|says|thinks?|thought|suggested)"
+    r"(?:\s+(?!and\b|but\b|or\b|yet\b|so\b)[a-z']+){0,5}\s*$"
 )
 
 
 def _normalize_apostrophes(text: str) -> str:
     return re.sub(r"[\u2018\u2019\u02bc\u2032`]", "'", text)
+
+
+def _has_third_party_attribution(clause_prefix: str) -> bool:
+    m = _ATTRIB_CLAUSE_RE.search(clause_prefix)
+    if not m:
+        return False
+    # Allow first-person phrasing ("I think you should always...", "I said always...", "We thought...")
+    return not bool(_FIRST_PERSON_SUBJ_RE.search(clause_prefix[: m.start()]))
 
 
 def _extract_verbatim_quote(raw_text: str, quote: str) -> str | None:
@@ -214,7 +228,11 @@ def _extract_verbatim_quote(raw_text: str, quote: str) -> str | None:
             continue
         prefix = clean_raw[max(0, m.start() - 72) : m.start()]
         clause_prefix = _normalize_apostrophes(re.split(r"[.!?;:\n]", prefix)[-1])
-        if _NEGATION_IMMEDIATE_RE.search(clause_prefix) or _NEGATION_CLAUSE_RE.search(clause_prefix):
+        if (
+            _NEGATION_IMMEDIATE_RE.search(clause_prefix)
+            or _NEGATION_CLAUSE_RE.search(clause_prefix)
+            or _has_third_party_attribution(clause_prefix)
+        ):
             continue
         return re.sub(r"\s+", " ", clean_raw[m.start() : m.end()]).strip()
     return None
@@ -1648,27 +1666,31 @@ def create_or_reinforce_autonomous_memory(
                 "graduation_ready": graduation_ready,
             }
 
-    # Check for eligibility-aware normalized-body deduplication (N-M3, R3-M1, R4-M1)
+    # Check for eligibility-aware normalized-body deduplication (N-M3, R3-M1, R4-M1, R5-M1)
     # and subject_key contradiction superseding on active memories (M10, M15, N-M2b).
+    # All retires/supersedes are deferred until the insert is certain (atomic — no partial retires on kept_existing!).
     superseded_id: str | None = None
     if status == "active":
         now_ts = datetime.now(UTC)
+        viewer_perm = set(viewer_permitted(conn, requester))
         ep_info_now = epoch_info(conn, space["space_id"], int(task["epoch"]))
         eff_permitted = (
             (set(ep_info_now["permitted_label_ids"]) if ep_info_now else set())
-            & set(viewer_permitted(conn, requester))
+            & viewer_perm
         )
         task_ep = int(task["epoch"])
-        # R4-M1: A task whose epoch is no longer the space's current_epoch (e.g., finish-time extract after
-        # a mid-run member join/leave or epoch rotation) must NEVER retire, deduplicate into, or supersede
-        # any existing active row!
+        # R4-M1 & R5-M1: A stale-epoch task NEVER retires ineligible rows and NEVER touches newer-epoch
+        # session rows (epoch > task_ep), while still allowing live steers on in-flight runs to supersede
+        # session rows at epoch <= task_ep and personal-scope rows!
         stale_task_epoch = task_ep != int(space["current_epoch"])
+
+        def _row_newer_epoch(r: dict[str, Any]) -> bool:
+            return scope == "session" and int(r.get("epoch") or 1) > task_ep
 
         def _row_past_valid_until(r: dict[str, Any]) -> bool:
             return bool(r.get("valid_until") and r["valid_until"] <= now_ts)
 
         def _row_pre_epoch(r: dict[str, Any]) -> bool:
-            # R4-M1: Never treat ep > task_ep (a newer epoch!) as stale.
             if scope != "session":
                 return False
             return int(r.get("epoch") or 1) < quote_min_epoch
@@ -1676,14 +1698,21 @@ def create_or_reinforce_autonomous_memory(
         def _row_labels_readable_now(r: dict[str, Any]) -> bool:
             return label_set_readable(r.get("label_ids") or [], eff_permitted)
 
+        def _row_unreadable_by_owner(r: dict[str, Any]) -> bool:
+            return not label_set_readable(r.get("label_ids") or [], viewer_perm)
+
         def _can_retire_ineligible(r: dict[str, Any]) -> bool:
             if stale_task_epoch:
                 return False
             if _row_past_valid_until(r):
                 return True
-            if _row_pre_epoch(r) or (scope == "session" and not _row_labels_readable_now(r)):
-                # R4-M1: Only a trusted verbatim replacement of equal/higher authority may retire a pre-join
-                # or unreadable session row (prevents unquoted/teammate-exposed Decision #3 bypass!).
+            if (
+                _row_pre_epoch(r)
+                or (scope == "session" and not _row_labels_readable_now(r))
+                or (scope == "personal" and _row_unreadable_by_owner(r))
+            ):
+                # Only a trusted verbatim replacement of equal/higher authority may retire a pre-join
+                # or permanently unreadable row (prevents Decision #3 bypass!).
                 return bool(
                     can_grant_trusted
                     and body_is_verbatim
@@ -1691,12 +1720,9 @@ def create_or_reinforce_autonomous_memory(
                 )
             return False
 
-        def _retire_ineligible_row(mid: str) -> None:
-            conn.execute(
-                "update memory set status = 'expired', updated_at = now(), updated_by = %s where memory_id = %s",
-                (requester, mid),
-            )
-            conn.execute("delete from memory_embedding where memory_id = %s", (mid,))
+        deferred_retires: list[tuple[str, str]] = []
+        deferred_retire_ids: set[str] = set()
+        deferred_supersedes_id: str | None = None
 
         norm_new_body = _norm_quote(clean_body)
         if scope == "session":
@@ -1720,77 +1746,135 @@ def create_or_reinforce_autonomous_memory(
                 (requester,),
             ).fetchall()
 
-        if stale_task_epoch:
-            # R4-M1: Stale-epoch task skips dedupe, retire, and supersede entirely; if an active row already
-            # matches by body or subject_key, leave it untouched and return kept_existing!
-            for existing_same in body_pool:
-                if _norm_quote(existing_same["body"]) == norm_new_body:
-                    return {
-                        **dict(existing_same),
-                        "action": "kept_existing",
-                        "quote_verified": verified_msg is not None,
-                        "distinct_sessions": count_distinct_evidence_sessions(conn, existing_same["memory_id"]),
-                        "graduation_ready": False,
-                    }
-            if subj:
-                if scope == "session":
-                    stale_prior = conn.execute(
-                        """
-                        select * from memory
-                        where scope = 'session' and space_id = %s and owner_id = %s
-                          and subject_key = %s and status = 'active'
-                          and coalesce(thread_root_id, '') = coalesce(%s, '')
-                        order by updated_at desc limit 1 for update
-                        """,
-                        (space["space_id"], requester, subj, task.get("thread_root_id")),
-                    ).fetchone()
-                else:
-                    stale_prior = conn.execute(
-                        """
-                        select * from memory
-                        where scope = 'personal' and owner_id = %s
-                          and subject_key = %s and status = 'active'
-                        order by updated_at desc limit 1 for update
-                        """,
-                        (requester, subj),
-                    ).fetchone()
-                if stale_prior:
-                    return {
-                        **dict(stale_prior),
-                        "action": "kept_existing",
-                        "quote_verified": verified_msg is not None,
-                        "distinct_sessions": count_distinct_evidence_sessions(conn, stale_prior["memory_id"]),
-                        "graduation_ready": False,
-                    }
-        else:
-            for existing_same in body_pool:
-                if _norm_quote(existing_same["body"]) != norm_new_body:
+        for existing_same in body_pool:
+            if _norm_quote(existing_same["body"]) != norm_new_body:
+                continue
+            # R4-M1 & R5-M1: Newer-epoch session rows are strictly untouchable by older-epoch tasks!
+            if _row_newer_epoch(existing_same):
+                return {
+                    **dict(existing_same),
+                    "action": "kept_existing",
+                    "quote_verified": verified_msg is not None,
+                    "distinct_sessions": count_distinct_evidence_sessions(conn, existing_same["memory_id"]),
+                    "graduation_ready": False,
+                }
+            is_ineligible = (
+                _row_past_valid_until(existing_same)
+                or _row_pre_epoch(existing_same)
+                or not _row_labels_readable_now(existing_same)
+            )
+            if is_ineligible:
+                if _can_retire_ineligible(existing_same):
+                    r_status = "expired" if _row_past_valid_until(existing_same) else "superseded"
+                    deferred_retires.append((existing_same["memory_id"], r_status))
+                    deferred_retire_ids.add(existing_same["memory_id"])
+                    if r_status == "superseded" and deferred_supersedes_id is None:
+                        deferred_supersedes_id = existing_same["memory_id"]
                     continue
-                is_ineligible = (
-                    _row_past_valid_until(existing_same)
-                    or _row_pre_epoch(existing_same)
-                    or not _row_labels_readable_now(existing_same)
+                return {
+                    **dict(existing_same),
+                    "action": "kept_existing",
+                    "quote_verified": verified_msg is not None,
+                    "distinct_sessions": count_distinct_evidence_sessions(conn, existing_same["memory_id"]),
+                    "graduation_ready": False,
+                }
+            # Dedupe-squat guard: never deduplicate a clean/verified memory into a prior untrusted row!
+            if existing_same.get("untrusted") and not mem_untrusted:
+                if (
+                    not stale_task_epoch
+                    and existing_same["authority"] != "directive"
+                    and can_grant_trusted
+                    and body_is_verbatim
+                ):
+                    deferred_retires.append((existing_same["memory_id"], "superseded"))
+                    deferred_retire_ids.add(existing_same["memory_id"])
+                continue
+            if existing_same["authority"] == authority or existing_same["authority"] == "directive":
+                add_memory_evidence(
+                    conn,
+                    memory_id=existing_same["memory_id"],
+                    kind="reinforcement",
+                    space_id=space["space_id"],
+                    message_id=eff_source_msg_id,
+                    task_id=task["task_id"],
+                    steer_id=source_steer_id,
+                    speaker_id=requester if verified_msg else None,
+                    quote=matched_verbatim if verified_msg else "",
+                    label_ids=labels,
                 )
-                if is_ineligible:
-                    if _can_retire_ineligible(existing_same):
-                        _retire_ineligible_row(existing_same["memory_id"])
-                        continue
+                return {
+                    **dict(existing_same),
+                    "action": "deduplicated",
+                    "quote_verified": verified_msg is not None,
+                    "distinct_sessions": count_distinct_evidence_sessions(conn, existing_same["memory_id"]),
+                    "graduation_ready": False,
+                }
+
+        if subj:
+            if scope == "session":
+                prior = conn.execute(
+                    """
+                    select * from memory
+                    where scope = 'session' and space_id = %s and owner_id = %s
+                      and subject_key = %s and status = 'active'
+                      and coalesce(thread_root_id, '') = coalesce(%s, '')
+                    order by updated_at desc limit 1 for update
+                    """,
+                    (space["space_id"], requester, subj, task.get("thread_root_id")),
+                ).fetchone()
+            else:
+                prior = conn.execute(
+                    """
+                    select * from memory
+                    where scope = 'personal' and owner_id = %s
+                      and subject_key = %s and status = 'active'
+                    order by updated_at desc limit 1 for update
+                    """,
+                    (requester, subj),
+                ).fetchone()
+            if prior and prior["memory_id"] in deferred_retire_ids:
+                prior = None
+            if prior:
+                if _row_newer_epoch(prior):
                     return {
-                        **dict(existing_same),
+                        **dict(prior),
                         "action": "kept_existing",
                         "quote_verified": verified_msg is not None,
-                        "distinct_sessions": count_distinct_evidence_sessions(conn, existing_same["memory_id"]),
+                        "distinct_sessions": count_distinct_evidence_sessions(conn, prior["memory_id"]),
                         "graduation_ready": False,
                     }
-                # Dedupe-squat guard: never deduplicate a clean/verified memory into a prior untrusted row!
-                if existing_same.get("untrusted") and not mem_untrusted:
-                    if existing_same["authority"] != "directive" and can_grant_trusted and body_is_verbatim:
-                        _retire_ineligible_row(existing_same["memory_id"])
-                    continue
-                if existing_same["authority"] == authority or existing_same["authority"] == "directive":
+                prior_ineligible = (
+                    _row_past_valid_until(prior)
+                    or _row_pre_epoch(prior)
+                    or not _row_labels_readable_now(prior)
+                )
+                if prior_ineligible:
+                    if _can_retire_ineligible(prior):
+                        r_status = "expired" if _row_past_valid_until(prior) else "superseded"
+                        deferred_retires.append((prior["memory_id"], r_status))
+                        deferred_retire_ids.add(prior["memory_id"])
+                        if r_status == "superseded":
+                            deferred_supersedes_id = prior["memory_id"]
+                        prior = None
+                    else:
+                        return {
+                            **dict(prior),
+                            "action": "kept_existing",
+                            "quote_verified": verified_msg is not None,
+                            "distinct_sessions": count_distinct_evidence_sessions(conn, prior["memory_id"]),
+                            "graduation_ready": False,
+                        }
+            if prior:
+                new_sha = compute_memory_sha256(clean_title, clean_body)
+                same_body = prior["body_sha256"] == new_sha or _norm_quote(prior["body"]) == norm_new_body
+                if (
+                    same_body
+                    and not (prior.get("untrusted") and not mem_untrusted)
+                    and (prior["authority"] == authority or prior["authority"] == "directive")
+                ):
                     add_memory_evidence(
                         conn,
-                        memory_id=existing_same["memory_id"],
+                        memory_id=prior["memory_id"],
                         kind="reinforcement",
                         space_id=space["space_id"],
                         message_id=eff_source_msg_id,
@@ -1801,116 +1885,58 @@ def create_or_reinforce_autonomous_memory(
                         label_ids=labels,
                     )
                     return {
-                        **dict(existing_same),
+                        **dict(prior),
                         "action": "deduplicated",
                         "quote_verified": verified_msg is not None,
-                        "distinct_sessions": count_distinct_evidence_sessions(conn, existing_same["memory_id"]),
+                        "distinct_sessions": count_distinct_evidence_sessions(conn, prior["memory_id"]),
+                        "graduation_ready": False,
+                    }
+                # M15, N-M2b & R4 squat fix:
+                # - Normal supersede requires fresh verified verbatim quote strictly NEWER than prior memory in a clean run,
+                #   and never allows a weaker `data` row to supersede an active `directive` (Decision #3 bypass).
+                # - A clean verified replacement ALWAYS supersedes a prior untrusted `data` squat regardless of timestamps.
+                replacing_untrusted_squat = (
+                    not stale_task_epoch
+                    and bool(prior.get("untrusted"))
+                    and not mem_untrusted
+                    and prior["authority"] != "directive"
+                    and can_grant_trusted
+                    and body_is_verbatim
+                    and verified_msg is not None
+                )
+                can_supersede = (
+                    supersede_existing
+                    and can_grant_trusted
+                    and body_is_verbatim
+                    and verified_msg is not None
+                    and (verified_msg["created_at"] > prior["created_at"] or replacing_untrusted_squat)
+                    and (prior["authority"] != "directive" or authority == "directive")
+                )
+                if can_supersede:
+                    deferred_retires.append((prior["memory_id"], "superseded"))
+                    deferred_retire_ids.add(prior["memory_id"])
+                    deferred_supersedes_id = prior["memory_id"]
+                else:
+                    return {
+                        **dict(prior),
+                        "action": "kept_existing",
+                        "quote_verified": verified_msg is not None,
+                        "distinct_sessions": count_distinct_evidence_sessions(conn, prior["memory_id"]),
                         "graduation_ready": False,
                     }
 
-            if subj:
-                if scope == "session":
-                    prior = conn.execute(
-                        """
-                        select * from memory
-                        where scope = 'session' and space_id = %s and owner_id = %s
-                          and subject_key = %s and status = 'active'
-                          and coalesce(thread_root_id, '') = coalesce(%s, '')
-                        order by updated_at desc limit 1 for update
-                        """,
-                        (space["space_id"], requester, subj, task.get("thread_root_id")),
-                    ).fetchone()
-                else:
-                    prior = conn.execute(
-                        """
-                        select * from memory
-                        where scope = 'personal' and owner_id = %s
-                          and subject_key = %s and status = 'active'
-                        order by updated_at desc limit 1 for update
-                        """,
-                        (requester, subj),
-                    ).fetchone()
-                if prior:
-                    prior_ineligible = (
-                        _row_past_valid_until(prior)
-                        or _row_pre_epoch(prior)
-                        or not _row_labels_readable_now(prior)
-                    )
-                    if prior_ineligible:
-                        if _can_retire_ineligible(prior):
-                            _retire_ineligible_row(prior["memory_id"])
-                            prior = None
-                        else:
-                            return {
-                                **dict(prior),
-                                "action": "kept_existing",
-                                "quote_verified": verified_msg is not None,
-                                "distinct_sessions": count_distinct_evidence_sessions(conn, prior["memory_id"]),
-                                "graduation_ready": False,
-                            }
-                if prior:
-                    new_sha = compute_memory_sha256(clean_title, clean_body)
-                    same_body = prior["body_sha256"] == new_sha or _norm_quote(prior["body"]) == norm_new_body
-                    if (
-                        same_body
-                        and not (prior.get("untrusted") and not mem_untrusted)
-                        and (prior["authority"] == authority or prior["authority"] == "directive")
-                    ):
-                        add_memory_evidence(
-                            conn,
-                            memory_id=prior["memory_id"],
-                            kind="reinforcement",
-                            space_id=space["space_id"],
-                            message_id=eff_source_msg_id,
-                            task_id=task["task_id"],
-                            steer_id=source_steer_id,
-                            speaker_id=requester if verified_msg else None,
-                            quote=matched_verbatim if verified_msg else "",
-                            label_ids=labels,
-                        )
-                        return {
-                            **dict(prior),
-                            "action": "deduplicated",
-                            "quote_verified": verified_msg is not None,
-                            "distinct_sessions": count_distinct_evidence_sessions(conn, prior["memory_id"]),
-                            "graduation_ready": False,
-                        }
-                    # M15, N-M2b & R4 squat fix:
-                    # - Normal supersede requires fresh verified verbatim quote strictly NEWER than prior memory in a clean run,
-                    #   and never allows a weaker `data` row to supersede an active `directive` (Decision #3 bypass).
-                    # - A clean verified replacement ALWAYS supersedes a prior untrusted `data` squat regardless of timestamps
-                    #   (e.g., tainted mid-run agent call squatting a slot before finish-time extraction of the prompt).
-                    replacing_untrusted_squat = (
-                        bool(prior.get("untrusted"))
-                        and not mem_untrusted
-                        and prior["authority"] != "directive"
-                        and can_grant_trusted
-                        and body_is_verbatim
-                        and verified_msg is not None
-                    )
-                    can_supersede = (
-                        supersede_existing
-                        and can_grant_trusted
-                        and body_is_verbatim
-                        and verified_msg is not None
-                        and (verified_msg["created_at"] > prior["created_at"] or replacing_untrusted_squat)
-                        and (prior["authority"] != "directive" or authority == "directive")
-                    )
-                    if can_supersede:
-                        superseded_id = prior["memory_id"]
-                        conn.execute(
-                            "update memory set status = 'superseded', updated_at = now(), updated_by = %s where memory_id = %s",
-                            (requester, superseded_id),
-                        )
-                        conn.execute("delete from memory_embedding where memory_id = %s", (superseded_id,))
-                    else:
-                        return {
-                            **dict(prior),
-                            "action": "kept_existing",
-                            "quote_verified": verified_msg is not None,
-                            "distinct_sessions": count_distinct_evidence_sessions(conn, prior["memory_id"]),
-                            "graduation_ready": False,
-                        }
+        # Apply deferred retires/supersedes ONLY now that the new INSERT is certain!
+        applied_retire: set[str] = set()
+        for r_mid, r_status in deferred_retires:
+            if r_mid in applied_retire:
+                continue
+            applied_retire.add(r_mid)
+            conn.execute(
+                "update memory set status = %s, updated_at = now(), updated_by = %s where memory_id = %s",
+                (r_status, requester, r_mid),
+            )
+            conn.execute("delete from memory_embedding where memory_id = %s", (r_mid,))
+        superseded_id = deferred_supersedes_id
 
     memory_id = new_id("mem")
     mem_space_id = space["space_id"] if scope == "session" else None

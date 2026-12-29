@@ -185,6 +185,7 @@ declare
   sc text := coalesce(src ->> 'scope', 'space');
   rid text := coalesce(src ->> 'memory_id', '');
   act text := nullif(current_setting('conclave.actor', true), '');
+  tid text := nullif(current_setting('conclave.trace_id', true), '');
   payload jsonb;
 begin
   if sc in ('personal', 'session') then
@@ -217,8 +218,11 @@ begin
   if act is not null then
     payload := payload || jsonb_build_object('_actor', act);
   end if;
-  insert into audit_event (stream, record_id, op, record)
-  values ('memory', rid, lower(tg_op), payload);
+  if tid is not null then
+    payload := payload || jsonb_build_object('_trace_id', tid);
+  end if;
+  insert into audit_event (stream, record_id, op, record, trace_id)
+  values ('memory', rid, lower(tg_op), payload, tid);
   return coalesce(new, old);
 end;
 $$;
@@ -342,6 +346,7 @@ declare
   src jsonb := case when tg_op = 'DELETE' then to_jsonb(old) else to_jsonb(new) end;
   rid text := coalesce(src ->> 'request_id', '');
   act text := nullif(current_setting('conclave.actor', true), '');
+  tid text := nullif(current_setting('conclave.trace_id', true), '');
   clean_stages jsonb;
   payload jsonb;
 begin
@@ -357,8 +362,11 @@ begin
   if act is not null then
     payload := payload || jsonb_build_object('_actor', act);
   end if;
-  insert into audit_event (stream, record_id, op, record)
-  values ('memory_change_request', rid, lower(tg_op), payload);
+  if tid is not null then
+    payload := payload || jsonb_build_object('_trace_id', tid);
+  end if;
+  insert into audit_event (stream, record_id, op, record, trace_id)
+  values ('memory_change_request', rid, lower(tg_op), payload, tid);
   return coalesce(new, old);
 end;
 $$;
@@ -374,12 +382,16 @@ declare
   src jsonb := (case when tg_op = 'DELETE' then to_jsonb(old) else to_jsonb(new) end) - 'accepted_title' - 'accepted_body' - 'note';
   rid text := coalesce(src ->> 'share_id', '');
   act text := nullif(current_setting('conclave.actor', true), '');
+  tid text := nullif(current_setting('conclave.trace_id', true), '');
 begin
   if act is not null then
     src := src || jsonb_build_object('_actor', act);
   end if;
-  insert into audit_event (stream, record_id, op, record)
-  values ('memory_share', rid, lower(tg_op), src);
+  if tid is not null then
+    src := src || jsonb_build_object('_trace_id', tid);
+  end if;
+  insert into audit_event (stream, record_id, op, record, trace_id)
+  values ('memory_share', rid, lower(tg_op), src, tid);
   return coalesce(new, old);
 end;
 $$;
