@@ -20,13 +20,14 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .brief import MAX_LINES, brief_lines
-from .config_common import check_tool_policy_allowed
+from .config_common import check_tool_policy_allowed, workflow_for_task
 from .room_files import AgentsOrCoreCaller, active_task, log_reads
 from .search_api import SearchIn, run_search
 from .search_query import MAX_QUERY_CHARS
 from .search_sources import AGENT, Room, Viewer, load_viewer
 
 SERVER = "conclave"
+FIND_WORK = f"{SERVER}.find_work"
 EXCERPT_CHARS = 450
 # What counts as work, what to call it, and the tool that reads it: a run that may not use that doesn't find it here either.
 KINDS = {
@@ -132,14 +133,29 @@ def _shared_reach(conn, space: dict, who: Viewer, min_epoch: int) -> Viewer:
     return replace(who, rooms=rooms)
 
 
+def _own_workflow(conn, task: dict, space: dict) -> bool:
+    """Whether this is a run of the person's own workflow that only they see. Not one that something from outside set off:
+    nobody is there to notice what that text makes the agent look for."""
+    wf = workflow_for_task(conn, task)
+    return bool(
+        wf
+        and wf["scope"] == "user"
+        and wf["owner_principal_id"] == task["requested_by"]
+        and not wf["untrusted_trigger"]
+        and is_alone(conn, space)
+    )
+
+
 def check_person(conn, task: dict, space: dict, tool: str) -> Viewer:
-    """The person a run's tool call is for. 403 when the tool is off, or nobody asked for this run in a conversation."""
+    """The person a run's tool call is for. 403 when the tool is off, or nobody asked for this run in a
+    conversation. Finding work also works in a person's own workflow, which only reads and answers only them."""
     blocked = check_tool_policy_allowed(conn, task, space, tool)
     if blocked is not None:
         raise HTTPException(403, blocked)
     root = conn.execute("select purpose from task where task_id = %s", (task["root_task_id"],)).fetchone()
     person = conn.execute("select is_service from principal where principal_id = %s", (task["requested_by"],)).fetchone()
-    if not root or root["purpose"] != "chat" or not person or person["is_service"]:
+    asked = bool(root) and (root["purpose"] == "chat" or (tool == FIND_WORK and _own_workflow(conn, task, space)))
+    if not asked or not person or person["is_service"]:
         raise HTTPException(403, "this only works in a conversation with a person")
     who = load_viewer(conn, task["requested_by"])
     if space["space_id"] not in who.rooms:
@@ -243,7 +259,7 @@ def build_platform_tools_router(db: Database) -> APIRouter:
     @router.post("/v1/tasks/{task_id}/conclave/find-work")
     def find_work_for_task(task_id: str, body: FindIn, _=AgentsOrCoreCaller) -> dict:
         with db.tx() as conn:
-            task, acting = acting_for_task(conn, task_id, f"{SERVER}.find_work")
+            task, acting = acting_for_task(conn, task_id, FIND_WORK)
             reply, reads = find_work(conn, acting, body)
             log_reads(conn, task, SERVER, reads)
             return reply

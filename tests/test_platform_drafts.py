@@ -187,6 +187,36 @@ def test_another_workflow_of_theirs_still_hears_that_a_run_finished(m):
     m.f.sql("update agent_launch set status = 'cancelled' where launch_id = %s", heard["launch_id"])
 
 
+def test_a_persons_own_workflow_finds_what_they_could_find(m):
+    seen = m.say("The capybara rent roll changed")
+    m.say("capybara behind a wall", "kim", m.make_room("Kim capybara", "kim"))
+    flow = ok(m.s.post("/v1/workflows", json={"actor": m.id("ivy"), "name": "Capybara watch", "instructions": "Go"}))["workflow_id"]
+    run = m.run_workflow(flow)
+    task = m.launched(run)
+
+    m.f.sql("update task set scope = scope || array['conclave.*'] where task_id = %s", task)  # so that only the rule under test can refuse
+
+    def find(status: int = 200) -> dict:
+        return ok(m.s.post(f"/v1/tasks/{task}/conclave/find-work", json={"query": "capybara"}), status)
+
+    assert [i["id"] for i in find()["items"]] == [seen]
+    assert m.f.sql("select 1 from read_log where task_id = %s and server = 'conclave'", task)
+    # Nothing else that works for a person in a conversation.
+    assert "conversation" in ok(m.s.post(f"/v1/tasks/{task}/conclave/needs-me", json={}), 403)["detail"]
+    assert "conversation" in m.make(task, DRAFT, SKILL, "c1", 403)["detail"]
+    # Not when something from outside set it off, somebody else is there, or it isn't only theirs.
+    for change, back, row in (
+        ("update workflow_run set untrusted_trigger = true where run_id = %s", "update workflow_run set untrusted_trigger = false where run_id = %s", run["run_id"]),
+        ("update workflow_agent set scope = 'space' where workflow_id = %s", "update workflow_agent set scope = 'user' where workflow_id = %s", flow),
+        (f"insert into space_member values (%s, '{m.id('joe')}', 1)", f"delete from space_member where space_id = %s and principal_id = '{m.id('joe')}'", run["space_id"]),
+    ):
+        m.f.sql(change, row)
+        find(403)
+        m.f.sql(back, row)
+    assert len(find()["items"]) == 1
+    m.done(task)
+
+
 def test_nothing_the_agent_sends_changes_whose_it_is_or_turns_it_on(m):
     task = m.run()
     tricks = {"enabled": True, "scope": "global", "actor": m.id("kim"), "owner_id": m.id("kim"), "slug": "ic-memo", "write_policy": "auto_internal"}
