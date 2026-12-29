@@ -6,6 +6,8 @@
 --   workflow_trigger_batch   -> workflow_trigger.batch_*
 --   claim_acceptance         -> content_claim.accepted_*
 --   approval_delivery_report -> approval.delivery_*
+--
+-- Not a rolling change: a direct expand+contract step of the dev baseline. Stop services of the previous version first.
 set local lock_timeout = '10s';
 
 -- ------------------------------------------------------------------ 1. a room's verification setting

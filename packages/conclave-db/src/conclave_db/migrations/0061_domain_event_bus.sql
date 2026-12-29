@@ -17,6 +17,8 @@
 --   one when written; an event of the room gets one when a workflow's trigger matches it. Events without one are
 --   removed after 30 days as before; the others stay, as rows of `bus_event` did.
 -- * Nothing is replayed: rows that are carried over get transaction id 0, which lies behind every reader.
+--
+-- Not a rolling change: a direct expand+contract step of the dev baseline. Stop services of the previous version first.
 set local lock_timeout = '10s';
 
 alter table domain_event
@@ -226,6 +228,12 @@ where b.source_id = 'internal' and b.idempotency_key ~ '^dom:[0-9]{1,18}$'
 order by b.received_at, b.bus_event_id
 on conflict do nothing;
 
+-- Those numbers may lie ahead of the sequence that numbers new events. It is moved past them (only ever forwards, and
+-- not at all while there are no events), so that no later event is refused for a number that is taken.
+select setval(pg_get_serial_sequence('domain_event', 'event_id'), m.last_id, true)
+from (select max(event_id) as last_id from domain_event) m, domain_event_event_id_seq s
+where m.last_id >= s.last_value;
+
 -- 3. Everything else was only ever in `bus_event`: webhooks, agents' events, finished workflows.
 insert into domain_event (txid, kind, space_id, epoch, label_ids, payload, created_at, bus_event_id, source_id,
                           bus_event_type, subject_ref, principal_id, trust_level, idempotency_key, causation_id,
@@ -252,10 +260,12 @@ on conflict (consumer, event_id) do nothing;
 delete from domain_event_cursor where consumer = 'event-bus-bridge';
 drop table if exists bus_event;
 
--- Giving a matched event its id is the one update the service makes here. 0018 granted it select, insert and delete
--- by name, so this is granted by name as well.
+-- Giving a matched event its id is the one update the service makes here, and the only one it may make. 0002 gives
+-- it `update` on every new table, so it could rewrite whom a stored event is from and how far it is trusted. That is
+-- taken away for the table, which takes it from every column too, and the one column is granted afterwards.
 do $$ begin
   if exists (select 1 from pg_roles where rolname = 'conclave_core') then
+    revoke update on domain_event from conclave_core;
     grant update (bus_event_id) on domain_event to conclave_core;
   end if;
 end $$;

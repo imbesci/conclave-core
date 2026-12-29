@@ -2,6 +2,8 @@
 -- from a room's channel webhook) and `chat_event_seen` (an event from Slack or Teams).
 --   scope 'bridge:<binding_id>', key: hash of the signed callback     kept 10 minutes
 --   scope 'chat:<provider>',     key: the provider's event id          kept 2 days
+--
+-- Not a rolling change: a direct expand+contract step of the dev baseline. Stop services of the previous version first.
 set local lock_timeout = '10s';
 
 create table if not exists replay_guard (

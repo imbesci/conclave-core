@@ -1,4 +1,4 @@
-"""Migrations 0051 to 0061 on a database that already has data: every row of the tables they fold or drop arrives
+"""Migrations 0051 to 0062 on a database that already has data: every row of the tables they fold or drop arrives
 where it now lives, nothing has to be encrypted again, and no reader of events is given anything a second time."""
 
 from __future__ import annotations
@@ -77,7 +77,7 @@ def upgraded():
         before = conn.execute("select max(version) as v from platform_config").fetchone()["v"]
     _seed_bus(url)
     applied = apply_migrations(url)
-    assert [name[:4] for name in applied] == [f"{n:04d}" for n in range(51, 62)]
+    assert [name[:4] for name in applied] == [f"{n:04d}" for n in range(51, 63)]
     assert apply_migrations(url) == []
     with psycopg.connect(url, row_factory=dict_row) as conn:
         yield conn, before
@@ -278,6 +278,37 @@ def _seed_bus(url: str) -> None:
             legacy={r["bus_event_id"]: r for r in x("select * from bus_event").fetchall()},
             events=x("select count(*) as n from domain_event").fetchone()["n"],
         )  # fmt: skip
+
+
+def _the_service_may(conn) -> dict:
+    """What `conclave_core` may change in the two tables that are otherwise only added to (0061, 0062)."""
+    may = {
+        table: {
+            r["column_name"]
+            for r in conn.execute(
+                """select column_name from information_schema.columns
+                   where table_schema = 'public' and table_name = %s
+                     and has_column_privilege('conclave_core', format('public.%%I', table_name)::regclass, column_name, 'UPDATE')""",
+                (table,),
+            ).fetchall()
+        }
+        for table in ("domain_event", "monitor_reading")
+    }
+    for table, privilege in (("domain_event", "UPDATE"), ("monitor_reading", "UPDATE"), ("monitor_reading", "DELETE"),
+                             ("monitor_reading", "TRUNCATE"), ("domain_event", "DELETE"), ("domain_event", "INSERT")):  # fmt: skip
+        may[f"{table} {privilege}"] = conn.execute("select has_table_privilege('conclave_core', %s, %s) as p", (table, privilege)).fetchone()["p"]
+    may["audited"] = conn.execute(
+        "select pg_get_triggerdef(oid) as d from pg_trigger where tgrelid = 'monitor_reading'::regclass and tgname = 'trg_audit_monitor_reading'"
+    ).fetchone()["d"]
+    return may
+
+
+SERVICE_MAY = {
+    "domain_event": {"bus_event_id"},
+    "monitor_reading": {"kind", "value", "step", "currency", "shown", "how"},
+    "domain_event UPDATE": False, "monitor_reading UPDATE": False, "monitor_reading DELETE": False,
+    "monitor_reading TRUNCATE": False, "domain_event DELETE": True, "domain_event INSERT": True,
+}  # fmt: skip
 
 
 def test_the_tables_are_gone_and_97_remain(upgraded):
@@ -524,6 +555,70 @@ def test_no_reader_of_events_is_given_anything_twice(upgraded):
     left = {r["ref_id"] or r["bus_event_id"] for r in conn.execute("select ref_id, bus_event_id from domain_event").fetchall()}
     assert left == {"up_file", "up_table", "up_msg_gone", "bev_up_hook", "bev_up_hook_new", "bev_up_agent", "bev_up_done"}
     conn.rollback()
+
+
+def test_new_events_are_numbered_past_every_number_that_was_put_back(upgraded):
+    """0061 puts an event that was removed back under its old number, which may lie far ahead of the sequence."""
+    conn, _ = upgraded
+    x = conn.execute
+
+    def sequence() -> tuple[int, bool]:
+        at = x("select last_value, is_called from domain_event_event_id_seq").fetchone()
+        return at["last_value"], at["is_called"]
+
+    def top() -> int:
+        return x("select max(event_id) as m from domain_event").fetchone()["m"]
+
+    def harden() -> None:
+        x(resources.files("conclave_db").joinpath("migrations", "0062_baseline_hardening.sql").read_text())
+
+    start = sequence()
+    try:
+        # 0061 moved the sequence itself: what it wrote afterwards came after the number put back, and so does what is new.
+        assert start[0] >= top() > 999001 and start[1]
+        others = x("select count(*) as n from domain_event where event_id > 999001").fetchone()["n"]
+        assert others == 4, "everything else that was carried over"
+        assert x("insert into domain_event (kind) values ('test.next') returning event_id").fetchone()["event_id"] == start[0] + 1
+        conn.rollback()
+
+        # A database that ran 0061 before it did that: the sequence lies behind, and 0062 moves it.
+        x("select setval('domain_event_event_id_seq', 7)")
+        x("insert into domain_event (event_id, kind, ref_id, trust_level) values (5000000, 'message.posted', 'up_far', 'internal_verified')")
+        harden()
+        assert sequence() == (5000000, True)
+        assert x("insert into domain_event (kind) values ('test.next') returning event_id").fetchone()["event_id"] == 5000001
+        harden()  # again: nothing changes
+        assert sequence() == (5000001, True)
+        # Never backwards: a sequence that is already ahead stays where it is.
+        x("select setval('domain_event_event_id_seq', 6000000)")
+        harden()
+        assert sequence() == (6000000, True)
+        # No events at all: nothing to do, and no error. Then the very first number, taken but never handed out.
+        x("delete from domain_event")
+        x("select setval('domain_event_event_id_seq', 1, false)")
+        harden()
+        assert sequence() == (1, False)
+        x("insert into domain_event (event_id, kind) values (1, 'test.first')")
+        harden()
+        assert sequence() == (1, True)
+        assert x("insert into domain_event (kind) values ('test.next') returning event_id").fetchone()["event_id"] == 2
+    finally:
+        conn.rollback()  # the events are back; a sequence is not rolled back, so it is put back by hand
+        x("select setval('domain_event_event_id_seq', %s, %s)", start)
+        conn.commit()
+    assert sequence() == start and start[0] >= top()
+    conn.rollback()
+
+
+def test_the_service_may_change_the_same_few_columns_however_the_database_came_to_be(upgraded, apps):
+    conn, _ = upgraded
+    was_upgraded = _the_service_may(conn)
+    conn.rollback()
+    with psycopg.connect(os.environ["CONCLAVE_APP_DB_URL"], row_factory=dict_row) as fresh:
+        was_new = _the_service_may(fresh)
+    assert was_upgraded == was_new
+    assert "AFTER INSERT OR UPDATE ON" in was_new.pop("audited")
+    assert was_new == SERVICE_MAY
 
 
 def test_a_fresh_database_gets_the_same_tables(apps):

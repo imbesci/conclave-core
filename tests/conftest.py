@@ -16,6 +16,10 @@ from psycopg.rows import dict_row
 BASE = os.environ.get("CONCLAVE_TEST_PG", "postgresql://postgres@localhost:5432")
 DB = os.environ.get("CONCLAVE_TEST_DB", "conclave_core_test")
 assert re.fullmatch(r"conclave_core_test[a-z0-9_]*", DB), f"CONCLAVE_TEST_DB must start with conclave_core_test: {DB!r}"
+# CONCLAVE_TEST_APP_ROLE=conclave_core has the services under test work with that role's privileges, as they do when
+# deployed, so a grant that is missing fails here too. The tests' own SQL stays the superuser's.
+APP_ROLE = os.environ.get("CONCLAVE_TEST_APP_ROLE", "")
+assert re.fullmatch(r"[a-z_][a-z0-9_]*|", APP_ROLE), f"CONCLAVE_TEST_APP_ROLE is not a role name: {APP_ROLE!r}"
 # Bind static test service auth before any unit test imports conclave_service (which reads these at import time).
 os.environ["CONCLAVE_SERVICE_AUTH"] = "static"
 os.environ["CONCLAVE_SERVICE_TOKEN"] = "test-token"
@@ -190,11 +194,15 @@ def apps():
         for (tbl,) in conn.execute("select tablename from pg_tables where schemaname = 'public'").fetchall():
             conn.execute(f'alter table "{tbl}" set (autovacuum_enabled = false)')
 
+    # Each service opens its pool when it is imported, and that is the only time it reads the address.
+    if APP_ROLE:
+        os.environ["CONCLAVE_APP_DB_URL"] = f"{url}?options=-c%20role%3D{APP_ROLE}"
     from broker_svc.app import app as broker
     from fastapi.testclient import TestClient
     from policy_svc.app import app as policy
     from session_svc.app import app as session
 
+    os.environ["CONCLAVE_APP_DB_URL"] = url
     headers = {"Authorization": "Bearer test-token", "X-Conclave-Service": "tests"}
     return {
         "session": TestClient(session, headers=headers),

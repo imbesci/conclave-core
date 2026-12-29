@@ -8,6 +8,8 @@
 --   since the one before it, so Monday's still covers the weekend while it is being written and sent.
 -- * A brief's deliveries point at its notification (`notification_delivery.notification_id`), no longer at a
 --   `morning_brief` row.
+--
+-- Not a rolling change: a direct expand+contract step of the dev baseline. Stop services of the previous version first.
 set local lock_timeout = '10s';
 
 alter table user_preference

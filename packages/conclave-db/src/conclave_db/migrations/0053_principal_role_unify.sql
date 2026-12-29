@@ -5,6 +5,8 @@
 --   takes and gives `is_compliance`; it reads and writes that role.
 -- * A service account can hold no role at all: the trigger that kept the built-in roles from them
 --   (`trg_block_service_principal_role`) now covers every role, because they are all in this table.
+--
+-- Not a rolling change: a direct expand+contract step of the dev baseline. Stop services of the previous version first.
 set local lock_timeout = '10s';
 
 alter table principal_role drop constraint if exists principal_role_role_check;

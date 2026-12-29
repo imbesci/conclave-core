@@ -234,7 +234,8 @@ def _prepare(conn, r: dict, firm: dict, gathered: set[str]) -> tuple[dict | None
         from .brief import build_brief, outside_brief
 
         message = outside_brief(conn, build_brief(conn, pid), firm[ch]["allow_body"])
-        return {**message, "id": r["notification_id"], "to": _address(conn, person, r)}, ""
+        # A brief whose notification is gone (0054 left such deliveries without one) is still named by something.
+        return {**message, "id": r["notification_id"] or r["delivery_id"], "to": _address(conn, person, r)}, ""
     n = conn.execute("select * from notification where notification_id = %s", (r["notification_id"],)).fetchone()
     pref = preferences(conn, pid)
     why = _skip_reason(conn, n, pref, ch)

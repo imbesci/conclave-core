@@ -228,104 +228,162 @@ def _verify_webhook_auth(
 # ---------------------------------------------------------------- event bus dispatcher
 
 
-def _domain_event_causation(conn, row: dict) -> tuple[int, str, bool]:
-    """Propagate workflow chain_depth & untrusted taint from domain events produced by workflow tasks (M2)."""
-    kind = row["kind"]
-    ref_id = row.get("ref_id") or ""
-    task_id: str | None = None
-    if kind == "message.posted" and ref_id:
-        m = conn.execute("select task_id from message where message_id = %s", (ref_id,)).fetchone()
-        task_id = m["task_id"] if m else None
-    elif kind in ("artifact.created", "file.uploaded") and ref_id:
-        a = conn.execute("select task_id from artifact where artifact_id = %s", (ref_id,)).fetchone()
-        task_id = a["task_id"] if a else None
-    elif kind == "approval.decided" and ref_id:
-        ap = conn.execute("select task_id from approval where approval_id = %s", (ref_id,)).fetchone()
-        task_id = ap["task_id"] if ap else None
-    if not task_id:
-        return 0, "", False
-    wfr = conn.execute(
-        "select workflow_id, chain_depth, untrusted_trigger from workflow_run where task_id = %s", (task_id,)
-    ).fetchone()
-    if not wfr:
-        return 0, task_id, False
-    tainted = bool(wfr["untrusted_trigger"])
-    if not tainted:
-        tr = conn.execute(
-            """select exists (
-                 select 1 from read_log
-                 where root_task_id = %s
-                   and (server <> 'memory' or coalesce((evidence->>'untrusted')::boolean, false) = true)
-               ) as u""",
-            (task_id,),
-        ).fetchone()
-        tainted = bool(tr and tr["u"])
-    return min(MAX_CHAIN_DEPTH + 1, int(wfr["chain_depth"] or 0) + 1), f"wf:{wfr['workflow_id']}:{task_id}", tainted
+# Where an event of the room names the run it came from: the table its ``ref_id`` is a row of, and that table's key.
+_TASK_OF = {
+    "message.posted": ("message", "message_id"),
+    "artifact.created": ("artifact", "artifact_id"),
+    "file.uploaded": ("artifact", "artifact_id"),
+    "approval.decided": ("approval", "approval_id"),
+}
 
 
-def as_bus_event(conn, row: dict) -> dict:
-    """Read one ``domain_event`` row as the bus event that triggers, prompts and ``GET /v1/bus-events`` work with.
+def _domain_event_causation(conn, rows: list[dict]) -> dict[int, tuple[int, str, bool]]:
+    """Propagate workflow chain_depth & untrusted taint from domain events produced by workflow tasks (M2).
+
+    For each event of the room in ``rows``, by ``event_id``: the chain depth, what caused it and whether it is
+    tainted. One query for each table the events point into, one for the workflow runs and one for what those runs
+    read, however many events there are.
+    """
+    refs: dict[tuple[str, str], set[str]] = {}
+    for row in rows:
+        if row["kind"] in _TASK_OF and row.get("ref_id"):
+            refs.setdefault(_TASK_OF[row["kind"]], set()).add(row["ref_id"])
+    task_of: dict[tuple[str, str], str] = {}
+    for (table, key), ids in refs.items():
+        for r in conn.execute(f"select {key} as id, task_id from {table} where {key} = any(%s)", (sorted(ids),)).fetchall():
+            if r["task_id"]:
+                task_of[(table, r["id"])] = r["task_id"]
+    runs: dict[str, dict] = {}
+    if task_of:
+        runs = {
+            r["task_id"]: r
+            for r in conn.execute(
+                """select distinct on (task_id) task_id, workflow_id, chain_depth, untrusted_trigger
+                   from workflow_run where task_id = any(%s) order by task_id, started_at, run_id""",
+                (sorted(set(task_of.values())),),
+            ).fetchall()
+        }
+    # A run that a trusted event started is tainted all the same once it has read anything from outside its memory.
+    unsure = sorted(task_id for task_id, r in runs.items() if not r["untrusted_trigger"])
+    read_outside: set[str] = set()
+    if unsure:
+        read_outside = {
+            r["task_id"]
+            for r in conn.execute(
+                """select t.task_id from unnest(%s::text[]) as t (task_id)
+                   where exists (
+                     select 1 from read_log l
+                     where l.root_task_id = t.task_id
+                       and (l.server <> 'memory' or coalesce((l.evidence->>'untrusted')::boolean, false) = true)
+                   )""",
+                (unsure,),
+            ).fetchall()
+        }
+    out: dict[int, tuple[int, str, bool]] = {}
+    for row in rows:
+        table = _TASK_OF.get(row["kind"], ("", ""))[0]
+        task_id = task_of.get((table, row.get("ref_id") or ""))
+        run = runs.get(task_id) if task_id else None
+        if not task_id:
+            out[row["event_id"]] = (0, "", False)
+        elif not run:
+            out[row["event_id"]] = (0, task_id, False)
+        else:
+            out[row["event_id"]] = (
+                min(MAX_CHAIN_DEPTH + 1, int(run["chain_depth"] or 0) + 1),
+                f"wf:{run['workflow_id']}:{task_id}",
+                bool(run["untrusted_trigger"]) or task_id in read_outside,
+            )
+    return out
+
+
+def _is_room_event(row: dict) -> bool:
+    return row["source_id"] == "internal" and row["kind"] in _BRIDGED_DOMAIN_KINDS
+
+
+def as_bus_events(conn, rows: list[dict]) -> list[dict]:
+    """Read ``domain_event`` rows as the bus events that triggers, prompts and ``GET /v1/bus-events`` work with.
 
     What came from outside and a finished workflow were written with these fields, so they are read as they are. An
     event of the room has them worked out here, as the job that used to copy such events did: its type, who did it
     (so that a person's own workflow only fires on what they did themselves), and whether it comes from a workflow's
     run, with that run's chain depth and taint. The taint is read now, not when the event was written: ``read_log``
     only grows, so a run can only turn out less trusted later, never more.
+
+    The rows are looked up together: six queries at most, whether there is one row or a page of them.
     """
-    out = {
-        "bus_event_id": row.get("bus_event_id") or f"dom:{row['event_id']}",
-        "source_id": row["source_id"],
-        "space_id": row.get("space_id"),
-        "epoch": row.get("epoch"),
-        "label_ids": list(row.get("label_ids") or []),
-        "received_at": row["created_at"],
-        "dispatched": bool(row.get("dispatched", True)),
-    }
-    if row["source_id"] == "internal" and row["kind"] in _BRIDGED_DOMAIN_KINDS:
-        chain_depth, causation_id, tainted = _domain_event_causation(conn, row)
-        raw_actor = row.get("actor")
-        principal_id: str | None = None
-        if raw_actor and raw_actor != "system" and not str(raw_actor).startswith("agent:"):
-            p = conn.execute("select principal_id from principal where principal_id = %s", (raw_actor,)).fetchone()
-            principal_id = p["principal_id"] if p else None
-        return {
-            **out,
-            "event_type": _BRIDGED_DOMAIN_KINDS[row["kind"]],
-            "subject_ref": str(row["ref_id"] or "")[:200],
-            "principal_id": principal_id,
-            "payload": {
-                "ref_id": row["ref_id"],
-                "actor": row["actor"],
-                "epoch": row["epoch"],
-                **(row["payload"] if isinstance(row["payload"], dict) else {}),
-            },
-            "trust_level": "external_untrusted" if tainted else "internal_verified",
-            "idempotency_key": f"dom:{row['event_id']}",
-            "causation_id": causation_id,
-            "chain_depth": chain_depth,
-            "occurred_at": row["created_at"],
+    room = [row for row in rows if _is_room_event(row)]
+    causation = _domain_event_causation(conn, room) if room else {}
+    actors = sorted({
+        row["actor"] for row in room
+        if row.get("actor") and row["actor"] != "system" and not str(row["actor"]).startswith("agent:")
+    })  # fmt: skip
+    people: set[str] = set()
+    if actors:
+        people = {
+            r["principal_id"]
+            for r in conn.execute("select principal_id from principal where principal_id = any(%s)", (actors,)).fetchall()
         }
-    return {
-        **out,
-        "event_type": row["bus_event_type"] or row["kind"],
-        "subject_ref": row["subject_ref"],
-        "principal_id": row.get("principal_id"),
-        "payload": row["payload"] if isinstance(row["payload"], dict) else {},
-        "trust_level": row["trust_level"],
-        "idempotency_key": row["idempotency_key"],
-        "causation_id": row["causation_id"],
-        "chain_depth": int(row.get("chain_depth") or 0),
-        "occurred_at": row["occurred_at"],
-    }
+    events: list[dict] = []
+    for row in rows:
+        out = {
+            "bus_event_id": row.get("bus_event_id") or f"dom:{row['event_id']}",
+            "source_id": row["source_id"],
+            "space_id": row.get("space_id"),
+            "epoch": row.get("epoch"),
+            "label_ids": list(row.get("label_ids") or []),
+            "received_at": row["created_at"],
+            "dispatched": bool(row.get("dispatched", True)),
+        }
+        if _is_room_event(row):
+            chain_depth, causation_id, tainted = causation[row["event_id"]]
+            events.append({
+                **out,
+                "event_type": _BRIDGED_DOMAIN_KINDS[row["kind"]],
+                "subject_ref": str(row["ref_id"] or "")[:200],
+                "principal_id": row["actor"] if row.get("actor") in people else None,
+                "payload": {
+                    "ref_id": row["ref_id"],
+                    "actor": row["actor"],
+                    "epoch": row["epoch"],
+                    **(row["payload"] if isinstance(row["payload"], dict) else {}),
+                },
+                "trust_level": "external_untrusted" if tainted else "internal_verified",
+                "idempotency_key": f"dom:{row['event_id']}",
+                "causation_id": causation_id,
+                "chain_depth": chain_depth,
+                "occurred_at": row["created_at"],
+            })  # fmt: skip
+        else:
+            events.append({
+                **out,
+                "event_type": row["bus_event_type"] or row["kind"],
+                "subject_ref": row["subject_ref"],
+                "principal_id": row.get("principal_id"),
+                "payload": row["payload"] if isinstance(row["payload"], dict) else {},
+                "trust_level": row["trust_level"],
+                "idempotency_key": row["idempotency_key"],
+                "causation_id": row["causation_id"],
+                "chain_depth": int(row.get("chain_depth") or 0),
+                "occurred_at": row["occurred_at"],
+            })  # fmt: skip
+    return events
 
 
-# Rows for ``as_bus_event`` when they are not handed out by ``events.consume``. An event is dispatched once the
-# dispatcher has read past it and is not waiting to try it again.
+def as_bus_event(conn, row: dict) -> dict:
+    """One ``domain_event`` row as a bus event (see ``as_bus_events``)."""
+    return as_bus_events(conn, [row])[0]
+
+
+# Rows for ``as_bus_events`` when they are not handed out by ``events.consume``. An event is dispatched once the
+# dispatcher has read past it and has nothing recorded against it: it is neither waiting to be tried again
+# (``retry``) nor given up on after its last attempt (``failed``). An attempt that succeeds removes that record.
 _BUS_ROWS = """
     select e.*, coalesce(
              (e.txid, e.event_id) <= (c.last_txid, c.last_event)
              and not exists (select 1 from domain_event_failure f
-                             where f.consumer = c.consumer and f.event_id = e.event_id and f.status = 'retry'),
+                             where f.consumer = c.consumer and f.event_id = e.event_id
+                               and f.status in ('retry', 'failed')),
              false) as dispatched
     from domain_event e
     left join domain_event_cursor c on c.consumer = 'workflow-dispatcher'
@@ -337,7 +395,7 @@ def bus_events_by_id(conn, bus_event_ids: list[str]) -> list[dict]:
     if not bus_event_ids:
         return []
     rows = conn.execute(f"{_BUS_ROWS} where e.bus_event_id = any(%s) order by e.created_at, e.event_id", (bus_event_ids,))
-    return sorted((as_bus_event(conn, r) for r in rows.fetchall()), key=lambda ev: ev["occurred_at"])
+    return sorted(as_bus_events(conn, rows.fetchall()), key=lambda ev: ev["occurred_at"])
 
 
 def _name_event(conn, row: dict, ev: dict) -> str:
@@ -1207,9 +1265,10 @@ def build_event_bus_router(db: Database) -> APIRouter:
                 f"{_BUS_ROWS} where {' and '.join(clauses)} order by e.created_at desc, e.event_id desc limit %s",
                 tuple(params),
             ).fetchall()
-            out: list[dict] = []
+            # The checks that need nothing worked out come first, so that only what may be shown is projected, and all
+            # of that together.
+            shown: list[dict] = []
             for row in rows:
-                # The checks that need nothing worked out come first, so that only what may be shown is projected.
                 if not label_set_readable(row["label_ids"], mine):
                     continue
                 if row["space_id"]:
@@ -1220,10 +1279,11 @@ def build_event_bus_router(db: Database) -> APIRouter:
                     # Enforce private-room joined_epoch floor (H4).
                     if sp_kind == "private" and (row.get("epoch") is None or int(row["epoch"]) < joined_ep):
                         continue
-                    r = as_bus_event(conn, row)
-                else:
+                shown.append(row)
+            out: list[dict] = []
+            for r in as_bus_events(conn, shown):
+                if not r["space_id"]:
                     # Space-less events (H3):
-                    r = as_bus_event(conn, row)
                     if r.get("principal_id"):
                         if r["principal_id"] != viewer:
                             continue

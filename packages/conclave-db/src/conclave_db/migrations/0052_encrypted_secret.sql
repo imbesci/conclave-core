@@ -9,6 +9,8 @@
 -- * The bytes move as they are. The tag each secret was sealed with (`openrouter`, `connector:<id>`,
 --   `connector_user:<id>:<person>`, `event_source:<id>`, `file_source:<id>`, `file_source:<id>:<person>`) is rebuilt
 --   from the same ids, so nothing is encrypted again.
+--
+-- Not a rolling change: a direct expand+contract step of the dev baseline. Stop services of the previous version first.
 set local lock_timeout = '10s';
 
 create table if not exists encrypted_secret (

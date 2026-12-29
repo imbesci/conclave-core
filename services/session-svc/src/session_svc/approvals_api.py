@@ -7,6 +7,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
+import psycopg
 from conclave_db import Database
 from conclave_policy import viewer_permitted
 from conclave_service import AppCaller, EdgeOrCoreCaller, ServiceCaller, new_id, require_caller_roles
@@ -325,13 +326,20 @@ def build_approvals_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "unknown approval")
             if a["status"] != "approved" or not a["tool"].startswith("actions."):
                 raise HTTPException(409, "nothing was sent for this approval")
-            # An approval sends one email, so it has one report: the first. Whatever is reported again changes nothing.
-            new = conn.execute(
-                """update approval set delivery_outbox_id = %s, delivery_status = %s, delivery_reason = %s,
-                          delivery_reported_at = now()
-                   where approval_id = %s and delivery_outbox_id is null returning approval_id""",
-                (body.outbox_id, body.status, why, approval_id),
-            ).fetchone()
+            # An approval sends one email, so it has one report: the first. Whatever is reported again changes nothing,
+            # and neither does a report of an email that another approval's report already names.
+            try:
+                with conn.transaction():
+                    new = conn.execute(
+                        """update approval set delivery_outbox_id = %s, delivery_status = %s, delivery_reason = %s,
+                                  delivery_reported_at = now()
+                           where approval_id = %s and delivery_outbox_id is null
+                             and not exists (select 1 from approval where delivery_outbox_id = %s)
+                           returning approval_id""",
+                        (body.outbox_id, body.status, why, approval_id, body.outbox_id),
+                    ).fetchone()
+            except psycopg.errors.UniqueViolation:  # the same email, reported for another approval at the same moment
+                new = None
             if not new:
                 return {"ok": True}
             text = {

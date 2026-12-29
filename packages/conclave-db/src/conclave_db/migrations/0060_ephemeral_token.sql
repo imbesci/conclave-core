@@ -12,6 +12,8 @@
 -- * A file source is named in `payload`, so deleting one no longer removes its waiting sign-ins. The code checks
 --   that the source is still there, and still this person's to use, when a sign-in comes back.
 -- * `grid_export` stays a table of its own: it is a record that is kept, not a token.
+--
+-- Not a rolling change: a direct expand+contract step of the dev baseline. Stop services of the previous version first.
 set local lock_timeout = '10s';
 
 create table if not exists ephemeral_token (

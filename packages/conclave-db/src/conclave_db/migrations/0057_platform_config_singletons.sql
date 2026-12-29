@@ -8,6 +8,8 @@
 --
 -- `platform_config` is only ever added to: changing one of these writes the next version, which says who changed it
 -- and why, and which the audit ledger records like every other platform setting.
+--
+-- Not a rolling change: a direct expand+contract step of the dev baseline. Stop services of the previous version first.
 set local lock_timeout = '10s';
 
 alter table platform_config

@@ -6,6 +6,8 @@
 --   its run however long the agents service was away. It goes when the agents service confirms it or the run ends.
 -- * `ref_id` is an approval or a question, so it can be no foreign key. A trigger on each of the two tables removes
 --   the row with what it points at, as `on delete cascade` did.
+--
+-- Not a rolling change: a direct expand+contract step of the dev baseline. Stop services of the previous version first.
 set local lock_timeout = '10s';
 
 create table if not exists run_wake (

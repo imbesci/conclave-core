@@ -5,6 +5,8 @@
 -- adapter's report does not: it would be a record a minute that says nothing. The trigger for changes therefore
 -- leaves out the columns the report writes, by name. Any column added later is audited unless it is added to that
 -- list, which is the safe way round.
+--
+-- Not a rolling change: a direct expand+contract step of the dev baseline. Stop services of the previous version first.
 set local lock_timeout = '10s';
 
 alter table notification_channel
