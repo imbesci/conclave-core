@@ -191,7 +191,7 @@ def test_file_sources_are_set_by_admins_and_sign_ins_stay_personal(core):
     mine = core.get(access, params={"viewer": P + "ana"}).json()
     assert mine["client_secret"] == "app-secret" and "ana-token" in mine["token"]
     assert core.get(access, params={"viewer": P + "ben"}).json()["token"] is None
-    assert b"ana-token" not in bytes(_sql("select ciphertext from file_source_sign_in where source_id = %s", sid)[0]["ciphertext"])
+    assert b"ana-token" not in bytes(_sql("select ciphertext from encrypted_secret where scope_kind = 'file_source_user' and file_source_id = %s", sid)[0]["ciphertext"])
 
     state = "s" * 40
     core.post(f"/v1/file-sources/{sid}/pending", json={"viewer": P + "ana", "state": state, "verifier": "v" * 43}).raise_for_status()

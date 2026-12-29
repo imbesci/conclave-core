@@ -166,7 +166,7 @@ def test_each_run_gets_a_new_session_named_after_the_workflow(m):
 
 
 def test_another_workflow_of_theirs_still_hears_that_a_run_finished(m):
-    from session_svc.event_bus import dispatch_event_bus
+    from session_svc.event_bus import _pass_over_events, dispatch_event_bus
 
     ivy = m.id("ivy")
     make = lambda name, triggers: ok(
@@ -175,11 +175,12 @@ def test_another_workflow_of_theirs_still_hears_that_a_run_finished(m):
     first = make("First", [])
     second = make("Second", [{"kind": "event", "event_pattern": "workflow.completed"}])
     task = m.launched(m.run_workflow(first))
-    m.f.sql("update bus_event set dispatched = true")  # what other tests left waiting
+    with m.tx() as conn:
+        _pass_over_events(conn)  # what other tests left waiting
     ok(m.s.post(f"/v1/tasks/{task}/deliver", json={"author": "agent:lead", "body": {"text": "All fine"}, "label_ids": []}))
     with m.tx() as conn:
         dispatch_event_bus(conn)
-        conn.execute("update workflow_trigger_batch set due_at = now()")
+        conn.execute("update workflow_trigger set batch_due_at = now() where batch_due_at is not null")
         dispatch_event_bus(conn)
     (heard,) = m.f.sql("select status, space_id, launch_id from workflow_run where workflow_id = %s", second)
     assert (heard["status"], heard["space_id"]) == ("queued", m.workflows()[second]["space_id"])

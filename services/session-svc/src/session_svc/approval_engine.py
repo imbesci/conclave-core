@@ -670,7 +670,7 @@ def can_decide_approval_stage(conn, approval: dict, principal_id: str) -> tuple[
     from .viewer_access import visible_task
 
     p = conn.execute(
-        "select active, is_compliance, is_service, can_act, barrier from principal where principal_id = %s",
+        "select active, is_service, can_act, barrier from principal where principal_id = %s",
         (principal_id,),
     ).fetchone()
     if not p or not p.get("active", True) or p.get("is_service"):

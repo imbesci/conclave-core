@@ -522,6 +522,8 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                                     raise HTTPException(403, "triggering event labels exceed target space epoch")
                                 if spec.get("untrusted") or ev_lids:
                                     taint_lids = ev_lids or [int(intern_label(conn, Label()))]
+                                    # "bus_event" is what this evidence has always been called in the read log;
+                                    # the events themselves are rows of domain_event.
                                     for idx, lid in enumerate(sorted(set(taint_lids))):
                                         conn.execute(
                                             """insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)

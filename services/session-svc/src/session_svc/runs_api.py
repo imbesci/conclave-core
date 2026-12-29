@@ -124,9 +124,14 @@ def build_runs_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "unknown run")
             if task["status"] != "running":
                 raise HTTPException(409, "this run is already over")
+            # Who stopped somebody else's run, and why: the task itself only says that it was cancelled. Nothing but the
+            # audit ledger needs to know, so that is where it is written.
             conn.execute(
-                "insert into run_stop (task_id, space_id, requested_by, stopped_by, reason) values (%s, %s, %s, %s, %s)",
-                (task_id, task["space_id"], task["requested_by"], body.actor, reason),
+                """insert into audit_event (stream, record_id, op, record)
+                   values ('run_stop', %(task)s, 'insert', jsonb_build_object(
+                     'task_id', %(task)s::text, 'space_id', %(space)s::text, 'requested_by', %(asked)s::text,
+                     'stopped_by', %(by)s::text, 'reason', %(why)s::text, 'stopped_at', now()))""",
+                {"task": task_id, "space": task["space_id"], "asked": task["requested_by"], "by": body.actor, "why": reason},
             )
             end_run(conn, task_id, "cancelled")
             # The feature that started a background run shows this as the reason.

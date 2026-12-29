@@ -444,19 +444,19 @@ def build_questions_router(db: Database) -> APIRouter:
         run is over: an answer must reach its run however long the agents service was away."""
         with db.tx() as conn:
             return conn.execute(
-                """update question_wake w set attempts = w.attempts + 1,
+                """update run_wake w set attempts = w.attempts + 1,
                           not_before = now() + make_interval(secs => least(300, 5 * power(2, least(w.attempts, 6))::int))
                    from agent_question q
-                   where q.question_id = w.question_id
-                     and w.question_id in (select question_id from question_wake where not_before <= now()
-                                           order by not_before limit 20 for update skip locked)
+                   where w.kind = 'question' and q.question_id = w.ref_id
+                     and w.ref_id in (select ref_id from run_wake where kind = 'question' and not_before <= now()
+                                      order by not_before limit 20 for update skip locked)
                    returning q.question_id, q.task_id, q.call_id, q.workflow_id"""
             ).fetchall()
 
     @router.post("/v1/question-wakes/{question_id}/done")
     def wake_done(question_id: str, _=AgentsCaller) -> dict:
         with db.tx() as conn:
-            conn.execute("delete from question_wake where question_id = %s", (question_id,))
+            conn.execute("delete from run_wake where kind = 'question' and ref_id = %s", (question_id,))
         return {"ok": True}
 
     return router

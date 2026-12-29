@@ -13,17 +13,17 @@ from datetime import UTC, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from conclave_db import after_commit
 from conclave_labels import label_set_readable
 from conclave_policy import viewer_permitted
-from conclave_service import new_id
 
 from .approval_engine import can_decide_approval_stage, expire_pending_approvals
 from .compliance import expire_wall_crossings
 from .config_common import can_view_playbook
-from .jobs import periodic
-from .notify import notify
+from .jobs import periodic, wake_job
+from .notify import notify_one
 from .notify_events import action_words
-from .notify_prefs import next_brief, preferences, public_url, zone
+from .notify_prefs import PREF_COLUMNS, next_brief, preferences, public_url, zone
 from .permissions import can, permission_scopes
 
 log = logging.getLogger("conclave.brief")
@@ -324,10 +324,12 @@ def _gather(conn, principal_id: str, now: datetime, only: tuple[str, ...] | None
     expire_wall_crossings(conn, principal_id=principal_id)
     expire_pending_approvals(conn)
     pref = preferences(conn, principal_id)
-    last = conn.execute(
-        "select max(created_at) as at from morning_brief where principal_id = %s and created_at < %s",
-        (principal_id, now - timedelta(hours=12)),
-    ).fetchone()["at"]
+    # The brief before this one. Today's was started moments ago, or minutes ago when this is read again to send it,
+    # so the one before that is what counts: `brief_prev_sent_at` keeps it.
+    half_a_day_ago = now - timedelta(hours=12)
+    last = next(
+        (at for at in (pref["brief_last_sent_at"], pref["brief_prev_sent_at"]) if at and at < half_a_day_ago), None
+    )
     # Since the last brief, so Monday's covers the weekend; a day when there was none lately.
     since = last if last and last > now - timedelta(days=4) else now - timedelta(days=1)
     reader = Reader(principal_id, viewer_permitted(conn, principal_id), now, since, zone(pref))
@@ -398,48 +400,64 @@ def outside_brief(conn, brief: dict, allow_body: bool) -> dict[str, Any]:
     }
 
 
+_DUE = """from user_preference up join principal p using (principal_id)
+          where up.brief_enabled and up.next_brief_at <= now() and p.active and not p.is_service"""
+
+
 @periodic("morning-brief", seconds=20)
 def send_briefs(conn) -> int:
-    """Start the briefs that are due. The unique (person, local date) row is what makes each one happen once."""
+    """Start the next brief that is due: one person each time, and straight on to the next while any are waiting.
+
+    One at a time because a job is one transaction. Writing a brief takes a while and its reader's row of
+    ``user_preference`` stays locked until the job commits. With everyone who is due locked together, any of them saving
+    a setting would wait for all the briefs before theirs.
+    """
     from .features import is_firm_feature_enabled
-    from .notify_delivery import queue_brief
 
     if not is_firm_feature_enabled(conn, "digest"):
         return 0
-
     now = datetime.now(UTC)
-    due = conn.execute(
-        """select np.* from notification_preference np join principal p using (principal_id)
-           where np.brief_enabled and np.next_brief_at <= now() and p.active and not p.is_service
-           order by np.next_brief_at limit 100 for update of np skip locked"""
-    ).fetchall()
-    sent = 0
-    for pref in due:
-        pid = pref["principal_id"]
-        for_date = pref["next_brief_at"].astimezone(zone(pref)).date()
-        conn.execute(
-            "update notification_preference set next_brief_at = %s where principal_id = %s", (next_brief(pref, now), pid)
-        )
-        if pref["next_brief_at"] < now - timedelta(hours=LATE_HOURS):
-            continue
-        row = conn.execute(
-            """insert into morning_brief (brief_id, principal_id, for_date) values (%s, %s, %s)
-               on conflict (principal_id, for_date) do nothing returning brief_id""",
-            (new_id("brf"), pid, for_date),
-        ).fetchone()
-        if not row:
-            continue
-        try:
-            with conn.transaction():
-                brief = build_brief(conn, pid, now=now)
-                if not brief["sections"] and pref["brief_when_empty"] == "none":
-                    continue
-                notify(
-                    conn, [pid], kind="brief", title=f"Your morning brief: {brief['headline']}", link="/notifications/brief",
-                    dedupe_key=f"brief:{for_date}", source={"brief_id": row["brief_id"]},
-                )
-                queue_brief(conn, row["brief_id"], pid, pref["brief_channels"])
-                sent += 1
-        except Exception:
-            log.exception("could not prepare brief %s", row["brief_id"])
+    pref = conn.execute(
+        f"select {PREF_COLUMNS} {_DUE} order by up.next_brief_at limit 1 for update of up skip locked"
+    ).fetchone()
+    if not pref:
+        return 0
+    sent = _start_brief(conn, pref, now)
+    if conn.execute(f"select 1 {_DUE} limit 1").fetchone():
+        after_commit(conn, lambda: wake_job("morning-brief"))
     return sent
+
+
+def _start_brief(conn, pref: dict, now: datetime) -> int:
+    """One person's brief for the local date it was due on. ``brief_last_for_date`` only ever moves forward, which makes
+    each date's brief happen once: after a clock change, a moved time zone, or on a second replica."""
+    from .notify_delivery import queue_brief
+
+    pid = pref["principal_id"]
+    for_date = pref["next_brief_at"].astimezone(zone(pref)).date()
+    conn.execute("update user_preference set next_brief_at = %s where principal_id = %s", (next_brief(pref, now), pid))
+    if pref["next_brief_at"] < now - timedelta(hours=LATE_HOURS):
+        return 0
+    if pref["brief_last_for_date"] is not None and pref["brief_last_for_date"] >= for_date:
+        return 0
+    # The one before moves up a place before this one takes its own, so this brief still covers everything since then.
+    conn.execute(
+        """update user_preference set brief_last_for_date = %s, brief_prev_sent_at = brief_last_sent_at,
+                  brief_last_sent_at = %s where principal_id = %s""",
+        (for_date, now, pid),
+    )
+    try:
+        with conn.transaction():
+            brief = build_brief(conn, pid, now=now)
+            if not brief["sections"] and pref["brief_when_empty"] == "none":
+                return 0
+            notification_id = notify_one(
+                conn, pid, kind="brief", title=f"Your morning brief: {brief['headline']}", link="/notifications/brief",
+                dedupe_key=f"brief:{for_date}", source={"for_date": for_date.isoformat()},
+            )
+            if notification_id:
+                queue_brief(conn, notification_id, pid, pref["brief_channels"])
+            return 1
+    except Exception:
+        log.exception("could not prepare the brief of %s for %s", pid, for_date)
+    return 0

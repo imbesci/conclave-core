@@ -159,13 +159,10 @@ def _give(conn, role: dict, principal_id: str, scope_id: str, actor: str, *, int
         raise HTTPException(400, "service principals cannot hold admin roles")
     if not person.get("active", True):
         raise HTTPException(403, "cannot grant admin roles to an inactive principal")
-    table, column = ("principal_role", "role") if role["built_in"] else ("access_role_member", "role_id")
     conn.execute(
-        f"insert into {table} (principal_id, {column}, scope_id, granted_by) values (%s, %s, %s, %s) on conflict do nothing",
+        "insert into principal_role (principal_id, role, scope_id, granted_by) values (%s, %s, %s, %s) on conflict do nothing",
         (principal_id, role["role_id"], scope, actor),
     )
-    if role["role_id"] == "compliance_admin":
-        conn.execute("update principal set is_compliance = true where principal_id = %s", (principal_id,))
 
 
 def _take(conn, role: dict, principal_id: str, scope_id: str, actor: str, *, internal: bool = False) -> None:
@@ -183,9 +180,8 @@ def _take(conn, role: dict, principal_id: str, scope_id: str, actor: str, *, int
             (principal_id,),
         ).fetchone():
             raise HTTPException(409, "this is the only super admin. Give someone else the role first")
-    table, column = ("principal_role", "role") if role["built_in"] else ("access_role_member", "role_id")
     conn.execute(
-        f"delete from {table} where principal_id = %s and {column} = %s and scope_id = %s",
+        "delete from principal_role where principal_id = %s and role = %s and scope_id = %s",
         (principal_id, role["role_id"], scope_id),
     )
     # So an older Entra sign-in can't bring the role back.
@@ -193,12 +189,6 @@ def _take(conn, role: dict, principal_id: str, scope_id: str, actor: str, *, int
     from .helpers import evict_entra_group_cache
 
     evict_entra_group_cache(conn, principal_id=principal_id)
-    if role["role_id"] == "compliance_admin":
-        conn.execute(
-            """update principal set is_compliance = false where principal_id = %s and not exists (
-                 select 1 from principal_role where principal_id = %s and role = 'compliance_admin')""",
-            (principal_id, principal_id),
-        )
 
 
 @periodic("first_super_admin", seconds=30)
@@ -265,12 +255,8 @@ def build_access_roles_router(db: Database) -> APIRouter:
                    order by not built_in, array_position(array['super_admin','platform_admin','compliance_admin','division_admin'], role_id), lower(name)"""
             ).fetchall()
             members = conn.execute(
-                """select g.role_id, g.principal_id, p.display_name, g.scope_id, g.granted_by
-                   from (
-                     select principal_id, role as role_id, scope_id, granted_by from principal_role
-                     union all
-                     select principal_id, role_id, scope_id, granted_by from access_role_member
-                   ) g join principal p using (principal_id)
+                """select g.role as role_id, g.principal_id, p.display_name, g.scope_id, g.granted_by
+                   from principal_role g join principal p using (principal_id)
                    where p.active and not p.is_service order by p.display_name, g.scope_id"""
             ).fetchall()
             for r in roles:
@@ -310,7 +296,7 @@ def build_access_roles_router(db: Database) -> APIRouter:
             _need_every(conn, body.actor, set(perms) | set(role["permissions"]))
             whole = _firm_only(perms)
             if whole and conn.execute(
-                "select 1 from access_role_member where role_id = %s and scope_id <> '*' limit 1", (role_id,)
+                "select 1 from principal_role where role = %s and scope_id <> '*' limit 1", (role_id,)
             ).fetchone():
                 raise HTTPException(
                     409, f"some people have this role for one division only, so it can't include: {', '.join(whole)}"

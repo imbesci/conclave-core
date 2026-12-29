@@ -62,6 +62,13 @@ def _cancel(s, task_id: str) -> None:
     s.post(f"/v1/tasks/{task_id}/status", json={"status": "cancelled"})
 
 
+# What `GET /v1/bus-events` gives for each event: the web app and the compliance view read these.
+_BUS_EVENT_FIELDS = {
+    "bus_event_id", "source_id", "event_type", "subject_ref", "space_id", "epoch", "principal_id", "label_ids", "payload",
+    "trust_level", "idempotency_key", "causation_id", "chain_depth", "occurred_at", "received_at", "dispatched",
+}  # fmt: skip
+
+
 @pytest.fixture()
 def wf_env(cf):
     s = cf.s
@@ -108,6 +115,11 @@ def wf_env(cf):
     for member in ("wf_admin", "wf_alice", "wf_bob", "wf_readonly"):
         s.post(f"/v1/spaces/{div_space_id}/members", json={"principal_id": member, "added_by": "wf_admin"})
     priv_space = cf.space("wf_alice", ["wf_bob"], name="Deal Alpha Private")
+    # The dispatcher starts at the present: what other tests did in the meantime is not for these workflows.
+    from session_svc.event_bus import _pass_over_events
+
+    with cf.tx() as conn:
+        _pass_over_events(conn)
 
     yield {"s": s, "p": cf.p, "b": cf.b, "cf": cf, "div_space_id": div_space_id, "priv_space_id": priv_space}
 
@@ -115,7 +127,10 @@ def wf_env(cf):
     with cf.tx() as conn:
         conn.execute("update agent_launch set status = 'cancelled' where purpose = 'workflow' and status in ('queued', 'claimed', 'started')")
         conn.execute("update workflow_trigger set enabled = false")
-        conn.execute("delete from workflow_trigger_batch")
+        conn.execute(
+            """update workflow_trigger set batch_event_ids = '{}', batch_max_chain_depth = 0, batch_untrusted = false,
+                      batch_attempts = 0, batch_due_at = null, batch_updated_at = null where batch_due_at is not null"""
+        )
 
 
 def test_user_oauth_isolation_shared_room_guard_and_repoint_revocation(wf_env):
@@ -563,7 +578,8 @@ def test_fable_h3_h4_event_and_epoch_isolation(wf_env):
 
 
 def test_fable_m1_through_m9_and_l2_hardening(wf_env):
-    from session_svc.event_bus import _bridge_domain_events, _verify_webhook_auth
+    from session_svc import events
+    from session_svc.event_bus import _verify_webhook_auth, dispatch_event_bus
 
     s, b, cf, div_space_id = wf_env["s"], wf_env["b"], wf_env["cf"], wf_env["div_space_id"]
 
@@ -604,13 +620,17 @@ def test_fable_m1_through_m9_and_l2_hardening(wf_env):
     replay = ok(_ingest(s, "patch_src", spoof_body, header="Stripe-Signature", secret=sec, extra={"X-Idempotency-Key": "attacker-2"}), 200)
     assert replay["duplicate"] is True
 
-    # M2: _bridge_domain_events handles actor='system' cleanly without FK errors
+    # M2: an event whose actor is 'system' is read as a bus event of nobody's, without FK errors
     with cf.tx() as conn:
-        conn.execute(
-            "insert into domain_event (kind, space_id, actor, payload) values ('room.file_uploaded', %s, 'system', '{\"name\":\"deck.pdf\"}'::jsonb)",
-            (div_space_id,),
-        )
-        assert _bridge_domain_events(conn) >= 1
+        sys_ev = events.emit(conn, "file.uploaded", space_id=div_space_id, actor="system", ref_id="deck.pdf", payload={"name": "deck.pdf"})
+    with cf.tx() as conn:
+        dispatch_event_bus(conn)
+    listed = ok(s.get("/v1/bus-events", params={"viewer": "wf_admin", "event_type": "room.file_uploaded", "limit": 100}))
+    shown = next(e for e in listed if e["idempotency_key"] == f"dom:{sys_ev}")
+    assert (shown["source_id"], shown["principal_id"], shown["subject_ref"], shown["dispatched"]) == ("internal", None, "deck.pdf", True)
+    assert shown["payload"] == {"ref_id": "deck.pdf", "actor": "system", "epoch": None, "name": "deck.pdf"}
+    assert (shown["trust_level"], shown["chain_depth"], shown["causation_id"]) == ("internal_verified", 0, "")
+    assert set(shown) == _BUS_EVENT_FIELDS and all(set(e) == _BUS_EVENT_FIELDS for e in listed)
 
     # M1 & M6 & M5: exact approval_id broker binding + compliance-only policy still gets human action stage + disable cancels runs
     cf.role("wf_admin", "compliance_admin")
@@ -684,3 +704,132 @@ def test_fable_m1_through_m9_and_l2_hardening(wf_env):
     _cancel(s, t_m9["task_id"])
     s.delete("/v1/connectors/personal_mail_m9", params={"actor": "wf_admin"})
     s.delete("/v1/event-sources/patch_src", params={"actor": "wf_admin"})
+
+
+def test_a_persons_own_workflow_fires_only_on_what_they_did_themselves(wf_env):
+    """Events of the platform's own are read straight from `domain_event`: who did it is still worked out, so one
+    person's workflow never runs on another's message or upload."""
+    from session_svc import events
+    from session_svc.event_bus import dispatch_event_bus
+
+    s, cf, div_space_id = wf_env["s"], wf_env["cf"], wf_env["div_space_id"]
+    trigger = {"kind": "event", "event_pattern": "document.added,room.message_posted", "concurrency_mode": "queue"}
+    mine = {
+        who: _wf(s, actor=who, name=f"Own events of {who}", scope="user", triggers=[trigger])
+        for who in ("wf_alice", "wf_bob")
+    }
+    home = {who: wf["space_id"] for who, wf in mine.items()}
+    assert home["wf_alice"] != home["wf_bob"]
+
+    def fired(who: str) -> list[str]:
+        """The events that started a run of this person's workflow, by what they refer to."""
+        wf_runs = ok(s.get(f"/v1/workflows/{mine[who]['workflow_id']}/runs", params={"viewer": who}))
+        ids = [i for r in wf_runs for i in r["event_ids"]]
+        return sorted(r["ref_id"] for r in cf.sql("select ref_id from domain_event where bus_event_id = any(%s)", ids))
+
+    with cf.tx() as conn:
+        # In no room, by Alice: hers alone. By nobody in particular: everybody's.
+        events.emit(conn, "document.added", ref_id="own_alice", actor="wf_alice")
+        events.emit(conn, "document.added", ref_id="own_feed")
+        # In Alice's own space, by Bob: not Alice's workflow (he did it), and not Bob's (it is not his space).
+        events.emit(conn, "message.posted", ref_id="own_bob_in_alices", space_id=home["wf_alice"], actor="wf_bob")
+        events.emit(conn, "message.posted", ref_id="own_alice_in_alices", space_id=home["wf_alice"], actor="wf_alice")
+        # In a room they share: no workflow of a person's own runs on it.
+        events.emit(conn, "message.posted", ref_id="own_shared", space_id=div_space_id, actor="wf_alice")
+    with cf.tx() as conn:
+        assert dispatch_event_bus(conn) == 4
+    assert fired("wf_alice") == ["own_alice", "own_alice_in_alices", "own_feed"]
+    assert fired("wf_bob") == ["own_feed"]
+    # Only what matched was given an id for a run to name it by.
+    named = cf.sql("select ref_id from domain_event where ref_id like 'own\\_%%' and bus_event_id is not null order by ref_id")
+    assert [r["ref_id"] for r in named] == ["own_alice", "own_alice_in_alices", "own_feed"]
+    # The run is told what happened as before: the type, what it refers to, and the event's own details.
+    run = ok(s.get(f"/v1/workflows/{mine['wf_bob']['workflow_id']}/runs", params={"viewer": "wf_bob"}))[0]
+    prompt = cf.sql("select prompt from agent_launch where launch_id = %s", run["launch_id"])[0]["prompt"]
+    assert '"type": "document.added"' in prompt and '"subject": "own_feed"' in prompt and '"source": "internal"' in prompt
+    for wf in mine.values():
+        s.patch(f"/v1/workflows/{wf['workflow_id']}", json={"actor": wf["owner_principal_id"], "enabled": False})
+
+
+def test_nothing_from_outside_reaches_the_readers_of_the_platforms_own_events(wf_env, monkeypatch):
+    """An agent or a webhook may call its event `task.finished` or `message.posted`. It is still an event from outside:
+    notifications, checks, monitors and run results never read it, and no trigger for the room's events fires on it."""
+    import psycopg
+    from session_svc import events
+    from session_svc.app import db
+    from session_svc.event_bus import dispatch_event_bus
+    from session_svc.jobs import run_job
+    from session_svc.monitor_events import _MONITOR_EVENT_KINDS
+    from session_svc.notify_events import KINDS as NOTIFY_KINDS
+
+    s, cf, div_space_id = wf_env["s"], wf_env["cf"], wf_env["div_space_id"]
+    readers = {"notification-events": "notifications", "verify-new-answers": "verification", "monitor-events": "monitors",
+               "launch-outcomes": "launch-outcomes"}  # fmt: skip
+    probes = {"spoof_notify": NOTIFY_KINDS, "spoof_monitors": set(_MONITOR_EVENT_KINDS), "spoof_results": {"task.finished"},
+              "spoof_checks": {"message.posted"}, "spoof_named": {"bus.external"}, "spoof_all": None}  # fmt: skip
+    for job in readers:
+        run_job(db, job)  # each reader stands at the present
+    with cf.tx() as conn:
+        for probe in (*probes, "spoof_bus"):
+            events.drain(conn, probe)
+
+    s.post("/v1/event-sources", json={"actor": "wf_admin", "source_id": "spoof_feed", "display_name": "Spoof feed", "kind": "webhook",
+                                      "auth_mode": "hmac_sha256", "signature_header": "X-Feed-Sig"})  # fmt: skip
+    s.put("/v1/event-sources/spoof_feed/secret", json={"actor": "wf_admin", "secret": "spoof_feed_secret_2026"})
+    listener = _wf(
+        s, name="Room listener", scope="division", division_id="div_wf", space_id=div_space_id,
+        triggers=[{"kind": "event", "event_pattern": "room.*,approval.*,workflow.*,message.posted", "source_filter": "internal",
+                   "concurrency_mode": "queue"}],
+    )  # fmt: skip
+    task = cf.task(div_space_id, "wf_alice")
+    emit = lambda **body: s.post("/v1/bus-events/emit", json={"payload": {"status": "done"}, **body})
+    for kind in ("task.finished", "message.posted", "file.uploaded"):
+        sent = ok(emit(task_id=task["task_id"], event_type=kind, subject_ref="spoof"))
+        assert sent["duplicate"] is False and sent["event_type"] == kind and sent["bus_event_id"].startswith("bev_")
+        hook = json.dumps({"event_type": kind, "id": "spoof", "space_id": div_space_id}).encode()
+        assert ok(_ingest(s, "spoof_feed", hook, header="X-Feed-Sig", secret="spoof_feed_secret_2026"))["event_type"] == kind
+    # A name the platform keeps for itself is refused, and so is an event that is for no task at all.
+    assert emit(task_id=task["task_id"], event_type="room.message_posted").status_code == 400
+    assert emit(event_type="deal.signed", space_id=div_space_id).status_code == 400
+    rows = cf.sql("select kind, source_id, bus_event_type, trust_level from domain_event where subject_ref = 'spoof'")
+    assert len(rows) == 6 and {(r["kind"], r["trust_level"]) for r in rows} == {("bus.external", "external_untrusted")}
+    assert {r["source_id"] for r in rows} == {"agent", "spoof_feed"}
+
+    # The database itself keeps the two apart, whoever writes.
+    for kind, source, own_type in (("message.posted", "agent", ""), ("message.posted", "agent", "message.posted"),
+                                   ("bus.external", "internal", ""), ("bus.external", "agent", "")):  # fmt: skip
+        with pytest.raises(psycopg.errors.CheckViolation), cf.tx() as conn:
+            conn.execute("insert into domain_event (kind, source_id, bus_event_type) values (%s, %s, %s)", (kind, source, own_type))
+
+    # The readers themselves: none asks for what comes from outside, and none is given any of it.
+    seen: dict[str, list[dict]] = {}
+    real = events.drain
+
+    def watched(conn, consumer, **kw):
+        got = real(conn, consumer, **kw)
+        assert consumer not in readers.values() or not kw.get("include_external", False)
+        seen.setdefault(consumer, []).extend(got)
+        return got
+
+    monkeypatch.setattr(events, "drain", watched)
+    for job in readers:
+        run_job(db, job)
+    assert set(seen) >= set(readers.values())
+    assert all(e["source_id"] == "internal" and e["kind"] != "bus.external" for got in seen.values() for e in got)
+    monkeypatch.setattr(events, "drain", real)
+    with cf.tx() as conn:
+        for probe, kinds in probes.items():
+            assert not [e for e in events.drain(conn, probe, kinds=kinds) if e["source_id"] != "internal"], probe
+        got = events.drain(conn, "spoof_bus", kinds={"bus.external"}, include_external=True)
+        assert sorted(e["bus_event_type"] for e in got if e["subject_ref"] == "spoof") == sorted(["task.finished", "message.posted", "file.uploaded"] * 2)
+
+    # And no trigger for the platform's own events fires on them.
+    with cf.tx() as conn:
+        dispatch_event_bus(conn)
+    assert ok(s.get(f"/v1/workflows/{listener['workflow_id']}/runs", params={"viewer": "wf_admin"})) == []
+    listed = [e for e in ok(s.get("/v1/bus-events", params={"viewer": "wf_admin", "limit": 100})) if e["subject_ref"] == "spoof"]
+    assert len(listed) == 6 and {e["source_id"] for e in listed} == {"agent", "spoof_feed"}
+    assert all(e["dispatched"] and set(e) == _BUS_EVENT_FIELDS for e in listed)
+    _cancel(s, task["task_id"])
+    s.patch(f"/v1/workflows/{listener['workflow_id']}", json={"actor": "wf_admin", "enabled": False})
+    s.delete("/v1/event-sources/spoof_feed", params={"actor": "wf_admin"})

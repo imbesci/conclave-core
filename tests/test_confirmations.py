@@ -79,7 +79,7 @@ def senior(d):
 
     class S:
         def give(self, who: str, scope: str = div) -> None:
-            d.f.sql("insert into access_role_member values (%s, %s, %s, 'system')", d.id(who), role, scope)
+            d.f.sql("insert into principal_role (principal_id, role, scope_id, granted_by) values (%s, %s, %s, 'system')", d.id(who), role, scope)
 
         def rule(self, tool: str = TOOL, stages: list | None = None, status: int = 200, **kw):
             body = {"actor": "system", "name": f"Rule {tag}", "owner_tier": "division", "division_id": div, "tool_pattern": tool,
@@ -331,7 +331,7 @@ def test_told_at_once_when_nobody_can_approve(d, senior):
     aid = d.gate(task, call="c3")["approval_id"]
     d.decide(aid)
     d.decide(aid, "joe", status=403)
-    d.f.sql("delete from access_role_member where role_id = %s and principal_id = %s", senior.role, d.id("kim"))
+    d.f.sql("delete from principal_role where role = %s and principal_id = %s", senior.role, d.id("kim"))
     d.decide(aid, "kim", status=403)
     late = d.gate(task, call="c4")
     assert late["status"] == "declined"
@@ -343,7 +343,7 @@ def test_the_role_may_go_away_between_the_two_steps(d, senior):
     senior.rule()
     task = d.run(senior.room)
     aid = d.gate(task)["approval_id"]
-    d.f.sql("delete from access_role_member where role_id = %s", senior.role)
+    d.f.sql("delete from principal_role where role = %s", senior.role)
     assert "Nothing was done" in d.decide(aid, status=409)["detail"]
     assert ok(d.read(aid, "ivy"))["current_stage"] == 0
     d.decide(aid, allow=False)
@@ -385,7 +385,7 @@ def test_a_run_without_a_person_needs_a_role_holder_who_may_authorize_actions(d,
 def test_two_roles_need_two_people(d, senior):
     second = f"{senior.role}_b"
     d.f.sql("insert into access_role (role_id, name) values (%s, %s)", second, f"Second {second}")
-    d.f.sql("insert into access_role_member values (%s, %s, '*', 'system')", d.id("lee"), second)
+    d.f.sql("insert into principal_role (principal_id, role, scope_id, granted_by) values (%s, %s, '*', 'system')", d.id("lee"), second)
     senior.give("lee")
     senior.rule(stages=[{"role": "access_role", "role_id": senior.role}, {"role": "access_role", "role_id": second}])
     task = d.run(senior.room)

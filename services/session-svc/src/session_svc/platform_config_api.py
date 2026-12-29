@@ -21,10 +21,13 @@ from .config_common import (
     _PROMPT_ROLES,
     _is_internal_system_caller,
     _validate_regex,
+    append_platform_config,
     connector_url_origin,
     is_cluster_internal_host,
     is_valid_server_id,
     latest_platform_config,
+    lock_platform_config,
+    platform_settings_view,
     resolve_connector_ips,
     validate_connector_url,
 )
@@ -38,7 +41,7 @@ from .model_pool import (
     runtime_models,
 )
 from .permissions import require_permission
-from .secrets_crypto import decrypt_connector_secret
+from .secrets_crypto import decrypt_connector_secret, drop_secret, load_secret
 
 # Who may change what in the platform settings: `models.manage` and `safety.pause`.
 _MODEL_SETTINGS = frozenset(
@@ -272,13 +275,65 @@ def _select_connectors_with_secret_meta(conn) -> list[dict]:
     return conn.execute(
         """
         select c.*,
-               (s.server_id is not null) as has_secret,
+               (s.secret_id is not null) as has_secret,
                coalesce(s.key_hint, '') as secret_hint
         from connector_config c
-        left join connector_secret s using (server_id)
+        left join encrypted_secret s on s.scope_kind = 'connector' and s.connector_id = c.server_id
         order by c.server_id
         """
     ).fetchall()
+
+
+_STALE = "Someone else changed the platform settings. Reload to see them, then save again."
+
+
+def _stored(name: str, row: dict) -> Any:
+    """The setting ``name`` of a version, in the form a save would write it."""
+    if name == "model_pools":
+        return merge_pools(row["model_pools"], None)
+    if name == "system_prompts":
+        return {k: v for k, v in dict(row.get("system_prompts") or {}).items() if isinstance(v, str) and v.strip()}
+    return row.get(name)
+
+
+def _as_saved(name: str, row: dict, new: Any) -> Any:
+    """What the setting ``name`` would be after ``new`` is saved on top of ``row``. Two settings are sent in part."""
+    if name == "model_pools":
+        return merge_pools(row["model_pools"], new)
+    if name == "system_prompts":
+        kept = _stored(name, row)
+        for role, text in new.items():
+            if text.strip():
+                kept[role] = text
+            else:
+                kept.pop(role, None)
+        return kept
+    return new.strip() if name in ("lead_model", "specialist_model") else new
+
+
+def _settle_stale_form(conn, body: PlatformConfigIn, cur: dict) -> None:
+    """The form was filled in from an older version than ``cur``. That alone is no conflict any more: the versions in
+    between may be about something this page doesn't show at all (the firm's spending cap, how long closed rooms are
+    kept, the private-room policy), or about a setting the form left alone.
+
+    Setting by setting: what the form left as it found it keeps the newer value, so a stale form never undoes somebody
+    else's change. What the form changed is saved. Only a setting that both changed, to different values, is a
+    conflict (409).
+    """
+    base = conn.execute("select * from platform_config where version = %s", (body.base_version,)).fetchone()
+    if not base:
+        raise HTTPException(409, _STALE)
+    for name in (*_MODEL_SETTINGS, *_SAFETY_SETTINGS):
+        new = getattr(body, name)
+        if new is None:
+            continue
+        was, now = _stored(name, base), _stored(name, cur)
+        if now == was:
+            continue  # nobody else touched it
+        if _as_saved(name, base, new) == was:
+            setattr(body, name, None)  # left as it was in the form: the newer value stays
+        elif _as_saved(name, cur, new) != now:
+            raise HTTPException(409, _STALE)
 
 
 def build_platform_config_router(db: Database) -> APIRouter:
@@ -287,11 +342,12 @@ def build_platform_config_router(db: Database) -> APIRouter:
     @router.get("/v1/config/platform")
     def get_platform_config(_=ServiceCaller) -> dict:
         with db.tx() as conn:
-            return latest_platform_config(conn)
+            return platform_settings_view(latest_platform_config(conn))
 
     @router.get("/v1/config/platform/history")
     def platform_config_history(limit: int = 20, _=EdgeOrCoreCaller) -> list[dict]:
-        return db.all("select * from platform_config order by version desc limit %s", max(1, min(limit, 100)))
+        rows = db.all("select * from platform_config order by version desc limit %s", max(1, min(limit, 100)))
+        return [platform_settings_view(r) for r in rows]
 
     @router.post("/v1/config/platform")
     def update_platform_config(body: PlatformConfigIn, _=EdgeOrCoreCaller) -> dict:
@@ -311,11 +367,10 @@ def build_platform_config_router(db: Database) -> APIRouter:
                     )
         with db.tx() as conn:
             require_permission(conn, body.actor, "models.manage", "safety.pause")
-            # One change at a time: each version starts from the one before, so two at once would undo each other.
-            conn.execute("select pg_advisory_xact_lock(hashtext('conclave.platform_config'))")
+            lock_platform_config(conn)
             cur = latest_platform_config(conn)
             if body.base_version is not None and body.base_version != cur["version"]:
-                raise HTTPException(409, "Someone else changed the platform settings. Reload to see them, then save again.")
+                _settle_stale_form(conn, body, cur)
             changed = {
                 name
                 for name in (*_MODEL_SETTINGS, *_SAFETY_SETTINGS)
@@ -354,52 +409,51 @@ def build_platform_config_router(db: Database) -> APIRouter:
                         eff_prompts[role_key] = text_val
                     else:
                         eff_prompts.pop(role_key, None)
-            row = conn.execute(
-                """
-                insert into platform_config (
-                  model_provider, lead_model, specialist_model, default_label_mode, max_task_runtime_seconds,
-                  max_concurrent_tasks_per_room, actions_frozen, disabled_servers, disabled_tools,
-                  export_deny_regex, verification_floor, system_prompts, model_pools, max_subagent_turns,
-                  max_concurrent_subagents, lead_thinking_level, subagent_thinking_level, changed_by, reason
-                )
-                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s, %s, %s, %s)
-                returning *
-                """,
-                (
-                    eff_provider,
-                    eff_lead,
-                    eff_spec,
-                    new_mode,
-                    body.max_task_runtime_seconds
+            # Everything this page doesn't own (how long closed rooms are kept, the private-room policy, the firm's
+            # spending cap) is carried over as it is.
+            row = append_platform_config(
+                conn,
+                {
+                    "model_provider": eff_provider,
+                    "lead_model": eff_lead,
+                    "specialist_model": eff_spec,
+                    "default_label_mode": new_mode,
+                    "max_task_runtime_seconds": body.max_task_runtime_seconds
                     if body.max_task_runtime_seconds is not None
                     else cur["max_task_runtime_seconds"],
-                    body.max_concurrent_tasks_per_room
+                    "max_concurrent_tasks_per_room": body.max_concurrent_tasks_per_room
                     if body.max_concurrent_tasks_per_room is not None
                     else cur["max_concurrent_tasks_per_room"],
-                    body.actions_frozen if body.actions_frozen is not None else cur["actions_frozen"],
-                    body.disabled_servers if body.disabled_servers is not None else cur["disabled_servers"],
-                    body.disabled_tools if body.disabled_tools is not None else cur["disabled_tools"],
-                    body.export_deny_regex
+                    "actions_frozen": body.actions_frozen if body.actions_frozen is not None else cur["actions_frozen"],
+                    "disabled_servers": body.disabled_servers
+                    if body.disabled_servers is not None
+                    else cur["disabled_servers"],
+                    "disabled_tools": body.disabled_tools if body.disabled_tools is not None else cur["disabled_tools"],
+                    "export_deny_regex": body.export_deny_regex
                     if body.export_deny_regex is not None
                     else cur["export_deny_regex"],
-                    body.verification_floor if body.verification_floor is not None else cur["verification_floor"],
-                    json.dumps(eff_prompts),
-                    json.dumps(eff_pools),
-                    body.max_subagent_turns if body.max_subagent_turns is not None else cur["max_subagent_turns"],
-                    body.max_concurrent_subagents
+                    "verification_floor": body.verification_floor
+                    if body.verification_floor is not None
+                    else cur["verification_floor"],
+                    "system_prompts": eff_prompts,
+                    "model_pools": eff_pools,
+                    "max_subagent_turns": body.max_subagent_turns
+                    if body.max_subagent_turns is not None
+                    else cur["max_subagent_turns"],
+                    "max_concurrent_subagents": body.max_concurrent_subagents
                     if body.max_concurrent_subagents is not None
                     else cur["max_concurrent_subagents"],
-                    body.lead_thinking_level or cur["lead_thinking_level"],
-                    body.subagent_thinking_level or cur["subagent_thinking_level"],
-                    body.actor,
-                    body.reason,
-                ),
-            ).fetchone()
+                    "lead_thinking_level": body.lead_thinking_level or cur["lead_thinking_level"],
+                    "subagent_thinking_level": body.subagent_thinking_level or cur["subagent_thinking_level"],
+                },
+                changed_by=body.actor,
+                reason=body.reason,
+            )
             # Tightening platform default_label_mode to strict immediately rotates all open epochs.
             if new_mode == "strict" and cur["default_label_mode"] != "strict":
                 for sp in conn.execute("select * from space order by space_id for update").fetchall():
                     start_new_epoch(conn, sp, "revocation")
-        return row
+        return platform_settings_view(row)
 
     @router.get("/v1/config/runtime")
     def runtime_config(_=ServiceCaller) -> dict:
@@ -421,7 +475,7 @@ def build_platform_config_router(db: Database) -> APIRouter:
                 for c in connectors_raw
             ]
             has_openrouter = (
-                conn.execute("select 1 from provider_secret where provider = 'openrouter'").fetchone()
+                load_secret(conn, "provider", provider="openrouter")
                 is not None
             )
             div_rows = conn.execute(
@@ -504,10 +558,7 @@ def build_platform_config_router(db: Database) -> APIRouter:
                 auth_left_bearer = prev.get("auth_type") == "bearer_secret" and eff_auth_type != "bearer_secret"
                 auth_left_user_oauth = prev.get("auth_type") == "user_oauth" and eff_auth_type != "user_oauth"
                 if origin_changed or auth_left_bearer:
-                    deleted = conn.execute(
-                        "delete from connector_secret where server_id = %s returning server_id",
-                        (sid,),
-                    ).fetchone()
+                    deleted = drop_secret(conn, "connector", connector_id=sid)
                     if deleted:
                         conn.execute(
                             """
@@ -526,10 +577,7 @@ def build_platform_config_router(db: Database) -> APIRouter:
                             ),
                         )
                 if origin_changed or auth_left_user_oauth:
-                    deleted_users = conn.execute(
-                        "delete from connector_user_secret where server_id = %s returning principal_id",
-                        (sid,),
-                    ).fetchall()
+                    deleted_users = drop_secret(conn, "connector_user", connector_id=sid)
                     if deleted_users:
                         conn.execute(
                             """
@@ -606,8 +654,9 @@ def build_platform_config_router(db: Database) -> APIRouter:
             )
             row = conn.execute(
                 """
-                select c.*, (s.server_id is not null) as has_secret, coalesce(s.key_hint, '') as secret_hint
-                from connector_config c left join connector_secret s using (server_id)
+                select c.*, (s.secret_id is not null) as has_secret, coalesce(s.key_hint, '') as secret_hint
+                from connector_config c
+                left join encrypted_secret s on s.scope_kind = 'connector' and s.connector_id = c.server_id
                 where c.server_id = %s
                 """,
                 (sid,),
@@ -642,9 +691,7 @@ def build_platform_config_router(db: Database) -> APIRouter:
             url = validate_connector_url(url, resolve_dns=False)
             auth_header: str | None = None
             if cc.get("auth_type") == "bearer_secret":
-                sec = conn.execute(
-                    "select ciphertext, nonce from connector_secret where server_id = %s", (server_id,)
-                ).fetchone()
+                sec = load_secret(conn, "connector", connector_id=server_id)
                 if not sec:
                     raise HTTPException(
                         400,

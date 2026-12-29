@@ -21,6 +21,7 @@ from conclave_service import EdgeOrCoreCaller, require_caller_roles
 from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 
+from .config_common import IS_COMPLIANCE_SQL
 from .epochs import start_new_epoch
 
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -117,6 +118,10 @@ def require_scim_or_core(
 
 
 ScimCaller = Depends(require_scim_or_core)
+
+
+# A person as SCIM shows them. `isCompliance` is whether they hold the compliance_admin role.
+_SCIM_PERSON = f"select principal.*, {IS_COMPLIANCE_SQL} as is_compliance from principal"
 
 
 def _scim_user_resource(p: dict, groups: list[str]) -> dict:
@@ -273,9 +278,8 @@ def _deactivate_user(conn, pid: str) -> list[dict]:
             (pid, r["group_id"]),
         )
     roles = conn.execute("delete from principal_role where principal_id = %s returning role", (pid,)).fetchall()
-    conn.execute("delete from access_role_member where principal_id = %s", (pid,))
     conn.execute(
-        "update principal set active = false, can_act = false, is_compliance = false, entitlements_updated_at = now() where principal_id = %s",
+        "update principal set active = false, can_act = false, entitlements_updated_at = now() where principal_id = %s",
         (pid,),
     )
     from .helpers import evict_entra_group_cache
@@ -375,7 +379,7 @@ def build_scim_router(
     @router.get("/scim/v2/Users")
     def list_users(_=ScimCaller) -> dict:
         with db.tx() as conn:
-            people = conn.execute("select * from principal where not is_service order by principal_id").fetchall()
+            people = conn.execute(f"{_SCIM_PERSON} where not is_service order by principal_id").fetchall()
             resources = []
             for p in people:
                 gs = [
@@ -426,7 +430,8 @@ def build_scim_router(
                 # Global lock order (M3): pre-lock spaces FIRST, then lock principal FOR NO KEY UPDATE!
                 _prelock_spaces_for(conn, [pid])
                 prior = conn.execute(
-                    "select barrier, can_act, is_compliance, active, external_oid, upn, last_entra_iat from principal where principal_id = %s for no key update",
+                    f"""select barrier, can_act, {IS_COMPLIANCE_SQL} as is_compliance, active, external_oid, upn, last_entra_iat
+                        from principal where principal_id = %s for no key update""",
                     (pid,),
                 ).fetchone()
                 if ext_oid:
@@ -455,15 +460,15 @@ def build_scim_router(
                 effective_oid = ext_oid if ext_oid is not None else (prior["external_oid"] if prior else None)
                 effective_upn = norm_upn or (prior.get("upn") if prior else None)
                 conn.execute(
-                    """insert into principal (principal_id, display_name, barrier, can_act, is_compliance, active, external_oid, upn)
-                       values (%s, %s, %s, %s, %s, %s, %s, %s)
+                    """insert into principal (principal_id, display_name, barrier, can_act, active, external_oid, upn)
+                       values (%s, %s, %s, %s, %s, %s, %s)
                        on conflict (principal_id) do update
                          set display_name = excluded.display_name, barrier = excluded.barrier,
-                             can_act = excluded.can_act, is_compliance = excluded.is_compliance,
+                             can_act = excluded.can_act,
                              active = excluded.active,
                              external_oid = excluded.external_oid,
                              upn = coalesce(excluded.upn, principal.upn)""",
-                    (pid, display_name, barrier, can_act, is_compliance, active, effective_oid, effective_upn),
+                    (pid, display_name, barrier, can_act, active, effective_oid, effective_upn),
                 )
                 ensure_personal_space(conn, pid)
                 if not active:
@@ -474,7 +479,7 @@ def build_scim_router(
                     _sync_compliance_role(conn, pid, is_compliance)
                     if prior is not None and prior["barrier"] != barrier:
                         rescope_principal(conn, pid, "revocation", barrier_changed=True)
-                p = conn.execute("select * from principal where principal_id = %s", (pid,)).fetchone()
+                p = conn.execute(f"{_SCIM_PERSON} where principal_id = %s", (pid,)).fetchone()
                 gs = [
                     r["group_id"]
                     for r in conn.execute(
@@ -495,7 +500,7 @@ def build_scim_router(
             pid = _resolve_existing_scim_pid(conn, principal_id) or principal_id
             _reject_service_principal(conn, pid)
             p = conn.execute(
-                "select * from principal where principal_id = %s and not is_service", (pid,)
+                f"{_SCIM_PERSON} where principal_id = %s and not is_service", (pid,)
             ).fetchone()
             if not p:
                 raise HTTPException(404, "unknown user")
@@ -558,12 +563,7 @@ def build_scim_router(
                         (can_act_v, pid),
                     )
                 if "isCompliance" in ext:
-                    is_comp_v = _parse_scim_bool(ext["isCompliance"], "isCompliance")
-                    conn.execute(
-                        "update principal set is_compliance = %s where principal_id = %s",
-                        (is_comp_v, pid),
-                    )
-                    _sync_compliance_role(conn, pid, is_comp_v)
+                    _sync_compliance_role(conn, pid, _parse_scim_bool(ext["isCompliance"], "isCompliance"))
 
             for op in ops:
                 path = str(op.get("path") or "")
@@ -662,12 +662,7 @@ def build_scim_router(
                     )
                     barrier_changed = barrier_changed or (val != prior_barrier)
                 elif low.endswith(":iscompliance"):
-                    is_comp_v = _parse_scim_bool(val, "isCompliance")
-                    conn.execute(
-                        "update principal set is_compliance = %s where principal_id = %s",
-                        (is_comp_v, pid),
-                    )
-                    _sync_compliance_role(conn, pid, is_comp_v)
+                    _sync_compliance_role(conn, pid, _parse_scim_bool(val, "isCompliance"))
                 elif low.endswith(":canact"):
                     can_act_v = _parse_scim_bool(val, "canAct")
                     conn.execute(
@@ -678,7 +673,7 @@ def build_scim_router(
                     _apply_ext(val[CONCLAVE_EXT_SCHEMA])
             if barrier_changed:
                 rescope_principal(conn, pid, "revocation", barrier_changed=True)
-            p = conn.execute("select * from principal where principal_id = %s", (pid,)).fetchone()
+            p = conn.execute(f"{_SCIM_PERSON} where principal_id = %s", (pid,)).fetchone()
             gs = [
                 r["group_id"]
                 for r in conn.execute(
@@ -988,17 +983,16 @@ def build_scim_router(
                     else set()
                 )
                 conn.execute(
-                    """insert into principal (principal_id, display_name, barrier, can_act, is_compliance, active)
-                       values (%s, %s, %s, %s, %s, %s)
+                    """insert into principal (principal_id, display_name, barrier, can_act, active)
+                       values (%s, %s, %s, %s, %s)
                        on conflict (principal_id) do update
                          set display_name = excluded.display_name, barrier = excluded.barrier,
-                             can_act = excluded.can_act, is_compliance = excluded.is_compliance, active = excluded.active""",
+                             can_act = excluded.can_act, active = excluded.active""",
                     (
                         item.principal_id,
                         item.display_name,
                         item.barrier,
                         item.can_act,
-                        item.is_compliance,
                         item.active,
                     ),
                 )

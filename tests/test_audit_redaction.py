@@ -131,7 +131,7 @@ def test_audit_events_redacts_personal_and_private_tables_and_blocks_q_oracle(ap
         },
     ).raise_for_status()
 
-    # 1d. Verification claim, claim_acceptance, desk_approval, citation_report, approval, read_log, and a future table
+    # 1d. Verification claim and its acceptance, desk_approval, citation_report, approval, read_log, and a future table
     claim_secret = f"SECRET_CLAIM_VALUATION_{t}"
     quote_secret = f"SECRET_EVIDENCE_QUOTE_{t}"
     accept_secret = f"SECRET_ACCEPT_NOTE_{t}"
@@ -166,9 +166,9 @@ def test_audit_events_redacts_personal_and_private_tables_and_blocks_q_oracle(ap
             (chk_id, claim_secret, json.dumps([{"server": "room_files", "object_ref": art, "quote": quote_secret}])),
         )
         conn.execute(
-            """insert into claim_acceptance (acceptance_id, check_id, n, accepted_by, reason)
-               values (%s, %s, 1, %s, %s)""",
-            (f"acc_{t}", chk_id, alice, accept_secret),
+            """update content_claim set accepted_by = %s, accepted_reason = %s, accepted_at = now()
+               where check_id = %s and n = 1""",
+            (alice, accept_secret, chk_id),
         )
         conn.execute(
             """insert into desk_approval (desk_approval_id, subject_kind, subject_id, space_id, epoch, label_ids, approved_by, note)

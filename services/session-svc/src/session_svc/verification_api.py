@@ -213,11 +213,11 @@ def build_verification_router(db: Database) -> APIRouter:
             space, _, _ = room_scope(conn, space_id, body.principal_id)
             if not may_change_setting(conn, space, body.principal_id):
                 raise HTTPException(403, "only the room's owner or its division's admin can change this")
+            # A closed room refuses this (trg_closed_room_update), unless it would change nothing.
             conn.execute(
-                """insert into space_verification (space_id, mode, changed_by) values (%s, %s, %s)
-                   on conflict (space_id) do update set mode = excluded.mode, changed_by = excluded.changed_by, changed_at = now()
-                   where space_verification.mode <> excluded.mode""",
-                (space_id, body.mode, body.principal_id),
+                """update space set verification_mode = %s, verification_changed_by = %s, verification_changed_at = now()
+                   where space_id = %s and verification_mode <> %s""",
+                (body.mode, body.principal_id, space_id, body.mode),
             )
             return {**room_modes(conn, space_id), "can_change": True}
 

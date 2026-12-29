@@ -143,7 +143,7 @@ RESULT_SCHEMA: dict[str, Any] = {
 
 def room_modes(conn, space_id: str) -> dict[str, Mode]:
     """The room's own setting, the firm's minimum, and the stricter of the two, which is what applies."""
-    row = conn.execute("select mode from space_verification where space_id = %s", (space_id,)).fetchone()
+    row = conn.execute("select verification_mode as mode from space where space_id = %s", (space_id,)).fetchone()
     mode: Mode = row["mode"] if row else "off"
     floor: Mode = latest_platform_config(conn).get("verification_floor") or "off"
     return {"mode": mode, "floor": floor, "effective": max(mode, floor, key=MODES.index)}
@@ -921,11 +921,10 @@ def claims_of(conn, check_id: str, *, with_sources: bool = True) -> list[dict]:
     who may decide on the content but can't read what it was checked against."""
     rows = conn.execute(
         """select c.n, c.start_at as start, c.end_at as "end", c.kind, c.text, c.context, c.verdict, c.method, c.evidence,
-                  c.calculations, c.note, a.reason as accepted_reason, a.accepted_by, p.display_name as accepted_by_name,
-                  a.created_at as accepted_at
+                  c.calculations, c.note, case when c.accepted_at is not null then c.accepted_reason end as accepted_reason,
+                  c.accepted_by, p.display_name as accepted_by_name, c.accepted_at
            from content_claim c
-           left join claim_acceptance a on a.check_id = c.check_id and a.n = c.n
-           left join principal p on p.principal_id = a.accepted_by
+           left join principal p on p.principal_id = c.accepted_by
            where c.check_id = %s order by c.n""",
         (check_id,),
     ).fetchall()

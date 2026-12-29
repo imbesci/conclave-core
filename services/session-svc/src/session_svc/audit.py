@@ -409,9 +409,11 @@ _GLOBAL_GOVERNANCE_STREAMS: frozenset[str] = frozenset({
     "principal",
     "principal_role",
     "access_role",
-    "access_role_member",
+    "access_role_member",  # since 0053 every role is given in `principal_role`; this is what was recorded before
+    # Since 0057 these three are settings in `platform_config` (and `division`). The streams are what was recorded before.
     "spend_cap",
     "room_keeping",
+    "feature_flag_settings",
     "legal_hold",
     "room_export",
     "file_source",
@@ -517,6 +519,7 @@ _SAFE_FIELDS: dict[str, frozenset[str]] = {
         "made_id", "tool", "made_for", "task_id", "root_task_id", "call_id", "approval_id", "object_kind", "object_id",
         "created_at",
     }),
+    # No table: `runs_api.stop` writes these records itself.
     "run_stop": frozenset({"task_id", "space_id", "requested_by", "stopped_by", "reason", "stopped_at"}),
     "agent_launch": frozenset({
         "launch_id", "space_id", "requested_by", "role", "purpose", "purpose_ref", "group_key",
@@ -551,9 +554,11 @@ _SAFE_FIELDS: dict[str, frozenset[str]] = {
         "root_task_id", "requested_by", "required", "status", "agent_task_id", "claims_total",
         "claims_passed", "claims_by_agent", "current", "created_at", "finished_at",
     }),
+    # Who accepted a failing claim and when, but not `accepted_reason`: that is what they wrote.
     "content_claim": frozenset({
-        "check_id", "n", "start_at", "end_at", "kind", "verdict", "method",
+        "check_id", "n", "start_at", "end_at", "kind", "verdict", "method", "accepted_by", "accepted_at",
     }),
+    # Since 0056 an acceptance is columns of `content_claim`. This stream is what was recorded before.
     "claim_acceptance": frozenset({
         "acceptance_id", "check_id", "n", "accepted_by", "created_at",
     }),
@@ -565,6 +570,7 @@ _SAFE_FIELDS: dict[str, frozenset[str]] = {
         "report_id", "message_id", "task_id", "space_id", "epoch", "label_ids", "claim_n", "server",
         "reported_by", "created_at",
     }),
+    # Since 0056 the setting is columns of `space`. This stream is what was recorded before.
     "space_verification": frozenset({
         "space_id", "mode", "changed_by", "changed_at",
     }),
@@ -593,6 +599,7 @@ _SAFE_FIELDS: dict[str, frozenset[str]] = {
     "approval": frozenset({
         "approval_id", "task_id", "approver", "tool", "args_digest", "status", "decided_at",
         "created_at", "policy_id", "stages", "current_stage", "expires_at",
+        "delivery_outbox_id", "delivery_status", "delivery_reported_at",
     }),
     "agent_question": frozenset({
         "question_id", "task_id", "call_id", "workflow_id", "space_id", "epoch", "thread_root_id", "message_id",
@@ -612,6 +619,7 @@ _SAFE_FIELDS: dict[str, frozenset[str]] = {
     "space": frozenset({
         "space_id", "kind", "created_by", "barriers", "current_epoch", "created_at",
         "division_id", "label_mode", "archived_at", "closed_by", "held_at", "held_by",
+        "verification_mode", "verification_changed_by", "verification_changed_at",
     }),
     "playbook": frozenset({
         "playbook_id", "division_id", "space_id", "slug", "version", "role", "schedule_enabled",

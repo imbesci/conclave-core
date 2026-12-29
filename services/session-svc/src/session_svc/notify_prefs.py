@@ -50,9 +50,23 @@ def public_url(path: str = "") -> str:
     return base + (path if path.startswith("/") and not path.startswith("//") else "/")
 
 
-def preferences(conn, principal_id: str) -> dict[str, Any]:
+# What a person chose about notifications, out of their one row of `user_preference`. That row also holds how the app
+# looks for them (see ``preferences_api``), which nothing here reads or writes. Use it as `select {PREF_COLUMNS} from
+# user_preference up`.
+PREF_COLUMNS = (
+    "up.principal_id, up.notify_channels as channels, up.time_zone, up.quiet_enabled, up.quiet_start, up.quiet_end,"
+    " up.urgent_in_quiet, up.brief_enabled, up.brief_time, up.brief_days, up.brief_channels, up.brief_when_empty,"
+    " up.next_brief_at, up.brief_last_for_date, up.brief_last_sent_at, up.brief_prev_sent_at"
+)
+
+
+def preferences(conn, principal_id: str, *, for_update: bool = False) -> dict[str, Any]:
+    """A person's notification choices. ``for_update`` makes their row first if there is none, and locks it."""
+    if for_update:
+        conn.execute("insert into user_preference (principal_id) values (%s) on conflict do nothing", (principal_id,))
     row = conn.execute(
-        "select * from notification_preference where principal_id = %s", (principal_id,)
+        f"select {PREF_COLUMNS} from user_preference up where up.principal_id = %s" + (" for update" if for_update else ""),
+        (principal_id,),
     ).fetchone()
     if row:
         return row
@@ -60,7 +74,7 @@ def preferences(conn, principal_id: str) -> dict[str, Any]:
         "principal_id": principal_id, "channels": {}, "time_zone": "", "quiet_enabled": False,
         "quiet_start": time(19), "quiet_end": time(7), "urgent_in_quiet": False, "brief_enabled": False,
         "brief_time": time(8), "brief_days": [1, 2, 3, 4, 5], "brief_channels": [], "brief_when_empty": "short",
-        "next_brief_at": None,
+        "next_brief_at": None, "brief_last_for_date": None, "brief_last_sent_at": None, "brief_prev_sent_at": None,
     }
 
 
@@ -71,12 +85,22 @@ def wants(pref: dict, category: str, channel: str) -> bool:
 
 def firm_channels(conn) -> dict[str, dict]:
     """Per channel: is it set up on this installation, did the admin leave it on, and what may it carry."""
-    rows = {r["channel"]: r for r in conn.execute("select * from notification_channel").fetchall()}
-    chats = {
-        r["provider"]: r
+    rows = {
+        r["channel"]: r
         for r in conn.execute(
-            "select *, seen_at > now() - make_interval(secs => %s) as fresh from chat_connection", (CHAT_STALE_SECONDS,)
+            "select *, conn_seen_at > now() - make_interval(secs => %s) as fresh from notification_channel",
+            (CHAT_STALE_SECONDS,),
         ).fetchall()
+    }
+    # What the chat adapter last reported for Slack and Teams, kept on the channel's row. Nothing until it has.
+    chats = {
+        ch: {
+            "provider": ch, "workspace_id": r["workspace_id"], "workspace_name": r["workspace_name"],
+            "bot_name": r["bot_name"], "state": r["conn_state"], "detail": r["conn_detail"],
+            "seen_at": r["conn_seen_at"], "fresh": bool(r["fresh"]),
+        }
+        for ch, r in rows.items()
+        if ch in ("slack", "teams") and r["conn_seen_at"] is not None
     }
     out = {}
     for ch in OUTSIDE:

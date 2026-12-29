@@ -15,6 +15,7 @@ from conclave_service import EdgeOrCoreCaller
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from .config_common import append_platform_config, latest_platform_config, lock_platform_config
 from .permissions import can, permission_scopes, require_permission
 from .viewer_access import require_active_principal
 
@@ -64,17 +65,37 @@ def _spent(conn, start: date, end: date, division_id: str | None = None) -> floa
     return row["usd"]
 
 
+def _caps(conn, *, firm: bool, divisions: list[str]) -> dict[str, float]:
+    """The monthly caps that are set, by what they cap: ``'*'`` is the whole firm, anything else a division.
+
+    The firm's cap is a platform setting and a division's is a column of the division. ``firm`` asks for the firm's cap
+    and every division's, otherwise it is the caps of ``divisions``.
+    """
+    caps: dict[str, float] = {}
+    if firm:
+        whole = latest_platform_config(conn)["firm_monthly_spend_cap_usd"]
+        if whole is not None:
+            caps["*"] = float(whole)
+    rows = conn.execute(
+        """select division_id, monthly_spend_cap_usd::float8 as usd from division
+           where monthly_spend_cap_usd is not null and (%s or division_id = any(%s))""",
+        (firm, divisions),
+    ).fetchall()
+    return caps | {r["division_id"]: r["usd"] for r in rows}
+
+
 def require_budget(conn, division_id: str | None) -> None:
     """429 when the firm, or this division, has reached its cap for the month."""
-    caps = conn.execute(
-        "select scope_id, monthly_usd::float8 as usd from spend_cap where scope_id = '*' or scope_id = %s", (division_id,)
-    ).fetchall()
+    caps = _caps(conn, firm=False, divisions=[division_id] if division_id else [])
+    whole = latest_platform_config(conn)["firm_monthly_spend_cap_usd"]
+    if whole is not None:
+        caps = {"*": float(whole)} | caps
     if not caps:
         return
     start, end = _month(None)
-    for cap in caps:
-        firm = cap["scope_id"] == "*"
-        if _spent(conn, start, end, None if firm else division_id) >= cap["usd"]:
+    for scope_id, usd in caps.items():
+        firm = scope_id == "*"
+        if _spent(conn, start, end, None if firm else division_id) >= usd:
             who = "The firm" if firm else "This division"
             raise HTTPException(
                 429, f"{who} has reached its spending cap for this month, so no new runs can start. An admin can raise it."
@@ -132,13 +153,7 @@ def build_spend_router(db: Database) -> APIRouter:
             last_month = (
                 _spent(conn, before, start) if firm else sum(_spent(conn, before, start, d) for d in scopes)
             )
-            caps = {
-                r["scope_id"]: r["usd"]
-                for r in conn.execute(
-                    "select scope_id, monthly_usd::float8 as usd from spend_cap where %s or scope_id = any(%s)",
-                    (firm, sorted(scopes)),
-                ).fetchall()
-            }
+            caps = _caps(conn, firm=firm, divisions=sorted(scopes))
             return {
                 "month": start.strftime("%Y-%m"),
                 "whole_firm": firm,
@@ -165,14 +180,23 @@ def build_spend_router(db: Database) -> APIRouter:
                 "select 1 from division where division_id = %s", (body.scope_id,)
             ).fetchone():
                 raise HTTPException(404, "unknown division")
-            if body.monthly_usd is None:
-                conn.execute("delete from spend_cap where scope_id = %s", (body.scope_id,))
+            usd = None if body.monthly_usd is None else round(body.monthly_usd, 2)
+            if body.scope_id == "*":
+                # The firm's cap is one of the platform's settings: this writes their next version.
+                lock_platform_config(conn)
+                was = latest_platform_config(conn)["firm_monthly_spend_cap_usd"]
+                if (None if was is None else float(was)) != usd:
+                    append_platform_config(
+                        conn,
+                        {"firm_monthly_spend_cap_usd": usd},
+                        changed_by=body.actor,
+                        reason="Changed the firm's monthly spending cap",
+                    )
             else:
+                conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))  # for the audit record
                 conn.execute(
-                    """insert into spend_cap (scope_id, monthly_usd, updated_by) values (%s, %s, %s)
-                       on conflict (scope_id) do update set monthly_usd = excluded.monthly_usd,
-                         updated_by = excluded.updated_by, updated_at = now()""",
-                    (body.scope_id, body.monthly_usd, body.actor),
+                    "update division set monthly_spend_cap_usd = %s where division_id = %s",
+                    (usd, body.scope_id),
                 )
         return {"scope_id": body.scope_id, "monthly_usd": body.monthly_usd}
 

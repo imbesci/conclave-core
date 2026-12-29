@@ -322,7 +322,13 @@ def _on_task(conn, e: dict) -> None:
     ).fetchone()
     if not t:
         return
-    chat = conn.execute("select * from chat_task where task_id = %s", (t["task_id"],)).fetchone()
+    # Where it was asked, when that was Slack or Teams.
+    chat = (
+        {"provider": t["chat_provider"], "conversation_id": t["chat_conversation_id"],
+         "thread_ref": t["chat_thread_ref"], "binding_id": t["chat_binding_id"]}
+        if t["chat_provider"]
+        else None
+    )
     direct_chat_bridge = bool(chat and not chat["binding_id"])
     # If the room changed meanwhile, the answer went to the person's own workspace instead.
     m = conn.execute(

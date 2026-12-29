@@ -334,10 +334,10 @@ def test_a_wake_comes_back_until_it_is_confirmed(d):
     assert d.wakes()[q]["workflow_id"].startswith("wf-")
     assert q not in d.wakes()
     # However often it failed before, it is still there.
-    d.sql("update question_wake set attempts = 200, not_before = now() where question_id = %s", q)
+    d.sql("update run_wake set attempts = 200, not_before = now() where kind = 'question' and ref_id = %s", q)
     assert q in d.wakes()
     ok(d.s.post(f"/v1/question-wakes/{q}/done"))
-    assert not d.sql("select 1 from question_wake where question_id = %s", q)
+    assert not d.sql("select 1 from run_wake where kind = 'question' and ref_id = %s", q)
 
 
 def test_a_run_that_waits_is_not_taken_for_lost(d):

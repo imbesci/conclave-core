@@ -309,9 +309,9 @@ def test_append_only_suite_tables_revoke_delete_for_conclave_core(cf: CoreFactor
     no_delete = (
         "monitor_check", "monitor_reading", "monitor_alert",
         "notification_channel", "notification_delivery",
-        "chat_connection", "chat_account", "morning_brief", "artifact_review",
+        "chat_account", "artifact_review",
     )
-    no_update = ("monitor_reading", "monitor_alert", "morning_brief")
+    no_update = ("monitor_reading", "monitor_alert")
 
     with cf.tx() as conn:
         for tbl in no_delete:

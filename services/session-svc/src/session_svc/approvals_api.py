@@ -325,10 +325,12 @@ def build_approvals_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "unknown approval")
             if a["status"] != "approved" or not a["tool"].startswith("actions."):
                 raise HTTPException(409, "nothing was sent for this approval")
+            # An approval sends one email, so it has one report: the first. Whatever is reported again changes nothing.
             new = conn.execute(
-                """insert into approval_delivery_report (outbox_id, approval_id, status, reason) values (%s, %s, %s, %s)
-                   on conflict (outbox_id) do nothing returning outbox_id""",
-                (body.outbox_id, approval_id, body.status, why),
+                """update approval set delivery_outbox_id = %s, delivery_status = %s, delivery_reason = %s,
+                          delivery_reported_at = now()
+                   where approval_id = %s and delivery_outbox_id is null returning approval_id""",
+                (body.outbox_id, body.status, why, approval_id),
             ).fetchone()
             if not new:
                 return {"ok": True}

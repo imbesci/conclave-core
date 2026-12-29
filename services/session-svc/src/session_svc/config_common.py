@@ -491,9 +491,20 @@ def canonical_tool_args(tool: str, args: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------- role helpers
 
 
+# `principal.is_compliance` was a copy of this: a compliance officer is whoever holds the compliance_admin role. The
+# HTTP API still says `is_compliance`. Use it in a query that reads `principal` under its own name.
+IS_COMPLIANCE_SQL = (
+    "exists (select 1 from principal_role cr"
+    " where cr.principal_id = principal.principal_id and cr.role = 'compliance_admin')"
+)
+
+
 def principal_roles(conn, principal_id: str) -> list[dict]:
+    """The built-in roles a person holds. The firm's own roles are in the same table; what those give is in
+    ``principal_permission`` and ``role_holder``."""
     rows = conn.execute(
-        "select role, scope_id from principal_role where principal_id = %s order by role, scope_id",
+        """select pr.role, pr.scope_id from principal_role pr join access_role r on r.role_id = pr.role
+           where pr.principal_id = %s and r.built_in order by pr.role, pr.scope_id""",
         (principal_id,),
     ).fetchall()
     return [{"role": r["role"], "scope_id": r["scope_id"]} for r in rows]
@@ -527,5 +538,49 @@ def latest_platform_config(conn) -> dict:
             "max_concurrent_subagents": 3,
             "lead_thinking_level": "medium",
             "subagent_thinking_level": "medium",
+            "room_keep_days": None,
+            "feature_private_room_policy": "acting_user",
+            "firm_monthly_spend_cap_usd": None,
         }
     return row
+
+
+# Firm-wide settings that are kept in `platform_config` but are no part of the platform settings page. Each has its own
+# page and its own permission: closed rooms (rooms.hold), features (features.govern) and spend (spend.manage).
+FOLDED_SETTINGS = ("room_keep_days", "feature_private_room_policy", "firm_monthly_spend_cap_usd")
+
+
+def platform_settings_view(row: dict) -> dict:
+    """A version of the platform settings as the platform settings page and other services get it."""
+    return {k: v for k, v in row.items() if k not in FOLDED_SETTINGS}
+
+
+def lock_platform_config(conn) -> None:
+    """One change at a time: each version starts from the one before, so two at once would undo each other."""
+    conn.execute("select pg_advisory_xact_lock(hashtext('conclave.platform_config'))")
+
+
+def append_platform_config(conn, changes: dict, *, changed_by: str, reason: str) -> dict:
+    """Write the next version of the platform settings: the latest one with ``changes``, which must be JSON values.
+
+    Everything not named is carried over, whatever columns the table has by then, so no caller can reset a setting it
+    does not know about. Call ``lock_platform_config`` first, before reading what the change is based on.
+    """
+    latest = "select * from platform_config order by version desc limit 1"
+    row = conn.execute(latest).fetchone()
+    if not row:
+        conn.execute("insert into platform_config (changed_by, reason) values ('system', 'initial defaults')")
+        row = conn.execute(latest).fetchone()
+    cols = [c for c in row if c not in ("version", "created_at")]  # those two are the new version's own
+    unknown = set(changes) - set(cols)
+    if unknown:
+        raise ValueError(f"not a platform setting: {', '.join(sorted(unknown))}")
+    names = ", ".join(cols)
+    return conn.execute(
+        f"""insert into platform_config ({names})
+            select {names} from jsonb_populate_record(
+              null::platform_config,
+              (select to_jsonb(c) from platform_config c order by version desc limit 1) || %s::jsonb)
+            returning *""",
+        (json.dumps({**changes, "changed_by": changed_by, "reason": reason}),),
+    ).fetchone()

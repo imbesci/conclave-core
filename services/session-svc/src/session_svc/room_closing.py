@@ -15,6 +15,7 @@ from conclave_service import EdgeOrCoreCaller
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from .config_common import append_platform_config, latest_platform_config, lock_platform_config
 from .helpers import _event, _principal, _space
 from .live import hub
 from .permissions import can, require_permission
@@ -48,7 +49,7 @@ def may_close(conn, space: dict, actor: str) -> bool:
 
 def closing_state(conn, space: dict, viewer: str | None) -> dict:
     """What the room's own page says about being closed."""
-    keep = conn.execute("select keep_days from room_keeping").fetchone()
+    keep = {"keep_days": latest_platform_config(conn)["room_keep_days"]}
     closed = space.get("closed_by") is not None
     until = None
     if closed and keep and keep["keep_days"]:
@@ -169,7 +170,7 @@ def build_room_closing_router(db: Database) -> APIRouter:
         """Every closed room by name and date, for whoever manages holds. Never what was said in one."""
         with db.tx() as conn:
             require_permission(conn, viewer, "rooms.hold")
-            keep = conn.execute("select keep_days from room_keeping").fetchone()["keep_days"]
+            keep = latest_platform_config(conn)["room_keep_days"]
             rooms = conn.execute(
                 """select s.space_id, s.name, s.kind, s.division_id, s.archived_at as closed_at, p.display_name as closed_by,
                           s.held_at, h.display_name as held_by, s.hold_reason,
@@ -186,9 +187,15 @@ def build_room_closing_router(db: Database) -> APIRouter:
     def set_keeping(body: KeepingIn, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             require_permission(conn, body.actor, "rooms.hold")
-            conn.execute(
-                "update room_keeping set keep_days = %s, updated_by = %s, updated_at = now()", (body.keep_days, body.actor)
-            )
+            # How long closed rooms are kept is one of the platform's settings: this writes their next version.
+            lock_platform_config(conn)
+            if latest_platform_config(conn)["room_keep_days"] != body.keep_days:
+                append_platform_config(
+                    conn,
+                    {"room_keep_days": body.keep_days},
+                    changed_by=body.actor,
+                    reason="Changed how long closed rooms are kept",
+                )
         return {"keep_days": body.keep_days}
 
     @router.put("/v1/closed-rooms/{space_id}/hold")

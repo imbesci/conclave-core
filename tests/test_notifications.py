@@ -731,7 +731,7 @@ def test_the_brief_lists_schedules_and_monitors(w):
 
 
 def _brief_due(w, who: str, at: datetime | None = None) -> None:
-    w.sql("update notification_preference set next_brief_at = %s where principal_id = %s", at or datetime.now(UTC) - timedelta(minutes=1), who)
+    w.sql("update user_preference set next_brief_at = %s where principal_id = %s", at or datetime.now(UTC) - timedelta(minutes=1), who)
 
 
 def test_the_brief_is_sent_once_a_day_and_not_when_it_is_far_too_late(w, mailbox):
@@ -739,7 +739,7 @@ def test_the_brief_is_sent_once_a_day_and_not_when_it_is_far_too_late(w, mailbox
     _brief_due(w, w.ben)
     w.job("morning-brief")
     assert _mail(w, mailbox) == [] and w.news(w.ben) == []  # nothing to say, and he prefers silence then
-    w.sql("delete from morning_brief where principal_id = %s", w.ben)
+    w.sql("update user_preference set brief_last_for_date = null where principal_id = %s", w.ben)  # as if today's never started
     w.say(w.ada, f"@{w.ben} see this")
     _brief_due(w, w.ben, datetime.now(UTC) - timedelta(hours=6))
     w.job("morning-brief")
@@ -819,7 +819,6 @@ def test_notifications_always_enforce_labels_and_hide_revoked_approval_deciders(
         row_before = conn.execute("select * from notification where principal_id = %s and source->>'approval_id' = %s", (comp, appr_id)).fetchone()
         assert row_before is not None and nd.visible(conn, row_before)
         conn.execute("delete from principal_role where principal_id = %s and role = 'compliance_admin'", (comp,))
-        conn.execute("update principal set is_compliance = false where principal_id = %s", (comp,))
         assert not nd.visible(conn, row_before)
     assert not any(appr_id in (n.get("link") or "") for n in w.news(comp))
     assert ok(w.s.get("/v1/unread", params={"principal_id": comp}))["notifications"] == 0
@@ -889,7 +888,7 @@ def test_brief_hides_restricted_grid_columns_personal_titles_and_inactive_users(
     w.sql("update principal set active = false where principal_id = %s", w.cy)
     try:
         w.job("morning-brief")
-        assert w.sql("select 1 from morning_brief where principal_id = %s", w.cy) == []
+        assert w.sql("select 1 from user_preference where principal_id = %s and brief_last_for_date is not null", w.cy) == []
     finally:
         w.sql("update principal set active = true where principal_id = %s", w.cy)
 

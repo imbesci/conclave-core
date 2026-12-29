@@ -11,7 +11,12 @@ from conclave_service import EdgeOrCoreCaller, ServiceCaller, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from .config_common import _require_active
+from .config_common import (
+    _require_active,
+    append_platform_config,
+    latest_platform_config,
+    lock_platform_config,
+)
 from .features import (
     CATALOG_BY_KEY,
     DEFAULT_APPROVAL_POLICY,
@@ -249,7 +254,7 @@ def build_features_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             _require_active(conn, viewer)
             ensure_feature_catalog(conn)  # so a feature added since the last write is listed
-            settings = get_feature_settings(conn)
+            settings = get_feature_settings(conn, who=True)
             flags = conn.execute("select * from feature_flag order by feature_key").fetchall()
             flags_by_key = {f["feature_key"]: f for f in flags}
 
@@ -339,20 +344,16 @@ def build_features_router(db: Database) -> APIRouter:
     def update_feature_settings(body: FeatureSettingsIn, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             require_permission(conn, body.actor, "features.govern")
-            row = conn.execute(
-                """
-                insert into feature_flag_settings (only_row, private_room_policy, updated_by, updated_at)
-                values (true, %s, %s, now())
-                on conflict (only_row) do update
-                  set private_room_policy = excluded.private_room_policy,
-                      updated_by = excluded.updated_by,
-                      updated_at = now()
-                returning *
-                """,
-                (body.private_room_policy, body.actor),
-            ).fetchone()
+            lock_platform_config(conn)
+            if latest_platform_config(conn)["feature_private_room_policy"] != body.private_room_policy:
+                append_platform_config(
+                    conn,
+                    {"feature_private_room_policy": body.private_room_policy},
+                    changed_by=body.actor,
+                    reason="Changed which features a private room has",
+                )
             publish_features_changed(conn)
-            return row
+            return get_feature_settings(conn, who=True)
 
     @router.put("/v1/features/{feature_key}/governance")
     def update_feature_governance(feature_key: str, body: FeatureGovernanceIn, _=EdgeOrCoreCaller) -> dict:

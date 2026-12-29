@@ -278,13 +278,13 @@ def test_late_joiner_cannot_probe_prejoin_peer_approval_outcome_via_chat_bridge(
             "select enabled from notification_channel where channel = 'slack'"
         ).fetchone()
         prev_conn = conn.execute(
-            "select * from chat_connection where provider = 'slack'"
+            """select workspace_id, workspace_name, bot_name, conn_state, conn_detail, conn_seen_at
+               from notification_channel where channel = 'slack'"""
         ).fetchone()
         conn.execute("update notification_channel set enabled = true where channel = 'slack'")
         conn.execute(
-            """insert into chat_connection (provider, workspace_id, workspace_name, bot_name, state, seen_at)
-               values ('slack', %s, 'TestWS', 'Conclave', 'ok', now())
-               on conflict (provider) do update set workspace_id = excluded.workspace_id, seen_at = now()""",
+            """update notification_channel set workspace_id = %s, workspace_name = 'TestWS', bot_name = 'Conclave',
+                      conn_state = 'ok', conn_seen_at = now() where channel = 'slack'""",
             (ws_id,),
         )
         conn.execute(
@@ -359,17 +359,16 @@ def test_late_joiner_cannot_probe_prejoin_peer_approval_outcome_via_chat_bridge(
                     "update notification_channel set enabled = %s where channel = 'slack'",
                     (prev_slack["enabled"],),
                 )
-            if prev_conn is None:
-                conn.execute("delete from chat_connection where provider = 'slack'")
-            else:
-                conn.execute(
-                    """update chat_connection set workspace_id = %s, workspace_name = %s, bot_name = %s, state = %s, seen_at = %s
-                       where provider = 'slack'""",
-                    (
-                        prev_conn["workspace_id"],
-                        prev_conn["workspace_name"],
-                        prev_conn["bot_name"],
-                        prev_conn["state"],
-                        prev_conn["seen_at"],
-                    ),
-                )
+            conn.execute(
+                """update notification_channel set workspace_id = %s, workspace_name = %s, bot_name = %s,
+                          conn_state = %s, conn_detail = %s, conn_seen_at = %s
+                   where channel = 'slack'""",
+                (
+                    prev_conn["workspace_id"],
+                    prev_conn["workspace_name"],
+                    prev_conn["bot_name"],
+                    prev_conn["conn_state"],
+                    prev_conn["conn_detail"],
+                    prev_conn["conn_seen_at"],
+                ),
+            )

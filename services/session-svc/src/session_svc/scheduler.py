@@ -3,7 +3,7 @@
 Security invariants:
 - Scheduled playbooks ONLY target division spaces (whose scope is declared by `space.admission`, independent of
   participants) and run as a per-space non-human service principal (`svc:space:<space_id>`, `is_service=true`,
-  `can_act=false`, `is_compliance=false`, zero personal groups). Cedar therefore mathematically blocks outbound
+  `can_act=false`, no role, zero personal groups). Cedar therefore mathematically blocks outbound
   `actions.*` calls on every unattended scheduled run, and per-space scoping prevents cross-space barrier thrashing.
 - Run-over-run diffs compare each completed brief against the previous completed run for the same
   `(division_id, slug, space_id)` ordered by monotonic `completed_seq`. Only runs with `material_change=true`
@@ -73,10 +73,10 @@ def ensure_scheduler_principal(
     display = f"{division_id.title()} Brief Scheduler ({space_id})" if division_id else f"Brief Scheduler ({space_id})"
     conn.execute(
         """
-        insert into principal (principal_id, display_name, barrier, can_act, is_compliance, active, is_service)
-        values (%s, %s, %s, false, false, true, true)
+        insert into principal (principal_id, display_name, barrier, can_act, active, is_service)
+        values (%s, %s, %s, false, true, true)
         on conflict (principal_id) do update
-          set can_act = false, is_compliance = false, active = true, is_service = true, barrier = excluded.barrier
+          set can_act = false, active = true, is_service = true, barrier = excluded.barrier
         """,
         (pid, display, barrier),
     )

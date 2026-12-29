@@ -12,7 +12,7 @@ Security invariants:
 - Outbound agent answers AND approval cards enforce `actions_frozen`, `disabled_servers`, epoch permitted labels,
   and live `flow_allowed` checks — blocking private-room delivery when zero mapped members exist (H6, M1).
 - Outbound approval cards and webhook callback responses NEVER include confidential email draft bodies (C1, H1).
-- Inbound webhooks verify UTF-8 HMAC-SHA256 over `raw_body`, enforce a 5-minute window + `bridge_nonce` replay
+- Inbound webhooks verify UTF-8 HMAC-SHA256 over `raw_body`, enforce a 5-minute window + `replay_guard` replay
   cache (M2), return uniform 401 on invalid/unknown bindings (L2), and re-parse fields strictly from signed
   `raw_body` (L3).
 - A channel without a webhook is served by the chat adapter: ``chat_api`` repeats these checks right before it sends.
@@ -46,6 +46,7 @@ from pydantic import BaseModel, Field
 from .approval_engine import FOR_THE_PERSON, step_by
 from .compliance import expire_wall_crossings
 from .config_api import _require_active, latest_platform_config
+from .helpers import first_time
 from .live import hub
 from .notify_prefs import firm_channels, public_url
 from .permissions import can, can_any
@@ -1256,13 +1257,8 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
 
             # M2: Replay protection within the 300s timestamp window!
             sig_hash = hashlib.sha256(f"{body.timestamp}.{body.signature.strip()}.{body.raw_body}".encode()).hexdigest()
-            conn.execute("delete from bridge_nonce where seen_at < now() - interval '10 minutes'")
-            inserted = conn.execute(
-                """insert into bridge_nonce (binding_id, sig_hash) values (%s, %s)
-                   on conflict (binding_id, sig_hash) do nothing returning 1""",
-                (binding["binding_id"], sig_hash),
-            ).fetchone()
-            if not inserted:
+            # Kept twice as long as a timestamp is accepted for.
+            if not first_time(conn, f"bridge:{binding['binding_id']}", sig_hash, keep_seconds=600):
                 raise HTTPException(401, "replayed bridge webhook callback")
 
             # L3: Parse all action fields strictly from the HMAC-verified `raw_body`, never unsigned outer fields!

@@ -18,9 +18,17 @@ def env(wf_env):  # noqa: F811
     s, cf = wf_env["s"], wf_env["cf"]
     cf.sql("update agent_launch set status = 'cancelled' where status in ('queued', 'claimed', 'started')")
     cf.sql("update task set status = 'cancelled' where status = 'running'")
-    cf.sql("update bus_event set dispatched = true where not dispatched")
+    pass_over(cf)
     cf.sql("update workflow_trigger set enabled = false")
     return s, cf, wf_env["div_space_id"]
+
+
+def pass_over(cf) -> None:
+    """Whatever happened so far is behind the dispatcher, and nothing waits to be tried again."""
+    from session_svc.event_bus import _pass_over_events
+
+    with cf.tx() as conn:
+        _pass_over_events(conn)
 
 
 def dispatch(cf) -> int:
@@ -48,11 +56,17 @@ def fire_cron(cf, wf_id) -> None:
 
 
 def emit(cf, room, ref: str) -> None:
+    """A clean workflow's agent says that a deal was signed."""
     cf.sql(
-        """insert into bus_event (bus_event_id, source_id, event_type, subject_ref, space_id, trust_level, idempotency_key)
-           values (%s, 'internal', 'deal.signed', 'x', %s, 'internal_verified', %s)""",
+        """insert into domain_event (kind, bus_event_id, source_id, bus_event_type, subject_ref, space_id, trust_level,
+                                     idempotency_key)
+           values ('bus.external', %s, 'agent', 'deal.signed', 'x', %s, 'internal_verified', %s)""",
         f"bev_{ref}", room, ref,
     )
+
+
+def waiting(cf) -> list[dict]:
+    return cf.sql("select event_id, status from domain_event_failure where consumer = 'workflow-dispatcher'")
 
 
 def broken_launch(monkeypatch, error: Exception):
@@ -104,16 +118,16 @@ def test_a_trigger_that_met_a_passing_error_is_tried_again(env, monkeypatch, tri
     mend = broken_launch(monkeypatch, psycopg.errors.LockNotAvailable("busy"))
     assert dispatch(cf) == 0 and runs(s, wf_id) == []
     for n in range(2, 4):
-        cf.sql("update workflow_trigger_batch set due_at = now()")
+        cf.sql("update workflow_trigger set batch_due_at = now() where batch_due_at is not null")
         assert dispatch(cf) == 0
-        assert cf.sql("select attempts from workflow_trigger_batch")[0]["attempts"] == n
+        assert cf.sql("select batch_attempts from workflow_trigger where batch_due_at is not null")[0]["batch_attempts"] == n
     mend()
     assert dispatch(cf) == 0, "not before its time"
-    cf.sql("update workflow_trigger_batch set due_at = now()")
+    cf.sql("update workflow_trigger set batch_due_at = now() where batch_due_at is not null")
     assert dispatch(cf) == 1
     (run,) = runs(s, wf_id)
     assert (run["status"], run["trigger_kind"], len(run["event_ids"])) == ("queued", trigger["kind"], trigger is EVENT)
-    assert cf.sql("select 1 from workflow_trigger_batch") == []
+    assert cf.sql("select 1 from workflow_trigger where batch_due_at is not null") == []
 
 
 def test_an_error_that_lasts_is_shown_as_a_failed_run(env, monkeypatch):
@@ -123,14 +137,14 @@ def test_an_error_that_lasts_is_shown_as_a_failed_run(env, monkeypatch):
     broken_launch(monkeypatch, HTTPException(409, "target space is unavailable or archived"))
     dispatch(cf)
     assert [(r["status"], r["error"]) for r in runs(s, gone)] == [("failed", "target space is unavailable or archived")]
-    assert cf.sql("select 1 from workflow_trigger_batch") == []
+    assert cf.sql("select 1 from workflow_trigger where batch_due_at is not null") == []
     broken_launch(monkeypatch, RuntimeError("bug"))
     fire_cron(cf, stuck)
     dispatch(cf)
-    cf.sql("update workflow_trigger_batch set due_at = now(), attempts = 19")
+    cf.sql("update workflow_trigger set batch_due_at = now(), batch_attempts = 19 where batch_due_at is not null")
     dispatch(cf)
     assert [r["status"] for r in runs(s, stuck)] == ["failed"]
-    assert cf.sql("select 1 from workflow_trigger_batch") == []
+    assert cf.sql("select 1 from workflow_trigger where batch_due_at is not null") == []
 
 
 def test_a_resumed_workflow_waits_for_its_next_time(env):
@@ -173,23 +187,86 @@ def test_events_pass_while_workflows_are_switched_off(env, monkeypatch):
     from session_svc.jobs import run_job
 
     s, cf, room = env
-    wf_id = workflow(s, room, EVENT)
+    wf_id = workflow(s, room, EVENT, {"kind": "event", "event_pattern": "data.changed"})
     run_job(db, "event-bus-dispatch")
     emit(cf, room, f"off_{wf_id}")
     with cf.tx() as conn:
-        events.emit(conn, next(iter(event_bus._BRIDGED_DOMAIN_KINDS)), space_id=room, ref_id=f"off_{wf_id}")
+        ours = events.emit(conn, "data.changed", space_id=room, ref_id=f"off_{wf_id}")
+        # One more that had failed and was to be tried again, and a batch that was to run in a minute.
+        tried = events.emit(conn, "data.changed", space_id=room, ref_id=f"tried_{wf_id}")
+        events.record_failure(conn, event_bus.DISPATCHER, tried, RuntimeError("busy"))
+        conn.execute("update domain_event_failure set next_try_at = now() where event_id = %s", (tried,))
     trigger = cf.sql("select trigger_id from workflow_trigger where workflow_id = %s", wf_id)[0]["trigger_id"]
-    cf.sql("insert into workflow_trigger_batch (trigger_id, due_at) values (%s, now() + interval '1 minute')", trigger)
+    cf.sql("update workflow_trigger set batch_due_at = now() + interval '1 minute' where trigger_id = %s", trigger)
+    assert [w["event_id"] for w in waiting(cf)] == [tried]
     with monkeypatch.context() as m:
         m.setattr(features, "is_firm_feature_enabled", lambda *a, **kw: False)
         run_job(db, "event-bus-dispatch")
-    assert cf.sql("select 1 from workflow_trigger_batch") == []
+    assert cf.sql("select 1 from workflow_trigger where batch_due_at is not null") == []
+    assert waiting(cf) == []
     run_job(db, "event-bus-dispatch")
     assert runs(s, wf_id) == []
-    assert cf.sql("select 1 from bus_event where subject_ref = %s", f"off_{wf_id}") == []
-    emit(cf, room, f"on_{wf_id}")
+    # Nothing that was passed over was matched: no event of the room was given an id for a run to name it by.
+    assert cf.sql("select bus_event_id from domain_event where event_id = any(%s)", [ours, tried]) == [{"bus_event_id": None}] * 2
+    listed = {e["subject_ref"]: e for e in ok(s.get("/v1/bus-events", params={"viewer": "wf_admin", "limit": 100}))}
+    assert listed[f"off_{wf_id}"]["dispatched"] is True, "it is behind the dispatcher, so it will not fire later either"
+    with cf.tx() as conn:
+        back_on = events.emit(conn, "data.changed", space_id=room, ref_id=f"on_{wf_id}")
     run_job(db, "event-bus-dispatch")
-    assert len(runs(s, wf_id)) == 1
+    (run,) = runs(s, wf_id)
+    assert cf.sql("select event_id from domain_event where bus_event_id = any(%s)", run["event_ids"]) == [{"event_id": back_on}]
+
+
+def test_an_event_that_failed_is_tried_again_and_holds_up_no_other(env, monkeypatch):
+    from session_svc import event_bus
+
+    s, cf, room = env
+    wf_id = workflow(s, room, {**EVENT, "concurrency_mode": "queue"})
+    emit(cf, room, f"bad_{wf_id}")
+    emit(cf, room, f"good_{wf_id}")
+    real = event_bus._can_trigger_fire_for_event
+
+    def fussy(conn, trig, wf, ev):
+        if ev["bus_event_id"] == f"bev_bad_{wf_id}":
+            raise RuntimeError("this one cannot be read just now")
+        return real(conn, trig, wf, ev)
+
+    with monkeypatch.context() as m:
+        m.setattr(event_bus, "_can_trigger_fire_for_event", fussy)
+        assert dispatch(cf) == 1
+    assert [r["event_ids"] for r in runs(s, wf_id)] == [[f"bev_good_{wf_id}"]]
+    assert [w["status"] for w in waiting(cf)] == ["retry"]
+    listed = {e["bus_event_id"]: e["dispatched"] for e in ok(s.get("/v1/bus-events", params={"viewer": "wf_admin", "limit": 100}))}
+    assert (listed[f"bev_bad_{wf_id}"], listed[f"bev_good_{wf_id}"]) == (False, True)
+    assert dispatch(cf) == 0, "not before its time"
+    cf.sql("update domain_event_failure set next_try_at = now() where consumer = 'workflow-dispatcher'")
+    assert dispatch(cf) == 1
+    assert sorted(r["event_ids"][0] for r in runs(s, wf_id)) == sorted([f"bev_bad_{wf_id}", f"bev_good_{wf_id}"])
+    assert waiting(cf) == []
+    assert dispatch(cf) == 0, "each event fires once"
+
+
+def test_events_a_run_names_are_kept_and_the_rest_go_after_thirty_days(env):
+    from session_svc import events
+
+    s, cf, room = env
+    wf_id = workflow(s, room, {"kind": "event", "event_pattern": "document.added"})
+    with cf.tx() as conn:
+        matched = events.emit(conn, "document.added", space_id=room, ref_id=f"kept_{wf_id}")
+        routine = events.emit(conn, "document.changed", space_id=room, ref_id=f"gone_{wf_id}")
+        other = events.emit(conn, "task.finished", space_id=room, ref_id=f"gone_too_{wf_id}")
+    emit(cf, room, f"kept_{wf_id}")
+    assert dispatch(cf) == 1
+    (run,) = runs(s, wf_id)
+    named = cf.sql("select event_id, bus_event_id from domain_event where bus_event_id = any(%s)", run["event_ids"])
+    assert [n["event_id"] for n in named] == [matched] and run["event_ids"][0].startswith("bev_")
+    cf.sql("update domain_event set created_at = now() - interval '31 days' where ref_id like %s or bus_event_id = %s",
+           f"%{wf_id}", f"bev_kept_{wf_id}")  # fmt: skip
+    with cf.tx() as conn:
+        events.prune(conn)
+    left = cf.sql("select event_id from domain_event where event_id = any(%s)", [matched, routine, other])
+    assert [r["event_id"] for r in left] == [matched]
+    assert cf.sql("select 1 from domain_event where bus_event_id = %s", f"bev_kept_{wf_id}"), "what came from outside is kept"
 
 
 def test_runs_whose_workflow_is_gone_are_found_and_ended(env):

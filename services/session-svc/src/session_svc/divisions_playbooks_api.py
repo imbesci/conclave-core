@@ -97,6 +97,12 @@ class PlaybookScheduleToggleIn(BaseModel):
     schedule_enabled: bool
 
 
+def _shown(division: dict) -> dict:
+    """A division as these endpoints give it. Its spending cap is for whoever may see spend (``/v1/spend``), not for
+    everybody who can list divisions."""
+    return {k: v for k, v in division.items() if k != "monthly_spend_cap_usd"}
+
+
 def build_divisions_playbooks_router(db: Database) -> APIRouter:
     router = APIRouter()
 
@@ -140,12 +146,12 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                     body.token_budget_per_task,
                 ),
             ).fetchone()
-        return row
+        return _shown(row)
 
     @router.get("/v1/divisions")
     def list_divisions(viewer: str | None = None, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
-            all_divs = conn.execute("select * from division order by display_name").fetchall()
+            all_divs = [_shown(d) for d in conn.execute("select * from division order by display_name").fetchall()]
             if not viewer:
                 return all_divs
             p = conn.execute("select active from principal where principal_id = %s", (viewer,)).fetchone()
@@ -254,7 +260,7 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                 for sp in spaces:
                     if new_mode == "strict" or sp.get("label_mode") is None:
                         start_new_epoch(conn, sp, reason)
-        return row
+        return _shown(row)
 
     def _validate_division_admission(conn, division_id: str, admission: list[list[str]]) -> None:
         div = conn.execute("select group_ids from division where division_id = %s", (division_id,)).fetchone()

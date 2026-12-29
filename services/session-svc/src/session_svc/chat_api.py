@@ -13,6 +13,7 @@ gets back only what may be shown there.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import secrets
@@ -37,7 +38,7 @@ from .bridge import (
 )
 from .config_common import _require_active
 from .epochs import epoch_info
-from .helpers import _context_label_set, _ensure_personal_space
+from .helpers import _context_label_set, _ensure_personal_space, first_time
 from .launches import Outcome, on_result
 from .notify import notify
 from .notify_delivery import claim, frozen, record_result
@@ -170,19 +171,39 @@ def _invite(conn, provider: str, e: ChatEventIn) -> dict:
         # Everyone in a Teams channel would see the link.
         return _reply("To use Conclave here, first send me a direct message to connect your account.")
     token = secrets.token_urlsafe(32)
+    whose = _link_key(provider, e.workspace_id, e.user_id)
+    conn.execute("delete from ephemeral_token where kind = 'chat_link' and lookup_key = %s", (whose,))
     conn.execute(
-        "delete from chat_link_request where provider = %s and workspace_id = %s and external_user_id = %s",
-        (provider, e.workspace_id, e.user_id),
-    )
-    conn.execute(
-        """insert into chat_link_request (token_hash, provider, workspace_id, external_user_id, external_name, expires_at)
-           values (%s, %s, %s, %s, %s, now() + make_interval(mins => %s))""",
-        (_hash(token), provider, e.workspace_id, e.user_id, e.user_name, LINK_MINUTES),
-    )
+        """insert into ephemeral_token (kind, token_key, lookup_key, payload, expires_at)
+           values ('chat_link', %s, %s, %s, now() + make_interval(mins => %s))""",
+        (
+            _hash(token), whose,
+            json.dumps({"provider": provider, "workspace_id": e.workspace_id, "external_user_id": e.user_id,
+                        "external_name": e.user_name, "code_hash": None}),
+            LINK_MINUTES,
+        ),
+    )  # fmt: skip
     return _reply(
         f"Connect your Conclave account to continue. The link works once, for {LINK_MINUTES} minutes, and only for you.",
         private=True, links=_open(f"/connect/{provider}#{token}", "Connect my account"),
     )
+
+
+# A request to link a chat account is an `ephemeral_token` of kind 'chat_link': the hash of the link's token is its
+# key, the chat account it is for its `lookup_key`, and the rest its payload.
+def _link_key(provider: str, workspace_id: str, user_id: str) -> str:
+    return f"{provider}\n{workspace_id}\n{user_id}"
+
+
+def _link_request(row: dict | None) -> dict | None:
+    """The request as the code here reads it: one flat dict, with the token's hash under its old name."""
+    if not row:
+        return None
+    return {**row, **row["payload"], "token_hash": row["token_key"]}
+
+
+def _drop_link_request(conn, req: dict) -> None:
+    conn.execute("delete from ephemeral_token where kind = 'chat_link' and token_key = %s", (req["token_hash"],))
 
 
 def _finish_link(conn, provider: str, e: ChatEventIn) -> dict | None:
@@ -190,21 +211,25 @@ def _finish_link(conn, provider: str, e: ChatEventIn) -> dict | None:
     code = "".join(c for c in e.text if c.isalnum())
     if e.scope != "personal" or len(code) != 6 or not code.isdigit() or not code.isascii():
         return None
-    req = conn.execute(
-        """select * from chat_link_request where provider = %s and workspace_id = %s and external_user_id = %s
-             and code_hash is not null and expires_at > now() for update""",
-        (provider, e.workspace_id, e.user_id),
-    ).fetchone()
+    req = _link_request(
+        conn.execute(
+            """select * from ephemeral_token where kind = 'chat_link' and lookup_key = %s
+                 and payload ->> 'code_hash' is not null and expires_at > now() for update""",
+            (_link_key(provider, e.workspace_id, e.user_id),),
+        ).fetchone()
+    )
     if not req:
         return None
     if not secrets.compare_digest(req["code_hash"], _hash(f"{req['token_hash']}:{code}")):
         if req["tries"] + 1 >= MAX_TRIES:
-            conn.execute("delete from chat_link_request where token_hash = %s", (req["token_hash"],))
+            _drop_link_request(conn, req)
             return _reply("That code is wrong too often. Send me any message to start again.", private=True)
-        conn.execute("update chat_link_request set tries = tries + 1 where token_hash = %s", (req["token_hash"],))
+        conn.execute(
+            "update ephemeral_token set tries = tries + 1 where kind = 'chat_link' and token_key = %s", (req["token_hash"],)
+        )
         return _reply("That code isn’t right. Check the page in Conclave and try again.", private=True)
     pid = req["principal_id"]
-    conn.execute("delete from chat_link_request where token_hash = %s", (req["token_hash"],))
+    _drop_link_request(conn, req)
     person = conn.execute("select active, is_service, display_name from principal where principal_id = %s", (pid,)).fetchone()
     if not person or not person["active"] or person["is_service"]:
         return _reply("That Conclave account can’t be connected.", private=True)
@@ -238,15 +263,20 @@ def _ask(conn, provider: str, e: ChatEventIn, pid: str, space_id: str, binding: 
         {"via_bridge": provider, **({"channel": binding["external_channel_name"]} if binding else {})},
     )
     conn.execute(
-        "insert into chat_task (task_id, provider, conversation_id, thread_ref, binding_id) values (%s, %s, %s, %s, %s)",
-        (task["task_id"], provider, e.conversation_id, e.thread_ref, binding["binding_id"] if binding else None),
+        """update task set chat_provider = %s, chat_conversation_id = %s, chat_thread_ref = %s, chat_binding_id = %s
+           where task_id = %s""",
+        (provider, e.conversation_id, e.thread_ref, binding["binding_id"] if binding else None, task["task_id"]),
     )
 
 
 @on_result("chat")
 def _could_not_start(conn, o: Outcome) -> None:
     """A question asked without the web app, from Slack or Teams or by an agent, that never became a run."""
-    chat = conn.execute("select * from chat_task where task_id = %s", (o.task_id or "",)).fetchone()
+    chat = conn.execute(
+        """select chat_provider as provider, chat_conversation_id as conversation_id, chat_thread_ref as thread_ref
+           from task where task_id = %s and chat_provider is not null""",
+        (o.task_id or "",),
+    ).fetchone()
     source = {"task_id": o.task_id}
     if chat:
         source["chat"] = {"provider": chat["provider"], "conversation_id": chat["conversation_id"], "thread_ref": chat["thread_ref"]}
@@ -399,7 +429,9 @@ def _decide(conn, db: Database, provider: str, e: ChatEventIn, pid: str) -> list
         space = conn.execute("select * from space where space_id = %s", (a["space_id"],)).fetchone()
         publish_approval_to_bridges(conn, space=space, epoch=a["epoch"], approval=done, is_update=True)
     if done["status"] != "pending":
-        conn.execute("insert into approval_wake (approval_id) values (%s) on conflict do nothing", (a["approval_id"],))
+        conn.execute(
+            "insert into run_wake (kind, ref_id) values ('approval', %s) on conflict do nothing", (a["approval_id"],)
+        )
     return [_reply(approval_outcome(conn, {**a, **done}), replace=True, links=_open(f"/inbox/{a['approval_id']}"))]
 
 
@@ -463,7 +495,9 @@ def _prepare_room(conn, r: dict) -> tuple[dict | None, str]:
     if r["channel"] == "webhook":
         return {"card": card, "webhook_url": b["webhook_url"]}, ""
     if task_id:
-        t = conn.execute("select thread_ref from chat_task where task_id = %s and binding_id = %s", (task_id, b["binding_id"])).fetchone()
+        t = conn.execute(
+            "select chat_thread_ref as thread_ref from task where task_id = %s and chat_binding_id = %s", (task_id, b["binding_id"])
+        ).fetchone()
         thread_ref = t["thread_ref"] if t else ""
     where = conn.execute(
         "select service_url from chat_conversation where provider = %s and conversation_id = %s", (d["provider"], b["external_channel_id"])
@@ -527,13 +561,12 @@ def build_chat_router(db: Database) -> APIRouter:
     def report_connection(provider: Provider, body: ConnectionIn, _=ChatAdapter) -> dict:
         """The adapter says, about once a minute, whether its credentials work. Silence counts as not connected."""
         with db.tx() as conn:
+            # On the channel's own row. These columns are left out of its audit trigger: a report a minute is no change
+            # to the firm's rules for the channel.
             conn.execute(
-                """insert into chat_connection (provider, workspace_id, workspace_name, bot_name, state, detail, seen_at)
-                   values (%s, %s, %s, %s, %s, %s, now())
-                   on conflict (provider) do update set workspace_id = excluded.workspace_id,
-                     workspace_name = excluded.workspace_name, bot_name = excluded.bot_name, state = excluded.state,
-                     detail = excluded.detail, seen_at = now()""",
-                (provider, body.workspace_id, body.workspace_name, body.bot_name, body.state, body.detail),
+                """update notification_channel set workspace_id = %s, workspace_name = %s, bot_name = %s,
+                          conn_state = %s, conn_detail = %s, conn_seen_at = now() where channel = %s""",
+                (body.workspace_id, body.workspace_name, body.bot_name, body.state, body.detail, provider),
             )
             return {"enabled": firm_channels(conn)[provider]["enabled"]}
 
@@ -542,14 +575,11 @@ def build_chat_router(db: Database) -> APIRouter:
         """One message or button press, already proven to come from the provider. Repeats do nothing."""
         with db.tx() as conn:
             conn_row = conn.execute(
-                "select workspace_id from chat_connection where provider = %s", (provider,)
+                "select workspace_id from notification_channel where channel = %s", (provider,)
             ).fetchone()
             if conn_row and conn_row["workspace_id"] and e.workspace_id != conn_row["workspace_id"]:
                 raise HTTPException(403, "event workspace does not match connected workspace")
-            if not conn.execute(
-                "insert into chat_event_seen (provider, event_id) values (%s, %s) on conflict do nothing returning 1",
-                (provider, e.event_id),
-            ).fetchone():
+            if not first_time(conn, f"chat:{provider}", e.event_id, keep_seconds=2 * 86400):
                 return {"duplicate": True, "replies": []}
             safe_service_url = (
                 e.service_url.strip()
@@ -660,11 +690,14 @@ def build_chat_router(db: Database) -> APIRouter:
         person = _require_active(conn, body.principal_id)
         if person.get("is_service"):
             raise HTTPException(403, "service accounts cannot connect a chat account")
-        row = conn.execute(
-            """select r.*, c.workspace_name from chat_link_request r left join chat_connection c using (provider)
-               where r.token_hash = %s and r.expires_at > now() for update of r""",
-            (_hash(body.token),),
-        ).fetchone()
+        row = _link_request(
+            conn.execute(
+                """select r.*, c.workspace_name from ephemeral_token r
+                   left join notification_channel c on c.channel = r.payload ->> 'provider'
+                   where r.kind = 'chat_link' and r.token_key = %s and r.expires_at > now() for update of r""",
+                (_hash(body.token),),
+            ).fetchone()
+        )
         if not row or row["principal_id"] not in (None, body.principal_id):
             raise HTTPException(404, "this link has expired or was already used")
         return row
@@ -683,7 +716,9 @@ def build_chat_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             r = _request(conn, body)
             conn.execute(
-                "update chat_link_request set principal_id = %s, code_hash = %s, tries = 0 where token_hash = %s",
+                """update ephemeral_token set principal_id = %s, tries = 0,
+                          payload = payload || jsonb_build_object('code_hash', %s::text)
+                   where kind = 'chat_link' and token_key = %s""",
                 (body.principal_id, _hash(f"{r['token_hash']}:{code}"), r["token_hash"]),
             )
         return {"provider": r["provider"], "code": code, "expires_at": r["expires_at"]}
@@ -703,17 +738,19 @@ def build_chat_router(db: Database) -> APIRouter:
         """Approvals whose waiting run should be woken. Each comes back until it is confirmed or has been tried enough."""
         with db.tx() as conn:
             rows = conn.execute(
-                """update approval_wake set attempts = attempts + 1, not_before = now() + interval '30 seconds'
-                   where approval_id in (select approval_id from approval_wake where not_before <= now() and attempts < 10
-                                         order by created_at limit 20 for update skip locked)
-                   returning approval_id"""
+                """update run_wake set attempts = attempts + 1, not_before = now() + interval '30 seconds'
+                   where kind = 'approval'
+                     and ref_id in (select ref_id from run_wake
+                                    where kind = 'approval' and not_before <= now() and attempts < 10
+                                    order by created_at limit 20 for update skip locked)
+                   returning ref_id"""
             ).fetchall()
-        return [r["approval_id"] for r in rows]
+        return [r["ref_id"] for r in rows]
 
     @router.post("/v1/approval-wakes/{approval_id}/done")
     def wake_done(approval_id: str, _=AgentsCaller) -> dict:
         with db.tx() as conn:
-            conn.execute("delete from approval_wake where approval_id = %s", (approval_id,))
+            conn.execute("delete from run_wake where kind = 'approval' and ref_id = %s", (approval_id,))
         return {"ok": True}
 
     return router

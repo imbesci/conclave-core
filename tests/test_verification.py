@@ -304,8 +304,10 @@ def test_an_email_waits_for_its_check_and_each_failing_claim_needs_a_reason(v, w
     acc = accept(world["ada"], 3, "Confirmed with the CFO by phone").json()
     assert acc["state"] == "passed" and acc["claims"][2]["accepted_reason"] == "Confirmed with the CFO by phone"
     assert v.decide(apr, world["ada"]).json()["status"] == "approved"
-    audited = v.sql("select record from audit_event where stream = 'claim_acceptance' order by seq desc limit 1")[0]["record"]
-    assert (audited["accepted_by"], audited["reason"]) == (world["ada"], "Confirmed with the CFO by phone")
+    audited = v.sql(
+        "select record from audit_event where stream = 'content_claim' and record ->> 'accepted_at' is not null order by seq desc limit 1"
+    )[0]["record"]
+    assert (audited["accepted_by"], audited["accepted_reason"]) == (world["ada"], "Confirmed with the CFO by phone")
 
     # The relay may send exactly that, and nothing else.
     ask = lambda digest: v.s.get(f"/v1/approvals/{apr['approval_id']}/send-check", params={"args_digest": digest}).json()["allowed"]

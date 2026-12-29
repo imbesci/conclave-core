@@ -17,7 +17,7 @@ class Desk:
         ok(self.s.post("/v1/roles", json={"principal_id": self.pat, "role": "platform_admin"}))
         role = f"role_{self.f.tag}"  # made here: naming a super admin would change who may give roles in other tests
         self.sql("insert into access_role (role_id, name, permissions) values (%s, %s, %s)", role, role, ["runs.manage", "oversight.read"])
-        self.sql("insert into access_role_member (principal_id, role_id, scope_id, granted_by) values (%s, %s, '*', 'test')", self.ola, role)
+        self.sql("insert into principal_role (principal_id, role, scope_id, granted_by) values (%s, %s, '*', 'test')", self.ola, role)
         ok(self.s.post("/v1/agent-definitions", json={"role": "lead", "version": -1, "tools": ["docs.search", "agents.delegate"], "model": "m"}))
         ok(self.s.post("/v1/agent-definitions", json={"role": "subagent", "version": -1, "tools": ["*"], "model": "m"}))
 

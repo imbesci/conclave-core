@@ -126,7 +126,9 @@ def _queue(conn, n: dict, channel: str, at: datetime) -> int:
     return len(targets)
 
 
-def queue_brief(conn, brief_id: str, principal_id: str, channels: list[str]) -> None:
+def queue_brief(conn, notification_id: str, principal_id: str, channels: list[str]) -> None:
+    """Send a morning brief to the channels its reader chose. ``notification_id`` is the brief's own notification:
+    ``fan_out`` leaves that one alone, so these are its only deliveries."""
     firm, reach = firm_channels(conn), reachable(conn, principal_id)
     for ch in channels:
         if ch not in firm or not firm[ch]["usable"] or not reach[ch]:
@@ -141,9 +143,9 @@ def queue_brief(conn, brief_id: str, principal_id: str, channels: list[str]) -> 
             ]
         for target in targets:
             conn.execute(
-                """insert into notification_delivery (delivery_id, kind, channel, principal_id, brief_id, target)
+                """insert into notification_delivery (delivery_id, kind, channel, principal_id, notification_id, target)
                    values (%s, 'brief', %s, %s, %s, %s) on conflict do nothing""",
-                (new_id("ndl"), ch, principal_id, brief_id, target),
+                (new_id("ndl"), ch, principal_id, notification_id, target),
             )
 
 
@@ -232,7 +234,7 @@ def _prepare(conn, r: dict, firm: dict, gathered: set[str]) -> tuple[dict | None
         from .brief import build_brief, outside_brief
 
         message = outside_brief(conn, build_brief(conn, pid), firm[ch]["allow_body"])
-        return {**message, "id": r["brief_id"], "to": _address(conn, person, r)}, ""
+        return {**message, "id": r["notification_id"], "to": _address(conn, person, r)}, ""
     n = conn.execute("select * from notification where notification_id = %s", (r["notification_id"],)).fetchone()
     pref = preferences(conn, pid)
     why = _skip_reason(conn, n, pref, ch)
@@ -414,7 +416,8 @@ def _address(conn, person: dict, r: dict) -> dict[str, Any]:
 def unsubscribe_link(conn, principal_id: str, what: str) -> str:
     token = secrets.token_urlsafe(32)
     conn.execute(
-        "insert into notification_unsubscribe (token_hash, principal_id, what) values (%s, %s, %s)",
+        """insert into ephemeral_token (kind, token_key, principal_id, payload, expires_at)
+           values ('notify_unsubscribe', %s, %s, jsonb_build_object('what', %s::text), now() + interval '90 days')""",
         (hashlib.sha256(token.encode()).hexdigest(), principal_id, what),
     )
     return public_url(f"/api/notifications/unsubscribe?t={token}")
@@ -615,8 +618,11 @@ def render_email(m: dict, unsubscribe: str, *, brief: bool = False) -> tuple[str
 
 @periodic("notification-prune", seconds=3600)
 def prune(conn) -> int:
-    conn.execute("delete from notification_unsubscribe where created_at < now() - interval '90 days'")
-    conn.execute("delete from chat_link_request where expires_at < now() - interval '1 day'")
-    conn.execute("delete from chat_event_seen where seen_at < now() - interval '2 days'")
-    conn.execute("delete from approval_wake where created_at < now() - interval '7 days'")
+    # Unsubscribe links (good for 90 days), requests to link a chat account, and sign-ins to a file source on their way
+    # back. None is of any use once it has run out. They go a day after that, as requests to link always did.
+    conn.execute("delete from ephemeral_token where expires_at < now() - interval '1 day'")
+    # Callbacks and chat events already seen, once they are too old to come again.
+    conn.execute("delete from replay_guard where expires_at < now()")
+    # Only approvals: a settled question's wake is never dropped for its age (see questions_api.claim_wakes).
+    conn.execute("delete from run_wake where kind = 'approval' and created_at < now() - interval '7 days'")
     return conn.execute("delete from notification where updated_at < now() - interval '90 days'").rowcount

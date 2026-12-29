@@ -6,7 +6,7 @@ Design invariants:
   Only an explicit ``lift_kill`` action clears ``kill_switched``, and never for a kill stamped after the request.
 - Specificity order is ``global < division < group < space < user``; within the same tier, explicit ``deny`` wins.
 - Private rooms honor either the acting user's flags or the strict intersection of all members in the room,
-  configurable firm-wide in ``feature_flag_settings`` and overridable per feature on ``feature_flag``.
+  configurable firm-wide (``platform_config.feature_private_room_policy``) and overridable per feature on ``feature_flag``.
 - Time-boxed changes snapshot ``prior_state`` + ``applied_flag_version`` at apply time so auto-revert restores
   exactly what existed before and never clobbers a newer change or bypasses an enable approval chain.
 """
@@ -382,11 +382,34 @@ def ensure_feature_catalog(conn) -> None:
         )
 
 
-def get_feature_settings(conn) -> dict[str, Any]:
-    row = conn.execute("select * from feature_flag_settings where only_row = true").fetchone()
-    if row:
-        return row
-    return {"only_row": True, "private_room_policy": "acting_user", "updated_by": "system", "updated_at": None}
+def get_feature_settings(conn, *, who: bool = False) -> dict[str, Any]:
+    """The firm-wide feature settings, in the shape the API has always given them.
+
+    There is one, the private-room policy, and it is a column of ``platform_config``: changing it writes the next
+    version of the platform settings. ``who`` also finds out who gave it its present value and when, which is the
+    first version since it last had another one.
+    """
+    row = conn.execute(
+        "select version, feature_private_room_policy as policy from platform_config order by version desc limit 1"
+    ).fetchone()
+    out = {
+        "only_row": True, "private_room_policy": row["policy"] if row else "acting_user",
+        "updated_by": "system", "updated_at": None,
+    }  # fmt: skip
+    if row and who:
+        since = conn.execute(
+            """select p.changed_by, p.created_at from platform_config p
+               where p.version > coalesce((select max(d.version) from platform_config d
+                                           where d.feature_private_room_policy <> %s), 0)
+               order by p.version limit 1""",
+            (row["policy"],),
+        ).fetchone()
+        # A firm that never chose has what it started with, which nobody set.
+        if since and since["changed_by"] != "system":
+            out |= {"updated_by": since["changed_by"], "updated_at": since["created_at"]}
+        elif since:
+            out["updated_at"] = since["created_at"]
+    return out
 
 
 def _principal_context(conn, principal_id: str) -> tuple[set[str], set[str]]:

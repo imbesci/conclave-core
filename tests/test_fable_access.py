@@ -431,14 +431,38 @@ def test_people_cannot_make_a_division_space_around_its_administrators(apps, w):
     assert s.post("/v1/spaces", json=body, headers={"X-Conclave-Service": "edge"}).status_code == 403
 
 
-def test_settings_saved_from_an_old_form_are_refused(apps, w):
+def test_settings_saved_from_an_old_form_are_refused_only_where_both_changed(apps, w):
     s = apps["session"]
     boss = w.person("boss")
     w.role(boss, "platform_admin")
-    seen = w.ok(s.get("/v1/config/platform"))["version"]
-    now = w.ok(s.post("/v1/config/platform", json={"actor": boss, "reason": "first", "base_version": seen}))["version"]
-    assert s.post("/v1/config/platform", json={"actor": boss, "reason": "stale", "base_version": seen}).status_code == 409
-    w.ok(s.post("/v1/config/platform", json={"actor": boss, "reason": "again", "base_version": now}))
+
+    def save(base: int, **what):
+        return s.post("/v1/config/platform", json={"actor": boss, "reason": "test", "base_version": base, **what})
+
+    old = w.ok(s.get("/v1/config/platform"))
+    seen, turns, seconds = old["version"], old["max_subagent_turns"], old["max_task_runtime_seconds"]
+    more_turns, more_seconds = (41 if turns != 41 else 42), (1900 if seconds != 1900 else 2000)
+    try:
+        w.ok(save(seen, max_subagent_turns=more_turns))
+        # Both changed the same setting, to different values.
+        assert save(seen, max_subagent_turns=more_turns + 1).status_code == 409
+        # The old form still shows the value it was filled with, and changes something else: that is saved, and what
+        # somebody else changed meanwhile stays.
+        done = w.ok(save(seen, max_subagent_turns=turns, max_task_runtime_seconds=more_seconds))
+        assert (done["max_subagent_turns"], done["max_task_runtime_seconds"]) == (more_turns, more_seconds)
+        # The firm's spending cap is a platform setting too, but no part of this form: changing it is a new version
+        # that an open form knows nothing of, and saving the form neither fails nor undoes it.
+        w.ok(s.put("/v1/spend/caps", json={"actor": boss, "scope_id": "*", "monthly_usd": 4321.5}))
+        after = w.ok(save(done["version"], max_subagent_turns=more_turns + 2))
+        assert after["version"] > done["version"] + 1 and "firm_monthly_spend_cap_usd" not in after
+        assert w.ok(s.get("/v1/spend", params={"viewer": boss}))["caps"]["*"] == 4321.5
+        assert "firm_monthly_spend_cap_usd" not in w.ok(s.get("/v1/config/platform"))
+        # A version that never was.
+        assert save(10**9, max_subagent_turns=turns).status_code == 409
+    finally:
+        w.ok(s.put("/v1/spend/caps", json={"actor": boss, "scope_id": "*", "monthly_usd": None}))
+        latest = w.ok(s.get("/v1/config/platform"))["version"]
+        w.ok(save(latest, max_subagent_turns=turns, max_task_runtime_seconds=seconds))
 
 
 def test_a_service_is_ready_once_it_has_reached_its_database():

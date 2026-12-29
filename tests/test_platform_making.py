@@ -84,7 +84,7 @@ class Maker(Desk):
         """A role of the firm's own for one person, as an approval step."""
         role = f"r{uuid.uuid4().hex[:6]}"
         self.f.sql("insert into access_role (role_id, name) values (%s, %s)", role, f"Head {role}")
-        self.f.sql("insert into access_role_member values (%s, %s, '*', 'system')", self.id(who), role)
+        self.f.sql("insert into principal_role (principal_id, role, scope_id, granted_by) values (%s, %s, '*', 'system')", self.id(who), role)
         return {"role": "access_role", "role_id": role}
 
     def decide_as_if_first_step_done(self, approval: str, role: str) -> None:
@@ -121,7 +121,7 @@ def senior_room(m):
     div, role, name = f"div{tag}", f"r{tag}", f"Head {tag}"
     ok(m.s.post("/v1/divisions", json={"actor": "system", "division_id": div, "display_name": div, "group_ids": [m.group]}))
     m.f.sql("insert into access_role (role_id, name) values (%s, %s)", role, name)
-    m.f.sql("insert into access_role_member values (%s, %s, %s, 'system')", m.id("kim"), role, div)
+    m.f.sql("insert into principal_role (principal_id, role, scope_id, granted_by) values (%s, %s, %s, 'system')", m.id("kim"), role, div)
     room = m.f.space(m.id("ivy"), [m.id("kim")], name=f"Desk {tag}", kind="division", admission=[[m.group]], division_id=div)
     rule = ok(m.s.post("/v1/approval-policies", json={
         "actor": "system", "name": f"Posts {tag}", "owner_tier": "division", "division_id": div, "tool_pattern": POST,
@@ -337,7 +337,7 @@ def test_what_the_run_has_read_and_what_must_be_checked_first_stop_a_post(m):
     assert "not everyone" in m.make(task, POST, args, status=403)["detail"]
     m.done(task)
     task = m.run()
-    m.f.sql("insert into space_verification (space_id, mode, changed_by) values (%s, 'required', %s)", deal, m.id("ivy"))
+    m.f.sql("update space set verification_mode = 'required', verification_changed_by = %s where space_id = %s", m.id("ivy"), deal)
     with m.tx() as conn:
         from session_svc.send_gate import room_modes
 
@@ -387,7 +387,7 @@ def test_a_divisions_rule_also_holds_for_what_is_put_there_from_elsewhere(m, sen
     assert m.card(out["approval_id"], "kim")["text"] == "Leopard terms"
     assert m.decide(out["approval_id"], "kim")["status"] == "approved"
     m.make(task, POST, args)
-    m.f.sql("delete from access_role_member where role_id = %s", role)
+    m.f.sql("delete from principal_role where role = %s", role)
     out = m.ask(task, POST, args, "c2")
     assert out["status"] == "declined" and name in out["reason"]
     m.f.sql("""update approval_policy set stages = '[{"role": "peer"}]' where policy_id = %s""", rule)
@@ -474,7 +474,7 @@ def test_somebody_senior_has_to_be_allowed_to_read_what_is_moved(m):
     """The run hasn't read the calculator, so its labels have to count by themselves."""
     tag = uuid.uuid4().hex[:6]
     m.f.sql("insert into access_role (role_id, name) values (%s, %s)", f"r{tag}", f"Head {tag}")
-    m.f.sql("insert into access_role_member values (%s, %s, '*', 'system')", m.id("lee"), f"r{tag}")
+    m.f.sql("insert into principal_role (principal_id, role, scope_id, granted_by) values (%s, %s, '*', 'system')", m.id("lee"), f"r{tag}")
     room, target = m.make_room("From", "ivy", "kim"), m.make_room("To", "ivy", "kim")
     calc = m.calculator(room)
     m.f.sql("update artifact set label_ids = %s where artifact_id = %s", [m.label], calc)
@@ -486,7 +486,7 @@ def test_somebody_senior_has_to_be_allowed_to_read_what_is_moved(m):
         task, args = m.run(room), {"item": calc, "room": target}
         out = m.ask(task, COPY, args)
         assert out["status"] == "declined" and f"Head {tag}" in out["reason"]
-        m.f.sql("insert into access_role_member values (%s, %s, '*', 'system')", m.id("kim"), f"r{tag}")
+        m.f.sql("insert into principal_role (principal_id, role, scope_id, granted_by) values (%s, %s, '*', 'system')", m.id("kim"), f"r{tag}")
         aid = m.ask(task, COPY, args)["approval_id"]
         m.decide(aid)
         m.decide(aid, "lee", status=403)

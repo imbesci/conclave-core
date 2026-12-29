@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from conclave_db import Database
-from conclave_service import EdgeOrCoreCaller, ServiceIdentity, require_caller_roles
+from conclave_service import EdgeOrCoreCaller, ServiceIdentity, new_id, require_caller_roles
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -75,7 +75,7 @@ def _decode_aes256_key(raw_bytes: bytes, *, strict: bool) -> bytes:
 
 
 def _secret_encryption_key() -> bytes:
-    """Resolve 32-byte AES-256-GCM key for encrypted provider_secret rows (fails closed in k8s mode if unset/weak)."""
+    """Resolve 32-byte AES-256-GCM key for `encrypted_secret` rows (fails closed in k8s mode if unset/weak)."""
     global _EPHEMERAL_DEV_SECRET_KEY
     is_k8s = os.environ.get("CONCLAVE_SERVICE_AUTH", "static") == "k8s"
     env_key = os.environ.get("CONCLAVE_SECRET_ENC_KEY")
@@ -164,6 +164,83 @@ def decrypt_event_source_secret(source_id: str, ciphertext: bytes, nonce: bytes)
     return _decrypt_provider_secret(f"event_source:{source_id}", ciphertext, nonce)
 
 
+# ---------------------------------------------------------------------------------------------- the one secrets table
+# Every stored secret is a row of `encrypted_secret`. `scope_kind` says what it belongs to, and the columns named here
+# say which one: a connector's bearer token is ("connector", connector_id=...), a person's sign-in to a file source is
+# ("file_source_user", file_source_id=..., principal_id=...). Each column is a foreign key that deletes the secret with
+# its owner. The table has no audit trigger, so callers write their own record of the change, without the secret.
+_SECRET_SCOPES: dict[str, tuple[str, ...]] = {
+    "provider": ("provider",),
+    "connector": ("connector_id",),
+    "connector_user": ("connector_id", "principal_id"),
+    "event_source": ("event_source_id",),
+    "file_source": ("file_source_id",),
+    "file_source_user": ("file_source_id", "principal_id"),
+}
+
+
+def _secret_scope(scope_kind: str, owner: dict[str, str]) -> tuple[tuple[str, ...], list[str]]:
+    cols = _SECRET_SCOPES[scope_kind]
+    if set(owner) != set(cols):
+        raise ValueError(f"a {scope_kind} secret is named by {', '.join(cols)}")
+    return cols, [owner[c] for c in cols]
+
+
+def _secret_where(scope_kind: str, owner: dict[str, str]) -> tuple[str, list[str]]:
+    cols, values = _secret_scope(scope_kind, owner)
+    return " and ".join(["scope_kind = %s", *(f"{c} = %s" for c in cols)]), [scope_kind, *values]
+
+
+def load_secret(conn, scope_kind: str, **owner: str) -> dict | None:
+    """The one stored secret of this owner, still sealed."""
+    where, args = _secret_where(scope_kind, owner)
+    return conn.execute(f"select * from encrypted_secret where {where}", args).fetchone()
+
+
+def store_secret(
+    conn,
+    scope_kind: str,
+    *,
+    ciphertext: bytes,
+    nonce: bytes,
+    key_hint: str = "",
+    account: str | None = None,
+    expires_at: datetime | None = None,
+    updated_by: str = "",
+    **owner: str,
+) -> dict:
+    """Keep this owner's secret, in place of the one it had. ``account=None`` or ``""`` keeps the account there was.
+
+    The returned row says ``fresh`` when the owner had none before.
+    """
+    cols, values = _secret_scope(scope_kind, owner)
+    return conn.execute(
+        f"""
+        insert into encrypted_secret
+          (secret_id, scope_kind, {", ".join(cols)}, ciphertext, nonce, key_hint, account, expires_at, updated_by)
+        values (%s, %s, {", ".join("%s" for _ in cols)}, %s, %s, %s, %s, %s, %s)
+        on conflict ({", ".join(cols)}) where scope_kind = '{scope_kind}' do update
+          set ciphertext = excluded.ciphertext, nonce = excluded.nonce, key_hint = excluded.key_hint,
+              account = case when excluded.account = '' then encrypted_secret.account else excluded.account end,
+              expires_at = excluded.expires_at, updated_by = excluded.updated_by, updated_at = now()
+        returning *, (xmax = 0) as fresh
+        """,
+        (new_id("sec"), scope_kind, *values, ciphertext, nonce, key_hint, account or "", expires_at, updated_by),
+    ).fetchone()
+
+
+def drop_secret(conn, scope_kind: str, **owner: str) -> list[dict]:
+    """Delete the stored secret of this owner. Naming only some of the columns deletes for every owner that matches:
+    ``drop_secret(conn, "connector_user", connector_id=...)`` signs everybody out of that connector."""
+    cols = _SECRET_SCOPES[scope_kind]
+    if not owner or set(owner) - set(cols):
+        raise ValueError(f"a {scope_kind} secret is named by {', '.join(cols)}")
+    where = " and ".join(["scope_kind = %s", *(f"{c} = %s" for c in owner)])
+    return conn.execute(
+        f"delete from encrypted_secret where {where} returning principal_id", [scope_kind, *owner.values()]
+    ).fetchall()
+
+
 def build_secrets_router(db: Database) -> APIRouter:
     router = APIRouter()
 
@@ -172,7 +249,12 @@ def build_secrets_router(db: Database) -> APIRouter:
         """Return masked status of configured LLM provider secrets (NEVER returns plaintext keys)."""
         with db.tx() as conn:
             require_permission(conn, actor, "keys.manage")
-            rows = {r["provider"]: r for r in conn.execute("select provider, key_hint, updated_by, updated_at from provider_secret").fetchall()}
+            rows = {
+                r["provider"]: r
+                for r in conn.execute(
+                    "select provider, key_hint, updated_by, updated_at from encrypted_secret where scope_kind = 'provider'"
+                ).fetchall()
+            }
         out: dict[str, Any] = {}
         for prov in sorted(_SUPPORTED_SECRET_PROVIDERS):
             row = rows.get(prov)
@@ -209,17 +291,9 @@ def build_secrets_router(db: Database) -> APIRouter:
         hint = _mask_secret_hint(cleaned)
         with db.tx() as conn:
             require_permission(conn, body.actor, "keys.manage")
-            row = conn.execute(
-                """
-                insert into provider_secret (provider, ciphertext, nonce, key_hint, updated_by, updated_at)
-                values (%s, %s, %s, %s, %s, now())
-                on conflict (provider) do update
-                  set ciphertext = excluded.ciphertext, nonce = excluded.nonce,
-                      key_hint = excluded.key_hint, updated_by = excluded.updated_by, updated_at = now()
-                returning provider, key_hint, updated_by, updated_at
-                """,
-                (provider, ct, nonce, hint, body.actor),
-            ).fetchone()
+            row = store_secret(
+                conn, "provider", provider=provider, ciphertext=ct, nonce=nonce, key_hint=hint, updated_by=body.actor
+            )
             conn.execute(
                 """
                 insert into audit_event (stream, record_id, op, record)
@@ -245,7 +319,7 @@ def build_secrets_router(db: Database) -> APIRouter:
             raise HTTPException(400, f"unsupported provider {provider!r}")
         with db.tx() as conn:
             require_permission(conn, actor, "keys.manage")
-            conn.execute("delete from provider_secret where provider = %s", (provider,))
+            drop_secret(conn, "provider", provider=provider)
             conn.execute(
                 """
                 insert into audit_event (stream, record_id, op, record)
@@ -263,9 +337,7 @@ def build_secrets_router(db: Database) -> APIRouter:
         if provider not in _SUPPORTED_SECRET_PROVIDERS:
             raise HTTPException(400, f"unsupported provider {provider!r}")
         with db.tx() as conn:
-            row = conn.execute(
-                "select ciphertext, nonce from provider_secret where provider = %s", (provider,)
-            ).fetchone()
+            row = load_secret(conn, "provider", provider=provider)
         if not row:
             return {"configured": False, "api_key": ""}
         try:
@@ -286,17 +358,9 @@ def build_secrets_router(db: Database) -> APIRouter:
             require_permission(conn, body.actor, "connectors.manage")
             if not conn.execute("select 1 from connector_config where server_id = %s", (server_id,)).fetchone():
                 raise HTTPException(404, f"unknown connector {server_id!r}")
-            row = conn.execute(
-                """
-                insert into connector_secret (server_id, ciphertext, nonce, key_hint, updated_by, updated_at)
-                values (%s, %s, %s, %s, %s, now())
-                on conflict (server_id) do update
-                  set ciphertext = excluded.ciphertext, nonce = excluded.nonce,
-                      key_hint = excluded.key_hint, updated_by = excluded.updated_by, updated_at = now()
-                returning server_id, key_hint, updated_by, updated_at
-                """,
-                (server_id, ct, nonce, hint, body.actor),
-            ).fetchone()
+            row = store_secret(
+                conn, "connector", connector_id=server_id, ciphertext=ct, nonce=nonce, key_hint=hint, updated_by=body.actor
+            )
             conn.execute(
                 "update connector_config set catalog_version = catalog_version + 1, updated_at = now() where server_id = %s",
                 (server_id,),
@@ -312,7 +376,7 @@ def build_secrets_router(db: Database) -> APIRouter:
                 ),
             )
         return {
-            "server_id": row["server_id"],
+            "server_id": row["connector_id"],
             "has_secret": True,
             "secret_hint": row["key_hint"],
             "updated_by": row["updated_by"],
@@ -323,7 +387,7 @@ def build_secrets_router(db: Database) -> APIRouter:
     def delete_connector_secret(server_id: str, actor: str, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             require_permission(conn, actor, "connectors.manage")
-            conn.execute("delete from connector_secret where server_id = %s", (server_id,))
+            drop_secret(conn, "connector", connector_id=server_id)
             conn.execute(
                 "update connector_config set catalog_version = catalog_version + 1, updated_at = now() where server_id = %s",
                 (server_id,),
@@ -343,9 +407,7 @@ def build_secrets_router(db: Database) -> APIRouter:
         if caller.name in ("edge", "conclave-edge-api", "data", "sandbox", "conclave-sandbox-mcp"):
             raise HTTPException(403, f"service {caller.name!r} is not authorized to read connector secrets")
         with db.tx() as conn:
-            row = conn.execute(
-                "select ciphertext, nonce from connector_secret where server_id = %s", (server_id,)
-            ).fetchone()
+            row = load_secret(conn, "connector", connector_id=server_id)
         if not row:
             return {"configured": False, "token": ""}
         try:
@@ -386,8 +448,8 @@ def build_secrets_router(db: Database) -> APIRouter:
                        u.expires_at,
                        u.updated_at as connected_at
                 from connector_config c
-                left join connector_user_secret u
-                  on u.server_id = c.server_id and u.principal_id = %s
+                left join encrypted_secret u
+                  on u.scope_kind = 'connector_user' and u.connector_id = c.server_id and u.principal_id = %s
                 where c.auth_type = 'user_oauth' and c.enabled = true
                 order by c.display_name, c.server_id
                 """,
@@ -436,17 +498,17 @@ def build_secrets_router(db: Database) -> APIRouter:
                 raise HTTPException(400, f"connector {server_id!r} is disabled")
             ct, nonce = encrypt_connector_user_secret(server_id, body.actor, cleaned)
             hint = _mask_secret_hint(cleaned)
-            row = conn.execute(
-                """
-                insert into connector_user_secret (server_id, principal_id, ciphertext, nonce, key_hint, expires_at, updated_at)
-                values (%s, %s, %s, %s, %s, %s, now())
-                on conflict (server_id, principal_id) do update
-                  set ciphertext = excluded.ciphertext, nonce = excluded.nonce,
-                      key_hint = excluded.key_hint, expires_at = excluded.expires_at, updated_at = now()
-                returning server_id, principal_id, key_hint, expires_at, updated_at
-                """,
-                (server_id, body.actor, ct, nonce, hint, body.expires_at),
-            ).fetchone()
+            row = store_secret(
+                conn,
+                "connector_user",
+                connector_id=server_id,
+                principal_id=body.actor,
+                ciphertext=ct,
+                nonce=nonce,
+                key_hint=hint,
+                expires_at=body.expires_at,
+                updated_by=body.actor,
+            )
             conn.execute(
                 """
                 insert into audit_event (stream, record_id, op, record)
@@ -458,7 +520,7 @@ def build_secrets_router(db: Database) -> APIRouter:
                 ),
             )
         return {
-            "server_id": row["server_id"],
+            "server_id": row["connector_id"],
             "connected": True,
             "key_hint": row["key_hint"],
             "expires_at": row["expires_at"],
@@ -470,10 +532,7 @@ def build_secrets_router(db: Database) -> APIRouter:
         """Remove the signed-in user's own stored OAuth token for a connector."""
         with db.tx() as conn:
             require_active_principal(conn, actor)
-            conn.execute(
-                "delete from connector_user_secret where server_id = %s and principal_id = %s",
-                (server_id, actor),
-            )
+            drop_secret(conn, "connector_user", connector_id=server_id, principal_id=actor)
             conn.execute(
                 """
                 insert into audit_event (stream, record_id, op, record)
@@ -534,10 +593,7 @@ def build_secrets_router(db: Database) -> APIRouter:
                 return {"configured": False, "token": "", "blocked_reason": "space_not_permitted"}
             if space["kind"] != "personal" and not cc.get("allow_shared_room_reads"):
                 return {"configured": False, "token": "", "blocked_reason": "personal_space_only"}
-            row = conn.execute(
-                "select ciphertext, nonce, expires_at from connector_user_secret where server_id = %s and principal_id = %s",
-                (server_id, principal_id),
-            ).fetchone()
+            row = load_secret(conn, "connector_user", connector_id=server_id, principal_id=principal_id)
             if not row:
                 return {"configured": False, "token": "", "blocked_reason": "not_connected"}
             if row.get("expires_at") is not None and row["expires_at"] <= datetime.now(UTC):

@@ -19,7 +19,13 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .permissions import require_permission
-from .secrets_crypto import _decrypt_provider_secret, _encrypt_provider_secret
+from .secrets_crypto import (
+    _decrypt_provider_secret,
+    _encrypt_provider_secret,
+    drop_secret,
+    load_secret,
+    store_secret,
+)
 from .viewer_access import require_active_principal
 
 _PENDING_MINUTES = 15
@@ -56,8 +62,9 @@ class ClaimIn(BaseModel):
     state: str = Field(max_length=200)
 
 
-def _open(tag: str, row: dict) -> str | None:
-    if row["ciphertext"] is None:
+def _open(tag: str, row: dict | None) -> str | None:
+    """What a stored secret says. ``tag`` is what it was sealed with: it only opens for the source and person it is for."""
+    if not row:
         return None
     return _decrypt_provider_secret(tag, row["ciphertext"], row["nonce"])
 
@@ -88,8 +95,11 @@ def build_file_sources_router(db: Database) -> APIRouter:
             require_permission(conn, viewer, "connectors.manage")
             rows = conn.execute(
                 """select f.source_id, f.kind, f.name, f.settings, f.allowed_groups, f.enabled,
-                          f.ciphertext is not null as has_secret, count(s.principal_id)::int as people
-                   from file_source f left join file_source_sign_in s using (source_id) group by f.source_id order by f.name"""
+                          exists (select 1 from encrypted_secret a
+                                  where a.scope_kind = 'file_source' and a.file_source_id = f.source_id) as has_secret,
+                          (select count(*)::int from encrypted_secret s
+                           where s.scope_kind = 'file_source_user' and s.file_source_id = f.source_id) as people
+                   from file_source f order by f.name"""
             ).fetchall()
             return rows
 
@@ -136,23 +146,27 @@ def build_file_sources_router(db: Database) -> APIRouter:
                 if prior["kind"] != body.kind:
                     raise HTTPException(400, "a file source can't change its kind")
             sid = source_id or new_id("fs")
-            sealed = (prior["ciphertext"], prior["nonce"]) if prior else (None, None)
             moved = bool(prior) and prior["settings"] != settings
+            sealed = None
             if body.kind == "microsoft":
                 if body.client_secret and body.client_secret.strip():
                     sealed = _encrypt_provider_secret(f"file_source:{sid}", body.client_secret.strip())
-                elif sealed[0] is None or moved:
+                elif moved or not (prior and load_secret(conn, "file_source", file_source_id=sid)):
                     raise HTTPException(400, "paste the app's client secret")
                 if moved:  # sign-ins belong to the old app
-                    conn.execute("delete from file_source_sign_in where source_id = %s", (sid,))
+                    drop_secret(conn, "file_source_user", file_source_id=sid)
             conn.execute(
-                """insert into file_source (source_id, kind, name, settings, allowed_groups, enabled, ciphertext, nonce, updated_by)
-                   values (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """insert into file_source (source_id, kind, name, settings, allowed_groups, enabled, updated_by)
+                   values (%s, %s, %s, %s, %s, %s, %s)
                    on conflict (source_id) do update set name = excluded.name, settings = excluded.settings,
-                     allowed_groups = excluded.allowed_groups, enabled = excluded.enabled, ciphertext = excluded.ciphertext,
-                     nonce = excluded.nonce, updated_by = excluded.updated_by, updated_at = now()""",
-                (sid, body.kind, body.name.strip(), json.dumps(settings), groups, body.enabled, *sealed, body.actor),
+                     allowed_groups = excluded.allowed_groups, enabled = excluded.enabled,
+                     updated_by = excluded.updated_by, updated_at = now()""",
+                (sid, body.kind, body.name.strip(), json.dumps(settings), groups, body.enabled, body.actor),
             )
+            if sealed:  # after the source: the secret's row points at it
+                store_secret(
+                    conn, "file_source", file_source_id=sid, ciphertext=sealed[0], nonce=sealed[1], updated_by=body.actor
+                )
             _log(conn, sid, "update" if prior else "insert", actor=body.actor, name=body.name, kind=body.kind,
                  settings=settings, allowed_groups=groups, enabled=body.enabled, new_secret=bool(body.client_secret))
         return {"source_id": sid}
@@ -174,7 +188,9 @@ def build_file_sources_router(db: Database) -> APIRouter:
             return conn.execute(
                 """select f.source_id, f.kind, f.name, f.kind = 'folder' or s.principal_id is not null as connected,
                           coalesce(s.account, '') as account
-                   from file_source f left join file_source_sign_in s on s.source_id = f.source_id and s.principal_id = %s
+                   from file_source f
+                   left join encrypted_secret s
+                     on s.scope_kind = 'file_source_user' and s.file_source_id = f.source_id and s.principal_id = %s
                    where f.enabled and (f.allowed_groups = '{}' or f.allowed_groups && %s) order by f.name""",
                 (viewer, groups),
             ).fetchall()
@@ -184,16 +200,14 @@ def build_file_sources_router(db: Database) -> APIRouter:
         """What the edge needs to act for ``viewer``: the settings, the app's secret and this person's own sign-in."""
         with db.tx() as conn:
             row = _usable(conn, source_id, viewer)
-            signed = conn.execute(
-                "select ciphertext, nonce from file_source_sign_in where source_id = %s and principal_id = %s", (source_id, viewer)
-            ).fetchone()
+            signed = load_secret(conn, "file_source_user", file_source_id=source_id, principal_id=viewer)
             return {
                 "source_id": source_id,
                 "kind": row["kind"],
                 "name": row["name"],
                 "settings": row["settings"],
-                "client_secret": _open(f"file_source:{source_id}", row),
-                "token": _open(f"file_source:{source_id}:{viewer}", signed) if signed else None,
+                "client_secret": _open(f"file_source:{source_id}", load_secret(conn, "file_source", file_source_id=source_id)),
+                "token": _open(f"file_source:{source_id}:{viewer}", signed),
             }
 
     @router.put("/v1/file-sources/{source_id}/sign-in")
@@ -201,14 +215,16 @@ def build_file_sources_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             _usable(conn, source_id, body.viewer)
             sealed = _encrypt_provider_secret(f"file_source:{source_id}:{body.viewer}", body.token)
-            fresh = conn.execute(
-                """insert into file_source_sign_in (source_id, principal_id, account, ciphertext, nonce)
-                   values (%s, %s, %s, %s, %s) on conflict (source_id, principal_id) do update
-                     set account = case when excluded.account = '' then file_source_sign_in.account else excluded.account end,
-                         ciphertext = excluded.ciphertext, nonce = excluded.nonce, updated_at = now()
-                   returning (xmax = 0) as fresh""",
-                (source_id, body.viewer, body.account, *sealed),
-            ).fetchone()["fresh"]
+            fresh = store_secret(
+                conn,
+                "file_source_user",
+                file_source_id=source_id,
+                principal_id=body.viewer,
+                ciphertext=sealed[0],
+                nonce=sealed[1],
+                account=body.account,
+                updated_by=body.viewer,
+            )["fresh"]
             if fresh:
                 _log(conn, source_id, "sign_in", actor=body.viewer)
         return {"ok": True}
@@ -217,9 +233,7 @@ def build_file_sources_router(db: Database) -> APIRouter:
     def drop_sign_in(source_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             require_active_principal(conn, viewer)
-            if conn.execute(
-                "delete from file_source_sign_in where source_id = %s and principal_id = %s returning 1", (source_id, viewer)
-            ).fetchone():
+            if drop_secret(conn, "file_source_user", file_source_id=source_id, principal_id=viewer):
                 _log(conn, source_id, "sign_out", actor=viewer)
         return {"ok": True}
 
@@ -227,12 +241,12 @@ def build_file_sources_router(db: Database) -> APIRouter:
     def start_sign_in(source_id: str, body: PendingIn, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             _usable(conn, source_id, body.viewer)
+            # A sign-in on its way back from Microsoft is a short-lived token: its `state` is the key.
+            conn.execute("delete from ephemeral_token where kind = 'file_source_pkce' and expires_at < now()")
             conn.execute(
-                "delete from file_source_pending where created_at < now() - make_interval(mins => %s)", (_PENDING_MINUTES,)
-            )
-            conn.execute(
-                "insert into file_source_pending (state, source_id, principal_id, verifier) values (%s, %s, %s, %s)",
-                (body.state, source_id, body.viewer, body.verifier),
+                """insert into ephemeral_token (kind, token_key, principal_id, payload, expires_at)
+                   values ('file_source_pkce', %s, %s, %s, now() + make_interval(mins => %s))""",
+                (body.state, body.viewer, json.dumps({"source_id": source_id, "verifier": body.verifier}), _PENDING_MINUTES),
             )
         return {"ok": True}
 
@@ -242,10 +256,14 @@ def build_file_sources_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             require_active_principal(conn, body.viewer)
             row = conn.execute(
-                """delete from file_source_pending where state = %s and principal_id = %s
-                     and created_at > now() - make_interval(mins => %s) returning source_id, verifier""",
-                (body.state, body.viewer, _PENDING_MINUTES),
+                """delete from ephemeral_token where kind = 'file_source_pkce' and token_key = %s and principal_id = %s
+                     and expires_at > now() returning payload ->> 'source_id' as source_id, payload ->> 'verifier' as verifier""",
+                (body.state, body.viewer),
             ).fetchone()
+            if row:
+                # The token names its source without holding on to it: the source may have been deleted, switched off or
+                # taken from this person since the sign-in started. Then this is a 404, as for any use of it.
+                _usable(conn, row["source_id"], body.viewer)
         if not row:
             raise HTTPException(400, "this sign-in has run out. Start again")
         return row

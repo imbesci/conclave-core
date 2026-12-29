@@ -393,12 +393,7 @@ def build_notifications_router(db: Database) -> APIRouter:
         new = body.model_dump(exclude_none=True, exclude={"principal_id", "only_if_unset"})
         with db.tx() as conn:
             _me(conn, body.principal_id)
-            conn.execute(
-                "insert into notification_preference (principal_id) values (%s) on conflict do nothing", (body.principal_id,)
-            )
-            old = conn.execute(
-                "select * from notification_preference where principal_id = %s for update", (body.principal_id,)
-            ).fetchone()
+            old = preferences(conn, body.principal_id, for_update=True)
             if "time_zone" in new:
                 tz = new["time_zone"].strip()
                 if body.only_if_unset and old["time_zone"]:
@@ -418,9 +413,9 @@ def build_notifications_router(db: Database) -> APIRouter:
             if pref["brief_enabled"] and not pref["brief_days"]:
                 raise HTTPException(400, "choose at least one day for the morning brief")
             conn.execute(
-                """update notification_preference set channels = %s, time_zone = %s, quiet_enabled = %s, quiet_start = %s,
+                """update user_preference set notify_channels = %s, time_zone = %s, quiet_enabled = %s, quiet_start = %s,
                           quiet_end = %s, urgent_in_quiet = %s, brief_enabled = %s, brief_time = %s, brief_days = %s,
-                          brief_channels = %s, brief_when_empty = %s, next_brief_at = %s, updated_at = now()
+                          brief_channels = %s, brief_when_empty = %s, next_brief_at = %s
                    where principal_id = %s""",
                 (
                     json.dumps(pref["channels"]), pref["time_zone"], pref["quiet_enabled"], pref["quiet_start"], pref["quiet_end"],
@@ -473,24 +468,23 @@ def build_notifications_router(db: Database) -> APIRouter:
         """Works without signing in, from the link in an email. It can only ever turn email off."""
         with db.tx() as conn:
             row = conn.execute(
-                "select principal_id, what from notification_unsubscribe where token_hash = %s",
+                """select principal_id, payload ->> 'what' as what from ephemeral_token
+                   where kind = 'notify_unsubscribe' and token_key = %s and expires_at > now()""",
                 (hashlib.sha256(body.token.encode()).hexdigest(),),
             ).fetchone()
             if not row:
                 raise HTTPException(404, "this link has expired")
-            conn.execute(
-                "insert into notification_preference (principal_id) values (%s) on conflict do nothing", (row["principal_id"],)
-            )
+            preferences(conn, row["principal_id"], for_update=True)
             if row["what"] == "brief":
                 conn.execute(
-                    "update notification_preference set brief_channels = array_remove(brief_channels, 'email') where principal_id = %s",
+                    "update user_preference set brief_channels = array_remove(brief_channels, 'email') where principal_id = %s",
                     (row["principal_id"],),
                 )
             else:
                 off = json.dumps({c: {"email": False} for c, _, _ in CATEGORIES})
                 conn.execute(
-                    """update notification_preference p set channels = (
-                         select jsonb_object_agg(o.key, coalesce(p.channels -> o.key, '{}'::jsonb) || o.value)
+                    """update user_preference p set notify_channels = (
+                         select jsonb_object_agg(o.key, coalesce(p.notify_channels -> o.key, '{}'::jsonb) || o.value)
                          from jsonb_each(%s::jsonb) o) where principal_id = %s""",
                     (off, row["principal_id"]),
                 )

@@ -3,6 +3,11 @@
 Database triggers write ``domain_event`` for files, artifacts, messages, comments, approvals and finished tasks (see
 migration 0018), so no code path can forget to. Events carry ids and labels, never content: a consumer re-reads what it
 needs under its own permission checks. Data services report warehouse and document changes through ``POST /v1/events``.
+
+What workflows react to is in the same stream (migration 0061): a finished workflow is one more kind, and what comes
+from outside (a webhook, an event a running agent emits) is kind ``bus.external`` with a ``source_id`` other than
+``internal`` and the sender's own type in ``bus_event_type``. Those rows do carry a payload, so ``drain`` leaves them
+out unless it is asked for them, and only ``session_svc.event_bus`` asks.
 """
 
 from __future__ import annotations
@@ -26,6 +31,12 @@ MAX_EVENT_ATTEMPTS = 4
 RETRY_AFTER_SECONDS = (10, 60, 300)  # long enough apart to outlast a restart or a passing lock
 EXTERNAL_KINDS = {"data.changed", "document.added", "document.changed"}
 
+# What a reader is given of each event; ``e`` is ``domain_event``. The columns from ``bus_event_id`` on are the
+# workflow bus's (see ``session_svc.event_bus.as_bus_event``).
+_COLUMNS = """e.event_id, e.txid::text as txid, e.kind, e.space_id, e.epoch, e.actor, e.ref_id, e.label_ids, e.payload,
+              e.created_at, e.bus_event_id, e.source_id, e.bus_event_type, e.subject_ref, e.principal_id,
+              e.trust_level, e.idempotency_key, e.causation_id, e.chain_depth, e.occurred_at"""
+
 
 def emit(
     conn,
@@ -38,10 +49,14 @@ def emit(
     label_ids: Iterable[int] = (),
     payload: dict[str, Any] | None = None,
 ) -> int:
-    """Record an event the triggers don't cover. Ids and labels only: never put content in ``payload``."""
+    """Record an event the triggers don't cover. Ids and labels only: never put content in ``payload``.
+
+    It is the platform's own event (``source_id`` stays ``internal``), and says so: the column's default is the
+    cautious ``external_untrusted``.
+    """
     row = conn.execute(
-        """insert into domain_event (kind, space_id, epoch, actor, ref_id, label_ids, payload)
-           values (%s, %s, %s, %s, %s, %s, %s) returning event_id""",
+        """insert into domain_event (kind, space_id, epoch, actor, ref_id, label_ids, payload, trust_level)
+           values (%s, %s, %s, %s, %s, %s, %s, 'internal_verified') returning event_id""",
         (kind, space_id, epoch, actor, ref_id, sorted(set(label_ids)), json.dumps(payload or {}, default=str)),
     ).fetchone()
     return int(row["event_id"])
@@ -80,12 +95,16 @@ def drain(
     kinds: Iterable[str] | None = None,
     payload_eq: dict[str, Any] | None = None,
     limit: int = 200,
+    include_external: bool = False,
 ) -> list[dict]:
     """Return the next events for ``consumer`` and move its cursor, all in the caller's transaction.
 
     Handle them in the same transaction: if it rolls back, the cursor rolls back too, so nothing is lost. Ordering by
     transaction id and stopping at the oldest open transaction of this database means a slow writer's event is never
     skipped. A new consumer starts at the present. Returns nothing if another replica is draining for the same consumer.
+
+    Only the platform's own events are returned (``source_id = 'internal'``) unless ``include_external`` is set: what
+    a webhook or an agent sent is passed over, whatever it calls itself.
     """
     xmin = _horizon(conn)
     conn.execute(
@@ -100,50 +119,41 @@ def drain(
     if not cur:
         return []
     wanted = sorted(set(kinds)) if kinds is not None else None
-    if wanted is None and not payload_eq:
-        rows = conn.execute(
+    clauses = ["(e.txid, e.event_id) > (%s::xid8, %s)", "e.txid < %s::xid8"]
+    params: list[Any] = [cur["last_txid"], cur["last_event"], xmin]
+    if not include_external:
+        clauses.append("e.source_id = 'internal'")
+    if wanted is not None:
+        clauses.append("e.kind = any(%s)")
+        params.append(wanted)
+    if payload_eq:
+        clauses.append("e.payload @> %s::jsonb")
+        params.append(json.dumps(payload_eq))
+    passes_over = len(clauses) > 2  # some events in the range are not returned, and the cursor moves past them too
+    rows = conn.execute(
+        f"""
+        select {_COLUMNS}
+        from domain_event e
+        where {" and ".join(clauses)}
+        order by e.txid, e.event_id
+        limit %s
+        """,
+        (*params, limit),
+    ).fetchall()
+    if rows and (len(rows) == limit or not passes_over):
+        end = (rows[-1]["txid"], rows[-1]["event_id"])
+    elif passes_over:
+        tail = conn.execute(
             """
-            select event_id, txid::text as txid, kind, space_id, epoch, actor, ref_id, label_ids, payload, created_at
-            from domain_event
+            select txid::text as txid, event_id from domain_event
             where (txid, event_id) > (%s::xid8, %s) and txid < %s::xid8
-            order by txid, event_id
-            limit %s
+            order by txid desc, event_id desc limit 1
             """,
-            (cur["last_txid"], cur["last_event"], xmin, limit),
-        ).fetchall()
-        end = (rows[-1]["txid"], rows[-1]["event_id"]) if rows else None
+            (cur["last_txid"], cur["last_event"], xmin),
+        ).fetchone()
+        end = (tail["txid"], tail["event_id"]) if tail else None
     else:
-        clauses = ["(txid, event_id) > (%s::xid8, %s)", "txid < %s::xid8"]
-        params: list[Any] = [cur["last_txid"], cur["last_event"], xmin]
-        if wanted is not None:
-            clauses.append("kind = any(%s)")
-            params.append(wanted)
-        if payload_eq:
-            clauses.append("payload @> %s::jsonb")
-            params.append(json.dumps(payload_eq))
-        params.append(limit)
-        rows = conn.execute(
-            f"""
-            select event_id, txid::text as txid, kind, space_id, epoch, actor, ref_id, label_ids, payload, created_at
-            from domain_event
-            where {" and ".join(clauses)}
-            order by txid, event_id
-            limit %s
-            """,
-            tuple(params),
-        ).fetchall()
-        if len(rows) == limit:
-            end = (rows[-1]["txid"], rows[-1]["event_id"])
-        else:
-            tail = conn.execute(
-                """
-                select txid::text as txid, event_id from domain_event
-                where (txid, event_id) > (%s::xid8, %s) and txid < %s::xid8
-                order by txid desc, event_id desc limit 1
-                """,
-                (cur["last_txid"], cur["last_event"], xmin),
-            ).fetchone()
-            end = (tail["txid"], tail["event_id"]) if tail else None
+        end = None
     if end:
         conn.execute(
             "update domain_event_cursor set last_txid = %s::xid8, last_event = %s, updated_at = now() where consumer = %s",
@@ -193,6 +203,7 @@ def consume(
     max_attempts: int = MAX_EVENT_ATTEMPTS,
     on_give_up: Callable[[Any, dict, BaseException], None] | None = None,
     finish: Callable[[Any], dict[int, BaseException]] | None = None,
+    include_external: bool = False,
 ) -> int:
     """Drain and retry events for ``consumer`` with a savepoint per event.
 
@@ -202,22 +213,22 @@ def consume(
     try again because it couldn't. Returns the number of events attempted (including retries).
     """
     retries = conn.execute(
-        """
-        select e.event_id, e.txid::text as txid, e.kind, e.space_id, e.epoch, e.actor, e.ref_id, e.label_ids,
-               e.payload, e.created_at
+        f"""
+        select {_COLUMNS}
         from domain_event_failure f
         join domain_event e using (event_id)
         where f.consumer = %s and f.status = 'retry' and f.next_try_at <= now()
+          and (%s or e.source_id = 'internal')
         order by f.next_try_at, f.event_id
         limit %s
         for update of f skip locked
         """,
-        (consumer, limit),
+        (consumer, include_external, limit),
     ).fetchall()
-    if payload_eq is None:
-        fresh = drain(conn, consumer, kinds=kinds, limit=limit)
-    else:
-        fresh = drain(conn, consumer, kinds=kinds, payload_eq=payload_eq, limit=limit)
+    narrowing: dict[str, Any] = {} if payload_eq is None else {"payload_eq": payload_eq}
+    if include_external:
+        narrowing["include_external"] = True
+    fresh = drain(conn, consumer, kinds=kinds, limit=limit, **narrowing)
     tracked: set[int] = set()
     if fresh:
         tracked = {
@@ -270,8 +281,11 @@ def consume(
 
 
 def prune(conn) -> int:
+    """Remove events older than the retention period. One that a workflow run names (``bus_event_id``) stays: what
+    came from outside, a finished workflow, and an event of the room that a trigger matched."""
     return conn.execute(
-        "delete from domain_event where created_at < now() - make_interval(days => %s)", (RETENTION_DAYS,)
+        "delete from domain_event where created_at < now() - make_interval(days => %s) and bus_event_id is null",
+        (RETENTION_DAYS,),
     ).rowcount
 
 

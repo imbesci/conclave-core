@@ -14,7 +14,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from .config_api import principal_roles
-from .config_common import is_valid_barrier
+from .config_common import IS_COMPLIANCE_SQL, is_valid_barrier
 from .helpers import _advisory_lock_key, _ensure_personal_space, _rescope_principal_spaces
 from .jobs import periodic
 from .live import AUTH_EVICT_CHANNEL, hub
@@ -210,13 +210,13 @@ def build_principals_router(db: Database) -> APIRouter:
             )
             conn.execute(
                 """
-                insert into principal (principal_id, display_name, barrier, can_act, is_compliance) values (%s, %s, %s, %s, %s)
+                insert into principal (principal_id, display_name, barrier, can_act) values (%s, %s, %s, %s)
                 on conflict (principal_id) do update
-                  set display_name = excluded.display_name, barrier = excluded.barrier,
-                      can_act = excluded.can_act, is_compliance = excluded.is_compliance
+                  set display_name = excluded.display_name, barrier = excluded.barrier, can_act = excluded.can_act
                 """,
-                (body.principal_id, body.display_name, body.barrier, body.can_act, body.is_compliance),
+                (body.principal_id, body.display_name, body.barrier, body.can_act),
             )
+            # `is_compliance` is the compliance_admin role, given or taken here.
             if body.is_compliance:
                 conn.execute(
                     """insert into principal_role (principal_id, role, scope_id, granted_by)
@@ -290,14 +290,13 @@ def build_principals_router(db: Database) -> APIRouter:
     def get_principal(principal_id: str, _=ServiceCaller) -> dict:
         with db.tx() as conn:
             row = conn.execute(
-                "select principal_id, display_name, barrier, can_act, is_compliance, active from principal where principal_id = %s",
+                f"""select principal_id, display_name, barrier, can_act, {IS_COMPLIANCE_SQL} as is_compliance, active
+                    from principal where principal_id = %s""",
                 (principal_id,),
             ).fetchone()
             if not row:
                 raise HTTPException(404, "unknown principal")
             row["roles"] = principal_roles(conn, principal_id)
-            if row.get("is_compliance") and not any(r["role"] == "compliance_admin" for r in row["roles"]):
-                row["roles"].append({"role": "compliance_admin", "scope_id": "*"})
             row["permissions"] = permissions_of(conn, principal_id)
             return row
 
@@ -536,17 +535,6 @@ def build_principals_router(db: Database) -> APIRouter:
                                     "delete from principal_role where principal_id = %s and role = %s and scope_id = %s and granted_by = 'entra'",
                                     (pid, role, scope),
                                 )
-                            still_comp = bool(
-                                conn.execute(
-                                    "select 1 from principal_role where principal_id = %s and role = 'compliance_admin' limit 1",
-                                    (pid,),
-                                ).fetchone()
-                            )
-                            if bool(prior.get("is_compliance")) != still_comp:
-                                conn.execute(
-                                    "update principal set is_compliance = %s where principal_id = %s",
-                                    (still_comp, pid),
-                                )
                         if removed:
                             _rescope_principal_spaces(conn, pid, "revocation", stamp_entitlement_ts=False)
                         raise_stale_after_commit = True
@@ -588,8 +576,8 @@ def build_principals_router(db: Database) -> APIRouter:
                 if prior is None:
                     conn.execute(
                         """
-                        insert into principal (principal_id, display_name, barrier, can_act, is_compliance, active, external_oid, upn, last_entra_iat)
-                        values (%s, %s, %s, true, false, true, %s, %s, %s)
+                        insert into principal (principal_id, display_name, barrier, can_act, active, external_oid, upn, last_entra_iat)
+                        values (%s, %s, %s, true, true, %s, %s, %s)
                         """,
                         (pid, clean_name, new_barrier, ext_oid, norm_upn, body.token_iat),
                     )
@@ -653,14 +641,6 @@ def build_principals_router(db: Database) -> APIRouter:
                                on conflict (principal_id, role, scope_id) do nothing""",
                             (pid, role, scope),
                         )
-                    still_comp = bool(
-                        conn.execute(
-                            "select 1 from principal_role where principal_id = %s and role = 'compliance_admin' limit 1",
-                            (pid,),
-                        ).fetchone()
-                    )
-                    if bool(prior.get("is_compliance") if prior else False) != still_comp:
-                        conn.execute("update principal set is_compliance = %s where principal_id = %s", (still_comp, pid))
 
                 if prior is None:
                     _ensure_personal_space(conn, pid)

@@ -64,7 +64,12 @@ def core(apps):
                owners = '[{"kind":"role","id":"platform_admin"}]'::jsonb,
                approval_policy = '{"enable_stages":[{"kind":"owner","label":"Feature owner"}],"disable_requires_approval":false,"allow_owner_self_approve":true,"reminder_hours":24,"ttl_hours":168}'::jsonb"""
     )
-    _sql("update feature_flag_settings set private_room_policy = 'acting_user'")
+    # The firm's policy is a platform setting, and those are only ever added to: back to the default with a new version.
+    with psycopg.connect(os.environ["CONCLAVE_APP_DB_URL"], autocommit=True, row_factory=dict_row) as conn:
+        from session_svc.config_common import append_platform_config, latest_platform_config
+
+        if latest_platform_config(conn)["feature_private_room_policy"] != "acting_user":
+            append_platform_config(conn, {"feature_private_room_policy": "acting_user"}, changed_by="system", reason="test reset")
     _sql("delete from principal_role where principal_id = %s", P + "super")
 
 

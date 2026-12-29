@@ -25,7 +25,7 @@ from .config_common import (
     workflow_for_task,
 )
 from .epochs import epoch_info
-from .event_bus import MAX_CHAIN_DEPTH, next_cron_time
+from .event_bus import CLEAR_BATCH, MAX_CHAIN_DEPTH, bus_events_by_id, next_cron_time
 from .helpers import _context_label_set, _ensure_personal_space, _event, _task, made_for_whom
 from .launches import cancel_runs, enqueue_workflow_run
 from .model_pool import require_enabled_model
@@ -154,6 +154,12 @@ def _validate_triggers(triggers: list[TriggerSpecIn]) -> list[dict[str, Any]]:
     return out
 
 
+def _trigger_view(row: dict) -> dict:
+    """A trigger as the API gives it. The events waiting on it (its ``batch_*`` columns) are the dispatcher's own
+    business, not part of what a workflow is."""
+    return {k: v for k, v in row.items() if not k.startswith("batch_")}
+
+
 def _replace_triggers(conn, workflow_id: str, specs: list[dict[str, Any]]) -> list[dict]:
     conn.execute("delete from workflow_trigger where workflow_id = %s", (workflow_id,))
     inserted: list[dict] = []
@@ -184,7 +190,7 @@ def _replace_triggers(conn, workflow_id: str, specs: list[dict[str, Any]]) -> li
                 sp["enabled"],
             ),
         ).fetchone()
-        inserted.append(row)
+        inserted.append(_trigger_view(row))
     return inserted
 
 
@@ -311,10 +317,7 @@ def _build_workflow_prompt(
     if manual_input.strip():
         parts.append(f"Run input:\n{manual_input.strip()}")
     if event_ids:
-        ev_rows = conn.execute(
-            "select bus_event_id, source_id, event_type, subject_ref, trust_level, payload, occurred_at from bus_event where bus_event_id = any(%s) order by occurred_at",
-            (event_ids[:20],),
-        ).fetchall()
+        ev_rows = bus_events_by_id(conn, event_ids[:20])
         if ev_rows:
             if untrusted:
                 parts.append(
@@ -412,11 +415,7 @@ def launch_workflow_run(
 
     event_label_ids: list[int] = []
     if event_ids:
-        lrows = conn.execute(
-            "select distinct unnest(label_ids) as lid from bus_event where bus_event_id = any(%s)",
-            (event_ids,),
-        ).fetchall()
-        event_label_ids = [int(r["lid"]) for r in lrows if r.get("lid") is not None]
+        event_label_ids = [int(lid) for ev in bus_events_by_id(conn, event_ids) for lid in ev["label_ids"]]
     # An agent that wrote it from labelled information counts for the run as if it had read that itself.
     event_label_ids = sorted({*event_label_ids, *wf["label_ids"]})
 
@@ -527,15 +526,16 @@ def finalize_workflow_run(
         tainted = bool(row.get("untrusted_trigger") or (tainted_row and tainted_row["u"]))
         conn.execute(
             """
-            insert into bus_event (
-              bus_event_id, source_id, event_type, subject_ref, space_id, epoch,
+            insert into domain_event (
+              kind, bus_event_id, ref_id, subject_ref, space_id, epoch,
               label_ids, payload, trust_level, idempotency_key, causation_id, chain_depth
             )
-            values (%s, 'internal', 'workflow.completed', %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)
+            values ('workflow.completed', %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)
             on conflict (source_id, coalesce(space_id, ''), idempotency_key) where idempotency_key <> '' do nothing
             """,
             (
                 new_id("bev"),
+                row["run_id"],
                 wf["slug"] if wf else row["workflow_id"],
                 wf["space_id"] if at_home else row["space_id"],
                 wf["current_epoch"] if at_home else updated.get("epoch"),
@@ -566,7 +566,7 @@ def _hydrate_workflows(conn, rows: list[dict], *, viewer: str) -> list[dict]:
     for t in conn.execute(
         "select * from workflow_trigger where workflow_id = any(%s) order by created_at", (ids,)
     ).fetchall():
-        trigs_by_wf[t["workflow_id"]].append(t)
+        trigs_by_wf[t["workflow_id"]].append(_trigger_view(t))
     mine = set(viewer_permitted(conn, viewer))
     raw_runs = conn.execute(
         """
@@ -781,8 +781,7 @@ def build_workflows_router(db: Database) -> APIRouter:
                     (workflow_id,),
                 )
                 conn.execute(
-                    """delete from workflow_trigger_batch b using workflow_trigger t
-                       where t.trigger_id = b.trigger_id and t.workflow_id = %s""",
+                    f"update workflow_trigger set {CLEAR_BATCH} where workflow_id = %s and batch_due_at is not null",
                     (workflow_id,),
                 )
             if trig_specs is not None:

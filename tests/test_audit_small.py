@@ -68,7 +68,6 @@ def test_the_compliance_role_opens_compliance_pages(apps):
     officer, other = _person(s, "Role"), _person(s, "Other")
     with _tx() as conn:
         conn.execute("insert into principal_role (principal_id, role, scope_id) values (%s, 'compliance_admin', '*')", (officer,))
-        conn.execute("update principal set is_compliance = false where principal_id = %s", (officer,))
     owner = _person(s, "Owner")
     room = _room(s, owner, [owner])
     s.post(
@@ -134,7 +133,7 @@ def test_an_approval_waiting_for_someone_is_never_hidden_by_other_peoples(apps):
     officer, ann = _person(s, "Officer"), _person(s, "Ann")
     s.post("/v1/agent-definitions", json={"role": "lin", "version": 1, "tools": ["docs.*"], "description": "t"}).raise_for_status()
     with _tx() as conn:
-        conn.execute("update principal set is_compliance = true where principal_id = %s", (officer,))
+        conn.execute("insert into principal_role (principal_id, role, scope_id) values (%s, 'compliance_admin', '*')", (officer,))
     mine_room, other_room = _room(s, officer, [officer]), _room(s, ann, [ann])
     mine = s.post("/v1/tasks", json={"space_id": mine_room, "requested_by": officer, "agent_role": "lin"}).json()["task_id"]
     other = s.post("/v1/tasks", json={"space_id": other_room, "requested_by": ann, "agent_role": "lin"}).json()["task_id"]

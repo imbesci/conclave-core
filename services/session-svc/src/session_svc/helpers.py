@@ -388,3 +388,22 @@ def _context_label_set(conn, task: dict) -> list[int]:
         (task["root_task_id"],),
     ).fetchall()
     return [r["label_id"] for r in rows]
+
+
+def first_time(conn, scope: str, key: str, *, keep_seconds: int) -> bool:
+    """Whether ``key`` is new within ``scope``, remembering it for ``keep_seconds``. A second caller with the same key
+    gets False: a replayed webhook callback, or a chat event delivered twice. What was remembered longer ago than that
+    counts as new again.
+
+    Scopes: ``bridge:<binding_id>`` for signed callbacks of a room's channel, ``chat:<provider>`` for Slack and Teams
+    events. ``notify_delivery.prune`` clears what has run out.
+    """
+    return bool(
+        conn.execute(
+            """insert into replay_guard (scope, key, expires_at) values (%s, %s, now() + make_interval(secs => %s))
+               on conflict (scope, key) do update set seen_at = now(), expires_at = excluded.expires_at
+                 where replay_guard.expires_at < now()
+               returning 1""",
+            (scope, key, keep_seconds),
+        ).fetchone()
+    )

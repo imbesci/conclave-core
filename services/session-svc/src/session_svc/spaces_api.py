@@ -250,11 +250,9 @@ def build_spaces_router(db: Database) -> APIRouter:
             src_vmodes = room_modes(conn, space_id)
             if src_vmodes["mode"] != "off":
                 conn.execute(
-                    """insert into space_verification (space_id, mode, changed_by)
-                       values (%s, %s, %s)
-                       on conflict (space_id) do update
-                       set mode = excluded.mode, changed_by = excluded.changed_by, changed_at = now()""",
-                    (new_space_id, src_vmodes["mode"], body.actor),
+                    """update space set verification_mode = %s, verification_changed_by = %s, verification_changed_at = now()
+                       where space_id = %s""",
+                    (src_vmodes["mode"], body.actor, new_space_id),
                 )
 
             # 1. Copy visible artifacts up to target timestamp (preserving versions, chunks, and IFC labels).

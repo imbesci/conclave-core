@@ -5,17 +5,20 @@ Design goals ("don't care where you connect from and what you want the connectio
   can register as a dynamic ``event_source`` with configurable header names, HMAC-SHA256 or bearer secret,
   and dot-path JSON payload mapping.
 - Internal Conclave domain events (``file.uploaded``, ``artifact.created``, ``approval.decided``,
-  ``message.posted``, ``data.changed``, ``document.added``, ``document.changed``) are bridged into the exact
-  same canonical ``bus_event`` table so any workflow can react to internal OR external triggers uniformly.
+  ``message.posted``, ``data.changed``, ``document.added``, ``document.changed``) and external events are rows of
+  the same ``domain_event`` stream, read through one projection (``as_bus_event``), so any workflow can react to
+  internal OR external triggers uniformly.
 - Security invariants:
   * External ``webhook`` sources NEVER allow ``auth_mode = 'none'``.
-  * Secrets are AES-256-GCM encrypted in ``event_source_secret`` (write-only, no WORM trigger).
+  * Secrets are AES-256-GCM encrypted in ``encrypted_secret`` (write-only, no WORM trigger).
   * Scope containment: a source with ``allowed_spaces`` or ``division_id`` cannot target spaces outside it
     (and missing/deleted sources fail closed).
-  * IFC containment: ``bus_event.label_ids`` must be readable by the target space's current epoch before firing,
+  * Namespace separation: whatever comes from outside (a webhook, an agent's own event) is kind ``bus.external``
+    with its sender's type in ``bus_event_type``; a database check keeps it from ever carrying an internal kind.
+  * IFC containment: an event's ``label_ids`` must be readable by the target space's current epoch before firing,
     and private-room events carry ``epoch`` so late joiners never read pre-join events.
   * Anti-loop protection: ``chain_depth`` is capped at ``MAX_CHAIN_DEPTH = 3`` across both direct emissions
-    and bridged domain events, with self-trigger prevention.
+    and internal domain events, with self-trigger prevention.
 """
 
 from __future__ import annotations
@@ -47,7 +50,10 @@ from .permissions import can_any, permission_scopes, require_permission
 from .secrets_crypto import (
     _mask_secret_hint,
     decrypt_event_source_secret,
+    drop_secret,
     encrypt_event_source_secret,
+    load_secret,
+    store_secret,
 )
 from .viewer_access import require_active_principal
 
@@ -73,6 +79,10 @@ _BRIDGED_DOMAIN_KINDS = {
     "document.added": "document.added",
     "document.changed": "document.changed",
 }
+# The only kinds of ``domain_event`` that the dispatcher reads and that ``GET /v1/bus-events`` lists: the seven above,
+# a finished workflow, and what comes from outside. No trigger pattern, however wide, reaches any other kind.
+_BUS_VISIBLE_KINDS = set(_BRIDGED_DOMAIN_KINDS.keys()) | {"workflow.completed", "bus.external"}
+DISPATCHER = "workflow-dispatcher"
 
 
 from .cron import next_cron_time
@@ -253,56 +263,93 @@ def _domain_event_causation(conn, row: dict) -> tuple[int, str, bool]:
     return min(MAX_CHAIN_DEPTH + 1, int(wfr["chain_depth"] or 0) + 1), f"wf:{wfr['workflow_id']}:{task_id}", tainted
 
 
-def _bridge_domain_events(conn) -> int:
-    """Drain internal domain_event rows and mirror them into canonical bus_event rows (carrying epoch & chain_depth)."""
-    rows = events.drain(conn, "event-bus-bridge", kinds=set(_BRIDGED_DOMAIN_KINDS.keys()), limit=100)
-    count = 0
-    for row in rows:
-        ev_type = _BRIDGED_DOMAIN_KINDS.get(row["kind"])
-        if not ev_type:
-            continue
-        idemp = f"dom:{row['event_id']}"
+def as_bus_event(conn, row: dict) -> dict:
+    """Read one ``domain_event`` row as the bus event that triggers, prompts and ``GET /v1/bus-events`` work with.
+
+    What came from outside and a finished workflow were written with these fields, so they are read as they are. An
+    event of the room has them worked out here, as the job that used to copy such events did: its type, who did it
+    (so that a person's own workflow only fires on what they did themselves), and whether it comes from a workflow's
+    run, with that run's chain depth and taint. The taint is read now, not when the event was written: ``read_log``
+    only grows, so a run can only turn out less trusted later, never more.
+    """
+    out = {
+        "bus_event_id": row.get("bus_event_id") or f"dom:{row['event_id']}",
+        "source_id": row["source_id"],
+        "space_id": row.get("space_id"),
+        "epoch": row.get("epoch"),
+        "label_ids": list(row.get("label_ids") or []),
+        "received_at": row["created_at"],
+        "dispatched": bool(row.get("dispatched", True)),
+    }
+    if row["source_id"] == "internal" and row["kind"] in _BRIDGED_DOMAIN_KINDS:
         chain_depth, causation_id, tainted = _domain_event_causation(conn, row)
         raw_actor = row.get("actor")
         principal_id: str | None = None
         if raw_actor and raw_actor != "system" and not str(raw_actor).startswith("agent:"):
             p = conn.execute("select principal_id from principal where principal_id = %s", (raw_actor,)).fetchone()
             principal_id = p["principal_id"] if p else None
-        payload = {
-            "ref_id": row["ref_id"],
-            "actor": row["actor"],
-            "epoch": row["epoch"],
-            **(row["payload"] if isinstance(row["payload"], dict) else {}),
+        return {
+            **out,
+            "event_type": _BRIDGED_DOMAIN_KINDS[row["kind"]],
+            "subject_ref": str(row["ref_id"] or "")[:200],
+            "principal_id": principal_id,
+            "payload": {
+                "ref_id": row["ref_id"],
+                "actor": row["actor"],
+                "epoch": row["epoch"],
+                **(row["payload"] if isinstance(row["payload"], dict) else {}),
+            },
+            "trust_level": "external_untrusted" if tainted else "internal_verified",
+            "idempotency_key": f"dom:{row['event_id']}",
+            "causation_id": causation_id,
+            "chain_depth": chain_depth,
+            "occurred_at": row["created_at"],
         }
-        inserted = conn.execute(
-            """
-            insert into bus_event (
-              bus_event_id, source_id, event_type, subject_ref, space_id, epoch, principal_id,
-              label_ids, payload, trust_level, idempotency_key, causation_id, chain_depth, occurred_at
-            )
-            values (%s, 'internal', %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s)
-            on conflict (source_id, coalesce(space_id, ''), idempotency_key) where idempotency_key <> '' do nothing
-            returning bus_event_id
-            """,
-            (
-                new_id("bev"),
-                ev_type,
-                str(row["ref_id"] or "")[:200],
-                row.get("space_id"),
-                row.get("epoch"),
-                principal_id,
-                list(row.get("label_ids") or []),
-                json.dumps(payload, default=str),
-                "external_untrusted" if tainted else "internal_verified",
-                idemp,
-                causation_id,
-                chain_depth,
-                row["created_at"],
-            ),
-        ).fetchone()
-        if inserted:
-            count += 1
-    return count
+    return {
+        **out,
+        "event_type": row["bus_event_type"] or row["kind"],
+        "subject_ref": row["subject_ref"],
+        "principal_id": row.get("principal_id"),
+        "payload": row["payload"] if isinstance(row["payload"], dict) else {},
+        "trust_level": row["trust_level"],
+        "idempotency_key": row["idempotency_key"],
+        "causation_id": row["causation_id"],
+        "chain_depth": int(row.get("chain_depth") or 0),
+        "occurred_at": row["occurred_at"],
+    }
+
+
+# Rows for ``as_bus_event`` when they are not handed out by ``events.consume``. An event is dispatched once the
+# dispatcher has read past it and is not waiting to try it again.
+_BUS_ROWS = """
+    select e.*, coalesce(
+             (e.txid, e.event_id) <= (c.last_txid, c.last_event)
+             and not exists (select 1 from domain_event_failure f
+                             where f.consumer = c.consumer and f.event_id = e.event_id and f.status = 'retry'),
+             false) as dispatched
+    from domain_event e
+    left join domain_event_cursor c on c.consumer = 'workflow-dispatcher'
+"""
+
+
+def bus_events_by_id(conn, bus_event_ids: list[str]) -> list[dict]:
+    """The events a workflow run names in ``event_ids``, oldest first."""
+    if not bus_event_ids:
+        return []
+    rows = conn.execute(f"{_BUS_ROWS} where e.bus_event_id = any(%s) order by e.created_at, e.event_id", (bus_event_ids,))
+    return sorted((as_bus_event(conn, r) for r in rows.fetchall()), key=lambda ev: ev["occurred_at"])
+
+
+def _name_event(conn, row: dict, ev: dict) -> str:
+    """The id a run names this event by. An event of the room gets one the first time a trigger matches it, and from
+    then on it is kept (``events.prune``)."""
+    if not row.get("bus_event_id"):
+        row["bus_event_id"] = conn.execute(
+            "update domain_event set bus_event_id = coalesce(bus_event_id, %s) where event_id = %s returning bus_event_id",
+            (new_id("bev"), row["event_id"]),
+        ).fetchone()["bus_event_id"]
+    ev["bus_event_id"] = row["bus_event_id"]
+    return row["bus_event_id"]
 
 
 def _can_trigger_fire_for_event(conn, trig: dict, wf: dict, ev: dict) -> bool:
@@ -486,107 +533,110 @@ def _launch(conn, workflow_id: str, *, trigger_id: str, trigger_kind: str, event
 
 def _enqueue_batch(conn, trigger_id: str, event_ids: list[str], chain_depth: int, untrusted: bool, delay_secs: int, *,
                    attempts: int = 0) -> None:
+    """Add events to the trigger's waiting batch, or start one. The batch is the trigger's own `batch_*` columns, and
+    one is waiting while `batch_due_at` is set. A batch that is already waiting keeps its time."""
     conn.execute(
         """
-        insert into workflow_trigger_batch (trigger_id, event_ids, max_chain_depth, untrusted, attempts, due_at, updated_at)
-        values (%s, %s, %s, %s, %s, now() + make_interval(secs => %s), now())
-        on conflict (trigger_id) do update
-          set event_ids = (
-                select coalesce(array_agg(distinct x), '{}')
-                from unnest(workflow_trigger_batch.event_ids || excluded.event_ids) as x
-              ),
-              max_chain_depth = greatest(workflow_trigger_batch.max_chain_depth, excluded.max_chain_depth),
-              untrusted = workflow_trigger_batch.untrusted or excluded.untrusted,
-              attempts = greatest(workflow_trigger_batch.attempts, excluded.attempts),
-              updated_at = now()
+        update workflow_trigger
+          set batch_event_ids = case when batch_due_at is null then %(ids)s::text[] else (
+                select coalesce(array_agg(distinct x), '{}') from unnest(batch_event_ids || %(ids)s::text[]) as x
+              ) end,
+              batch_max_chain_depth = case when batch_due_at is null then %(depth)s
+                                           else greatest(batch_max_chain_depth, %(depth)s) end,
+              batch_untrusted = case when batch_due_at is null then %(untrusted)s else batch_untrusted or %(untrusted)s end,
+              batch_attempts = case when batch_due_at is null then %(attempts)s else greatest(batch_attempts, %(attempts)s) end,
+              batch_due_at = coalesce(batch_due_at, now() + make_interval(secs => %(delay)s)),
+              batch_updated_at = now()
+        where trigger_id = %(trigger)s
         """,
-        (trigger_id, event_ids, chain_depth, untrusted, attempts, delay_secs),
+        {"trigger": trigger_id, "ids": event_ids, "depth": chain_depth, "untrusted": untrusted, "attempts": attempts,
+         "delay": delay_secs},
     )
 
 
-def dispatch_event_bus(conn) -> int:
-    """Bridge internal events, match event triggers, flush due debounce batches, and fire due cron triggers."""
-    launched = 0
-    _bridge_domain_events(conn)
+# No batch is waiting on a trigger with these.
+CLEAR_BATCH = """batch_event_ids = '{}', batch_max_chain_depth = 0, batch_untrusted = false, batch_attempts = 0,
+                 batch_due_at = null, batch_updated_at = null"""
 
-    # 1. Match undispatched bus events against enabled event triggers.
-    pending_events = conn.execute(
-        """
-        select * from bus_event
-        where not dispatched
-        order by received_at, bus_event_id
-        limit 50
-        for update skip locked
-        """
-    ).fetchall()
-    if pending_events:
-        triggers = conn.execute(
-            """
-            select t.*, w.workflow_id, w.name as wf_name, w.scope, w.owner_principal_id,
-                   w.division_id, w.space_id, w.run_as, w.instructions, w.allowed_tools,
-                   w.write_policy, w.approver_mode, w.output_mode, w.model_id, w.thinking_level,
-                   w.token_budget, w.version as wf_version, w.enabled as wf_enabled
-            from workflow_trigger t
-            join workflow_agent w using (workflow_id)
-            where t.kind = 'event' and t.enabled = true and w.enabled = true and w.scope <> 'template'
-            """
-        ).fetchall()
-        for ev in pending_events:
-            conn.execute("update bus_event set dispatched = true where bus_event_id = %s", (ev["bus_event_id"],))
-            if int(ev.get("chain_depth") or 0) > MAX_CHAIN_DEPTH:
-                log.warning("bus_event %s exceeded max chain depth; skipping", ev["bus_event_id"])
+
+def _dispatch_events(conn) -> int:
+    """Match what is new in the stream against the enabled event triggers. Each event is tried on its own: one that
+    fails is tried again later (``events.consume``) and holds up none of the others."""
+    launched = 0
+    triggers: list[dict] | None = None
+
+    def _one(c, row: dict) -> None:
+        nonlocal launched, triggers
+        if row["kind"] not in _BUS_VISIBLE_KINDS:
+            return
+        ev = as_bus_event(c, row)
+        chain_depth = int(ev.get("chain_depth") or 0)
+        if chain_depth > MAX_CHAIN_DEPTH:
+            log.warning("event %s (%s) exceeded max chain depth; skipping", row["event_id"], ev["event_type"])
+            return
+        if triggers is None:
+            triggers = c.execute(
+                """
+                select t.*, w.workflow_id, w.name as wf_name, w.scope, w.owner_principal_id,
+                       w.division_id, w.space_id, w.run_as, w.instructions, w.allowed_tools,
+                       w.write_policy, w.approver_mode, w.output_mode, w.model_id, w.thinking_level,
+                       w.token_budget, w.version as wf_version, w.enabled as wf_enabled
+                from workflow_trigger t
+                join workflow_agent w using (workflow_id)
+                where t.kind = 'event' and t.enabled = true and w.enabled = true and w.scope <> 'template'
+                """
+            ).fetchall()
+        is_untrusted = ev.get("trust_level") != "internal_verified"
+        for trig in triggers:
+            if not _can_trigger_fire_for_event(c, trig, trig, ev):
                 continue
-            is_untrusted = ev.get("trust_level") != "internal_verified"
-            for trig in triggers:
-                if not _can_trigger_fire_for_event(conn, trig, trig, ev):
-                    continue
-                debounce = int(trig.get("debounce_seconds") or 0)
-                if debounce > 0:
-                    _enqueue_batch(
-                        conn, trig["trigger_id"], [ev["bus_event_id"]], int(ev.get("chain_depth") or 0), is_untrusted, debounce
+            event_ids = [_name_event(c, row, ev)]
+            debounce = int(trig.get("debounce_seconds") or 0)
+            if debounce > 0:
+                _enqueue_batch(c, trig["trigger_id"], event_ids, chain_depth, is_untrusted, debounce)
+                continue
+            skip_reason = _check_trigger_limits(c, trig, trig["workflow_id"])
+            if skip_reason == "coalesce_active":
+                # Re-batch instead of silently dropping while an active run finishes (M10).
+                _enqueue_batch(c, trig["trigger_id"], event_ids, chain_depth, is_untrusted, 15)
+                continue
+            if skip_reason:
+                wf_row = c.execute("select * from workflow_agent where workflow_id = %s", (trig["workflow_id"],)).fetchone()
+                if wf_row:
+                    _record_skipped_run(
+                        c, wf_row, trigger_id=trig["trigger_id"], trigger_kind="event", event_ids=event_ids, reason=skip_reason
                     )
-                    continue
-                skip_reason = _check_trigger_limits(conn, trig, trig["workflow_id"])
-                if skip_reason == "coalesce_active":
-                    # Re-batch instead of silently dropping while an active run finishes (M10).
-                    _enqueue_batch(
-                        conn, trig["trigger_id"], [ev["bus_event_id"]], int(ev.get("chain_depth") or 0), is_untrusted, 15
-                    )
-                    continue
-                if skip_reason:
-                    wf_row = conn.execute(
-                        "select * from workflow_agent where workflow_id = %s", (trig["workflow_id"],)
-                    ).fetchone()
-                    if wf_row:
-                        _record_skipped_run(
-                            conn,
-                            wf_row,
-                            trigger_id=trig["trigger_id"],
-                            trigger_kind="event",
-                            event_ids=[ev["bus_event_id"]],
-                            reason=skip_reason,
-                        )
-                    continue
-                launched += _launch(
-                    conn,
-                    trig["workflow_id"],
-                    trigger_id=trig["trigger_id"],
-                    trigger_kind="event",
-                    event_ids=[ev["bus_event_id"]],
-                    chain_depth=int(ev.get("chain_depth") or 0),
-                    untrusted=is_untrusted,
-                )
+                continue
+            launched += _launch(
+                c,
+                trig["workflow_id"],
+                trigger_id=trig["trigger_id"],
+                trigger_kind="event",
+                event_ids=event_ids,
+                chain_depth=chain_depth,
+                untrusted=is_untrusted,
+            )
+
+    events.consume(conn, DISPATCHER, _one, kinds=_BUS_VISIBLE_KINDS, include_external=True, limit=50)
+    return launched
+
+
+def dispatch_event_bus(conn) -> int:
+    """Match event triggers, flush due debounce batches, and fire due cron triggers."""
+    # 1. Match new events against enabled event triggers.
+    launched = _dispatch_events(conn)
 
     # 2. Flush due batches: debounced events, and launches that are tried again.
     batches = conn.execute(
         """
-        select b.*, t.workflow_id, t.kind, t.max_runs_per_hour, t.concurrency_mode
-        from workflow_trigger_batch b
-        join workflow_trigger t using (trigger_id)
-        where b.due_at <= now()
-        order by b.due_at
+        select t.trigger_id, t.workflow_id, t.kind, t.max_runs_per_hour, t.concurrency_mode,
+               t.batch_event_ids as event_ids, t.batch_max_chain_depth as max_chain_depth,
+               t.batch_untrusted as untrusted, t.batch_attempts as attempts
+        from workflow_trigger t
+        where t.batch_due_at <= now()
+        order by t.batch_due_at
         limit 25
-        for update of b skip locked
+        for update of t skip locked
         """
     ).fetchall()
     for batch in batches:
@@ -594,11 +644,12 @@ def dispatch_event_bus(conn) -> int:
         if skip_reason == "coalesce_active":
             # Defer batch cleanly until active run finishes rather than dropping events (M10).
             conn.execute(
-                "update workflow_trigger_batch set due_at = now() + interval '15 seconds', updated_at = now() where trigger_id = %s",
+                """update workflow_trigger set batch_due_at = now() + interval '15 seconds', batch_updated_at = now()
+                   where trigger_id = %s""",
                 (batch["trigger_id"],),
             )
             continue
-        conn.execute("delete from workflow_trigger_batch where trigger_id = %s", (batch["trigger_id"],))
+        conn.execute(f"update workflow_trigger set {CLEAR_BATCH} where trigger_id = %s", (batch["trigger_id"],))
         if skip_reason:
             wf_row = conn.execute(
                 "select * from workflow_agent where workflow_id = %s", (batch["workflow_id"],)
@@ -671,14 +722,13 @@ def dispatch_event_bus(conn) -> int:
 
 
 def _pass_over_events(conn) -> None:
+    """Workflows are switched off: read past what happened, and forget what was waiting to be tried again or to run as
+    a batch, so that none of it fires once they are switched on again."""
     for _ in range(20):
-        if len(events.drain(conn, "event-bus-bridge", kinds=set(_BRIDGED_DOMAIN_KINDS), limit=500)) < 500:
+        if len(events.drain(conn, DISPATCHER, kinds=_BUS_VISIBLE_KINDS, include_external=True, limit=500)) < 500:
             break
-    conn.execute(
-        """update bus_event set dispatched = true where bus_event_id in (
-             select bus_event_id from bus_event where not dispatched limit 5000 for update skip locked)"""
-    )
-    conn.execute("delete from workflow_trigger_batch")
+    conn.execute("delete from domain_event_failure where consumer = %s", (DISPATCHER,))
+    conn.execute(f"update workflow_trigger set {CLEAR_BATCH} where batch_due_at is not null")
 
 
 def _pass_over_due_crons(conn) -> None:
@@ -752,9 +802,9 @@ def build_event_bus_router(db: Database) -> APIRouter:
             require_active_principal(conn, viewer)
             rows = conn.execute(
                 """
-                select e.*, (s.source_id is not null) as has_secret, coalesce(s.key_hint, '') as secret_hint
+                select e.*, (s.secret_id is not null) as has_secret, coalesce(s.key_hint, '') as secret_hint
                 from event_source e
-                left join event_source_secret s using (source_id)
+                left join encrypted_secret s on s.scope_kind = 'event_source' and s.event_source_id = e.source_id
                 order by e.display_name, e.source_id
                 """
             ).fetchall()
@@ -873,8 +923,9 @@ def build_event_bus_router(db: Database) -> APIRouter:
             )
             row = conn.execute(
                 """
-                select e.*, (s.source_id is not null) as has_secret, coalesce(s.key_hint, '') as secret_hint
-                from event_source e left join event_source_secret s using (source_id)
+                select e.*, (s.secret_id is not null) as has_secret, coalesce(s.key_hint, '') as secret_hint
+                from event_source e
+                left join encrypted_secret s on s.scope_kind = 'event_source' and s.event_source_id = e.source_id
                 where e.source_id = %s
                 """,
                 (sid,),
@@ -903,17 +954,9 @@ def build_event_bus_router(db: Database) -> APIRouter:
             _require_event_source_admin(conn, body.actor, src.get("division_id"))
             ct, nonce = encrypt_event_source_secret(source_id, cleaned)
             hint = _mask_secret_hint(cleaned)
-            row = conn.execute(
-                """
-                insert into event_source_secret (source_id, ciphertext, nonce, key_hint, updated_by, updated_at)
-                values (%s, %s, %s, %s, %s, now())
-                on conflict (source_id) do update
-                  set ciphertext = excluded.ciphertext, nonce = excluded.nonce,
-                      key_hint = excluded.key_hint, updated_by = excluded.updated_by, updated_at = now()
-                returning source_id, key_hint, updated_by, updated_at
-                """,
-                (source_id, ct, nonce, hint, body.actor),
-            ).fetchone()
+            row = store_secret(
+                conn, "event_source", event_source_id=source_id, ciphertext=ct, nonce=nonce, key_hint=hint, updated_by=body.actor
+            )
             conn.execute(
                 """
                 insert into audit_event (stream, record_id, op, record)
@@ -921,7 +964,7 @@ def build_event_bus_router(db: Database) -> APIRouter:
                 """,
                 (source_id, json.dumps({"source_id": source_id, "key_hint": hint, "actor": body.actor})),
             )
-        return {"source_id": row["source_id"], "has_secret": True, "secret_hint": row["key_hint"], "updated_at": row["updated_at"]}
+        return {"source_id": source_id, "has_secret": True, "secret_hint": row["key_hint"], "updated_at": row["updated_at"]}
 
     @router.delete("/v1/event-sources/{source_id}/secret")
     def delete_event_source_secret(source_id: str, actor: str, _=EdgeOrCoreCaller) -> dict:
@@ -930,7 +973,7 @@ def build_event_bus_router(db: Database) -> APIRouter:
             if not src:
                 raise HTTPException(404, "unknown event source")
             _require_event_source_admin(conn, actor, src.get("division_id"))
-            conn.execute("delete from event_source_secret where source_id = %s", (source_id,))
+            drop_secret(conn, "event_source", event_source_id=source_id)
         return {"source_id": source_id, "has_secret": False, "secret_hint": ""}
 
     @router.post("/v1/events/ingest/{source_id}")
@@ -946,9 +989,7 @@ def build_event_bus_router(db: Database) -> APIRouter:
             if not src or not src.get("enabled") or src["kind"] != "webhook":
                 # Uniform 401 prevents unauthenticated enumeration of configured source IDs (L2).
                 raise HTTPException(401, "invalid webhook credentials")
-            sec_row = conn.execute(
-                "select ciphertext, nonce from event_source_secret where source_id = %s", (source_id,)
-            ).fetchone()
+            sec_row = load_secret(conn, "event_source", event_source_id=source_id)
             if not sec_row:
                 raise HTTPException(401, "invalid webhook credentials")
             secret = decrypt_event_source_secret(source_id, sec_row["ciphertext"], sec_row["nonce"])
@@ -1020,19 +1061,19 @@ def build_event_bus_router(db: Database) -> APIRouter:
             ).fetchone():
                 principal_id = None
 
-            bid = new_id("bev")
             inserted = conn.execute(
                 """
-                insert into bus_event (
-                  bus_event_id, source_id, event_type, subject_ref, space_id, epoch, principal_id,
+                insert into domain_event (
+                  kind, bus_event_id, source_id, bus_event_type, subject_ref, space_id, epoch, principal_id,
                   label_ids, payload, trust_level, idempotency_key, chain_depth
                 )
-                values (%s, %s, %s, %s, %s, %s, %s, '{}', %s::jsonb, 'external_untrusted', %s, 0)
+                values ('bus.external', %s, %s, %s, %s, %s, %s, %s, '{}', %s::jsonb, 'external_untrusted', %s, 0)
                 on conflict (source_id, coalesce(space_id, ''), idempotency_key) where idempotency_key <> '' do nothing
-                returning bus_event_id, event_type, received_at
+                returning bus_event_id, bus_event_type as event_type, created_at as received_at
                 """,
-                (bid, source_id, event_type, subject_ref, space_id, sp_epoch, principal_id, json.dumps(body_json, default=str), idemp),
-            ).fetchone()
+                (new_id("bev"), source_id, event_type, subject_ref, space_id, sp_epoch, principal_id,
+                 json.dumps(body_json, default=str), idemp),
+            ).fetchone()  # fmt: skip
             if not inserted:
                 return {"accepted": True, "duplicate": True, "source_id": source_id, "event_type": event_type}
         return {
@@ -1045,7 +1086,10 @@ def build_event_bus_router(db: Database) -> APIRouter:
 
     @router.post("/v1/bus-events/emit")
     def emit_bus_event(body: BusEventEmitIn, caller: ServiceIdentity = _EMIT_CALLER) -> dict:
-        """Emit a canonical bus event from a running agent task or core (enforces chain_depth, namespace, and IFC taint)."""
+        """Emit a bus event from a running agent task (enforces chain_depth, namespace, and IFC taint).
+
+        Always for a task, and always as source ``agent``: there is no way to write an event of the platform's own
+        through here."""
         if caller.name in ("edge", "conclave-edge-api", "data", "sandbox", "conclave-sandbox-mcp"):
             raise HTTPException(403, f"service {caller.name!r} is not authorized to emit bus events")
         et = body.event_type.strip().lower()
@@ -1054,74 +1098,57 @@ def build_event_bus_router(db: Database) -> APIRouter:
         raw_payload = json.dumps(body.payload or {}, default=str)
         if len(raw_payload) > 32_000:
             raise HTTPException(400, "event payload exceeds 32 KB limit")
-        if not body.task_id and caller.name not in ("core", "conclave-core", "tests"):
-            raise HTTPException(400, "task_id is required when emitting events from agent workers")
+        if not body.task_id:
+            raise HTTPException(400, "task_id is required: a bus event is emitted for a running task")
+        if et.startswith(_RESERVED_INTERNAL_PREFIXES):
+            raise HTTPException(400, f"event_type {et!r} uses a reserved internal prefix")
         with db.tx() as conn:
-            label_ids: list[int] = []
-            trust_level = "internal_verified"
             chain_depth = 0
-            space_id = body.space_id
-            sp_epoch: int | None = None
             principal_id: str | None = None
-            causation_id = ""
-            source_id = "internal"
-            if body.task_id:
-                if et.startswith(_RESERVED_INTERNAL_PREFIXES):
-                    raise HTTPException(400, f"event_type {et!r} uses a reserved internal prefix")
-                source_id = "agent"
-                task = _task(conn, body.task_id)
-                if task["status"] != "running":
-                    raise HTTPException(409, f"task is {task['status']}")
-                space_id = task["space_id"]
-                sp_epoch = int(task["epoch"])
-                causation_id = task["task_id"]
-                label_ids = _context_label_set(conn, task)
-                tainted = conn.execute(
-                    """select exists (
-                         select 1 from read_log
-                         where root_task_id = %s
-                           and (server <> 'memory' or coalesce((evidence->>'untrusted')::boolean, false) = true)
-                       ) as u""",
-                    (task["root_task_id"],),
-                ).fetchone()
-                p = conn.execute(
-                    "select is_service from principal where principal_id = %s", (task["requested_by"],)
-                ).fetchone()
-                wf = workflow_for_task(conn, task)
-                if wf:
-                    causation_id = f"wf:{wf['workflow_id']}:{task['task_id']}"
-                    chain_depth = int(wf.get("chain_depth") or 0) + 1
-                    if chain_depth > MAX_CHAIN_DEPTH:
-                        raise HTTPException(409, f"workflow event chain depth limit ({MAX_CHAIN_DEPTH}) exceeded")
-                # Only clean service-workflow tasks emit internal_verified events; member-run tasks are external_untrusted (H1).
-                is_clean_service_wf = bool(
-                    p and p.get("is_service") and wf and not wf.get("untrusted_trigger") and not (tainted and tainted["u"])
-                )
-                trust_level = "internal_verified" if is_clean_service_wf else "external_untrusted"
-                if p and not p.get("is_service"):
-                    principal_id = task["requested_by"]
-            elif space_id:
-                sp_row = conn.execute("select current_epoch from space where space_id = %s", (space_id,)).fetchone()
-                sp_epoch = int(sp_row["current_epoch"]) if sp_row else None
+            task = _task(conn, body.task_id)
+            if task["status"] != "running":
+                raise HTTPException(409, f"task is {task['status']}")
+            causation_id = task["task_id"]
+            label_ids = _context_label_set(conn, task)
+            tainted = conn.execute(
+                """select exists (
+                     select 1 from read_log
+                     where root_task_id = %s
+                       and (server <> 'memory' or coalesce((evidence->>'untrusted')::boolean, false) = true)
+                   ) as u""",
+                (task["root_task_id"],),
+            ).fetchone()
+            p = conn.execute("select is_service from principal where principal_id = %s", (task["requested_by"],)).fetchone()
+            wf = workflow_for_task(conn, task)
+            if wf:
+                causation_id = f"wf:{wf['workflow_id']}:{task['task_id']}"
+                chain_depth = int(wf.get("chain_depth") or 0) + 1
+                if chain_depth > MAX_CHAIN_DEPTH:
+                    raise HTTPException(409, f"workflow event chain depth limit ({MAX_CHAIN_DEPTH}) exceeded")
+            # Only clean service-workflow tasks emit internal_verified events; member-run tasks are external_untrusted (H1).
+            is_clean_service_wf = bool(
+                p and p.get("is_service") and wf and not wf.get("untrusted_trigger") and not (tainted and tainted["u"])
+            )
+            trust_level = "internal_verified" if is_clean_service_wf else "external_untrusted"
+            if p and not p.get("is_service"):
+                principal_id = task["requested_by"]
 
-            bid = new_id("bev")
             row = conn.execute(
                 """
-                insert into bus_event (
-                  bus_event_id, source_id, event_type, subject_ref, space_id, epoch, principal_id,
+                insert into domain_event (
+                  kind, bus_event_id, source_id, bus_event_type, subject_ref, space_id, epoch, principal_id,
                   label_ids, payload, trust_level, idempotency_key, causation_id, chain_depth
                 )
-                values (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)
+                values ('bus.external', %s, 'agent', %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)
                 on conflict (source_id, coalesce(space_id, ''), idempotency_key) where idempotency_key <> '' do nothing
-                returning bus_event_id, event_type, chain_depth, received_at
+                returning bus_event_id, bus_event_type as event_type, chain_depth, created_at as received_at
                 """,
                 (
-                    bid,
-                    source_id,
+                    new_id("bev"),
                     et,
                     body.subject_ref[:200],
-                    space_id,
-                    sp_epoch,
+                    task["space_id"],
+                    int(task["epoch"]),
                     principal_id,
                     label_ids,
                     raw_payload,
@@ -1164,33 +1191,39 @@ def build_event_bus_router(db: Database) -> APIRouter:
                 r["source_id"]: r["division_id"]
                 for r in conn.execute("select source_id, division_id from event_source").fetchall()
             }
-            clauses = ["true"]
-            params: list[Any] = []
+            clauses = ["e.kind = any(%s)"]
+            params: list[Any] = [sorted(_BUS_VISIBLE_KINDS)]
             if event_type:
-                clauses.append("event_type = %s")
-                params.append(event_type.strip().lower())
+                # The type its sender gave an event from outside, or the kinds of our own that are shown under this name.
+                et = event_type.strip().lower()
+                own = [k for k, shown in _BRIDGED_DOMAIN_KINDS.items() if shown == et]
+                clauses.append("((e.kind = 'bus.external' and e.bus_event_type = %s) or e.kind = any(%s))")
+                params += [et, own + (["workflow.completed"] if et == "workflow.completed" else [])]
             if source_id:
-                clauses.append("source_id = %s")
+                clauses.append("e.source_id = %s")
                 params.append(source_id.strip().lower())
             params.append(cap * 4)
             rows = conn.execute(
-                f"select * from bus_event where {' and '.join(clauses)} order by received_at desc limit %s",
+                f"{_BUS_ROWS} where {' and '.join(clauses)} order by e.created_at desc, e.event_id desc limit %s",
                 tuple(params),
             ).fetchall()
             out: list[dict] = []
-            for r in rows:
-                if r["space_id"]:
-                    mem = my_memberships.get(r["space_id"])
+            for row in rows:
+                # The checks that need nothing worked out come first, so that only what may be shown is projected.
+                if not label_set_readable(row["label_ids"], mine):
+                    continue
+                if row["space_id"]:
+                    mem = my_memberships.get(row["space_id"])
                     if not mem:
                         continue
                     sp_kind, joined_ep = mem
                     # Enforce private-room joined_epoch floor (H4).
-                    if sp_kind == "private" and (r.get("epoch") is None or int(r["epoch"]) < joined_ep):
+                    if sp_kind == "private" and (row.get("epoch") is None or int(row["epoch"]) < joined_ep):
                         continue
-                    if not label_set_readable(r["label_ids"], mine):
-                        continue
+                    r = as_bus_event(conn, row)
                 else:
                     # Space-less events (H3):
+                    r = as_bus_event(conn, row)
                     if r.get("principal_id"):
                         if r["principal_id"] != viewer:
                             continue
@@ -1206,8 +1239,6 @@ def build_event_bus_router(db: Database) -> APIRouter:
                                     continue
                             elif not is_plat_or_comp:
                                 continue
-                    if not label_set_readable(r["label_ids"], mine):
-                        continue
                 out.append(r)
                 if len(out) >= cap:
                     break

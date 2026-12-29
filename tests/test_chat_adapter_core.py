@@ -74,7 +74,10 @@ def c(apps, _agents, monkeypatch) -> Chat:  # noqa: F811
     yield chat
     with chat.tx() as conn:  # other tests expect an installation without chat
         conn.execute("update notification_channel set enabled = true, allow_body = false, allow_decisions = false")
-        conn.execute("delete from chat_connection")
+        conn.execute(
+            """update notification_channel set workspace_id = '', workspace_name = '', bot_name = '', conn_state = null,
+                      conn_detail = '', conn_seen_at = null"""
+        )
         conn.execute("update notification_delivery set status = 'skipped' where status in ('queued', 'sending')")
 
 
@@ -101,7 +104,7 @@ def test_an_unlinked_person_gets_a_link_and_nothing_else(c):
     assert r["links"] == [] and "direct message" in r["text"]
     assert _ok(c.s.get("/v1/unread", params={"principal_id": c.ada})) == before
     with c.tx() as conn:
-        assert conn.execute("select count(*) as n from chat_task").fetchone()["n"] == 0
+        assert conn.execute("select count(*) as n from task where chat_provider is not null").fetchone()["n"] == 0
 
 
 def test_a_forwarded_link_connects_nothing(c):
@@ -121,7 +124,7 @@ def test_a_forwarded_link_connects_nothing(c):
     _ok(c.s.post("/v1/chat-accounts/confirm", json={"principal_id": c.ben, "token": token}))
     assert c.s.post("/v1/chat-accounts/confirm", json={"principal_id": c.ada, "token": token}).status_code == 404
     with c.tx() as conn:
-        conn.execute("update chat_link_request set expires_at = now() - interval '1 second'")
+        conn.execute("update ephemeral_token set expires_at = now() - interval '1 second' where kind = 'chat_link'")
     assert c.s.post("/v1/chat-accounts/link", json={"principal_id": c.ben, "token": token}).status_code == 404
 
 
@@ -270,11 +273,11 @@ def test_deciding_from_chat_needs_the_firm_and_the_policy_to_allow_it(c):
         # The waiting run is woken, once somebody confirms it was.
         assert _ok(c.s.post("/v1/approval-wakes/claim")) == [apr] and _ok(c.s.post("/v1/approval-wakes/claim")) == []
         with c.tx() as conn:
-            conn.execute("update approval_wake set not_before = now()")
+            conn.execute("update run_wake set not_before = now() where kind = 'approval'")
         assert _ok(c.s.post("/v1/approval-wakes/claim")) == [apr]
         _ok(c.s.post(f"/v1/approval-wakes/{apr}/done"))
         with c.tx() as conn:
-            assert conn.execute("select 1 from approval_wake").fetchone() is None
+            assert conn.execute("select 1 from run_wake where kind = 'approval'").fetchone() is None
     finally:
         c.s.delete(f"/v1/approval-policies/{pol['policy_id']}", params={"actor": comp})
 
@@ -313,7 +316,7 @@ def test_the_admin_page_shows_the_state_of_each_channel(c):
     assert by["slack"]["state"] == "ready" and by["slack"]["workspace_name"] == "Firm" and by["slack"]["linked_people"] >= 1
     assert by["teams"]["state"] == "problem" and by["push"]["state"] == "off" and by["email"]["state"] == "off"
     with c.tx() as conn:
-        conn.execute("update chat_connection set seen_at = now() - interval '10 minutes'")
+        conn.execute("update notification_channel set conn_seen_at = now() - interval '10 minutes' where conn_seen_at is not null")
     by = {x["channel"]: x for x in _ok(c.s.get("/v1/notification-channels", params={"viewer": admin}))["channels"]}
     assert by["slack"]["state"] == "problem" and "stopped reporting" in by["slack"]["detail"]
     assert c.s.get("/v1/notification-channels", params={"viewer": c.ben}).status_code == 403
@@ -528,7 +531,7 @@ def test_outside_decisions_fail_closed_without_opted_in_policy_and_on_legacy_bri
 
 
 def test_chat_events_reject_foreign_workspace_before_recording_anything(c):
-    """Events from a workspace/tenant other than the connected one are rejected before chat_event_seen or chat_conversation is touched."""
+    """Events from a workspace/tenant other than the connected one are rejected before replay_guard or chat_conversation is touched."""
     ev_id = f"foreign-{c.tag}"
     conv_id = f"C_FOREIGN_{c.tag}"
     r = c.post(
@@ -545,7 +548,7 @@ def test_chat_events_reject_foreign_workspace_before_recording_anything(c):
     )
     assert r.status_code == 403
     with c.tx() as conn:
-        assert conn.execute("select 1 from chat_event_seen where event_id = %s", (ev_id,)).fetchone() is None
+        assert conn.execute("select 1 from replay_guard where scope = 'chat:slack' and key = %s", (ev_id,)).fetchone() is None
         assert conn.execute("select 1 from chat_conversation where conversation_id = %s", (conv_id,)).fetchone() is None
 
 

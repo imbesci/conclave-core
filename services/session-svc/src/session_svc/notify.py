@@ -42,6 +42,50 @@ def notify(
 ) -> list[str]:
     """Write one notification per person who may see it. Returns the people notified.
 
+    See ``_tell`` for who is skipped and how bursts are gathered.
+    """
+    return list(
+        _tell(
+            conn, recipients, kind=kind, title=title, body=body, link=link, severity=severity, space_id=space_id,
+            epoch=epoch, label_ids=label_ids, source=source, dedupe_key=dedupe_key, safe_title=safe_title,
+            group_key=group_key, group_title=group_title,
+        )
+    )
+
+
+def notify_one(conn, principal_id: str, *, dedupe_key: str | None = None, **what: Any) -> str | None:
+    """``notify`` for one person, giving the id of their notification, for something that hangs on it (the deliveries
+    of a morning brief). With a ``dedupe_key`` that was used before, that is the notification already there. ``None``
+    when they were not told."""
+    told = _tell(conn, [principal_id], dedupe_key=dedupe_key, **what)
+    if principal_id in told or not dedupe_key:
+        return told.get(principal_id)
+    row = conn.execute(
+        "select notification_id from notification where principal_id = %s and dedupe_key = %s", (principal_id, dedupe_key)
+    ).fetchone()
+    return row["notification_id"] if row else None
+
+
+def _tell(
+    conn,
+    recipients: Iterable[str],
+    *,
+    kind: str,
+    title: str,
+    body: str = "",
+    link: str = "",
+    severity: Severity = "info",
+    space_id: str | None = None,
+    epoch: int | None = None,
+    label_ids: Iterable[int] = (),
+    source: dict[str, Any] | None = None,
+    dedupe_key: str | None = None,
+    safe_title: str = "",
+    group_key: str | None = None,
+    group_title: str = "",
+) -> dict[str, str]:
+    """Write one notification per person who may see it. Returns the people notified, each with their notification.
+
     Inactive people and service accounts are skipped, and so is anyone outside the space, anyone in a private room who
     joined after ``epoch``, or anyone who cannot read every label in ``label_ids``. Readers are checked again on display
     and right before external delivery.
@@ -53,7 +97,7 @@ def notify(
     Q4 memo". While the person hasn't read it, later ones add to the count instead of adding a row.
     """
     labels = sorted(set(label_ids))
-    told: list[str] = []
+    told: dict[str, str] = {}
     for pid in dict.fromkeys(recipients):
         person = conn.execute(
             "select active, is_service from principal where principal_id = %s", (pid,)
@@ -75,11 +119,16 @@ def notify(
         if not readable:
             continue
         kept_body = body[:2000] if readable else ""
-        if group_key and severity != "alert" and _add_to_group(
-            conn, pid, group_key, group_title, title=title, safe_title=safe_title, body=kept_body, link=link,
-            epoch=epoch, labels=labels, source=source or {}, dedupe_key=dedupe_key,
-        ):
-            told.append(pid)
+        grown = (
+            _add_to_group(
+                conn, pid, group_key, group_title, title=title, safe_title=safe_title, body=kept_body, link=link,
+                epoch=epoch, labels=labels, source=source or {}, dedupe_key=dedupe_key,
+            )
+            if group_key and severity != "alert"
+            else None
+        )
+        if grown:
+            told[pid] = grown
             hub.publish_space_event(user_channel(pid), "notification", conn=conn)
             continue
         row = conn.execute(
@@ -107,7 +156,7 @@ def notify(
             ),
         ).fetchone()
         if row:
-            told.append(pid)
+            told[pid] = row["notification_id"]
             hub.publish_space_event(user_channel(pid), "notification", conn=conn)
     return told
 
@@ -115,9 +164,10 @@ def notify(
 def _add_to_group(
     conn, pid: str, group_key: str, group_title: str, *, title: str, safe_title: str, body: str, link: str,
     epoch: int | None, labels: list[int], source: dict[str, Any], dedupe_key: str | None,
-) -> bool:
-    """Count one more thing on the person's unread notification for this group while it hasn't been fanned out yet.
-    False when there is none to add to, so grouping folds bursts before delivery without swallowing later news."""
+) -> str | None:
+    """Count one more thing on the person's unread notification for this group while it hasn't been fanned out yet, and
+    say which notification that is. None when there is none to add to, so grouping folds bursts before delivery without
+    swallowing later news."""
     row = conn.execute(
         """select notification_id, group_count, label_ids, source, dedupe_key from notification
            where principal_id = %s and group_key = %s and read_at is null and cleared_at is null
@@ -126,10 +176,10 @@ def _add_to_group(
         (pid, group_key, GROUP_HOURS),
     ).fetchone()
     if not row:
-        return False
+        return None
     seen = list(row["source"].get("grouped") or [])
     if dedupe_key and (dedupe_key == row["dedupe_key"] or dedupe_key in seen):
-        return True
+        return row["notification_id"]
     n = row["group_count"] + 1
     merged = {**row["source"], **source, "grouped": (seen + ([dedupe_key] if dedupe_key else []))[-GROUP_ITEMS:]}
     conn.execute(
@@ -147,4 +197,4 @@ def _add_to_group(
             row["notification_id"],
         ),
     )
-    return True
+    return row["notification_id"]

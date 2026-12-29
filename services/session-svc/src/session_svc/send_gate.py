@@ -15,7 +15,6 @@ from typing import Any
 from conclave_contracts import server_of_tool
 from conclave_labels import label_set_readable
 from conclave_policy import flow_allowed, viewer_permitted
-from conclave_service import new_id
 from fastapi import HTTPException
 
 from .claims import split_claims
@@ -255,8 +254,7 @@ def _problem(conn, kind: str, subject_id: str, sha: str) -> tuple[str, str] | No
         return "failed", check["error"] or "The check couldn't be finished. Try again."
     open_ = conn.execute(
         """select count(*)::int as n from content_claim c
-           where c.check_id = %s and c.verdict <> all(%s)
-             and not exists (select 1 from claim_acceptance a where a.check_id = c.check_id and a.n = c.n)""",
+           where c.check_id = %s and c.verdict <> all(%s) and c.accepted_at is null""",
         (check["check_id"], list(PASSING)),
     ).fetchone()["n"]
     if open_:
@@ -662,10 +660,11 @@ def accept_claim(conn, kind: str, subject_id: str, viewer: str, n: int, reason: 
         raise HTTPException(404, "unknown claim")
     if claim["verdict"] in PASSING:
         raise HTTPException(409, "this claim already passes")
+    # Once: whoever accepted it first stays on the record, and the database refuses any later change.
     conn.execute(
-        """insert into claim_acceptance (acceptance_id, check_id, n, accepted_by, reason) values (%s, %s, %s, %s, %s)
-           on conflict (check_id, n) do nothing""",
-        (new_id("acc"), check["check_id"], n, viewer, reason),
+        """update content_claim set accepted_by = %s, accepted_reason = %s, accepted_at = now()
+           where check_id = %s and n = %s and accepted_at is null""",
+        (viewer, reason, check["check_id"], n),
     )
     return gate_view(conn, kind, subject_id, viewer)
 

@@ -183,7 +183,7 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
                                 continue
                             st_role = st.get("role", "requester")
                             dp = conn.execute(
-                                "select active, is_service, is_compliance from principal where principal_id = %s",
+                                "select active, is_service from principal where principal_id = %s",
                                 (decider,),
                             ).fetchone()
                             if not dp or not dp.get("active", True) or dp.get("is_service"):
