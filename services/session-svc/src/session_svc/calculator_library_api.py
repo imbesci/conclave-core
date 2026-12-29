@@ -39,7 +39,7 @@ from .scenarios_api import (
     _serialize_scenario,
     _visible_versions,
 )
-from .stage_approval import CancelRequestIn, NotifyReminderIn, WorkflowBindIn, advance_stage_decision
+from .stage_approval import CancelRequestIn, NotifyReminderIn, advance_stage_decision
 from .uploads import _division_upload_labels
 from .viewer_access import room_scope
 
@@ -131,7 +131,6 @@ class PromotionDecisionIn(BaseModel):
 
 
 PromotionCancelIn = CancelRequestIn
-PromotionBindWorkflowIn = WorkflowBindIn
 PromotionNotifyIn = NotifyReminderIn
 
 
@@ -1763,14 +1762,12 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     raise HTTPException(409, str(exc)) from exc
                 return {
                     "applied": True,
-                    "needs_workflow": False,
                     "request": _enrich_promotion(conn, applied, viewer=body.actor, include_preview=True),
                 }
 
             lib.notify_promotion_stage_in_tx(conn, dict(row), reminder=False)
             return {
                 "applied": False,
-                "needs_workflow": True,
                 "request": _enrich_promotion(conn, dict(row), viewer=body.actor, include_preview=True),
             }
 
@@ -2021,24 +2018,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             out.pop("test_cases_snapshot", None)
             return out
 
-    @router.post("/v1/internal/calculator-promotions/{request_id}/bind-workflow")
-    def internal_bind_workflow(
-        request_id: str, body: PromotionBindWorkflowIn, _=AgentsOrCoreCaller
-    ) -> dict[str, Any]:
-        with db.tx() as conn:
-            row = conn.execute(
-                """
-                update calculator_promotion_request
-                set workflow_id = %s, updated_at = now()
-                where request_id = %s
-                returning request_id, workflow_id
-                """,
-                (body.workflow_id, request_id),
-            ).fetchone()
-            if not row:
-                raise HTTPException(404, "promotion request not found")
-            return dict(row)
-
     @router.post("/v1/internal/calculator-promotions/{request_id}/notify")
     def internal_notify_stage(
         request_id: str, body: PromotionNotifyIn, _=AgentsOrCoreCaller
@@ -2063,9 +2042,30 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             stages = row.get("stages") or []
             actor = (stages[-1].get("decided_by") if stages else None) or row["requested_by"]
             try:
-                applied = lib.apply_calculator_promotion_in_tx(conn, dict(row), actor=actor)
+                with conn.transaction():
+                    applied = lib.apply_calculator_promotion_in_tx(conn, dict(row), actor=actor)
             except ValueError as exc:
-                raise HTTPException(409, str(exc)) from exc
+                if row["status"] != "approved":
+                    raise HTTPException(409, str(exc)) from exc
+                # It can never be published any more, so it ends here and the person who asked hears why.
+                applied = conn.execute(
+                    """update calculator_promotion_request
+                       set status = 'cancelled', document_snapshot = null, test_cases_snapshot = null,
+                           decision_reason = %s, updated_at = now()
+                       where request_id = %s returning *""",
+                    (str(exc)[:500], request_id),
+                ).fetchone()
+                notify(
+                    conn,
+                    [row["requested_by"]],
+                    kind="approval.decided",
+                    severity="info",
+                    title=f"Calculator could not be published: {row['title']}",
+                    body=f"It was approved, but {exc}.",
+                    link="/scenarios",
+                    dedupe_key=f"calc_promo_dec:{request_id}:cancelled",
+                    source={"calculator_promotion_id": request_id},
+                )
             out = dict(applied)
             out.pop("document_snapshot", None)
             out.pop("test_cases_snapshot", None)

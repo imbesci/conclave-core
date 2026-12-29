@@ -678,7 +678,7 @@ def test_hidden_column_edits_do_not_change_columns_key_or_since_poll_and_future_
     assert unbounded[0]["cells"][col_pub]["text"] == "Epoch 2 answer"
 
 
-def test_feed_waiting_does_not_overwrite_newly_completed_run_and_advances_truly_stuck_runs(cf, world, room):
+def test_tending_a_grid_does_not_overwrite_newly_completed_run_and_advances_truly_stuck_runs(cf, world, room):
     from session_svc import grid_runs
 
     s, ann = cf.s, world["ann"]
@@ -702,11 +702,11 @@ def test_feed_waiting_does_not_overwrite_newly_completed_run_and_advances_truly_
 
     grid_runs.lock_grid = _delayed_lock
     try:
-        def _run_feed():
+        def _tend():
             with cf.tx() as c:
-                grid_runs.feed_waiting(c)
+                grid_runs.tend_grid(c, grid)
 
-        t = threading.Thread(target=_run_feed)
+        t = threading.Thread(target=_tend)
         t.start()
         assert selected.wait(timeout=5)
         cf.sql("update grid_run set state = 'done', finished_at = now() where run_id = %s", run_id)
@@ -729,7 +729,7 @@ def test_feed_waiting_does_not_overwrite_newly_completed_run_and_advances_truly_
                values (%s, %s, %s, %s, %s, %s, %s, 'started', null, '{9}')""",
             (stuck_id, grid, f"bat_{uuid.uuid4().hex[:8]}", row_id, room, [col_id], ann),
         )
-        grid_runs.feed_waiting(conn)
+        assert grid_runs.tend_grid(conn, grid) == 60  # the next run has started
         st = conn.execute("select state from grid_run where run_id = %s", (stuck_id,)).fetchone()["state"]
         after_ts = conn.execute("select updated_at from grid where grid_id = %s", (grid,)).fetchone()["updated_at"]
     assert st == "failed" and after_ts > before_ts

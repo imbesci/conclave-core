@@ -224,8 +224,7 @@ def test_layer3_promotion_workflow_snapshot_immutability_sod_and_private_room_in
         assert all(x["request_id"] != req_id for x in s.get("/v1/inbox", params={"principal_id": P + who}).json()["calculator_promotions"])
         assert _decide(s, req_id, who).status_code == 403
 
-    # Bind workflow + notify internal callbacks work
-    assert s.post(f"/v1/internal/calculator-promotions/{req_id}/bind-workflow", json={"workflow_id": f"conclave-calc-promo-{req_id}"}).status_code == 200
+    # Temporal asks core to remind people
     assert s.post(f"/v1/internal/calculator-promotions/{req_id}/notify", json={"reminder": False}).status_code == 200
 
     # Divadmin approves -> publishes immutable v2 snapshot (carry=20%, NOT v3 carry=30%)!

@@ -43,6 +43,7 @@ from .evidence import Source, TableRowContext, match_quote, run_sources, source_
 from .helpers import LEFT_BY_UNFINISHED_CHILD
 from .jobs import periodic
 from .launches import Outcome, cancel_runs, enqueue_run, on_result
+from .supervised import supervise
 
 log = logging.getLogger("conclave.verification")
 
@@ -57,6 +58,7 @@ QUEUED_MINUTES = 20
 MAX_CHECK_MINUTES = 30
 MAX_INLINE_CHECKS_PER_TICK = 15
 _BATCH_FAILED_NOTE = "This verification batch stopped before finishing. Try again."
+_TOO_LONG = "The check took too long and was stopped. Try again."
 
 
 def has_failed_batches(conn, check_id: str) -> bool:
@@ -308,108 +310,108 @@ def _run_queued(conn) -> int:
         except Exception:
             log.exception("check %s failed", row["check_id"])
             _fail(conn, row["check_id"], "Something went wrong while checking. Try again.")
-    # 1. Per-launch timeouts (M2): time out each active batch launch independently using AGENT_MINUTES once claimed
-    # or QUEUED_MINUTES while still unclaimed, skipping launches whose task already finished (waiting on handler retry).
-    late_launches = conn.execute(
-        """select l.launch_id, l.purpose_ref as check_id, l.task_id, l.spec
-           from agent_launch l
-           join content_check c on c.check_id = l.purpose_ref
-           where l.purpose = %s
-             and l.status in ('queued', 'claimed', 'started')
-             and c.status = 'checking' and c.current
-             and (l.task_id is null or exists (select 1 from task t where t.task_id = l.task_id and t.status = 'running'))
-             and (
-               (l.claimed_at is not null and l.claimed_at < now() - make_interval(mins => %s))
-               or (l.claimed_at is null and l.created_at < now() - make_interval(mins => %s))
-             )
-           limit 40 for update of l skip locked""",
-        (PURPOSE, AGENT_MINUTES, QUEUED_MINUTES),
-    ).fetchall()
-    for lrow in late_launches:
-        if lrow["task_id"]:
-            trow = conn.execute(
-                "select status from task where task_id = %s for update",
-                (lrow["task_id"],),
-            ).fetchone()
-            if trow and trow["status"] != "running":
-                continue
-        conn.execute(
-            "update agent_launch set status = 'cancelled', error = 'timed out' where launch_id = %s",
-            (lrow["launch_id"],),
-        )
-        if lrow["task_id"]:
-            conn.execute(
-                "update task set status = 'cancelled', ended_at = now() where status = 'running' and root_task_id = %s",
-                (lrow["task_id"],),
-            )
-        check = conn.execute(
-            "select * from content_check where check_id = %s for update",
-            (lrow["check_id"],),
-        ).fetchone()
-        if not check or not check["current"] or check["status"] != "checking":
-            continue
-        spec = lrow["spec"] if isinstance(lrow["spec"], dict) else {}
-        raw_owned = spec.get("claim_ns")
-        owned_ns = {int(x) for x in raw_owned if isinstance(x, int)} if isinstance(raw_owned, list) and raw_owned else None
-        batch_count = int(spec.get("batch_count") or 1)
-        if owned_ns and batch_count > 1:
-            failed_finding = Finding("unchecked", "agent", note=_BATCH_FAILED_NOTE)
-            for n in sorted(owned_ns):
-                conn.execute(
-                    """update content_claim set verdict = %s, method = %s, evidence = %s, calculations = %s, note = %s
-                       where check_id = %s and n = %s and method is null""",
-                    (*_columns(failed_finding), check["check_id"], n),
-                )
-            still_waiting = conn.execute(
-                "select 1 from content_claim where check_id = %s and method is null limit 1",
-                (check["check_id"],),
-            ).fetchone()
-            if not still_waiting:
-                any_agent_answered = conn.execute(
-                    "select 1 from content_claim where check_id = %s and method = 'agent' and note <> %s limit 1",
-                    (check["check_id"], _BATCH_FAILED_NOTE),
-                ).fetchone()
-                if any_agent_answered:
-                    _finish(conn, check["check_id"])
-                else:
-                    _fail(conn, check["check_id"], "The check took too long and was stopped. Try again.")
-        else:
-            cancel_runs(conn, purpose_ref=check["check_id"])
-            _fail(conn, check["check_id"], "The check took too long and was stopped. Try again.")
-
-    # 2. Absolute lifetime cap (L1) & orphan cleanup: no check can stay 'checking' indefinitely via reclaim loops.
-    expired_checks = conn.execute(
-        """select check_id from content_check c where status = 'checking' and current
-             and (
-               c.created_at < now() - make_interval(mins => %s)
-               or (
-                 c.created_at < now() - make_interval(mins => %s)
-                 and not exists (
-                   select 1 from agent_launch l
-                   where l.purpose = %s and l.purpose_ref = c.check_id and l.status in ('queued', 'claimed', 'started')
-                 )
-               )
-             )
-           limit 20 for update skip locked""",
-        (MAX_CHECK_MINUTES, QUEUED_MINUTES, PURPOSE),
-    ).fetchall()
-    for row in expired_checks:
-        cancel_runs(conn, purpose_ref=row["check_id"])
-        any_agent_answered = conn.execute(
-            "select 1 from content_claim where check_id = %s and method = 'agent' and note <> %s limit 1",
-            (row["check_id"], _BATCH_FAILED_NOTE),
-        ).fetchone()
-        if any_agent_answered:
-            failed_finding = Finding("unchecked", "agent", note=_BATCH_FAILED_NOTE)
-            conn.execute(
-                """update content_claim set verdict = %s, method = %s, evidence = %s, calculations = %s, note = %s
-                   where check_id = %s and method is null""",
-                (*_columns(failed_finding), row["check_id"]),
-            )
-            _finish(conn, row["check_id"])
-        else:
-            _fail(conn, row["check_id"], "The check took too long and was stopped. Try again.")
     return len(rows)
+
+
+def _open_checks(conn) -> list[dict]:
+    return conn.execute(
+        "select check_id as id, '' as rev from content_check where status = 'checking' and current order by created_at"
+    ).fetchall()
+
+
+def tend_check(conn, check_id: str) -> float | None:
+    """End the batches of this check that ran out of time, or the check itself. The rest is decided without them."""
+    # Batches first: each has its own time, so one that hangs doesn't take the others with it. A batch whose task has
+    # ended is left alone, because its result is on the way.
+    late = conn.execute(
+        """select l.launch_id, l.task_id, l.spec from agent_launch l
+           where l.purpose = %s and l.purpose_ref = %s and l.status in ('queued', 'claimed', 'started')
+             and (l.task_id is null or exists (select 1 from task t where t.task_id = l.task_id and t.status = 'running'))
+             and (l.claimed_at < now() - make_interval(mins => %s)
+                  or (l.claimed_at is null and l.created_at < now() - make_interval(mins => %s)))
+           order by l.created_at for update of l skip locked""",
+        (PURPOSE, check_id, AGENT_MINUTES, QUEUED_MINUTES),
+    ).fetchall()
+    for launch in late:
+        _end_late_batch(conn, check_id, launch)
+
+    check = conn.execute(
+        """select *, created_at < now() - make_interval(mins => %s) as too_old,
+                  extract(epoch from created_at + make_interval(mins => %s) - now())::float as left_to_queue
+           from content_check where check_id = %s for update""",
+        (MAX_CHECK_MINUTES, QUEUED_MINUTES, check_id),
+    ).fetchone()
+    if not check or not check["current"] or check["status"] != "checking":
+        return None
+    batches = conn.execute(
+        """select extract(epoch from claimed_at + make_interval(mins => %s) - now())::float as left_to_work
+           from agent_launch where purpose = %s and purpose_ref = %s and status in ('queued', 'claimed', 'started')""",
+        (AGENT_MINUTES, PURPOSE, check_id),
+    ).fetchall()
+    if check["too_old"] or (not batches and check["left_to_queue"] <= 0):
+        cancel_runs(conn, purpose_ref=check_id)
+        _give_up(conn, check_id)
+        return None
+    # At least every minute: a batch that waits for its turn may be claimed at any moment, and its time starts then.
+    return min([60.0, *(b["left_to_work"] for b in batches if (b["left_to_work"] or 0) > 0)])
+
+
+supervise("check", open=_open_checks, tend=tend_check)
+
+
+def _end_late_batch(conn, check_id: str, launch: dict) -> None:
+    if launch["task_id"]:
+        task = conn.execute("select status from task where task_id = %s for update", (launch["task_id"],)).fetchone()
+        if task and task["status"] != "running":
+            return
+    conn.execute(
+        "update agent_launch set status = 'cancelled', error = 'timed out' where launch_id = %s", (launch["launch_id"],)
+    )
+    if launch["task_id"]:
+        conn.execute(
+            "update task set status = 'cancelled', ended_at = now() where status = 'running' and root_task_id = %s",
+            (launch["task_id"],),
+        )
+    check = conn.execute("select * from content_check where check_id = %s for update", (check_id,)).fetchone()
+    if not check or not check["current"] or check["status"] != "checking":
+        return
+    spec = launch["spec"] if isinstance(launch["spec"], dict) else {}
+    owned = [n for n in spec.get("claim_ns") or [] if isinstance(n, int)]
+    if owned and int(spec.get("batch_count") or 1) > 1:
+        _leave_unchecked(conn, check_id, owned)
+        if not _claims_waiting(conn, check_id):
+            _give_up(conn, check_id)
+    else:
+        cancel_runs(conn, purpose_ref=check_id)
+        _fail(conn, check_id, _TOO_LONG)
+
+
+def _leave_unchecked(conn, check_id: str, only: Iterable[int] | None = None) -> None:
+    """Say of claims that still wait that their batch stopped: of these, or of all."""
+    conn.execute(
+        """update content_claim set verdict = %s, method = %s, evidence = %s, calculations = %s, note = %s
+           where check_id = %s and method is null and (%s::int[] is null or n = any(%s::int[]))""",
+        (*_columns(Finding("unchecked", "agent", note=_BATCH_FAILED_NOTE)), check_id, *([None if only is None else sorted(only)] * 2)),
+    )
+
+
+def _claims_waiting(conn, check_id: str) -> bool:
+    return bool(
+        conn.execute("select 1 from content_claim where check_id = %s and method is null limit 1", (check_id,)).fetchone()
+    )
+
+
+def _give_up(conn, check_id: str, why: str = _TOO_LONG) -> None:
+    """End a check that won't get its last answers: with what the other batches found, or as failed if none did."""
+    answered = conn.execute(
+        "select 1 from content_claim where check_id = %s and method = 'agent' and note <> %s limit 1",
+        (check_id, _BATCH_FAILED_NOTE),
+    ).fetchone()
+    if answered:
+        _leave_unchecked(conn, check_id)
+        _finish(conn, check_id)
+    else:
+        _fail(conn, check_id, why)
 
 
 def _fail(conn, check_id: str, why: str) -> None:
@@ -824,27 +826,9 @@ def _agent_done(conn, o: Outcome) -> None:
     if o.status != "done":
         log.warning("checker run for %s ended %s: %s", check["check_id"], o.status, o.error)
         if owned_ns and batch_count > 1:
-            failed_finding = Finding("unchecked", "agent", note=_BATCH_FAILED_NOTE)
-            for n in sorted(owned_ns):
-                conn.execute(
-                    """update content_claim set verdict = %s, method = %s, evidence = %s, calculations = %s, note = %s
-                       where check_id = %s and n = %s and method is null""",
-                    (*_columns(failed_finding), check["check_id"], n),
-                )
-            still_waiting = conn.execute(
-                "select 1 from content_claim where check_id = %s and method is null limit 1",
-                (check["check_id"],),
-            ).fetchone()
-            if still_waiting:
-                return
-            any_agent_answered = conn.execute(
-                "select 1 from content_claim where check_id = %s and method = 'agent' and note <> %s limit 1",
-                (check["check_id"], _BATCH_FAILED_NOTE),
-            ).fetchone()
-            if any_agent_answered:
-                _finish(conn, check["check_id"])
-            else:
-                _fail(conn, check["check_id"], "The check stopped before it finished. Try again.")
+            _leave_unchecked(conn, check["check_id"], owned_ns)
+            if not _claims_waiting(conn, check["check_id"]):
+                _give_up(conn, check["check_id"], "The check stopped before it finished. Try again.")
             return
         cancel_runs(conn, purpose_ref=check["check_id"])
         _fail(conn, check["check_id"], "The check stopped before it finished. Try again.")

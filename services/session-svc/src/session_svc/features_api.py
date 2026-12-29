@@ -31,7 +31,7 @@ from .features import (
 )
 from .notify import notify
 from .permissions import can, can_any, require_permission
-from .stage_approval import CancelRequestIn, NotifyReminderIn, WorkflowBindIn, advance_stage_decision
+from .stage_approval import CancelRequestIn, NotifyReminderIn, advance_stage_decision
 
 RequestStatus = Literal["pending", "approved", "scheduled", "applied", "declined", "expired", "cancelled"]
 
@@ -86,7 +86,6 @@ class FeatureDecisionIn(BaseModel):
     reason: str = Field(default="", max_length=1000)
 
 
-FeatureWorkflowBindIn = WorkflowBindIn
 FeatureNotifyIn = NotifyReminderIn
 FeatureCancelIn = CancelRequestIn
 
@@ -465,7 +464,7 @@ def build_features_router(db: Database) -> APIRouter:
                 ),
             ).fetchone()
             notify_feature_stage_in_tx(conn, req_row, flag)
-            return {"applied": False, "needs_workflow": True, "request": req_row}
+            return {"applied": False, "request": req_row}
 
     # ------------------------------------------------------------ change requests & Temporal lifecycle
 
@@ -658,7 +657,6 @@ def build_features_router(db: Database) -> APIRouter:
                     raise HTTPException(409, str(exc)) from exc
                 return {
                     "applied": True,
-                    "needs_workflow": expires_at is not None,
                     "request": _enrich_request(conn, row, {flag["feature_key"]: flag}, body.actor),
                 }
 
@@ -667,25 +665,8 @@ def build_features_router(db: Database) -> APIRouter:
 
             return {
                 "applied": False,
-                "needs_workflow": True,
                 "request": _enrich_request(conn, row, {flag["feature_key"]: flag}, body.actor),
             }
-
-    @router.post("/v1/feature-requests/{request_id}/workflow")
-    def bind_feature_workflow(request_id: str, body: FeatureWorkflowBindIn, _=ServiceCaller) -> dict:
-        with db.tx() as conn:
-            row = conn.execute(
-                """
-                update feature_change_request
-                set workflow_id = %s, updated_at = now()
-                where request_id = %s
-                returning *
-                """,
-                (body.workflow_id, request_id),
-            ).fetchone()
-            if not row:
-                raise HTTPException(404, "unknown feature request")
-            return row
 
     @router.post("/v1/feature-requests/{request_id}/decide")
     def decide_feature_request(request_id: str, body: FeatureDecisionIn, _=EdgeOrCoreCaller) -> dict:
@@ -815,9 +796,28 @@ def build_features_router(db: Database) -> APIRouter:
             stages = row.get("stages") or []
             last_decider = (stages[-1].get("decided_by") if stages else None) or row["requested_by"]
             try:
-                updated = apply_feature_change_in_tx(conn, row, actor=last_decider)
+                with conn.transaction():
+                    updated = apply_feature_change_in_tx(conn, row, actor=last_decider)
             except ValueError as exc:
-                raise HTTPException(409, str(exc)) from exc
+                # It can never be applied any more, so it ends here and the person who asked hears why.
+                updated = conn.execute(
+                    """update feature_change_request set status = 'cancelled', decision_reason = %s, updated_at = now()
+                       where request_id = %s returning *""",
+                    (str(exc)[:500], request_id),
+                ).fetchone()
+                name = flag["display_name"] if flag else row["feature_key"]
+                notify(
+                    conn,
+                    [row["requested_by"]],
+                    kind="approval.decided",
+                    severity="info",
+                    title=f"Feature change could not be applied: {name}",
+                    body=f"It was approved, but {exc}.",
+                    link="/admin/features",
+                    dedupe_key=f"feat_dec:{request_id}:cancelled",
+                    source={"feature_request_id": request_id, "feature_key": row["feature_key"]},
+                )
+                return updated
             if flag:
                 notify(
                     conn,

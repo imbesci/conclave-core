@@ -177,6 +177,14 @@ def test_scheduled_brief_uses_readonly_service_principal_and_diffs_runs(apps, sc
 
     # Enable schedule -> trigger #1 (baseline) runs as read-only per-space svc:space:sch_credit-div!
     s.patch(f"/v1/playbooks/{pb_id}/schedule", json={"actor": "sch_admin", "schedule_enabled": True}).raise_for_status()
+    # A full room is a reason to come back, not to leave out this brief: the same key works once there is a place.
+    fired = {"trigger_kind": "scheduled", "idempotency_key": "wf-idem-1"}
+    s.patch("/v1/divisions/sch_credit", json={"actor": "sch_admin", "max_concurrent_tasks_per_room": 1}).raise_for_status()
+    other = s.post("/v1/tasks", json={"space_id": "sch_credit-div", "requested_by": "sch_member", "agent_role": "lead"}).json()["task_id"]
+    full = s.post(f"/v1/playbooks/{pb_id}/trigger", json=fired).json()
+    assert (full["skipped"], full["busy"]) == (True, True) and "busy" not in skipped
+    s.post(f"/v1/tasks/{other}/status", json={"status": "cancelled"}).raise_for_status()
+    s.patch("/v1/divisions/sch_credit", json={"actor": "sch_admin", "max_concurrent_tasks_per_room": 3}).raise_for_status()
     tr1 = s.post(
         f"/v1/playbooks/{pb_id}/trigger",
         json={"trigger_kind": "scheduled", "idempotency_key": "wf-idem-1"},

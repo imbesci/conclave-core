@@ -563,7 +563,8 @@ def build_scheduler_router(db: Database, create_task_fn, post_task_message_fn) -
                     (target_space_id,),
                 ).fetchone()["n"]
                 if active_n >= cap:
-                    return {"skipped": True, "reason": f"room concurrency limit ({cap}) reached"}
+                    # "busy" asks the workflow to come back: there is no place now, but there will be.
+                    return {"skipped": True, "busy": True, "reason": f"room concurrency limit ({cap}) reached"}
                 requester = ensure_scheduler_principal(
                     conn, target_space_id, space.get("division_id"), space.get("barriers")
                 )

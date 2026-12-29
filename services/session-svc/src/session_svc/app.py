@@ -60,6 +60,7 @@ from .search_api import build_search_router
 from .skills import build_skills_router
 from .spaces_api import build_spaces_router
 from .spend import build_spend_router
+from .supervised import build_supervised_router
 from .tasks_api import _create_task_in_tx, _post_task_message_in_tx, build_tasks_router
 from .uploads import build_uploads_router
 from .verification_api import build_verification_router
@@ -114,6 +115,7 @@ app.include_router(build_event_bus_router(db))
 app.include_router(build_workflows_router(db))
 app.include_router(build_digest_router(db))
 app.include_router(build_launches_router(db, _create_task_in_tx))
+app.include_router(build_supervised_router(db))
 app.include_router(build_grids_router(db))
 app.include_router(build_verification_router(db))
 app.include_router(build_search_router(db))

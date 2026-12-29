@@ -33,7 +33,6 @@ from . import scenario_templates as starter_templates
 from . import scenario_words as words
 from .compliance import expire_wall_crossings, has_active_wall_crossing
 from .features import is_feature_enabled
-from .jobs import periodic
 from .notify import notify
 from .permissions import can, permission_scopes
 from .stage_approval import (
@@ -42,6 +41,7 @@ from .stage_approval import (
     resolve_target_principals,
     validate_target_list,
 )
+from .supervised import supervise
 from .viewer_access import require_active_principal
 
 log = logging.getLogger(__name__)
@@ -1238,86 +1238,11 @@ def require_user_authoring_enabled(conn, principal_id: str, space_id: str | None
         raise HTTPException(403, "User-created calculators are disabled by feature flag policy.")
 
 
-@periodic("calculator-promotions-sweep", seconds=15)
-def sweep_calculator_promotions(conn) -> dict[str, int]:
-    """Core backstop for overdue pending promotions and approved-but-not-yet-applied promotions."""
-    expired = 0
-    applied = 0
-
-    # M10 + H2: Filter overdue pending rows directly in SQL (no snapshot loading) and redact snapshots on expiry.
-    overdue_rows = conn.execute(
-        """
-        select request_id, requested_by, title
-        from calculator_promotion_request
-        where status = 'pending'
-          and created_at + make_interval(hours => greatest(coalesce(ttl_hours, 168), 1)) <= now()
-        for update skip locked
-        limit 200
-        """
+def _open_promotions(conn) -> list[dict]:
+    return conn.execute(
+        """select request_id as id, status || ':' || current_stage as rev from calculator_promotion_request
+           where status in ('pending', 'approved') order by created_at"""
     ).fetchall()
-    for req in overdue_rows:
-        try:
-            with conn.transaction():
-                conn.execute(
-                    """
-                    update calculator_promotion_request
-                    set status = 'expired',
-                        document_snapshot = null,
-                        test_cases_snapshot = null,
-                        decision_reason = 'Approval window expired',
-                        updated_at = now()
-                    where request_id = %s and status = 'pending'
-                    """,
-                    (req["request_id"],),
-                )
-                notify(
-                    conn,
-                    [req["requested_by"]],
-                    kind="approval.decided",
-                    severity="info",
-                    title=f"Calculator promotion expired: {req['title']}",
-                    body="The approval window expired before all stages were decided.",
-                    link="/scenarios",
-                    dedupe_key=f"calc_promo_dec:{req['request_id']}:expired",
-                    source={"calculator_promotion_id": req["request_id"]},
-                )
-                expired += 1
-        except Exception:
-            log.warning("calculator promotion expiry sweep failed for %s", req["request_id"], exc_info=True)
 
-    approved_rows = conn.execute(
-        """
-        select request_id, requested_by, stages
-        from calculator_promotion_request
-        where status = 'approved'
-        for update skip locked
-        limit 50
-        """
-    ).fetchall()
-    for req in approved_rows:
-        stages = req.get("stages") or []
-        actor = (stages[-1].get("decided_by") if stages else None) or req["requested_by"]
-        try:
-            with conn.transaction():
-                apply_calculator_promotion_in_tx(conn, dict(req), actor=actor)
-                applied += 1
-        except Exception as exc:  # noqa: BLE001
-            log.warning("calculator promotion apply sweep failed for %s: %s", req["request_id"], exc)
-            try:
-                with conn.transaction():
-                    conn.execute(
-                        """
-                        update calculator_promotion_request
-                        set status = 'cancelled',
-                            document_snapshot = null,
-                            test_cases_snapshot = null,
-                            decision_reason = %s,
-                            updated_at = now()
-                        where request_id = %s and status = 'approved'
-                        """,
-                        (str(exc)[:500], req["request_id"]),
-                    )
-            except Exception:
-                log.warning("failed to cancel poison promotion row %s", req["request_id"], exc_info=True)
 
-    return {"expired": expired, "applied": applied}
+supervise("calculator", open=_open_promotions)

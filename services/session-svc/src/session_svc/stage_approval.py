@@ -20,10 +20,6 @@ from .permissions import BY_ID as PERMISSION_BY_ID
 from .permissions import can
 
 
-class WorkflowBindIn(BaseModel):
-    workflow_id: str = Field(min_length=1, max_length=200)
-
-
 class NotifyReminderIn(BaseModel):
     reminder: bool = False
 

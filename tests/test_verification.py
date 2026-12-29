@@ -45,6 +45,11 @@ class Verify:
         for j in jobs:
             run_job(self.db, j)
 
+    def tend(self, mid):
+        """What Temporal asks for while the check of this answer is open. Returns the seconds until it asks again."""
+        (row,) = self.sql("select check_id from content_check where subject_id = %s and current", mid)
+        return ok(self.s.post(f"/v1/supervised/check/{row['check_id']}/tend"))["again_in"]
+
     def set_mode(self, room, who, mode):
         return self.s.put(f"/v1/spaces/{room}/verification-setting", json={"principal_id": who, "mode": mode})
 
@@ -455,7 +460,7 @@ def test_an_agent_that_never_starts_fails_the_check_in_the_end(v, world):
     mid = v.answer(v.room(world["ada"]), world["ada"], MIXED)
     v.check(mid, world["ada"])
     v.sql("update content_check set created_at = now() - interval '1 hour' where subject_id = %s", mid)
-    v.run("verify-run")
+    assert v.tend(mid) is None
     assert "too long" in v.state(mid, world["ada"]).json()["error"] and v.claim() == []
 
 
@@ -951,7 +956,7 @@ def test_audit_regressions_c5_batch_ownership_and_partial_batch_failure(v, world
         "update content_check set created_at = now() - interval '7 minutes' where subject_kind = 'message' and subject_id = %s and current",
         q_mid,
     )
-    v.run("verify-run")
+    assert v.tend(q_mid) == 60
     assert v.state(q_mid, world["ada"]).json()["status"] == "checking"
     for c in v.s.post("/v1/launches/claim", json={"limit": 20}).json():
         v.s.post(f"/v1/tasks/{c['task_id']}/result", json={"result": {"claims": []}})
@@ -981,7 +986,7 @@ def test_audit_regressions_c5_batch_ownership_and_partial_batch_failure(v, world
         "update agent_launch set created_at = now() - interval '7 minutes' where purpose_ref = (select check_id from content_check where subject_id = %s and current) and claimed_at is null",
         p_mid,
     )
-    v.run("verify-run")
+    assert v.tend(p_mid) == 60
     still_checking = v.state(p_mid, world["ada"]).json()
     assert still_checking["status"] == "checking"
     # Now age the unclaimed sibling past QUEUED_MINUTES=20 -> only sibling times out, batch 1 answers survive!
@@ -989,7 +994,7 @@ def test_audit_regressions_c5_batch_ownership_and_partial_batch_failure(v, world
         "update agent_launch set created_at = now() - interval '25 minutes' where purpose_ref = (select check_id from content_check where subject_id = %s and current) and claimed_at is null",
         p_mid,
     )
-    v.run("verify-run")
+    assert v.tend(p_mid) is None
     partial_done = v.state(p_mid, world["ada"]).json()
     assert partial_done["status"] == "done"
     assert partial_done["can_check"] is True
@@ -1007,7 +1012,7 @@ def test_audit_regressions_c5_batch_ownership_and_partial_batch_failure(v, world
         "update content_check set created_at = now() - interval '35 minutes' where subject_kind = 'message' and subject_id = %s and current",
         old_mid,
     )
-    v.run("verify-run")
+    assert v.tend(old_mid) is None
     assert v.state(old_mid, world["ada"]).json()["status"] == "failed"
     for c in v.s.post("/v1/launches/claim", json={"limit": 20}).json():
         v.s.post(f"/v1/tasks/{c['task_id']}/result", json={"result": {"claims": []}})

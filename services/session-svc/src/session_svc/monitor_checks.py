@@ -26,6 +26,7 @@ from .monitor_schedule import next_check
 from .monitor_store import applies, first_values, last_values, newest_member_epoch, owner_gone, reading_floor
 from .notify import notify
 from .stored_files import can_save_to_room
+from .supervised import supervise
 
 BURST = timedelta(minutes=3)
 BACKOFF = (timedelta(minutes=15), timedelta(hours=1), timedelta(hours=4), timedelta(hours=24))
@@ -765,7 +766,6 @@ def _tick(conn) -> int:
     if not is_firm_feature_enabled(conn, "automations.monitors"):
         return 0
     _pause_orphans(conn)
-    _recover_stuck(conn)
     started = 0
     for m in conn.execute(
         """select m.* from monitor m
@@ -807,24 +807,35 @@ def _pause_orphans(conn) -> None:
             pause(conn, m, "The conversation is archived.", tell=False)
 
 
-def _recover_stuck(conn) -> None:
+def _open_checks(conn) -> list[dict]:
+    return conn.execute("select check_id as id, '' as rev from monitor_check where status = 'running'").fetchall()
+
+
+def tend_check(conn, check_id: str) -> float | None:
     """A check whose run ended without telling us, or never ends, counts as failed instead of blocking the next one."""
-    for c in conn.execute(
-        """select c.*, t.epoch as run_epoch from monitor_check c
-           left join agent_launch l using (launch_id) left join task t on t.task_id = l.task_id
-           where c.status = 'running' and (
-             c.created_at < now() - %s
-             or (c.created_at < now() - interval '10 minutes'
-                 and (l.launch_id is null or l.status in ('failed', 'cancelled')
-                      or (t.status <> 'running' and t.ended_at < now() - interval '5 minutes'))))
-           limit 20""",
-        (STUCK_AFTER,),
-    ).fetchall():
-        cancel_runs(conn, purpose_ref=c["check_id"])
-        _on_check(
-            conn,
-            Outcome(
-                purpose="monitor.check", purpose_ref=c["check_id"], status="failed", space_id=c["space_id"],
-                requested_by="", error="the run stopped responding", epoch=c["run_epoch"],
-            ),
-        )
+    c = conn.execute(
+        """select c.*, t.epoch as run_epoch,
+                  c.created_at < now() - %s
+                  or (c.created_at < now() - interval '10 minutes'
+                      and (l.launch_id is null or l.status in ('failed', 'cancelled')
+                           or (t.status <> 'running' and t.ended_at < now() - interval '5 minutes'))) as stuck
+           from monitor_check c left join agent_launch l using (launch_id) left join task t on t.task_id = l.task_id
+           where c.check_id = %s and c.status = 'running'""",
+        (STUCK_AFTER, check_id),
+    ).fetchone()
+    if not c:
+        return None
+    if not c["stuck"]:
+        return 60
+    cancel_runs(conn, purpose_ref=check_id)
+    _on_check(
+        conn,
+        Outcome(
+            purpose="monitor.check", purpose_ref=check_id, status="failed", space_id=c["space_id"],
+            requested_by="", error="the run stopped responding", epoch=c["run_epoch"],
+        ),
+    )  # fmt: skip
+    return None
+
+
+supervise("monitor", open=_open_checks, tend=tend_check)

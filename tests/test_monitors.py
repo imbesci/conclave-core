@@ -806,7 +806,9 @@ def test_a_watchlist_marks_each_breach_and_tells_people_once_for_all(w):
 def test_a_check_whose_run_vanished_does_not_block_the_next(w):
     m = _create(w, _room(w))
     w["f"].sql("update monitor_check set created_at = now() - interval '4 hours' where monitor_id = %s", m["monitor_id"])
-    _job("monitor-tick")
+    (row,) = w["f"].sql("select check_id from monitor_check where monitor_id = %s and status = 'running'", m["monitor_id"])
+    r = w["s"].post(f"/v1/supervised/monitor/{row['check_id']}/tend")
+    assert r.json() == {"again_in": None}
     d = _get(w, m["monitor_id"])
     assert d["checking"] is False and d["last_check"]["status"] == "failed"
     _check(w, m, 12.4, claim=False)

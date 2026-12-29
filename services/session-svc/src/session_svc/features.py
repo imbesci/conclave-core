@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 from conclave_service import new_id
@@ -34,6 +34,7 @@ from .stage_approval import (
 from .stage_approval import (
     resolve_target_principals as _stage_resolve_principals,
 )
+from .supervised import supervise
 
 log = logging.getLogger("conclave.features")
 
@@ -1083,75 +1084,25 @@ def notify_feature_stage_in_tx(
     )
 
 
-@periodic("feature-flags-sweep", seconds=15)
-def sweep_feature_flags(conn) -> dict[str, int]:
-    """Core backstop for scheduled rollouts, time-boxed auto-reverts, and expired rules/requests (M5)."""
-    applied = 0
-    reverted = 0
-    expired = 0
-    now = datetime.now(UTC)
-
-    # 1. Apply any due scheduled requests (backstop if Temporal workflow wasn't started or lagged).
-    due_sched = conn.execute(
-        """
-        select * from feature_change_request
-        where status = 'scheduled' and scheduled_for is not null and scheduled_for <= now()
-        for update skip locked
-        """
+def _open_requests(conn) -> list[dict]:
+    """Requests that still wait for a decision, for their start, or for the end of a time-boxed change."""
+    return conn.execute(
+        """select request_id as id, status || ':' || current_stage as rev from feature_change_request
+           where status in ('pending', 'approved', 'scheduled')
+              or (status = 'applied' and expires_at is not null and reverted_at is null)
+           order by created_at"""
     ).fetchall()
-    for req in due_sched:
-        try:
-            stages = req.get("stages") or []
-            actor = (stages[-1].get("decided_by") if stages else None) or req["requested_by"]
-            apply_feature_change_in_tx(conn, req, actor=actor)
-            applied += 1
-        except ValueError as exc:
-            conn.execute(
-                "update feature_change_request set status = 'cancelled', decision_reason = %s, updated_at = now() where request_id = %s",
-                (str(exc)[:500], req["request_id"]),
-            )
 
-    # 2. Revert any time-boxed applied requests whose expires_at elapsed.
-    due_reverts = conn.execute(
-        """
-        select * from feature_change_request
-        where status = 'applied' and expires_at is not null and expires_at <= now() and reverted_at is null
-        for update skip locked
-        """
-    ).fetchall()
-    for req in due_reverts:
-        revert_feature_change_in_tx(conn, req)
-        reverted += 1
 
-    # 3. Expire overdue pending requests whose approval TTL elapsed.
-    pending_rows = conn.execute(
-        """
-        select r.*, f.approval_policy
-        from feature_change_request r
-        join feature_flag f using (feature_key)
-        where r.status = 'pending'
-        for update of r skip locked
-        """
-    ).fetchall()
-    for req in pending_rows:
-        policy = req.get("approval_policy") or DEFAULT_APPROVAL_POLICY
-        ttl_h = int(policy.get("ttl_hours") or 168)
-        if req["created_at"] + timedelta(hours=ttl_h) <= now:
-            conn.execute(
-                """
-                update feature_change_request
-                set status = 'expired', decision_reason = 'Approval window expired', updated_at = now()
-                where request_id = %s
-                """,
-                (req["request_id"],),
-            )
-            expired += 1
+supervise("feature", open=_open_requests)
 
-    # 4. Prune naturally expired rules and broadcast a live features event so browsers update promptly.
+
+@periodic("feature-rules-prune", seconds=15)
+def prune_expired_rules(conn) -> int:
+    """Remove rules that ran out and tell open browsers. The rules stopped counting at that moment already."""
     pruned = conn.execute(
         "delete from feature_flag_rule where expires_at is not null and expires_at <= now() returning rule_id"
     ).fetchall()
     if pruned:
         publish_features_changed(conn)
-
-    return {"applied": applied, "reverted": reverted, "expired": expired, "pruned_rules": len(pruned)}
+    return len(pruned)

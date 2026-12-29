@@ -26,6 +26,7 @@ from .jobs import periodic
 from .launches import Outcome, cancel_runs, enqueue_run, on_result
 from .live import hub
 from .notify import notify
+from .supervised import supervise
 from .uploads import _room_file_min_epoch
 
 log = logging.getLogger("conclave.grids")
@@ -505,25 +506,38 @@ def cancel_after_commit(conn, db, run_ids: list[str]) -> None:
     after_commit(conn, cancel)
 
 
-@periodic("grid-feed", seconds=2)
-def feed_waiting(conn) -> int:
-    """Start runs whose file has just been read, and give up on runs whose task ended without telling anyone."""
+def _open_grids(conn) -> list[dict]:
+    return conn.execute("select distinct grid_id as id, '' as rev from grid_run where state = 'started'").fetchall()
+
+
+def tend_grid(conn, grid_id: str) -> float | None:
+    """Give up on runs of this grid whose task ended without telling anyone, so that the next ones can start."""
     stuck = conn.execute(
         """select g.* from grid_run g left join agent_launch l using (launch_id) left join task t on t.task_id = l.task_id
-           where g.state = 'started'
+           where g.grid_id = %(g)s and g.state = 'started'
              and (l.launch_id is null or (l.status in ('failed', 'cancelled') and l.created_at < now() - make_interval(secs => %(s)s))
                   or (t.status <> 'running' and t.ended_at < now() - make_interval(secs => %(s)s)))
-           order by g.created_at limit 20""",
-        {"s": STUCK_SECONDS},
+           order by g.created_at""",
+        {"g": grid_id, "s": STUCK_SECONDS},
     ).fetchall()
-    for run in stuck:
-        grid = lock_grid(conn, run["grid_id"])
-        if grid and _end_run(
-            conn, run, "failed", "The agent stopped before it finished this file.", from_states=("started",)
-        ):
-            feed(conn, grid["grid_id"])
-            _touch(conn, grid)
-            _tell_when_finished(conn, grid, run)
+    if stuck and (grid := lock_grid(conn, grid_id)):
+        for run in stuck:
+            if _end_run(conn, run, "failed", "The agent stopped before it finished this file.", from_states=("started",)):
+                feed(conn, grid_id)
+                _touch(conn, grid)
+                _tell_when_finished(conn, grid, run)
+    working = conn.execute(
+        "select 1 from grid_run where grid_id = %s and state = 'started' limit 1", (grid_id,)
+    ).fetchone()
+    return 60 if working else None
+
+
+supervise("grid", open=_open_grids, tend=tend_grid)
+
+
+@periodic("grid-feed", seconds=2)
+def feed_waiting(conn) -> int:
+    """Start runs whose file has just been read."""
     ready = conn.execute(
         """select distinct g.grid_id from grid_run g join grid_row r using (row_id) left join file_text f using (artifact_id)
            where g.state = 'waiting' and coalesce(f.state, 'ready') in ('ready', 'no_text', 'failed')
