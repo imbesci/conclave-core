@@ -529,7 +529,7 @@ def latest_version(conn, space: dict, mem: dict, series_id: str, mine: set[int])
     rows = conn.execute(
         """select a.*, coalesce(p.display_name, a.uploaded_by) as saved_by_name from artifact a
            left join principal p on p.principal_id = a.uploaded_by
-           where a.space_id = %s and a.series_id = %s and a.epoch >= %s order by a.version desc""",
+           where a.space_id = %s and a.series_id = %s and a.epoch >= %s and a.deleted_at is null order by a.version desc""",
         (space["space_id"], series_id, since),
     ).fetchall()
     return next(r for r in rows if label_set_readable(r["label_ids"], mine))
@@ -562,10 +562,10 @@ def refuse_if_newer(
     top = conn.execute(
         """select a.artifact_id, a.version, a.epoch, a.label_ids, t.root_task_id from artifact a
            left join task t on t.task_id = a.task_id
-           where a.series_id = %s order by a.version desc, a.created_at desc limit 1""",
+           where a.series_id = %s and a.deleted_at is null order by a.version desc, a.created_at desc limit 1""",
         (art["series_id"],),
     ).fetchone()
-    if top["version"] <= art["version"]:
+    if not top or top["version"] <= art["version"]:
         return
     in_reach = space["kind"] != "private" or min_ep <= top["epoch"] <= task["epoch"]
     if not in_reach or not label_set_readable(top["label_ids"], permitted):
@@ -620,7 +620,7 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 raise HTTPException(403, blocked_pol)
 
             art = conn.execute(
-                "select * from artifact where artifact_id = %s and space_id = %s",
+                "select * from artifact where artifact_id = %s and space_id = %s and deleted_at is null",
                 (artifact_id, space["space_id"]),
             ).fetchone()
             if not art:
@@ -706,7 +706,7 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
             parent: dict | None = None
             if body.parent_artifact_id:
                 parent = conn.execute(
-                    "select * from artifact where artifact_id = %s and space_id = %s",
+                    "select * from artifact where artifact_id = %s and space_id = %s and deleted_at is null",
                     (body.parent_artifact_id, space["space_id"]),
                 ).fetchone()
                 if not parent:
@@ -716,7 +716,7 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 parent = conn.execute(
                     """
                     select * from artifact
-                    where series_id = %s and space_id = %s
+                    where series_id = %s and space_id = %s and deleted_at is null
                     order by version desc, created_at desc
                     limit 1
                     """,
@@ -843,7 +843,7 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 raise HTTPException(403, blocked_pol)
 
             parent = conn.execute(
-                "select * from artifact where artifact_id = %s and space_id = %s",
+                "select * from artifact where artifact_id = %s and space_id = %s and deleted_at is null",
                 (artifact_id, space["space_id"]),
             ).fetchone()
             if not parent:
@@ -882,7 +882,7 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
         with db.tx() as conn:
             task, space, min_ep, permitted = active_task(conn, task_id)
             parent = conn.execute(
-                "select * from artifact where artifact_id = %s and space_id = %s",
+                "select * from artifact where artifact_id = %s and space_id = %s and deleted_at is null",
                 (artifact_id, space["space_id"]),
             ).fetchone()
             if not parent or parent.get("inline_content") is None:
@@ -1088,7 +1088,7 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                        mime_type, size_bytes, content_sha256, epoch, task_id, uploaded_by, page_count,
                        meta, label_ids, created_at
                 from artifact
-                where space_id = %s and series_id = %s and epoch >= %s
+                where space_id = %s and series_id = %s and epoch >= %s and deleted_at is null
                 order by version desc, created_at desc
                 """,
                 (space_id, art["series_id"], min_ep),

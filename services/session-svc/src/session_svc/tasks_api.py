@@ -345,7 +345,7 @@ def _create_task_in_tx(
                 continue
             seen_aids.add(aid)
             art = conn.execute(
-                "select * from artifact where artifact_id = %s and space_id = %s",
+                "select * from artifact where artifact_id = %s and space_id = %s and deleted_at is null",
                 (aid, space_id),
             ).fetchone()
             if not art:
@@ -785,7 +785,8 @@ def build_tasks_router(db: Database) -> APIRouter:
                 a
                 for a in conn.execute(
                     f"""select a.* from artifact a join task t on t.task_id = a.task_id
-                        where a.task_id = any(%s) and not {LEFT_BY_UNFINISHED_CHILD} order by a.created_at""",
+                        where a.task_id = any(%s) and a.deleted_at is null and not {LEFT_BY_UNFINISHED_CHILD}
+                        order by a.created_at""",
                     ([c["task_id"] for c in children],),
                 ).fetchall()
                 if label_set_readable(a["label_ids"], mine)

@@ -159,6 +159,7 @@ def build_room_files_router(db) -> APIRouter:
                        a.name, a.kind, a.label_ids, a.uploaded_by, {{rank}} as rank
                 from space_file_chunk c join artifact a on a.artifact_id = c.artifact_id
                 where c.space_id = %(space)s and c.epoch >= %(low)s and c.epoch <= %(high)s
+                  and a.deleted_at is null
                   and a.label_ids <@ %(permitted)s::int[]
                   {scenario_clause}
                   and (%(art)s::text is null or c.artifact_id = %(art)s) {{where}}
@@ -208,6 +209,7 @@ def build_room_files_router(db) -> APIRouter:
                         f"""
                         select 1 from artifact a
                         where a.artifact_id = %s and a.space_id = %s and a.epoch >= %s and a.epoch <= %s
+                          and a.deleted_at is null
                           and a.label_ids <@ %s::int[]
                           {scenario_clause}
                         """,
@@ -232,7 +234,7 @@ def build_room_files_router(db) -> APIRouter:
             art = conn.execute(
                 """
                 select * from artifact
-                where artifact_id = %s and space_id = %s and epoch >= %s and epoch <= %s
+                where artifact_id = %s and space_id = %s and epoch >= %s and epoch <= %s and deleted_at is null
                 """,
                 (body.artifact_id, space["space_id"], min_epoch, task["epoch"]),
             ).fetchone()
@@ -312,6 +314,7 @@ def build_room_files_router(db) -> APIRouter:
                        coalesce(f.state, 'ready') as text_state, coalesce(f.notice, '') as notice
                 from artifact a left join file_text f using (artifact_id)
                 where a.space_id = %(space)s and a.uploaded_by is not null and a.kind <> 'scenario'
+                  and a.deleted_at is null
                   and a.epoch >= %(low)s and a.epoch <= %(high)s
                   and a.label_ids <@ %(permitted)s::int[]
                   and (%(only)s::text is null or a.artifact_id = %(only)s)

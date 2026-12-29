@@ -576,7 +576,7 @@ def _visible_room_scenarios_for_task(
         """
         select artifact_id, series_id, version, title, epoch, label_ids, inline_content, meta, created_at
         from artifact
-        where space_id = %s and kind = %s and epoch >= %s and epoch <= %s
+        where space_id = %s and kind = %s and epoch >= %s and epoch <= %s and deleted_at is null
         order by series_id, version desc, created_at desc
         """,
         (space["space_id"], SCENARIO_KIND, min_ep, int(task["epoch"])),
@@ -2353,7 +2353,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
 
             if body.scenario_id:
                 art = conn.execute(
-                    "select * from artifact where artifact_id = %s and space_id = %s and kind = %s",
+                    "select * from artifact where artifact_id = %s and space_id = %s and kind = %s and deleted_at is null",
                     (body.scenario_id, space["space_id"], SCENARIO_KIND),
                 ).fetchone()
                 if art:
@@ -2364,7 +2364,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     candidates = conn.execute(
                         """
                         select * from artifact
-                        where series_id = %s and space_id = %s and kind = %s
+                        where series_id = %s and space_id = %s and kind = %s and deleted_at is null
                           and epoch >= %s and epoch <= %s
                         order by version desc, created_at desc
                         """,

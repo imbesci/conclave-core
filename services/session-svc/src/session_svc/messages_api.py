@@ -150,6 +150,96 @@ def _read_place(cursor: str) -> Place:
     return when, message_id
 
 
+def _annotate_removed_artifacts(conn, space_id: str, rows: list[dict]) -> list[dict]:
+    """Mark soft-removed scenario/artifact cards, agent answer artifacts, and calculation runs on messages."""
+    ref_ids: set[str] = set()
+    for r in rows:
+        body = r.get("body")
+        if not isinstance(body, dict):
+            continue
+        for att in body.get("attachments") or []:
+            if isinstance(att, dict) and att.get("artifact_id"):
+                ref_ids.add(str(att["artifact_id"]))
+        for art in body.get("artifacts") or []:
+            if isinstance(art, str) and art.strip():
+                ref_ids.add(art.strip())
+            elif isinstance(art, dict) and art.get("artifact_id"):
+                ref_ids.add(str(art["artifact_id"]))
+        for calc in body.get("calculations") or []:
+            if isinstance(calc, dict) and calc.get("scenario_id"):
+                ref_ids.add(str(calc["scenario_id"]))
+    if not ref_ids:
+        return rows
+    removed_by_id = {
+        row["artifact_id"]: row
+        for row in conn.execute(
+            """select artifact_id, title, name, kind, render_mode, version
+               from artifact
+               where space_id = %s and artifact_id = any(%s) and deleted_at is not null""",
+            (space_id, sorted(ref_ids)),
+        ).fetchall()
+    }
+    if not removed_by_id:
+        return rows
+    out: list[dict] = []
+    for r in rows:
+        body = r.get("body")
+        if not isinstance(body, dict):
+            out.append(r)
+            continue
+        changed = False
+        next_body = dict(body)
+        if isinstance(body.get("attachments"), list):
+            att_changed = False
+            new_atts = []
+            for att in body["attachments"]:
+                if isinstance(att, dict) and str(att.get("artifact_id") or "") in removed_by_id:
+                    new_atts.append({**att, "removed": True})
+                    att_changed = True
+                else:
+                    new_atts.append(att)
+            if att_changed:
+                next_body["attachments"] = new_atts
+                changed = True
+        if isinstance(body.get("artifacts"), list):
+            art_changed = False
+            new_arts = []
+            for art in body["artifacts"]:
+                aid = art.strip() if isinstance(art, str) else (str(art.get("artifact_id") or "") if isinstance(art, dict) else "")
+                info = removed_by_id.get(aid)
+                if info is not None:
+                    stub = {
+                        "artifact_id": info["artifact_id"],
+                        "title": info["title"] or info["name"],
+                        "name": info["name"],
+                        "kind": info["kind"],
+                        "render_mode": info["render_mode"] or info["kind"],
+                        "version": int(info["version"] or 1),
+                        "removed": True,
+                    }
+                    new_arts.append({**art, **stub} if isinstance(art, dict) else stub)
+                    art_changed = True
+                else:
+                    new_arts.append(art)
+            if art_changed:
+                next_body["artifacts"] = new_arts
+                changed = True
+        if isinstance(body.get("calculations"), list):
+            calc_changed = False
+            new_calcs = []
+            for calc in body["calculations"]:
+                if isinstance(calc, dict) and str(calc.get("scenario_id") or "") in removed_by_id:
+                    new_calcs.append({**calc, "scenario_removed": True})
+                    calc_changed = True
+                else:
+                    new_calcs.append(calc)
+            if calc_changed:
+                next_body["calculations"] = new_calcs
+                changed = True
+        out.append({**r, "body": next_body} if changed else r)
+    return out
+
+
 def _readable_message(conn, space: dict, min_epoch: int, mine: set[int], message_id: str) -> dict:
     row = conn.execute(
         """
@@ -161,7 +251,7 @@ def _readable_message(conn, space: dict, min_epoch: int, mine: set[int], message
     ).fetchone()
     if not message_visible_in_scope(conn, space, min_epoch, mine, row):
         raise HTTPException(404, "unknown message")
-    return row
+    return _annotate_removed_artifacts(conn, space["space_id"], [row])[0]
 
 
 def _feed(
@@ -200,7 +290,8 @@ def _feed(
         p,
     ).fetchall()
     rows = [r for r in rows if label_set_readable(r["label_ids"], scope[1])]
-    return rows if side == ">" else rows[::-1]
+    ordered = rows if side == ">" else rows[::-1]
+    return _annotate_removed_artifacts(conn, space_id, ordered)
 
 
 def shareable_answer(conn, message_id: str, shared_by: str, target_space_id: str) -> tuple[dict, dict, dict, list[int], bool]:
@@ -546,7 +637,7 @@ def build_messages_router(db: Database) -> APIRouter:
             parent: dict | None = None
             if body.parent_artifact_id:
                 parent = conn.execute(
-                    "select artifact_id, series_id, version, epoch, label_ids from artifact where artifact_id = %s and space_id = %s",
+                    "select artifact_id, series_id, version, epoch, label_ids from artifact where artifact_id = %s and space_id = %s and deleted_at is null",
                     (body.parent_artifact_id, body.space_id),
                 ).fetchone()
                 if not parent:
@@ -571,7 +662,7 @@ def build_messages_router(db: Database) -> APIRouter:
                     """
                     select artifact_id, series_id, epoch, label_ids
                     from artifact
-                    where series_id = %s and space_id = %s
+                    where series_id = %s and space_id = %s and deleted_at is null
                     order by version desc, created_at desc
                     limit 1
                     """,
@@ -586,7 +677,16 @@ def build_messages_router(db: Database) -> APIRouter:
             art_epoch = int(body.epoch)
             if parent is not None:
                 series_id = parent["series_id"]
-                conn.execute("select artifact_id from artifact where series_id = %s for update", (series_id,))
+                conn.execute(
+                    "select artifact_id from artifact where series_id = %s order by artifact_id for update",
+                    (series_id,),
+                )
+                still_live = conn.execute(
+                    "select 1 from artifact where artifact_id = %s and deleted_at is null",
+                    (parent["artifact_id"],),
+                ).fetchone()
+                if not still_live:
+                    raise HTTPException(404, "unknown parent artifact")
                 max_row = conn.execute(
                     "select max(version) as mv from artifact where series_id = %s", (series_id,)
                 ).fetchone()
@@ -665,7 +765,7 @@ def build_messages_router(db: Database) -> APIRouter:
                 item["render_mode"] = effective_render_mode(item.get("render_mode"), item["kind"], item["name"])
                 if item.get("parent_artifact_id"):
                     par = conn.execute(
-                        "select epoch, label_ids from artifact where artifact_id = %s and space_id = %s",
+                        "select epoch, label_ids from artifact where artifact_id = %s and space_id = %s and deleted_at is null",
                         (item["parent_artifact_id"], row["space_id"]),
                     ).fetchone()
                     if (
@@ -676,7 +776,10 @@ def build_messages_router(db: Database) -> APIRouter:
                         item["parent_artifact_id"] = None
                 row = item
             else:
-                row = conn.execute("select * from artifact where artifact_id = %s", (artifact_id,)).fetchone()
+                row = conn.execute(
+                    "select * from artifact where artifact_id = %s and deleted_at is null",
+                    (artifact_id,),
+                ).fetchone()
                 if not row:
                     raise HTTPException(404, "unknown artifact")
             if task_id:
@@ -716,17 +819,32 @@ def build_messages_router(db: Database) -> APIRouter:
     @router.get("/v1/spaces/{space_id}/artifacts")
     def list_artifacts(space_id: str, viewer: str, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
-            _space_row, min_epoch, mine = room_scope(
+            space_row, min_epoch, mine = room_scope(
                 conn, space_id, viewer, not_member_status=403, not_member_detail="not a member"
             )
             rows = conn.execute(
                 f"""select a.* from artifact a left join task t on t.task_id = a.task_id
-                    where a.space_id = %s and a.epoch >= %s and not {LEFT_BY_UNFINISHED_CHILD}
+                    where a.space_id = %s and a.epoch >= %s and a.deleted_at is null
+                      and not {LEFT_BY_UNFINISHED_CHILD}
                     order by a.created_at desc""",
                 (space_id, min_epoch),
             ).fetchall()
             visible_rows = [r for r in rows if label_set_readable(r["label_ids"], mine)]
             visible_ids = {r["artifact_id"] for r in visible_rows}
+            scenario_series_ids = {
+                r.get("series_id") or r["artifact_id"]
+                for r in visible_rows
+                if r["kind"] == "scenario"
+            }
+            can_remove_by_series: dict[str, bool] = {}
+            if scenario_series_ids:
+                from .viewer_access import can_remove_room_calculator, series_origin_creators
+
+                origin_by_series = series_origin_creators(conn, space_id, scenario_series_ids, kind="scenario")
+                can_remove_by_series = {
+                    sid: can_remove_room_calculator(conn, space_row, origin_by_series.get(sid), viewer)
+                    for sid in scenario_series_ids
+                }
             out: list[dict] = []
             for r in visible_rows:
                 item = dict(r)
@@ -734,6 +852,9 @@ def build_messages_router(db: Database) -> APIRouter:
                 item["render_mode"] = rmode
                 item["mime_type"] = item.get("mime_type") or infer_mime_type(rmode, item["name"])
                 item["title"] = item.get("title") or item["name"]
+                if item["kind"] == "scenario":
+                    sid = item.get("series_id") or item["artifact_id"]
+                    item["can_remove"] = can_remove_by_series.get(sid, False)
                 # L14: Never leak an inaccessible pre-join/unpermitted parent_artifact_id in list output.
                 if item.get("parent_artifact_id") not in visible_ids:
                     item["parent_artifact_id"] = None

@@ -484,7 +484,7 @@ _SAFE_FIELDS: dict[str, frozenset[str]] = {
     "artifact": frozenset({
         "artifact_id", "space_id", "epoch", "task_id", "label_ids", "kind", "size_bytes", "uploaded_by",
         "page_count", "series_id", "version", "parent_artifact_id", "mime_type", "content_sha256",
-        "render_mode", "created_at",
+        "render_mode", "deleted_at", "deleted_by", "created_at",
     }),
     "artifact_comment": frozenset({
         "comment_id", "artifact_id", "series_id", "space_id", "epoch", "label_ids", "author", "status",

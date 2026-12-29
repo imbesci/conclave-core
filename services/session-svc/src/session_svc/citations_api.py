@@ -190,7 +190,7 @@ def _load_citation_evidence(
             arts = conn.execute(
                 f"""select a.artifact_id, a.name, a.kind, a.size_bytes, a.label_ids, a.epoch, a.space_id, a.created_at
                     from artifact a join task t on t.task_id = a.task_id
-                    where a.task_id = any(%s) and (%s or not {LEFT_BY_UNFINISHED_CHILD})
+                    where a.task_id = any(%s) and (%s or (a.deleted_at is null and not {LEFT_BY_UNFINISHED_CHILD}))
                     order by a.created_at desc""",
                 (tids, allow_comp_override),
             ).fetchall()
@@ -199,7 +199,8 @@ def _load_citation_evidence(
                 extra_art = conn.execute(
                     f"""select a.artifact_id, a.name, a.kind, a.size_bytes, a.label_ids, a.epoch, a.space_id, a.created_at
                         from artifact a left join task t on t.task_id = a.task_id
-                        where a.artifact_id = %s and a.space_id = %s and (%s or not {LEFT_BY_UNFINISHED_CHILD})""",
+                        where a.artifact_id = %s and a.space_id = %s
+                          and (%s or (a.deleted_at is null and not {LEFT_BY_UNFINISHED_CHILD}))""",
                     (ev_art_id, space_id, allow_comp_override),
                 ).fetchone()
                 if extra_art:

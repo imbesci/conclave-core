@@ -61,7 +61,7 @@ def load_comments(
         from artifact_comment c
         join artifact pa on pa.artifact_id = c.artifact_id
         left join principal p on p.principal_id = c.author
-        where c.space_id = %s and c.series_id = any(%s) and c.epoch >= %s and pa.epoch >= %s
+        where c.space_id = %s and c.series_id = any(%s) and c.epoch >= %s and pa.epoch >= %s and pa.deleted_at is null
         order by c.created_at, c.comment_id
         """,
         (space_id, series_ids, min_epoch, min_epoch),
@@ -146,9 +146,11 @@ def build_comments_router(db: Database) -> APIRouter:
                       c.label_ids || a.label_ids || coalesce(root.label_ids, '{}') as labels
                from artifact_comment c join artifact a on a.artifact_id = c.artifact_id
                left join artifact_comment root on root.comment_id = c.parent_comment_id
-               where c.comment_id = %s""",
+               where c.comment_id = %s and a.deleted_at is null""",
             (row["comment_id"],),
         ).fetchone()
+        if not where:
+            return
         seers = who_can_see(conn, space, told, epoch=where["since"], label_ids=where["labels"])
         if seers:
             from .notify_delivery import safe_outside_title

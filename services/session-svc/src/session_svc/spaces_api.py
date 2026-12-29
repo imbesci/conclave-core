@@ -259,7 +259,7 @@ def build_spaces_router(db: Database) -> APIRouter:
             src_artifacts = conn.execute(
                 """
                 select * from artifact
-                where space_id = %s and epoch >= %s and created_at <= %s
+                where space_id = %s and epoch >= %s and created_at <= %s and deleted_at is null
                 order by created_at asc, version asc, artifact_id asc
                 """,
                 (space_id, min_epoch, target["created_at"]),

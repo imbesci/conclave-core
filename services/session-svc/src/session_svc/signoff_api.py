@@ -81,6 +81,7 @@ def why_not_approve(
     newer = conn.execute(
         """select 1 from artifact
            where series_id = %s and space_id = %s and version > %s
+             and deleted_at is null
              and epoch >= %s and label_ids <@ %s::int[]
            limit 1""",
         (row["series_id"], row["space_id"], row["version"], min_ep, permitted),
@@ -177,8 +178,17 @@ def build_signoff_router(db: Database) -> APIRouter:
             if not is_feature_enabled(conn, "desk_signoff", body.principal_id, space_id=space["space_id"]):
                 raise HTTPException(403, "Feature 'desk_signoff' is disabled")
             if body.subject_kind == "artifact":
-                # Hold the series so a new version can't arrive between the check and the approval.
-                conn.execute("select 1 from artifact where series_id = %s for update", (row["series_id"],)).fetchall()
+                # Hold the series so a new version or soft-delete can't arrive between the check and the approval.
+                conn.execute(
+                    "select 1 from artifact where series_id = %s order by artifact_id for update",
+                    (row["series_id"],),
+                ).fetchall()
+                still_live = conn.execute(
+                    "select 1 from artifact where artifact_id = %s and deleted_at is null",
+                    (body.subject_id,),
+                ).fetchone()
+                if not still_live:
+                    raise HTTPException(404, "unknown artifact")
             why = why_not_approve(conn, body.subject_kind, row, body.principal_id, space=space, mine=mine)
             if why:
                 raise HTTPException(403, why)

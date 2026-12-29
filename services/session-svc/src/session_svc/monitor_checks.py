@@ -73,7 +73,8 @@ def _hints(conn, m: dict, space: dict, permitted: list[int]) -> dict[tuple[str, 
         if how.get("artifact_id"):  # a file: look at its newest version
             newest = conn.execute(
                 """select a.artifact_id, a.name from artifact a join artifact b on b.series_id = a.series_id
-                   where b.artifact_id = %s and a.space_id = %s and a.epoch >= %s and a.label_ids <@ %s::int[]
+                   where b.artifact_id = %s and a.space_id = %s and a.deleted_at is null
+                     and a.epoch >= %s and a.label_ids <@ %s::int[]
                    order by a.version desc limit 1""",
                 (how["artifact_id"], m["space_id"], floor, permitted),
             ).fetchone()

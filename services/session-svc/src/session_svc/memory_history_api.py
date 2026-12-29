@@ -620,6 +620,25 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     ),
                 ).fetchall()
 
+            scenario_att_ids = {
+                str(att["artifact_id"])
+                for r in rows
+                if r["kind"] == "chat" and isinstance(r.get("body"), dict)
+                for att in (r["body"].get("attachments") or [])
+                if isinstance(att, dict) and att.get("kind") == "scenario" and att.get("artifact_id")
+            }
+            removed_scenario_ids: set[str] = (
+                {
+                    row["artifact_id"]
+                    for row in conn.execute(
+                        "select artifact_id from artifact where space_id = %s and artifact_id = any(%s) and deleted_at is not null",
+                        (space["space_id"], sorted(scenario_att_ids)),
+                    ).fetchall()
+                }
+                if scenario_att_ids
+                else set()
+            )
+
             def _extract_turn(r: dict) -> str | None:
                 if not label_set_readable(r["label_ids"], permitted):
                     return None
@@ -630,6 +649,17 @@ def build_memory_history_router(db: Database) -> APIRouter:
                 # LOW: Skip failed assistant fallback notices so error boilerplate isn't replayed as chat history.
                 if r["kind"] == "agent" and r.get("msg_task_status") == "failed":
                     return None
+                # L5: Omit auto-posted calculator card messages whose linked calculator has been removed from the room.
+                if r["kind"] == "chat":
+                    if body.get("removed_scenario_card"):
+                        return None
+                    if removed_scenario_ids:
+                        atts = [a for a in (body.get("attachments") or []) if isinstance(a, dict)]
+                        if atts and all(
+                            a.get("kind") == "scenario" and str(a.get("artifact_id") or "") in removed_scenario_ids
+                            for a in atts
+                        ):
+                            return None
                 if r["kind"] == "task":
                     raw_text = str(body.get("prompt") or "").strip()
                 elif r["kind"] == "question":

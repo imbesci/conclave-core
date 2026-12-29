@@ -177,7 +177,7 @@ def _on_comment(conn, e: dict) -> None:
                   root.epoch as root_epoch, root.label_ids as root_labels
            from artifact_comment c join space s on s.space_id = c.space_id join artifact a on a.artifact_id = c.artifact_id
            left join artifact_comment root on root.comment_id = c.parent_comment_id
-           where c.comment_id = %s""",
+           where c.comment_id = %s and a.deleted_at is null""",
         (e["ref_id"],),
     ).fetchone()
     if not c:

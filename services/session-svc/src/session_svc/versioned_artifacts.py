@@ -86,7 +86,7 @@ def visible_series_rows(
         select artifact_id, series_id, version, parent_artifact_id, title, epoch, task_id, uploaded_by,
                meta, label_ids, created_at
         from artifact
-        where space_id = %s and series_id = %s and kind = %s and epoch >= %s
+        where space_id = %s and series_id = %s and kind = %s and epoch >= %s and deleted_at is null
         order by version desc, created_at desc
         """,
         (space["space_id"], series_id, kind, eff_min),
@@ -116,7 +116,7 @@ def latest_in_own_rooms(
         rooms = conn.execute(
             """select m.space_id from space_member m join space s using (space_id)
                where m.principal_id = %s and s.archived_at is null
-                 and exists (select 1 from artifact a where a.space_id = m.space_id and a.kind = %s)""",
+                 and exists (select 1 from artifact a where a.space_id = m.space_id and a.kind = %s and a.deleted_at is null)""",
             (viewer, kind),
         ).fetchall()
         denied = [r["space_id"] for r in rooms if not room_allowed(r["space_id"])]
@@ -124,14 +124,16 @@ def latest_in_own_rooms(
         """
         with version as (
           select a.artifact_id, a.series_id, a.version, a.title, a.uploaded_by, a.meta, a.created_at,
-                 s.space_id, s.name as space_name,
+                 s.space_id, s.name as space_name, s.kind as space_kind,
+                 s.created_by as space_created_by, s.division_id as space_division_id,
                  count(*) over series as version_count,
                  row_number() over (series order by a.version desc, a.created_at desc) as nth
           from space_member m
             join space s using (space_id)
             join artifact a on a.space_id = s.space_id
           where m.principal_id = %(viewer)s and s.archived_at is null and s.space_id <> all(%(denied)s)
-            and a.kind = %(kind)s and (s.kind <> 'private' or a.epoch >= m.joined_epoch)
+            and a.kind = %(kind)s and a.deleted_at is null
+            and (s.kind <> 'private' or a.epoch >= m.joined_epoch)
             and a.label_ids <@ %(labels)s::int[]
           window series as (partition by a.space_id, a.series_id)
         ), latest as (
@@ -140,7 +142,15 @@ def latest_in_own_rooms(
           where nth = 1 and (%(needle)s = '' or strpos(lower(title), %(needle)s) > 0
                              or strpos(lower(coalesce(meta->>'description', '')), %(needle)s) > 0)
         )
-        select * from latest where nth_in_room <= %(per_room)s order by created_at desc, artifact_id limit %(limit)s
+        select l.*,
+               (select coalesce(nullif(o.uploaded_by, ''), o.meta->>'saved_by')
+                from artifact o
+                where o.space_id = l.space_id and o.series_id = l.series_id and o.kind = %(kind)s
+                order by o.version asc, o.created_at asc limit 1) as origin_creator
+        from latest l
+        where l.nth_in_room <= %(per_room)s
+        order by l.created_at desc, l.artifact_id
+        limit %(limit)s
         """,
         {
             "viewer": viewer, "denied": denied, "kind": kind, "labels": sorted(mine), "needle": needle.strip().lower(),

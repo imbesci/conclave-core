@@ -53,7 +53,13 @@ from .versioned_artifacts import (
     safe_artifact_filename,
     visible_series_rows,
 )
-from .viewer_access import effective_thread_visibility, room_scope, visible_artifact_scope
+from .viewer_access import (
+    can_remove_room_calculator,
+    effective_thread_visibility,
+    room_scope,
+    series_origin_creators,
+    visible_artifact_scope,
+)
 
 AgentsOrCoreCaller = require_caller_roles(
     "agents:conclave-agents-worker", "agents:conclave-agents-api", "core:conclave-core"
@@ -165,14 +171,25 @@ def _insert_scenario_version(
     parent_id = None
     if parent is not None:
         series_id = parent["series_id"]
-        conn.execute("select artifact_id from artifact where series_id = %s for update", (series_id,))
+        # Serialize all concurrent saves and removals on this series in a single deterministic lock order.
+        conn.execute("select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"scenario_series:{series_id}",))
+        conn.execute(
+            "select artifact_id from artifact where series_id = %s order by artifact_id for update",
+            (series_id,),
+        )
+        fresh_parent = conn.execute(
+            "select artifact_id, deleted_at from artifact where artifact_id = %s and space_id = %s and kind = %s",
+            (parent["artifact_id"], space["space_id"], SCENARIO_KIND),
+        ).fetchone()
+        if not fresh_parent or fresh_parent["deleted_at"] is not None:
+            raise HTTPException(404, "calculator not found")
         if base_version is not None and not overwrite_newer:
             min_ep = viewer_min_epoch if (viewer_min_epoch is not None and space["kind"] == "private") else 0
             rows = conn.execute(
                 """
                 select artifact_id, version, uploaded_by, meta, label_ids, created_at
                 from artifact
-                where space_id = %s and series_id = %s and kind = %s and epoch >= %s
+                where space_id = %s and series_id = %s and kind = %s and epoch >= %s and deleted_at is null
                 order by version desc, created_at desc
                 """,
                 (space["space_id"], series_id, SCENARIO_KIND, min_ep),
@@ -273,7 +290,14 @@ def _require_viewer_scenario(conn, scenario_id: str, viewer: str) -> tuple[dict,
     return dict(space), {"joined_epoch": min_epoch}, dict(art), mine
 
 
-def _list_item(r: dict[str, Any], space_id: str, space_name: str, version_count: int) -> dict[str, Any]:
+def _list_item(
+    r: dict[str, Any],
+    space_id: str,
+    space_name: str,
+    version_count: int,
+    *,
+    can_remove: bool | None = None,
+) -> dict[str, Any]:
     """One calculator as the lists show it: ``r`` is its latest version that the viewer may read."""
     meta = r["meta"] if isinstance(r["meta"], dict) else {}
     return {
@@ -296,6 +320,7 @@ def _list_item(r: dict[str, Any], space_id: str, space_name: str, version_count:
         "author_role": meta.get("author_role"),
         "template_id": meta.get("template_id"),
         "created_at": r["created_at"],
+        **({"can_remove": can_remove} if can_remove is not None else {}),
     }
 
 
@@ -400,6 +425,9 @@ def _serialize_scenario(
     ]
     visible_ids = {v["scenario_id"] for v in versions}
     archived = space.get("archived_at") is not None
+    origin_creator = series_origin_creators(conn, space["space_id"], [art["series_id"]], kind=SCENARIO_KIND).get(
+        art["series_id"]
+    )
     export_save_reason = room_save_reason(
         conn,
         space,
@@ -419,6 +447,7 @@ def _serialize_scenario(
         "space_name": space["name"],
         "archived": archived,
         "can_edit": not archived,
+        "can_remove": can_remove_room_calculator(conn, space, origin_creator, viewer),
         "can_save_export": not export_save_reason,
         "export_save_reason": export_save_reason,
         "title": doc["title"],
@@ -502,7 +531,7 @@ def _check_and_enrich_agent_sources(
             )
             if art_id:
                 art = conn.execute(
-                    "select artifact_id, space_id, epoch, label_ids from artifact where artifact_id = %s",
+                    "select artifact_id, space_id, epoch, label_ids from artifact where artifact_id = %s and deleted_at is null",
                     (art_id,),
                 ).fetchone()
                 if (
@@ -843,7 +872,26 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 conn, viewer=viewer, kind=SCENARIO_KIND, needle=q or "", limit=max(1, min(limit, 200)),
                 room_allowed=lambda space_id: is_feature_enabled(conn, "calculators", viewer, space_id=space_id),
             )
-            return [_list_item(r, r["space_id"], r["space_name"], int(r["version_count"])) for r in rows]
+            return [
+                _list_item(
+                    r,
+                    r["space_id"],
+                    r["space_name"],
+                    int(r["version_count"]),
+                    can_remove=can_remove_room_calculator(
+                        conn,
+                        {
+                            "kind": r["space_kind"],
+                            "created_by": r["space_created_by"],
+                            "division_id": r["space_division_id"],
+                            "archived_at": None,
+                        },
+                        r.get("origin_creator"),
+                        viewer,
+                    ),
+                )
+                for r in rows
+            ]
 
     @router.get("/v1/spaces/{space_id}/scenarios")
     def list_space_scenarios(
@@ -866,7 +914,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 """
                 select artifact_id, series_id, version, title, epoch, task_id, uploaded_by, meta, label_ids, created_at
                 from artifact
-                where space_id = %s and kind = %s and epoch >= %s
+                where space_id = %s and kind = %s and epoch >= %s and deleted_at is null
                 order by series_id, version desc, created_at desc
                 """,
                 (space_id, SCENARIO_KIND, min_ep),
@@ -880,6 +928,9 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 counts[sid] = counts.get(sid, 0) + 1
                 if sid not in latest_by_series:
                     latest_by_series[sid] = dict(r)
+            origin_by_series = series_origin_creators(
+                conn, space_id, latest_by_series.keys(), kind=SCENARIO_KIND
+            )
 
             items: list[dict[str, Any]] = []
             for sid, r in latest_by_series.items():
@@ -888,7 +939,15 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 desc = str(meta.get("description") or "")
                 if needle and needle not in title.casefold() and needle not in desc.casefold():
                     continue
-                items.append(_list_item(r, space_id, space["name"], counts[sid]))
+                items.append(
+                    _list_item(
+                        r,
+                        space_id,
+                        space["name"],
+                        counts[sid],
+                        can_remove=can_remove_room_calculator(conn, space, origin_by_series.get(sid), viewer),
+                    )
+                )
             items.sort(key=lambda x: x["created_at"], reverse=True)
             return items[:bounded_limit]
 
@@ -956,6 +1015,88 @@ def build_scenarios_router(db: Database) -> APIRouter:
             require_calculators_enabled(conn, viewer, space_id=space["space_id"])
             versions = _visible_versions(conn, space, mem, art["series_id"], mine)
             return _serialize_scenario(conn, space, art, versions, viewer=viewer)
+
+    @router.delete("/v1/scenarios/{scenario_id}")
+    def remove_scenario(scenario_id: str, actor: str, _=EdgeOrCoreCaller) -> dict[str, Any]:
+        """Soft-remove a room calculator series from its room so neither people nor agents can see or run it."""
+        with db.tx() as conn:
+            space, mem, art, mine = _require_viewer_scenario(conn, scenario_id, actor)
+            from .calculator_library import require_calculators_enabled
+
+            require_calculators_enabled(conn, actor, space_id=space["space_id"])
+            if space.get("archived_at") is not None:
+                raise HTTPException(409, "This session is archived.")
+            series_id = art["series_id"]
+            # Lock the space row FOR KEY SHARE first (matching promote/closed-room trigger order) to prevent deadlocks,
+            # then serialize against concurrent saves/updates with the series advisory + row lock.
+            conn.execute("select 1 from space where space_id = %s for key share", (space["space_id"],))
+            conn.execute("select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"scenario_series:{series_id}",))
+            conn.execute(
+                "select artifact_id from artifact where series_id = %s order by artifact_id for update",
+                (series_id,),
+            )
+            min_ep = mem["joined_epoch"] if space["kind"] == "private" else 0
+            # Re-read the full series AFTER acquiring the lock so versions committed while waiting are included.
+            all_rows = conn.execute(
+                """
+                select artifact_id, series_id, version, epoch, uploaded_by, meta, label_ids, deleted_at
+                from artifact
+                where space_id = %s and series_id = %s and kind = %s
+                order by version asc, created_at asc
+                """,
+                (space["space_id"], series_id, SCENARIO_KIND),
+            ).fetchall()
+            active_rows = [r for r in all_rows if r["deleted_at"] is None]
+            visible = [
+                r
+                for r in active_rows
+                if r["epoch"] >= min_ep and label_set_readable(r["label_ids"], mine)
+            ]
+            if not visible:
+                raise HTTPException(404, "calculator not found")
+            first_meta = all_rows[0]["meta"] if isinstance(all_rows[0].get("meta"), dict) else {}
+            origin_creator = (all_rows[0].get("uploaded_by") or None) or first_meta.get("saved_by")
+            if not can_remove_room_calculator(conn, space, origin_creator, actor):
+                if space["kind"] == "division":
+                    raise HTTPException(
+                        403, "Only the creator or a division administrator can remove this calculator."
+                    )
+                if space["kind"] == "private":
+                    raise HTTPException(
+                        403, "Only the creator or room owner can remove this calculator."
+                    )
+                raise HTTPException(403, "You cannot remove this calculator.")
+
+            active_ids = [r["artifact_id"] for r in active_rows]
+            conn.execute("select set_config('conclave.actor', %s, true)", (actor,))
+            conn.execute(
+                """
+                update artifact
+                set deleted_at = now(), deleted_by = %s
+                where artifact_id = any(%s)
+                """,
+                (actor, active_ids),
+            )
+            # Publish one live event per distinct (epoch, label_ids) bucket so every reader who saw any version updates immediately.
+            buckets: dict[tuple[int, tuple[int, ...]], None] = {}
+            for r in active_rows:
+                buckets[(int(r["epoch"]), tuple(sorted(r["label_ids"] or [])))] = None
+            for vis_epoch, vis_labels in buckets:
+                hub.publish_space_event(
+                    space["space_id"],
+                    "artifact",
+                    epoch=vis_epoch,
+                    vis_epoch=vis_epoch,
+                    vis_labels=list(vis_labels),
+                    conn=conn,
+                )
+            # Report only the caller's visible version count so hidden versions are never disclosed.
+            return {
+                "removed": True,
+                "scenario_id": art["artifact_id"],
+                "series_id": series_id,
+                "versions_removed": len(visible),
+            }
 
     @router.post("/v1/scenarios/{scenario_id}/versions", status_code=201)
     def save_human_scenario_version(
@@ -1247,7 +1388,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.read")
             art = conn.execute(
-                "select * from artifact where artifact_id = %s and space_id = %s and kind = %s",
+                "select * from artifact where artifact_id = %s and space_id = %s and kind = %s and deleted_at is null",
                 (scenario_id, space["space_id"], SCENARIO_KIND),
             ).fetchone()
             if not art:
@@ -1255,7 +1396,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 art = conn.execute(
                     """
                     select * from artifact
-                    where series_id = %s and space_id = %s and kind = %s
+                    where series_id = %s and space_id = %s and kind = %s and deleted_at is null
                     order by version desc, created_at desc
                     limit 1
                     """,
@@ -1312,14 +1453,14 @@ def build_scenarios_router(db: Database) -> APIRouter:
 
                 require_user_authoring_enabled(conn, task["requested_by"], space_id=space["space_id"])
             parent = conn.execute(
-                "select * from artifact where artifact_id = %s and space_id = %s and kind = %s",
+                "select * from artifact where artifact_id = %s and space_id = %s and kind = %s and deleted_at is null",
                 (scenario_id, space["space_id"], SCENARIO_KIND),
             ).fetchone()
             if not parent:
                 parent = conn.execute(
                     """
                     select * from artifact
-                    where series_id = %s and space_id = %s and kind = %s
+                    where series_id = %s and space_id = %s and kind = %s and deleted_at is null
                     order by version desc, created_at desc
                     limit 1
                     """,
@@ -1357,7 +1498,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
 
                 require_user_authoring_enabled(conn, task["requested_by"], space_id=space["space_id"])
             parent = conn.execute(
-                "select * from artifact where artifact_id = %s and space_id = %s and kind = %s",
+                "select * from artifact where artifact_id = %s and space_id = %s and kind = %s and deleted_at is null",
                 (parent_art_id, space["space_id"], SCENARIO_KIND),
             ).fetchone()
             if not parent:

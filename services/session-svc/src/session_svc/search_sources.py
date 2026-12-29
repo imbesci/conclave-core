@@ -171,8 +171,8 @@ _MAY_SEE = """x.space_id = any(%(rooms)s)
 _IS_MEMBER = """join space_member sm on sm.space_id = x.space_id and sm.principal_id = %(viewer)s
   join space sp on sp.space_id = x.space_id and (sp.kind <> 'private' or x.epoch >= sm.joined_epoch)"""
 
-# An unfinished file of a subagent is offered nowhere, so an earlier finished version is still the newest one.
-_IS_OFFERED = f"not exists (select 1 from task t where t.task_id = x.task_id and {LEFT_BY_UNFINISHED_CHILD})"
+# An unfinished file of a subagent or a soft-removed artifact is offered nowhere, so an earlier finished version is still the newest one.
+_IS_OFFERED = f"x.deleted_at is null and not exists (select 1 from task t where t.task_id = x.task_id and {LEFT_BY_UNFINISHED_CHILD})"
 
 
 def _limits(ask: Ask, author: str = "x.author") -> str:

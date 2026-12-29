@@ -59,6 +59,52 @@ def check_calculators_readable(conn, check_id: str, viewer: str) -> bool:
     return all(can_read_calculator(conn, dict(cr), viewer) for cr in calc_rows)
 
 
+def series_origin_creators(
+    conn, space_id: str, series_ids: Iterable[str], *, kind: str = "scenario"
+) -> dict[str, str | None]:
+    """Canonical creator for each artifact series, taken from the lowest version of the full series
+    (including pre-join or soft-deleted rows) so later edits or epoch boundaries can never reassign ownership."""
+    ids = sorted({str(s) for s in series_ids if s})
+    if not ids:
+        return {}
+    rows = conn.execute(
+        """
+        select distinct on (series_id)
+               series_id,
+               coalesce(nullif(uploaded_by, ''), meta->>'saved_by') as origin_creator
+        from artifact
+        where space_id = %s and series_id = any(%s) and kind = %s
+        order by series_id, version asc, created_at asc
+        """,
+        (space_id, ids, kind),
+    ).fetchall()
+    return {r["series_id"]: r["origin_creator"] for r in rows}
+
+
+def can_remove_room_calculator(
+    conn, space: dict, origin_creator: str | None, actor: str | None
+) -> bool:
+    """Whether ``actor`` (already verified as a reader in ``space`` via ``viewer_access``) may remove a room
+    calculator. Personal rooms: sole owner; private rooms: creator or room owner; division rooms: creator or
+    division content moderator / calculator manager."""
+    if not actor or space.get("archived_at") is not None:
+        return False
+    kind = space.get("kind")
+    if kind == "personal":
+        return True
+    if kind == "private":
+        return actor == origin_creator or actor == space.get("created_by")
+    if kind == "division":
+        if actor == origin_creator:
+            return True
+        div_id = space.get("division_id")
+        return bool(
+            can(conn, actor, "content.moderate", div_id)
+            or can(conn, actor, "calculators.manage", div_id)
+        )
+    return False
+
+
 def require_active_principal(conn, principal_id: str, *, allow_service: bool = False) -> dict:
     """Return the principal row if it exists and is active; otherwise 404 (missing) or 403 (inactive)."""
     person = conn.execute(
@@ -346,7 +392,7 @@ def visible_artifact_scope(
     not_member_status: int = 404,
 ) -> tuple[dict, dict, int, set[int]]:
     """Return ``(art, space, min_epoch, mine)`` when ``viewer`` may see ``artifact_id``."""
-    art = conn.execute("select * from artifact where artifact_id = %s", (artifact_id,)).fetchone()
+    art = conn.execute("select * from artifact where artifact_id = %s and deleted_at is null", (artifact_id,)).fetchone()
     if not art or (space_id is not None and art["space_id"] != space_id):
         raise HTTPException(404, "unknown artifact")
     try:

@@ -730,8 +730,8 @@ _NOW = {
 # What each kind is called, its link, and where its name and room are.
 _MADE = {
     "space": ("new session", "/spaces/{id}", "select name as title, space_id from space where space_id = %s"),
-    SCENARIO_KIND: ("copy", "/scenarios/{id}", "select title, space_id from artifact where artifact_id = %s"),
-    DIAGRAM_KIND: ("copy", "/diagrams/{id}", "select title, space_id from artifact where artifact_id = %s"),
+    SCENARIO_KIND: ("copy", "/scenarios/{id}", "select title, space_id from artifact where artifact_id = %s and deleted_at is null"),
+    DIAGRAM_KIND: ("copy", "/diagrams/{id}", "select title, space_id from artifact where artifact_id = %s and deleted_at is null"),
     "grid": ("review grid", "/grids/{id}", "select title, space_id from grid where grid_id = %s"),
     # In no room: only the person themselves sees them.
     "skill": ("draft", "/skills/{id}", "select name as title, null as space_id from skill where skill_id = %s"),

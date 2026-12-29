@@ -88,7 +88,7 @@ def _file_event(conn, e: dict, noticed: dict[str, dict[str, Any]]) -> bool:
            from artifact a join space s using (space_id)
            join epoch p on p.space_id = s.space_id and p.epoch = s.current_epoch
            left join file_text ft on ft.artifact_id = a.artifact_id
-           where a.artifact_id = %s""",
+           where a.artifact_id = %s and a.deleted_at is null""",
         (e["ref_id"],),
     ).fetchone()
     if not art or not label_set_readable(art["label_ids"], set(art["permitted_label_ids"])):
@@ -108,7 +108,8 @@ def _file_event(conn, e: dict, noticed: dict[str, dict[str, Any]]) -> bool:
     series = {
         r["artifact_id"]
         for r in conn.execute(
-            "select artifact_id from artifact where space_id = %s and series_id = %s", (art["space_id"], art["series_id"])
+            "select artifact_id from artifact where space_id = %s and series_id = %s and deleted_at is null",
+            (art["space_id"], art["series_id"]),
         ).fetchall()
     }
     uploaded = art["uploaded_by"] is not None and art["task_id"] is None and art["version"] == 1
