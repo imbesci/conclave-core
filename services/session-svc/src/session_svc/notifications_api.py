@@ -378,7 +378,7 @@ def build_notifications_router(db: Database) -> APIRouter:
             "quiet_start": f"{pref['quiet_start']:%H:%M}", "quiet_end": f"{pref['quiet_end']:%H:%M}",
             "urgent_in_quiet": pref["urgent_in_quiet"], "brief_enabled": pref["brief_enabled"],
             "brief_time": f"{pref['brief_time']:%H:%M}", "brief_days": pref["brief_days"],
-            "brief_channels": pref["brief_channels"], "brief_when_empty": pref["brief_when_empty"],
+            "brief_channels": [c for c in pref["brief_channels"] if c in OUTSIDE], "brief_when_empty": pref["brief_when_empty"],
             "next_brief_at": pref["next_brief_at"] if pref["brief_enabled"] else None,
         }
 

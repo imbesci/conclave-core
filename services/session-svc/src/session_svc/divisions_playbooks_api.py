@@ -233,7 +233,10 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             owned = list(div["group_ids"] or [])
             listed = {r["group_id"] for r in rows}
             everything = can(conn, viewer, "divisions.manage")
-            out = [{**r, "known": True} for r in rows if everything or r["group_id"] in owned]
+            out = [
+                {**r, "known": True, "also_in": r["also_in"] if everything else []}
+                for r in rows if everything or r["group_id"] in owned
+            ]
             # A group typed in before this was checked, or deleted from the directory since.
             out += [
                 {"group_id": g, "display_name": g, "people": 0, "also_in": [], "known": False} for g in owned if g not in listed

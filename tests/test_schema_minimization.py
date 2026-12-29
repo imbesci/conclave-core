@@ -233,7 +233,7 @@ def test_a_briefs_deliveries_hang_on_its_notification(w, monkeypatch):
         first = notify_one(conn, w.ann, kind="brief", title="Your morning brief", dedupe_key=f"brief:{w.tag}")
         assert first and notify_one(conn, w.ann, kind="brief", title="Again", dedupe_key=f"brief:{w.tag}") == first
         assert notify_one(conn, f"nobody_{w.tag}", kind="brief", title="x") is None
-        notify_delivery.queue_brief(conn, first, w.ann, ["email", "teams"])
+        notify_delivery.queue_brief(conn, first, w.ann, ["email", "teams", "slack"])  # Slack: chosen before it was removed
         notify_delivery.queue_brief(conn, first, w.ann, ["email"])  # once for each channel and address
     rows = w.sql("select kind, channel, principal_id from notification_delivery where notification_id = %s", first)
     assert rows == [{"kind": "brief", "channel": "email", "principal_id": w.ann}]

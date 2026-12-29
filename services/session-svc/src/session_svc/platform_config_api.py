@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 import time
 from typing import Any, Literal
 from urllib.parse import urlparse, urlunparse
@@ -353,6 +354,8 @@ def build_platform_config_router(db: Database) -> APIRouter:
     def update_platform_config(body: PlatformConfigIn, _=EdgeOrCoreCaller) -> dict:
         if body.export_deny_regex:
             _validate_regex(body.export_deny_regex, "export_deny_regex", max_len=500)
+            if re.search(body.export_deny_regex, ""):
+                raise HTTPException(400, "this export pattern matches every text, so it would stop every export")
         if body.system_prompts is not None:
             for role_key, text_val in body.system_prompts.items():
                 if role_key not in _PROMPT_ROLES:

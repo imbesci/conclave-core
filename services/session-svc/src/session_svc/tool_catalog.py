@@ -37,25 +37,32 @@ _BUILT_IN: dict[str, tuple[str, str, dict[str, str]]] = {
     "diagrams": ("Diagrams", "Shared drawings in a room", {}),
     "monitors": ("Monitors", "Checks that run on a timer", {}),
     "skills": ("Skills", "The firm's written instructions for a task", {"load": "Use a skill"}),
-    "memory": ("Memory", "Notes kept from earlier work", {"read": "Read memory"}),
+    "memory": ("Memory", "Notes a room keeps. In a chat, only the firm-wide setting turns this off", {"read": "Read memory"}),
+    "history": ("Earlier messages", "What was said before in the same chat. Only the firm-wide setting turns this off", {
+        "read": "Read earlier messages",
+    }),
     "conclave": ("Across rooms", "Search a person's rooms, and start or copy work there", {
         "find_work": "Search your rooms", "needs_me": "Check what needs you", "start_session": "Start a session",
         "copy_to_room": "Copy to another room", "create_grid": "Set up a review grid",
         "post_to_room": "Post to another room", "save_draft": "Save a draft",
     }),
     "sandbox": ("Python and Office", "Runs code and makes Office files, shut off from the internet", {
-        "acquire": "Start the sandbox", "load_data": "Load data", "seed_from_parent": "Take files from the lead",
+        "acquire": "Start the sandbox", "load_data": "Load data", "seed_from_parent": "Take files from the main agent",
         "copy_from_subagent": "Take files from a helper", "exec": "Run a command", "python": "Run Python",
         "job_status": "Check a background job", "write_file": "Write a file", "read_file": "Read a file",
         "list_files": "List files", "export": "Export a file", "snapshot": "Save the whole folder",
         "office_inspect": "Inspect an Office file", "office_export_html": "Extract an Office file's content",
-        "office_create": "Create an Office file", "office_mutate": "Edit an Office file",
-        "render_deliverable": "Make a finished deliverable", "reset": "Start fresh", "release": "Shut down",
+        "office_create": "Create an Office file (needs Export a file)",
+        "office_mutate": "Edit an Office file (needs Load data and Export a file)",
+        "render_deliverable": "Make a finished deliverable (needs Export a file)", "reset": "Start fresh", "release": "Shut down",
     }),
+    "workflow_state": ("Workflow memory", "What a workflow keeps from one run to the next", {}),
+    "digest": ("Daily digest", "What workflows put in the digest", {}),
+    "events": ("Events", "What workflows tell other workflows", {}),
     "actions": ("Outgoing actions", "What leaves Conclave", {"email_send": "Send an email"}),
 }
-# Part of a workflow's own running. A division's tool list doesn't apply to them (see ``conclave_policy.walls``).
-_NOT_OFFERED = frozenset({"workflow_state", "digest", "events"})
+# A division's tool list doesn't apply to these: they can only be turned off for the firm.
+_FIRM_ONLY = frozenset({"history", "workflow_state", "digest", "events"})
 
 _CHOOSES_TOOLS = (
     "divisions.settings", "divisions.manage", "safety.pause", "connectors.manage", "models.manage",
@@ -70,31 +77,36 @@ def _in_words(leaf: str) -> str:
 def _built_in_tools() -> dict[str, dict[str, str]]:
     tools = {server: dict(names) for server, (_, _, names) in _BUILT_IN.items()}
     for t in AGENT_TOOLS_MANIFEST:
-        server = server_of_tool(t["name"])
-        if server not in _NOT_OFFERED:
-            leaf = t["name"].split(".", 1)[1]
-            tools.setdefault(server, {}).setdefault(leaf, _in_words(leaf))
+        leaf = t["name"].split(".", 1)[1]
+        tools.setdefault(server_of_tool(t["name"]), {}).setdefault(leaf, _in_words(leaf))
     return tools
 
 
-def tool_catalog(conn) -> list[dict[str, Any]]:
-    """Every tool server with its tools: the built-in ones in the order above, then the firm's connectors by name."""
+def tool_catalog(conn, only_for: list[str] | None = None) -> list[dict[str, Any]]:
+    """Every tool server with its tools: the built-in ones in the order above, then the firm's connectors by name.
+    ``only_for`` leaves out the connectors that nobody in these divisions can use."""
     out = []
     for server, tools in _built_in_tools().items():
         label, about, _ = _BUILT_IN.get(server, (_in_words(server), "", {}))
         out.append({
-            "server_id": server, "label": label, "about": about, "built_in": True,
+            "server_id": server, "label": label, "about": about, "built_in": True, "firm_only": server in _FIRM_ONLY,
             "tools": [{"name": f"{server}.{leaf}", "label": words} for leaf, words in tools.items()],
         })
     known = {s["server_id"] for s in out}
     for c in conn.execute(
-        "select server_id, display_name, description, catalog_tools from connector_config order by display_name, server_id"
+        """select server_id, display_name, description, catalog_tools from connector_config
+           where %(all)s or (enabled and (rollout_scope = 'global'
+             or (rollout_scope = 'divisions' and allowed_divisions && %(divisions)s)
+             or (rollout_scope = 'spaces' and exists (
+               select 1 from space s where s.space_id = any(allowed_spaces) and s.division_id = any(%(divisions)s)))))
+           order by display_name, server_id""",
+        {"all": only_for is None, "divisions": only_for or []},
     ).fetchall():
         if c["server_id"] in known:
             continue
         out.append({
             "server_id": c["server_id"], "label": c["display_name"] or c["server_id"], "about": c["description"],
-            "built_in": False,
+            "built_in": False, "firm_only": False,
             "tools": [
                 {"name": f"{c['server_id']}.{t['name']}", "label": _in_words(str(t["name"]))}
                 for t in c["catalog_tools"] or [] if t.get("name")
@@ -104,8 +116,8 @@ def tool_catalog(conn) -> list[dict[str, Any]]:
 
 
 def unknown_tools(conn, patterns: list[str]) -> list[str]:
-    """Which of these name no tool and no whole server (``docs.*``)."""
-    known = {n for s in tool_catalog(conn) for n in (f"{s['server_id']}.*", *(t["name"] for t in s["tools"]))}
+    """Which of these name no tool a division can choose, and no whole server (``docs.*``)."""
+    known = {n for s in tool_catalog(conn) if not s["firm_only"] for n in (f"{s['server_id']}.*", *(t["name"] for t in s["tools"]))}
     return [p for p in patterns if p not in known]
 
 
@@ -114,11 +126,13 @@ def build_tool_catalog_router(db: Database) -> APIRouter:
 
     @router.get("/v1/tool-catalog")
     def list_tools(viewer: str, _=EdgeOrCoreCaller) -> list[dict]:
-        """For anybody who chooses tools somewhere in Admin: names only, no addresses or secrets."""
+        """For anybody who chooses tools somewhere in Admin: names only, no addresses or secrets. Somebody who chooses them
+        for some divisions sees the connectors those divisions can use."""
         with db.tx() as conn:
             require_active_principal(conn, viewer)
-            if not any(permission_scopes(conn, viewer, p) for p in _CHOOSES_TOOLS):
+            scopes = {scope for p in _CHOOSES_TOOLS for scope in permission_scopes(conn, viewer, p)}
+            if not scopes:
                 raise HTTPException(403, "you need a permission to choose tools")
-            return tool_catalog(conn)
+            return tool_catalog(conn, None if "*" in scopes else sorted(scopes))
 
     return router

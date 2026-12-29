@@ -126,12 +126,14 @@ def test_a_linked_channel_gets_this_room_only(d):
     here, both = d.make_room("Linked", "ivy", "joe"), d.make_room("Not linked", "ivy", "joe")
     a, b = d.say("lemur here", room=here), d.say("lemur there", room=both)
     assert d.found("lemur", here) == {a, b}
-    d.f.sql(
-        """insert into channel_binding (binding_id, space_id, provider, external_channel_id, external_channel_name,
-                                        signing_secret, created_by) values (%s, %s, 'teams', %s, 'c', 'x', %s)""",
-        f"b{uuid.uuid4().hex[:8]}", here, uuid.uuid4().hex, d.id("ivy"),
-    )
-    assert d.found("lemur", here) == {a}
+    # Slack was removed: a connection left from then reaches nobody.
+    for provider, found in (("slack", {a, b}), ("teams", {a})):
+        d.f.sql(
+            """insert into channel_binding (binding_id, space_id, provider, external_channel_id, external_channel_name,
+                                            signing_secret, created_by) values (%s, %s, %s, %s, 'c', 'x', %s)""",
+            f"b{uuid.uuid4().hex[:8]}", here, provider, uuid.uuid4().hex, d.id("ivy"),
+        )
+        assert d.found("lemur", here) == found
 
 
 def test_a_division_room_hears_only_from_rooms_its_later_members_could_join(d):
