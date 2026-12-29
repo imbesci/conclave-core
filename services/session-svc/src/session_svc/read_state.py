@@ -74,7 +74,7 @@ def room_counts(conn, principal_id: str, permitted: frozenset[int], space_id: st
 
 def summary(conn, principal_id: str) -> dict[str, Any]:
     """Everything the badges need: unread per room, and unread notifications."""
-    from .notify_delivery import approval_notification_visible
+    from .notify_delivery import APPROVAL_REQUEST_KINDS, approval_notification_visible
 
     expire_wall_crossings(conn, principal_id=principal_id)
     permitted = viewer_permitted(conn, principal_id)
@@ -88,8 +88,13 @@ def summary(conn, principal_id: str) -> dict[str, Any]:
               and {VISIBLE_SQL} order by n.updated_at desc limit %(lim)s""",
         {"pid": principal_id, "permitted": sorted(permitted), "lim": CAP * 2},
     ).fetchall()
-    n = sum(1 for r in rows if approval_notification_visible(conn, r, for_delivery=False))
-    return {"rooms": rooms, "notifications": min(n, CAP)}
+    vis_cache: dict[tuple[Any, ...], bool] = {}
+    visible_rows = [r for r in rows if approval_notification_visible(conn, r, for_delivery=False, cache=vis_cache)]
+    capped = visible_rows[:CAP]
+    approval_n = sum(
+        1 for r in capped if r["kind"] in APPROVAL_REQUEST_KINDS and not (r.get("settled") or "").strip()
+    )
+    return {"rooms": rooms, "notifications": len(capped), "approval_notifications": approval_n}
 
 
 def mark_room(

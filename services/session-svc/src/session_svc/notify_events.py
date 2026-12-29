@@ -47,9 +47,12 @@ def action_words(tool: str) -> str:
     return f"use “{name}”" if name else "take an action"
 
 
-def _name(conn, principal_id: str) -> str:
+def principal_name(conn, principal_id: str) -> str:
     row = conn.execute("select display_name from principal where principal_id = %s", (principal_id,)).fetchone()
     return row["display_name"] if row else "Someone"
+
+
+_name = principal_name
 
 
 def _can_read(conn, people: Iterable[str], label_ids: Iterable[int]) -> list[str]:
@@ -243,17 +246,89 @@ def _last_decider(a: dict) -> str | None:
     return done[-1] if done else None
 
 
-def settle_approval(conn, a: dict, why: str, *, before_stage: int | None = None) -> None:
+def _publish_settled(conn, rows: list[dict], notify_users: Iterable[str] = ()) -> None:
+    for pid in dict.fromkeys([*(r["principal_id"] for r in rows), *(p for p in notify_users if p)]):
+        hub.publish_space_event(user_channel(pid), "notification", conn=conn)
+
+
+def settle_approval(
+    conn,
+    a: dict,
+    why: str,
+    *,
+    before_stage: int | None = None,
+    notify_users: Iterable[str] = (),
+) -> None:
     """Nothing is left to do here: mark everyone's "waiting" notification read and say why."""
     rows = conn.execute(
         """update notification set settled = %s, read_at = coalesce(read_at, now())
            where source ->> 'approval_id' = %s and source ? 'approval_id' and kind = 'approval.waiting' and settled = ''
-             and (%s::int is null or (source ->> 'stage')::int < %s)
+             and (%s::int is null or coalesce((source ->> 'stage')::int, 0) < %s)
            returning principal_id""",
         (why[:200], a["approval_id"], before_stage, before_stage),
     ).fetchall()
-    for r in rows:
-        hub.publish_space_event(user_channel(r["principal_id"]), "notification", conn=conn)
+    _publish_settled(conn, rows, notify_users)
+
+
+def settle_feature_request(
+    conn,
+    request_id: str,
+    why: str,
+    *,
+    up_to_stage: int | None = None,
+    notify_users: Iterable[str] = (),
+) -> None:
+    """Mark waiting feature-approval notifications read and settled for completed stages (or all stages)."""
+    rows = conn.execute(
+        """update notification set settled = %s, read_at = coalesce(read_at, now())
+           where kind = 'feature.approval_requested'
+             and source ->> 'feature_request_id' = %s and source ? 'feature_request_id'
+             and settled = ''
+             and (%s::int is null or coalesce((source ->> 'stage')::int, 1) <= %s)
+           returning principal_id""",
+        (why[:200], request_id, up_to_stage, up_to_stage),
+    ).fetchall()
+    _publish_settled(conn, rows, notify_users)
+
+
+def settle_calculator_promotion(
+    conn,
+    request_id: str,
+    why: str,
+    *,
+    up_to_stage: int | None = None,
+    notify_users: Iterable[str] = (),
+) -> None:
+    """Mark waiting calculator-promotion approval notifications read and settled for completed stages (or all stages)."""
+    rows = conn.execute(
+        """update notification set settled = %s, read_at = coalesce(read_at, now())
+           where kind = 'calculator.approval_requested'
+             and source ->> 'calculator_promotion_id' = %s and source ? 'calculator_promotion_id'
+             and settled = ''
+             and (%s::int is null or coalesce((source ->> 'stage')::int, 1) <= %s)
+           returning principal_id""",
+        (why[:200], request_id, up_to_stage, up_to_stage),
+    ).fetchall()
+    _publish_settled(conn, rows, notify_users)
+
+
+def settle_monitor_attention(
+    conn,
+    monitor_id: str,
+    why: str,
+    *,
+    notify_users: Iterable[str] = (),
+) -> None:
+    """Mark waiting monitor-attention notifications read and settled once the monitor is acted on."""
+    rows = conn.execute(
+        """update notification set settled = %s, read_at = coalesce(read_at, now())
+           where kind = 'monitor.attention'
+             and source ->> 'monitor_id' = %s and source ? 'monitor_id'
+             and settled = ''
+           returning principal_id""",
+        (why[:200], monitor_id),
+    ).fetchall()
+    _publish_settled(conn, rows, notify_users)
 
 
 def _on_approval(conn, e: dict) -> None:

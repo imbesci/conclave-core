@@ -659,6 +659,10 @@ def _on_check(conn, o: Outcome) -> None:
                where monitor_id = %s""",
             (m["monitor_id"],),
         )
+        if m["state"] == "attention":
+            from .notify_events import settle_monitor_attention
+
+            settle_monitor_attention(conn, m["monitor_id"], "Working again")
         return
     never_seen = [k for k, f in found.items() if f.status == "unavailable" and k not in before]
     unconfirmed = any(f.status == "unverified" for f in found.values())

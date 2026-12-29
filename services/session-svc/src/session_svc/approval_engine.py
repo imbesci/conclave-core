@@ -525,7 +525,13 @@ def expire_pending_approvals(
                where status = 'pending' and expires_at is not null and expires_at <= now()
                returning approval_id"""
         ).fetchall()
-    return [r["approval_id"] for r in rows]
+    expired_ids = [r["approval_id"] for r in rows]
+    if expired_ids:
+        from .notify_events import settle_approval
+
+        for aid in expired_ids:
+            settle_approval(conn, {"approval_id": aid}, "Ran out of time")
+    return expired_ids
 
 
 @periodic("expire-approvals", seconds=30)

@@ -35,6 +35,7 @@ from .features import (
     validate_owners,
 )
 from .notify import notify
+from .notify_events import principal_name, settle_feature_request
 from .permissions import can, can_any, require_permission
 from .stage_approval import (
     WINDOW_OVER,
@@ -112,6 +113,7 @@ def _expire(conn, row: dict[str, Any]) -> dict[str, Any]:
         """,
         (request_id,),
     ).fetchone()
+    settle_feature_request(conn, request_id, "Ran out of time")
     flag = conn.execute("select * from feature_flag where feature_key = %s", (row["feature_key"],)).fetchone()
     if flag:
         notify(
@@ -741,6 +743,8 @@ def build_features_router(db: Database) -> APIRouter:
                 reason=clean_reason,
             )
 
+            decider = principal_name(conn, body.principal_id)
+
             if outcome == "declined":
                 updated = conn.execute(
                     """
@@ -751,17 +755,21 @@ def build_features_router(db: Database) -> APIRouter:
                     """,
                     (json.dumps(stages), clean_reason, request_id),
                 ).fetchone()
-                notify(
-                    conn,
-                    [row["requested_by"]],
-                    kind="approval.decided",
-                    severity="info",
-                    title=f"Feature request declined: {flag['display_name']}",
-                    body=clean_reason or f"{body.principal_id} declined the request.",
-                    link="/admin/features",
-                    dedupe_key=f"feat_dec:{request_id}:declined",
-                    source={"feature_request_id": request_id, "feature_key": flag["feature_key"]},
+                settle_feature_request(
+                    conn, request_id, f"Declined by {decider}", notify_users=(body.principal_id,)
                 )
+                if row["requested_by"] != body.principal_id:
+                    notify(
+                        conn,
+                        [row["requested_by"]],
+                        kind="approval.decided",
+                        severity="info",
+                        title=f"Feature request declined: {flag['display_name']}",
+                        body=clean_reason or f"{body.principal_id} declined the request.",
+                        link="/admin/features",
+                        dedupe_key=f"feat_dec:{request_id}:declined",
+                        source={"feature_request_id": request_id, "feature_key": flag["feature_key"]},
+                    )
                 return {
                     "applied": False,
                     "request": _enrich_request(conn, updated, {flag["feature_key"]: flag}, body.principal_id),
@@ -778,6 +786,13 @@ def build_features_router(db: Database) -> APIRouter:
                     """,
                     (json.dumps(stages), next_idx, clean_reason, request_id),
                 ).fetchone()
+                settle_feature_request(
+                    conn,
+                    request_id,
+                    f"{decider} approved this step",
+                    up_to_stage=next_idx,
+                    notify_users=(body.principal_id,),
+                )
                 notify_feature_stage_in_tx(conn, updated, flag)
                 return {
                     "applied": False,
@@ -808,17 +823,21 @@ def build_features_router(db: Database) -> APIRouter:
                 except ValueError as exc:
                     raise HTTPException(409, str(exc)) from exc
                 applied = True
-                notify(
-                    conn,
-                    [row["requested_by"]],
-                    kind="approval.decided",
-                    severity="info",
-                    title=f"Feature change applied: {flag['display_name']}",
-                    body=f"Approved by {body.principal_id} and live now.",
-                    link="/admin/features",
-                    dedupe_key=f"feat_dec:{request_id}:applied",
-                    source={"feature_request_id": request_id, "feature_key": flag["feature_key"]},
-                )
+                if row["requested_by"] != body.principal_id:
+                    notify(
+                        conn,
+                        [row["requested_by"]],
+                        kind="approval.decided",
+                        severity="info",
+                        title=f"Feature change applied: {flag['display_name']}",
+                        body=f"Approved by {body.principal_id} and live now.",
+                        link="/admin/features",
+                        dedupe_key=f"feat_dec:{request_id}:applied",
+                        source={"feature_request_id": request_id, "feature_key": flag["feature_key"]},
+                    )
+            settle_feature_request(
+                conn, request_id, f"Approved by {decider}", notify_users=(body.principal_id,)
+            )
             return {
                 "applied": applied,
                 "request": _enrich_request(conn, updated, {flag["feature_key"]: flag}, body.principal_id),
@@ -960,6 +979,7 @@ def build_features_router(db: Database) -> APIRouter:
                 """,
                 (body.reason.strip() or f"Cancelled by {body.actor}", request_id),
             ).fetchone()
+            settle_feature_request(conn, request_id, "No longer needed", notify_users=(body.actor,))
             return updated
 
     return router

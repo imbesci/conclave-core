@@ -172,6 +172,7 @@ def build_notifications_router(db: Database) -> APIRouter:
             permitted = viewer_permitted(conn, principal_id)
             out: list[dict] = []
             more = True
+            vis_cache: dict[tuple[Any, ...], bool] = {}
             # The category is worked out from the kind, so page on until the answer is full.
             for _i in range(10):
                 rows = conn.execute(
@@ -188,7 +189,7 @@ def build_notifications_router(db: Database) -> APIRouter:
                     r
                     for r in rows
                     if (not category or category_of(r["kind"], r["severity"]) == category)
-                    and approval_notification_visible(conn, r, for_delivery=False)
+                    and approval_notification_visible(conn, r, for_delivery=False, cache=vis_cache)
                 ]
                 more = len(rows) > limit
                 if not more or len(out) > limit:

@@ -98,6 +98,11 @@ def approval_requested(conn, approval: dict, task: dict) -> dict:
         stages = [
             {**s, "status": "pending", "decided_by": None, "decided_at": None} for s in approval.get("stages") or []
         ]
+        conn.execute(
+            """delete from notification
+               where source ->> 'approval_id' = %s and source ? 'approval_id' and kind = 'approval.waiting'""",
+            (approval["approval_id"],),
+        )
         return conn.execute(
             """update approval set status = 'pending', current_stage = 0, decided_at = null, stages = %s
                where approval_id = %s returning *""",
