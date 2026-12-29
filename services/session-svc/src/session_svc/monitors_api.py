@@ -52,6 +52,7 @@ from .monitor_store import (
     viewer_in,
     visible_monitor,
 )
+from .notify_events import principal_name, settle_monitor_attention
 from .room_files import active_task, log_reads
 from .viewer_access import require_active_principal
 
@@ -241,7 +242,12 @@ def build_monitors_router(db: Database) -> APIRouter:
             new_cells = {(s["id"], f["id"]) for s in definition["subjects"] for f in definition["figures"]} - {
                 (s["id"], f["id"]) for s in m["subjects"] for f in m["figures"]
             }
+            was_attention = m["state"] == "attention"
             m = update_definition(conn, m, definition, people)
+            if was_attention:
+                settle_monitor_attention(
+                    conn, monitor_id, f"Updated by {principal_name(conn, body.actor)}", notify_users=(body.actor,)
+                )
             if set(next_labels) - set(m["label_ids"] or []):
                 m = conn.execute(
                     """update monitor set label_ids = (
@@ -270,6 +276,7 @@ def build_monitors_router(db: Database) -> APIRouter:
             conn.execute("select set_config('conclave.actor', %s, true)", (actor,))
             stop_check(conn, monitor_id)
             conn.execute("delete from monitor where monitor_id = %s", (monitor_id,))
+            settle_monitor_attention(conn, monitor_id, "No longer needed", notify_users=(actor,))
         return {"ok": True}
 
     @router.post("/v1/monitors/{monitor_id}/{action}")
@@ -302,11 +309,16 @@ def build_monitors_router(db: Database) -> APIRouter:
             if action == "pause":
                 if m["state"] == "confirm":
                     raise HTTPException(409, "it hasn't started yet")
+                was_running = m["state"] in ("watching", "attention")
                 conn.execute(
                     """update monitor set state = 'paused', state_reason = '', event_due_at = null, retry_at = null,
                               pending = '[]' where monitor_id = %s""",
                     (monitor_id,),
                 )
+                if was_running:
+                    settle_monitor_attention(
+                        conn, monitor_id, f"Paused by {principal_name(conn, body.actor)}", notify_users=(body.actor,)
+                    )
             elif action in ("resume", "confirm"):
                 _start(conn, m, space, body.actor, first=action == "confirm")
             elif action == "check":
@@ -327,6 +339,10 @@ def build_monitors_router(db: Database) -> APIRouter:
                       told_attention = false, tell_people = %s, updated_at = now() where monitor_id = %s returning *""",
             (run_as, next_check(m["schedule"]), m["tell_people"] or [actor], m["monitor_id"]),
         ).fetchone()
+        verb = "Started" if first else "Resumed"
+        settle_monitor_attention(
+            conn, m["monitor_id"], f"{verb} by {principal_name(conn, actor)}", notify_users=(actor,)
+        )
         seen = conn.execute(
             """select count(distinct (subject_id, figure_id))::int as n from monitor_reading
                where monitor_id = %s and status = 'value' and created_at > now() - interval '1 hour'""",
@@ -533,6 +549,12 @@ def build_monitors_router(db: Database) -> APIRouter:
                               pending = '[]' where monitor_id = %s returning *""",
                     (monitor_id,),
                 ).fetchone()
+                settle_monitor_attention(
+                    conn,
+                    monitor_id,
+                    f"Paused by {principal_name(conn, task['requested_by'])}",
+                    notify_users=(task["requested_by"],),
+                )
             _log_read(conn, task, m, list(m["label_ids"] or []), [])
             return _announce(m)
 

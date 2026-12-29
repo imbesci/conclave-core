@@ -25,6 +25,7 @@ from .config_api import check_tool_policy_allowed
 from .features import is_feature_enabled
 from .helpers import _principal
 from .notify import notify
+from .notify_events import principal_name, settle_calculator_promotion
 from .permissions import can, permission_scopes, require_permission
 from .room_files import active_task, log_reads
 from .scenarios_api import (
@@ -309,6 +310,7 @@ def _expire(conn, row: dict[str, Any]) -> dict[str, Any]:
         """,
         (request_id,),
     ).fetchone()
+    settle_calculator_promotion(conn, request_id, "Ran out of time")
     notify(
         conn,
         [row["requested_by"]],
@@ -2057,6 +2059,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             )
 
             conn.execute("select set_config('conclave.actor', %s, true)", (body.principal_id,))
+            decider = principal_name(conn, body.principal_id)
 
             if outcome == "declined":
                 # H2: Redact personal calculator snapshot on decline while keeping SHA & audit metadata.
@@ -2074,17 +2077,21 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     """,
                     (json.dumps(stages), clean_reason, request_id),
                 ).fetchone()
-                notify(
-                    conn,
-                    [row["requested_by"]],
-                    kind="approval.decided",
-                    severity="info",
-                    title=f"Calculator promotion declined: {row['title']}",
-                    body=clean_reason or f"{body.principal_id} declined the request.",
-                    link="/scenarios",
-                    dedupe_key=f"calc_promo_dec:{request_id}:declined",
-                    source={"calculator_promotion_id": request_id},
+                settle_calculator_promotion(
+                    conn, request_id, f"Declined by {decider}", notify_users=(body.principal_id,)
                 )
+                if row["requested_by"] != body.principal_id:
+                    notify(
+                        conn,
+                        [row["requested_by"]],
+                        kind="approval.decided",
+                        severity="info",
+                        title=f"Calculator promotion declined: {row['title']}",
+                        body=clean_reason or f"{body.principal_id} declined the request.",
+                        link="/scenarios",
+                        dedupe_key=f"calc_promo_dec:{request_id}:declined",
+                        source={"calculator_promotion_id": request_id},
+                    )
                 return {
                     "applied": False,
                     "request": _enrich_promotion(conn, dict(updated), viewer=body.principal_id, include_preview=False),
@@ -2101,6 +2108,13 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     """,
                     (json.dumps(stages), next_idx, clean_reason, request_id),
                 ).fetchone()
+                settle_calculator_promotion(
+                    conn,
+                    request_id,
+                    f"{decider} approved this step",
+                    up_to_stage=next_idx,
+                    notify_users=(body.principal_id,),
+                )
                 lib.notify_promotion_stage_in_tx(conn, dict(updated), reminder=False)
                 return {
                     "applied": False,
@@ -2122,20 +2136,24 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 applied = lib.apply_calculator_promotion_in_tx(conn, dict(updated), actor=body.principal_id)
             except ValueError as exc:
                 raise HTTPException(409, str(exc)) from exc
-            notify(
-                conn,
-                [row["requested_by"]],
-                kind="approval.decided",
-                severity="info",
-                title=f"Calculator published: {row['title']}",
-                body=f"Approved by {body.principal_id} and live at {applied['target_scope']} scope (v{applied['applied_version']}).",
-                link="/scenarios",
-                dedupe_key=f"calc_promo_dec:{request_id}:applied",
-                source={
-                    "calculator_promotion_id": request_id,
-                    "applied_calc_id": applied["applied_calc_id"],
-                },
+            settle_calculator_promotion(
+                conn, request_id, f"Approved by {decider}", notify_users=(body.principal_id,)
             )
+            if row["requested_by"] != body.principal_id:
+                notify(
+                    conn,
+                    [row["requested_by"]],
+                    kind="approval.decided",
+                    severity="info",
+                    title=f"Calculator published: {row['title']}",
+                    body=f"Approved by {body.principal_id} and live at {applied['target_scope']} scope (v{applied['applied_version']}).",
+                    link="/scenarios",
+                    dedupe_key=f"calc_promo_dec:{request_id}:applied",
+                    source={
+                        "calculator_promotion_id": request_id,
+                        "applied_calc_id": applied["applied_calc_id"],
+                    },
+                )
             return {
                 "applied": True,
                 "request": _enrich_promotion(conn, applied, viewer=body.principal_id, include_preview=False),
@@ -2173,6 +2191,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 """,
                 (lib.clean_single_line(body.reason, 500) or "Withdrawn by requester", request_id),
             ).fetchone()
+            settle_calculator_promotion(conn, request_id, "No longer needed", notify_users=(body.actor,))
             return {"request": _enrich_promotion(conn, dict(updated), viewer=body.actor, include_preview=False)}
 
     # -------------------------------------------------------------- internal Temporal callbacks (C1: AgentsOrCoreCaller only!)

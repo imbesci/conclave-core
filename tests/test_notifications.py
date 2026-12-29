@@ -997,3 +997,620 @@ def test_outbox_gather_recovers_after_failure_or_crash_checks_siblings_and_keeps
     assert "approval.waiting" in kinds and kinds["approval.waiting"]["source"]["approval_id"] == apr_id
     assert "summary" in kinds and kinds["summary"]["title"] == "4 new notifications"
     assert all("Ancient" not in item["title"] and "Muted reply" not in item["title"] for item in kinds["summary"]["items"])
+
+
+def test_actioning_tool_approval_marks_notification_read_synchronously(w):
+    """Deciding a tool approval immediately marks its waiting notification read & settled without waiting for background drain."""
+    apr = _approval(w, w.task(w.ada), key=f"sync-{w.tag}")
+    w.settle()
+    assert ok(w.s.get("/v1/unread", params={"principal_id": w.ada}))["notifications"] == 1
+
+    # Decide WITHOUT calling w.settle() afterwards: notification is already read, settled, and unread count is 0.
+    ok(w.s.post(f"/v1/approvals/{apr}/decide", json={"principal_id": w.ada, "allow": True}))
+    assert ok(w.s.get("/v1/unread", params={"principal_id": w.ada}))["notifications"] == 0
+    items = ok(w.s.get("/v1/notifications", params={"principal_id": w.ada}))["items"]
+    waiting = next(n for n in items if n["kind"] == "approval.waiting" and n["link"] == f"/inbox/{apr}")
+    assert waiting["read"] is True and waiting["settled"] == f"Approved by Ada {w.tag}"
+    assert ok(w.s.get("/v1/notifications", params={"principal_id": w.ada, "unread": True}))["items"] == []
+
+    # Draining afterwards stays idempotent and never creates an unread approval.decided for the self-decider.
+    w.settle()
+    assert ok(w.s.get("/v1/unread", params={"principal_id": w.ada}))["notifications"] == 0
+
+    # Expiring a pending approval also settles its waiting notification synchronously.
+    apr_exp = _approval(w, w.task(w.ada), key=f"sync-exp-{w.tag}")
+    w.settle()
+    assert ok(w.s.get("/v1/unread", params={"principal_id": w.ada}))["notifications"] == 1
+    w.sql("update approval set expires_at = now() - interval '1 minute' where approval_id = %s", apr_exp)
+    ok(w.s.get(f"/v1/approvals/{apr_exp}", params={"viewer": w.ada}))
+    assert ok(w.s.get("/v1/unread", params={"principal_id": w.ada}))["notifications"] == 0
+    row = w.sql(
+        "select read_at, settled from notification where principal_id = %s and source->>'approval_id' = %s and kind = 'approval.waiting'",
+        w.ada, apr_exp,
+    )[0]
+    assert row["read_at"] is not None and row["settled"] == "Ran out of time"
+
+
+def test_actioning_feature_approval_marks_notifications_read_and_clears_indicators(w):
+    """Feature approval requests settle & mark read on approve, stage-advance, decline, cancel, expire, and hide stale/revoked rows."""
+    from session_svc import notify_delivery as nd
+
+    sup = w.f.principal("fsup", "Feature Super")
+    owner1 = w.f.principal("fown1", "Owner One")
+    owner2 = w.f.principal("fown2", "Owner Two")
+    comp = w.f.principal("fcomp", "Feature Comp", is_compliance=True)
+    reqr = w.f.principal("freqr", "Feature Req")
+    w.f.role(sup, "super_admin")
+    w.f.role(reqr, "platform_admin")
+    w.f.role(comp, "compliance_admin")
+
+    prior_gov = w.sql("select owners, approval_policy, default_enabled from feature_flag where feature_key = 'diagrams'")[0]
+    try:
+        # 1) Multi-stage approval: stage 1 has two eligible owners (owner1, owner2); stage 2 has compliance.
+        ok(w.s.put(
+            "/v1/features/diagrams/governance",
+            json={
+                "actor": sup,
+                "owners": [{"kind": "user", "id": owner1}, {"kind": "user", "id": owner2}],
+                "approval_policy": {
+                    "enable_stages": [{"kind": "owner"}, {"kind": "user", "id": comp}],
+                    "disable_requires_approval": True,
+                    "allow_owner_self_approve": False,
+                },
+            },
+        ))
+        created = ok(w.s.post(
+            "/v1/feature-requests",
+            json={"actor": reqr, "feature_key": "diagrams", "action": "disable", "reason": "Stage test"},
+        ))
+        rid = created["request"]["request_id"]
+        # Add a reminder notification on stage 1 to ensure reminders settle alongside initial notifications.
+        ok(w.s.post(f"/v1/feature-requests/{rid}/notify", json={"reminder": True}))
+        assert ok(w.s.get("/v1/unread", params={"principal_id": owner1}))["notifications"] == 2
+        assert ok(w.s.get("/v1/unread", params={"principal_id": owner2}))["notifications"] == 2
+        assert ok(w.s.get("/v1/unread", params={"principal_id": comp}))["notifications"] == 0
+
+        # Owner1 approves stage 1 -> stage 1 notifications (including reminders) mark read & settle for BOTH owners; stage 2 notifies comp.
+        ok(w.s.post(f"/v1/feature-requests/{rid}/decide", json={"principal_id": owner1, "allow": True}))
+        assert ok(w.s.get("/v1/unread", params={"principal_id": owner1}))["notifications"] == 0
+        assert ok(w.s.get("/v1/unread", params={"principal_id": owner2}))["notifications"] == 0
+        assert ok(w.s.get("/v1/unread", params={"principal_id": comp}))["notifications"] == 1
+        own1_items = ok(w.s.get("/v1/notifications", params={"principal_id": owner1}))["items"]
+        assert all(n["read"] and "Owner One approved this step" in n["settled"] for n in own1_items)
+        # Owner2 didn't decide, so settled stage-1 rows are also hidden from their Activity list.
+        assert ok(w.s.get("/v1/notifications", params={"principal_id": owner2}))["items"] == []
+
+        # Comp declines stage 2 -> comp's notification marks read & settled; requester gets approval.decided.
+        ok(w.s.post(f"/v1/feature-requests/{rid}/decide", json={"principal_id": comp, "allow": False, "reason": "Hold"}))
+        assert ok(w.s.get("/v1/unread", params={"principal_id": comp}))["notifications"] == 0
+        comp_items = ok(w.s.get("/v1/notifications", params={"principal_id": comp}))["items"]
+        assert len(comp_items) == 1 and comp_items[0]["read"] is True and comp_items[0]["settled"] == "Declined by Feature Comp"
+        assert any(n["kind"] == "approval.decided" for n in ok(w.s.get("/v1/notifications", params={"principal_id": reqr}))["items"])
+
+        # 2) Single-stage approval: owner1 approves (applied) -> unread clears immediately; requester gets approval.decided.
+        ok(w.s.put(
+            "/v1/features/diagrams/governance",
+            json={
+                "actor": sup,
+                "owners": [{"kind": "user", "id": owner1}],
+                "approval_policy": {
+                    "enable_stages": [{"kind": "owner"}],
+                    "disable_requires_approval": True,
+                    "allow_owner_self_approve": False,
+                },
+            },
+        ))
+        single_req = ok(w.s.post(
+            "/v1/feature-requests",
+            json={"actor": reqr, "feature_key": "diagrams", "action": "disable", "reason": "Single test"},
+        ))["request"]["request_id"]
+        assert ok(w.s.get("/v1/unread", params={"principal_id": owner1}))["notifications"] == 1
+        ok(w.s.post(f"/v1/feature-requests/{single_req}/decide", json={"principal_id": owner1, "allow": True}))
+        assert ok(w.s.get("/v1/unread", params={"principal_id": owner1}))["notifications"] == 0
+        assert ok(w.s.get("/v1/notifications", params={"principal_id": owner1, "unread": True}))["items"] == []
+
+        # Self-approval (request created when self-approve was off, then allowed before deciding): settles AND never sends self approval.decided.
+        self_req = ok(w.s.post(
+            "/v1/feature-requests",
+            json={"actor": owner1, "feature_key": "diagrams", "action": "enable", "reason": "Self test"},
+        ))["request"]["request_id"]
+        ok(w.s.put(
+            "/v1/features/diagrams/governance",
+            json={
+                "actor": sup,
+                "owners": [{"kind": "user", "id": owner1}],
+                "approval_policy": {
+                    "enable_stages": [{"kind": "owner"}],
+                    "disable_requires_approval": True,
+                    "allow_owner_self_approve": True,
+                },
+            },
+        ))
+        ok(w.s.post(f"/v1/feature-requests/{self_req}/notify", json={"reminder": False}))
+        assert ok(w.s.get("/v1/unread", params={"principal_id": owner1}))["notifications"] == 1
+        ok(w.s.post(f"/v1/feature-requests/{self_req}/decide", json={"principal_id": owner1, "allow": True}))
+        assert ok(w.s.get("/v1/unread", params={"principal_id": owner1}))["notifications"] == 0
+        assert ok(w.s.get("/v1/notifications", params={"principal_id": owner1, "unread": True}))["items"] == []
+
+        # 3) Cancel & expire settle pending notifications, and legacy unsettled rows for finished requests are hidden.
+        ok(w.s.put(
+            "/v1/features/diagrams/governance",
+            json={
+                "actor": sup,
+                "owners": [{"kind": "user", "id": owner1}],
+                "approval_policy": {
+                    "enable_stages": [{"kind": "owner"}],
+                    "disable_requires_approval": True,
+                    "allow_owner_self_approve": False,
+                },
+            },
+        ))
+        cancel_req = ok(w.s.post(
+            "/v1/feature-requests",
+            json={"actor": reqr, "feature_key": "diagrams", "action": "disable", "reason": "Cancel test"},
+        ))["request"]["request_id"]
+        assert ok(w.s.get("/v1/unread", params={"principal_id": owner1}))["notifications"] == 1
+        ok(w.s.post(f"/v1/feature-requests/{cancel_req}/cancel", json={"actor": reqr, "reason": "Never mind"}))
+        assert ok(w.s.get("/v1/unread", params={"principal_id": owner1}))["notifications"] == 0
+
+        exp_req = ok(w.s.post(
+            "/v1/feature-requests",
+            json={"actor": reqr, "feature_key": "diagrams", "action": "disable", "reason": "Expire test"},
+        ))["request"]["request_id"]
+        assert ok(w.s.get("/v1/unread", params={"principal_id": owner1}))["notifications"] == 1
+        ok(w.s.post(f"/v1/feature-requests/{exp_req}/expire"))
+        assert ok(w.s.get("/v1/unread", params={"principal_id": owner1}))["notifications"] == 0
+        exp_row = w.sql(
+            "select read_at, settled from notification where principal_id = %s and kind = 'feature.approval_requested' and source->>'feature_request_id' = %s",
+            owner1, exp_req,
+        )[0]
+        assert exp_row["read_at"] is not None and exp_row["settled"] == "Ran out of time"
+
+        # Pre-existing stale unsettled notification for an already-completed request is hidden from unread & delivery.
+        w.sql(
+            "update notification set settled = '', read_at = null where principal_id = %s and kind = 'feature.approval_requested' and source->>'feature_request_id' = %s",
+            owner1, cancel_req,
+        )
+        assert ok(w.s.get("/v1/unread", params={"principal_id": owner1}))["notifications"] == 0
+        with w.tx() as conn:
+            stale = conn.execute(
+                "select * from notification where principal_id = %s and kind = 'feature.approval_requested' and source->>'feature_request_id' = %s",
+                (owner1, cancel_req),
+            ).fetchone()
+            assert not nd.approval_notification_visible(conn, stale, for_delivery=False)
+            assert not nd.approval_notification_visible(conn, stale, for_delivery=True)
+    finally:
+        w.sql(
+            "update feature_flag set owners = %s::jsonb, approval_policy = %s::jsonb, default_enabled = %s where feature_key = 'diagrams'",
+            json.dumps(prior_gov["owners"]), json.dumps(prior_gov["approval_policy"]), prior_gov["default_enabled"],
+        )
+
+
+def test_actioning_calculator_promotion_marks_notifications_read_and_clears_indicators(w):
+    """Calculator promotion approvals settle & mark read on stage-advance, approve, decline, cancel, expire, and self-approve."""
+    from session_svc import notify_delivery as nd
+
+    plat = w.f.principal("cplat", "Calc Plat")
+    apr1 = w.f.principal("capr1", "Calc Approver 1")
+    apr2 = w.f.principal("capr2", "Calc Approver 2")
+    author = w.f.principal("cauth", "Calc Author")
+    w.f.role(plat, "platform_admin")
+    w.f.role(apr1, "platform_admin")
+    w.f.role(apr2, "compliance_admin")
+    div_id = f"cdiv_{w.tag}"
+    grp_id = f"cgrp_{w.tag}"
+    w.f.group(grp_id, "Calc Group", raw=True)
+    for pid in (plat, apr1, apr2, author):
+        w.sql("insert into principal_group (principal_id, group_id) values (%s, %s) on conflict do nothing", pid, grp_id)
+    ok(w.s.post("/v1/divisions", json={"actor": "system", "division_id": div_id, "display_name": "Calc Div", "group_ids": [grp_id]}))
+
+    doc = {
+        "title": "Simple Margin",
+        "description": "Gross margin",
+        "inputs": [{"name": "rev", "label": "Revenue", "type": "number", "default": 100.0}, {"name": "cost", "label": "Cost", "type": "number", "default": 60.0}],
+        "formulas": [{"name": "margin", "label": "Margin", "formula": "rev - cost", "format": "number", "decimals": 2}],
+        "outputs": [{"name": "margin", "label": "Margin", "format": "number", "decimals": 2, "headline": True}],
+    }
+    tests = [{"name": "Base", "inputs": {"rev": 100.0, "cost": 60.0}, "expect": {"margin": {"value": 40.0, "tolerance": 0.01}}}]
+    calc = ok(w.s.post("/v1/calculators", json={"actor": author, "slug": f"m-{w.tag}", "document": doc, "test_cases": tests}))
+    cid = calc["calc_id"]
+
+    # 1) Multi-stage division promotion: stage 1 (apr1) -> stage 2 (apr2).
+    ok(w.s.put(
+        "/v1/calculators/approval-policies/division",
+        json={
+            "actor": plat,
+            "division_id": div_id,
+            "stages": [{"kind": "user", "id": apr1, "label": "First"}, {"kind": "user", "id": apr2, "label": "Second"}],
+            "allow_self_approve": False,
+        },
+    ))
+    promo = ok(w.s.post(
+        f"/v1/calculators/{cid}/promotions",
+        json={"actor": author, "target_scope": "division", "target_division_id": div_id, "target_slug": f"p1-{w.tag}"},
+    ))["request"]
+    req_id = promo["request_id"]
+    sha = promo["document_sha256"]
+    assert ok(w.s.get("/v1/unread", params={"principal_id": apr1}))["notifications"] == 1
+    assert ok(w.s.get("/v1/unread", params={"principal_id": apr2}))["notifications"] == 0
+
+    # Stage 1 approved -> apr1's notification is immediately read & settled; apr2 receives stage 2 notification.
+    ok(w.s.post(
+        f"/v1/calculator-promotions/{req_id}/decide",
+        json={"principal_id": apr1, "allow": True, "reviewed_sha256": sha},
+    ))
+    assert ok(w.s.get("/v1/unread", params={"principal_id": apr1}))["notifications"] == 0
+    assert ok(w.s.get("/v1/unread", params={"principal_id": apr2}))["notifications"] == 1
+    apr1_items = ok(w.s.get("/v1/notifications", params={"principal_id": apr1}))["items"]
+    assert len(apr1_items) == 1 and apr1_items[0]["read"] is True and apr1_items[0]["settled"] == "Calc Approver 1 approved this step"
+
+    # Stage 2 approved -> apr2's notification is immediately read & settled; author gets approval.decided.
+    ok(w.s.post(
+        f"/v1/calculator-promotions/{req_id}/decide",
+        json={"principal_id": apr2, "allow": True, "reviewed_sha256": sha},
+    ))
+    assert ok(w.s.get("/v1/unread", params={"principal_id": apr2}))["notifications"] == 0
+    apr2_items = ok(w.s.get("/v1/notifications", params={"principal_id": apr2}))["items"]
+    assert len(apr2_items) == 1 and apr2_items[0]["read"] is True and apr2_items[0]["settled"] == "Approved by Calc Approver 2"
+    assert any(n["kind"] == "approval.decided" for n in ok(w.s.get("/v1/notifications", params={"principal_id": author}))["items"])
+
+    # 2) Decline, cancel, and expire settle waiting notifications, and stale unsettled rows are hidden.
+    ok(w.s.put(
+        "/v1/calculators/approval-policies/division",
+        json={
+            "actor": plat,
+            "division_id": div_id,
+            "stages": [{"kind": "user", "id": apr1, "label": "Single"}],
+            "allow_self_approve": False,
+        },
+    ))
+    decl_promo = ok(w.s.post(
+        f"/v1/calculators/{cid}/promotions",
+        json={"actor": author, "target_scope": "division", "target_division_id": div_id, "target_slug": f"p2-{w.tag}"},
+    ))["request"]
+    assert ok(w.s.get("/v1/unread", params={"principal_id": apr1}))["notifications"] == 1
+    ok(w.s.post(
+        f"/v1/calculator-promotions/{decl_promo['request_id']}/decide",
+        json={"principal_id": apr1, "allow": False, "reason": "Needs review"},
+    ))
+    assert ok(w.s.get("/v1/unread", params={"principal_id": apr1}))["notifications"] == 0
+
+    cancel_promo = ok(w.s.post(
+        f"/v1/calculators/{cid}/promotions",
+        json={"actor": author, "target_scope": "division", "target_division_id": div_id, "target_slug": f"p3-{w.tag}"},
+    ))["request"]
+    assert ok(w.s.get("/v1/unread", params={"principal_id": apr1}))["notifications"] == 1
+    ok(w.s.post(f"/v1/calculator-promotions/{cancel_promo['request_id']}/cancel", json={"actor": author, "reason": "Withdrawn"}))
+    assert ok(w.s.get("/v1/unread", params={"principal_id": apr1}))["notifications"] == 0
+    cancel_row = w.sql(
+        "select read_at, settled from notification where principal_id = %s and kind = 'calculator.approval_requested' and source->>'calculator_promotion_id' = %s",
+        apr1, cancel_promo["request_id"],
+    )[0]
+    assert cancel_row["read_at"] is not None and cancel_row["settled"] == "No longer needed"
+
+    exp_promo = ok(w.s.post(
+        f"/v1/calculators/{cid}/promotions",
+        json={"actor": author, "target_scope": "division", "target_division_id": div_id, "target_slug": f"p4-{w.tag}"},
+    ))["request"]
+    assert ok(w.s.get("/v1/unread", params={"principal_id": apr1}))["notifications"] == 1
+    ok(w.s.post(f"/v1/internal/calculator-promotions/{exp_promo['request_id']}/expire"))
+    assert ok(w.s.get("/v1/unread", params={"principal_id": apr1}))["notifications"] == 0
+
+    # 3) Self-approve (author granted approval role after submitting with allow_self_approve=True): settles without self approval.decided.
+    ok(w.s.post("/v1/notifications/mark", json={"principal_id": author, "all": True, "action": "read"}))
+    ok(w.s.put(
+        "/v1/calculators/approval-policies/division",
+        json={
+            "actor": plat,
+            "division_id": div_id,
+            "stages": [{"kind": "permission", "id": "calculators.approve", "label": "Approver"}],
+            "allow_self_approve": True,
+        },
+    ))
+    self_promo = ok(w.s.post(
+        f"/v1/calculators/{cid}/promotions",
+        json={"actor": author, "target_scope": "division", "target_division_id": div_id, "target_slug": f"p5-{w.tag}"},
+    ))["request"]
+    w.f.role(author, "division_admin", div_id)
+    ok(w.s.post(f"/v1/internal/calculator-promotions/{self_promo['request_id']}/notify", json={"reminder": False}))
+    assert ok(w.s.get("/v1/unread", params={"principal_id": author}))["notifications"] == 1
+    ok(w.s.post(
+        f"/v1/calculator-promotions/{self_promo['request_id']}/decide",
+        json={"principal_id": author, "allow": True, "reviewed_sha256": self_promo["document_sha256"]},
+    ))
+    assert ok(w.s.get("/v1/unread", params={"principal_id": author}))["notifications"] == 0
+
+    # 4) Stale unsettled notification for a completed promotion is hidden from unread & delivery.
+    w.sql(
+        "update notification set settled = '', read_at = null where principal_id = %s and kind = 'calculator.approval_requested' and source->>'calculator_promotion_id' = %s",
+        apr1, cancel_promo["request_id"],
+    )
+    assert ok(w.s.get("/v1/unread", params={"principal_id": apr1}))["notifications"] == 0
+    with w.tx() as conn:
+        stale = conn.execute(
+            "select * from notification where principal_id = %s and kind = 'calculator.approval_requested' and source->>'calculator_promotion_id' = %s",
+            (apr1, cancel_promo["request_id"]),
+        ).fetchone()
+        assert not nd.approval_notification_visible(conn, stale, for_delivery=False)
+        assert not nd.approval_notification_visible(conn, stale, for_delivery=True)
+
+
+def test_resuming_or_deleting_monitor_settles_attention_notification(w):
+    """Resuming or deleting a paused monitor marks its monitor.attention notification read & settled immediately."""
+    from session_svc import monitor_checks
+
+    mon = ok(w.s.post(
+        f"/v1/spaces/{w.room}/monitors",
+        json={
+            "created_by": w.ada,
+            "name": f"Watch {w.tag}",
+            "subjects": ["Acme"],
+            "figures": [{"name": "Leverage", "unit": "x"}],
+            "conditions": [{"type": "above", "limit": "4x"}],
+            "schedule": {"every": "weekday", "time": "08:00"},
+            "on_changes": ["files"],
+        },
+    ), 201)
+    mid = mon["monitor_id"]
+    try:
+        with w.tx() as conn:
+            row = conn.execute("select * from monitor where monitor_id = %s", (mid,)).fetchone()
+            monitor_checks.pause(conn, row, "Needs owner review")
+        # Pause notifies another room owner/member (Ben) when Ada is run_as.
+        assert ok(w.s.get("/v1/unread", params={"principal_id": w.ben}))["notifications"] == 1
+
+        ok(w.s.post(f"/v1/monitors/{mid}/resume", json={"actor": w.ada}))
+        assert ok(w.s.get("/v1/unread", params={"principal_id": w.ben}))["notifications"] == 0
+        items = ok(w.s.get("/v1/notifications", params={"principal_id": w.ben}))["items"]
+        att = next(n for n in items if n["kind"] == "monitor.attention")
+        assert att["read"] is True and att["settled"] == f"Resumed by Ada {w.tag}"
+
+        # Pause again, then delete -> attention notification also settles immediately.
+        with w.tx() as conn:
+            row = conn.execute("select * from monitor where monitor_id = %s", (mid,)).fetchone()
+            monitor_checks.pause(conn, row, "Owner away")
+        assert ok(w.s.get("/v1/unread", params={"principal_id": w.ben}))["notifications"] == 1
+        ok(w.s.delete(f"/v1/monitors/{mid}", params={"actor": w.ada}))
+        assert ok(w.s.get("/v1/unread", params={"principal_id": w.ben}))["notifications"] == 0
+    finally:
+        w.s.delete(f"/v1/monitors/{mid}", params={"actor": w.ada})
+
+
+def test_monitor_attention_settles_on_pause_edit_recovery_and_never_merges_settled_group(w):
+    """M1 + L3: attention state settles on user pause, edit, and clean recovery; settled rows never absorb new failures."""
+    from session_svc import monitor_checks
+    from session_svc.monitor_checks import Outcome
+
+    def make_mon(name: str) -> str:
+        return ok(w.s.post(
+            f"/v1/spaces/{w.room}/monitors",
+            json={
+                "created_by": w.ada,
+                "name": name,
+                "subjects": ["Acme"],
+                "figures": [{"name": "Leverage", "unit": "x"}],
+                "conditions": [{"type": "above", "limit": "4x"}],
+                "schedule": {"every": "weekday", "time": "08:00"},
+                "on_changes": ["files"],
+            },
+        ), 201)["monitor_id"]
+
+    mid_pause = make_mon(f"Pause {w.tag}")
+    mid_edit = make_mon(f"Edit {w.tag}")
+    mid_rec = make_mon(f"Recover {w.tag}")
+    try:
+        # 1) Attention -> user pause settles attention notification.
+        with w.tx() as conn:
+            row = conn.execute("select * from monitor where monitor_id = %s", (mid_pause,)).fetchone()
+            monitor_checks._count_failure(conn, row, "Source missing", at_once=True, retry=False, labels=[], epoch=row["epoch"])
+        assert ok(w.s.get("/v1/unread", params={"principal_id": w.ada}))["notifications"] == 1
+        ok(w.s.post(f"/v1/monitors/{mid_pause}/pause", json={"actor": w.ada}))
+        assert ok(w.s.get("/v1/unread", params={"principal_id": w.ada}))["notifications"] == 0
+        row_n = w.sql(
+            "select notification_id, read_at, settled from notification where principal_id = %s and kind = 'monitor.attention' and source->>'monitor_id' = %s",
+            w.ada, mid_pause,
+        )[0]
+        assert row_n["read_at"] is not None and row_n["settled"] == f"Paused by Ada {w.tag}"
+
+        # L3: Marking that settled row unread (with fanned_out_at still null) must NOT merge a subsequent failure into it.
+        w.sql("update notification set read_at = null, fanned_out_at = null where notification_id = %s", row_n["notification_id"])
+        ok(w.s.post(f"/v1/monitors/{mid_pause}/resume", json={"actor": w.ada}))
+        with w.tx() as conn:
+            row = conn.execute("select * from monitor where monitor_id = %s", (mid_pause,)).fetchone()
+            monitor_checks._count_failure(conn, row, "Second failure", at_once=True, retry=False, labels=[], epoch=row["epoch"])
+        att_rows = w.sql(
+            "select notification_id, settled, group_count from notification where principal_id = %s and kind = 'monitor.attention' and source->>'monitor_id' = %s order by created_at asc",
+            w.ada, mid_pause,
+        )
+        assert len(att_rows) == 2
+        assert att_rows[0]["notification_id"] == row_n["notification_id"] and att_rows[0]["settled"] == f"Paused by Ada {w.tag}"
+        assert att_rows[1]["settled"] == ""
+        ok(w.s.post("/v1/notifications/mark", json={"principal_id": w.ada, "all": True, "action": "clear"}))
+
+        # 2) Attention -> edit (PUT /v1/monitors/{id}) settles attention notification.
+        with w.tx() as conn:
+            row = conn.execute("select * from monitor where monitor_id = %s", (mid_edit,)).fetchone()
+            monitor_checks._count_failure(conn, row, "Could not find Leverage", at_once=True, retry=False, labels=[], epoch=row["epoch"])
+        assert ok(w.s.get("/v1/unread", params={"principal_id": w.ada}))["notifications"] == 1
+        ok(w.s.put(
+            f"/v1/monitors/{mid_edit}",
+            json={
+                "actor": w.ada,
+                "name": f"Edit {w.tag} v2",
+                "subjects": ["Acme"],
+                "figures": [{"name": "Leverage", "unit": "x"}],
+                "conditions": [{"type": "above", "limit": "5x"}],
+                "schedule": {"every": "weekday", "time": "08:00"},
+                "on_changes": ["files"],
+            },
+        ))
+        assert ok(w.s.get("/v1/unread", params={"principal_id": w.ada}))["notifications"] == 0
+        edit_n = w.sql(
+            "select read_at, settled from notification where principal_id = %s and kind = 'monitor.attention' and source->>'monitor_id' = %s",
+            w.ada, mid_edit,
+        )[0]
+        assert edit_n["read_at"] is not None and edit_n["settled"] == f"Updated by Ada {w.tag}"
+
+        # 3) Attention -> clean automatic check recovery settles attention notification as "Working again".
+        with w.tx() as conn:
+            row = conn.execute("select * from monitor where monitor_id = %s", (mid_rec,)).fetchone()
+            monitor_checks._count_failure(conn, row, "Temporary outage", at_once=True, retry=False, labels=[], epoch=row["epoch"])
+        assert ok(w.s.get("/v1/unread", params={"principal_id": w.ada}))["notifications"] == 1
+        rec_task = w.task(w.ada)
+        with w.tx() as conn:
+            row = conn.execute("select * from monitor where monitor_id = %s", (mid_rec,)).fetchone()
+            chk = conn.execute("select * from monitor_check where monitor_id = %s and status = 'running'", (mid_rec,)).fetchone()
+            assert chk is not None
+            subj_id = row["subjects"][0]["id"]
+            fig_id = row["figures"][0]["id"]
+            from decimal import Decimal
+
+            orig_confirm = monitor_checks.confirm
+            monitor_checks.confirm = lambda *a, **kw: monitor_checks.Found(
+                status="value",
+                typed=monitor_checks.rules.Typed(kind="multiple", value=Decimal("3.0")),
+            )
+            try:
+                monitor_checks._on_check(
+                    conn,
+                    Outcome(
+                        purpose="monitor.check",
+                        purpose_ref=chk["check_id"],
+                        status="done",
+                        space_id=w.room,
+                        requested_by=w.ada,
+                        task_id=rec_task,
+                        epoch=row["epoch"],
+                        result={
+                            "readings": [{
+                                "subject": subj_id,
+                                "figure": fig_id,
+                                "value": 3.0,
+                                "unit": "x",
+                                "shown": "3.0x",
+                                "status": "value",
+                            }]
+                        },
+                    ),
+                )
+            finally:
+                monitor_checks.confirm = orig_confirm
+        assert ok(w.s.get("/v1/unread", params={"principal_id": w.ada}))["notifications"] == 0
+        rec_n = w.sql(
+            "select read_at, settled from notification where principal_id = %s and kind = 'monitor.attention' and source->>'monitor_id' = %s",
+            w.ada, mid_rec,
+        )[0]
+        assert rec_n["read_at"] is not None and rec_n["settled"] == "Working again"
+    finally:
+        for mid in (mid_pause, mid_edit, mid_rec):
+            w.s.delete(f"/v1/monitors/{mid}", params={"actor": w.ada})
+
+
+def test_reopened_approval_notifies_approver_again_and_counts_approval_notifications(w):
+    """M2 + M4: reopening an approved outbound approval re-notifies the approver; /v1/unread splits approval_notifications."""
+    from session_svc import send_gate
+
+    task_id = w.task(w.ada)
+    aid = _approval(w, task_id, key=f"reopen-{w.tag}")
+    w.settle()
+    # M4: /v1/unread reports both notifications=1 and approval_notifications=1 for a pending approval.
+    unread = ok(w.s.get("/v1/unread", params={"principal_id": w.ada}))
+    assert unread["notifications"] == 1
+    assert unread["approval_notifications"] == 1
+
+    # Ada approves -> settled & unread=0, approval_notifications=0.
+    ok(w.s.post(f"/v1/approvals/{aid}/decide", json={"principal_id": w.ada, "allow": True}))
+    unread_after = ok(w.s.get("/v1/unread", params={"principal_id": w.ada}))
+    assert unread_after["notifications"] == 0
+    assert unread_after["approval_notifications"] == 0
+
+    # Turn on required outbound checking in this room and reopen the approval via send_gate.approval_requested.
+    orig_modes = send_gate.room_modes
+    orig_check = send_gate.check_approval
+    orig_problem = send_gate._problem
+    send_gate.room_modes = lambda conn, sid: {"effective": "required"}
+    send_gate.check_approval = lambda conn, a, t, again=False: {}
+    send_gate._problem = lambda conn, kind, sid, sha: "needs check"
+    try:
+        with w.tx() as conn:
+            a_row = conn.execute("select * from approval where approval_id = %s", (aid,)).fetchone()
+            t_row = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
+            reopened = send_gate.approval_requested(conn, a_row, t_row)
+            assert reopened["status"] == "pending"
+    finally:
+        send_gate.room_modes = orig_modes
+        send_gate.check_approval = orig_check
+        send_gate._problem = orig_problem
+
+    w.settle()
+    reopened_unread = ok(w.s.get("/v1/unread", params={"principal_id": w.ada}))
+    assert reopened_unread["notifications"] == 1
+    assert reopened_unread["approval_notifications"] == 1
+    items = ok(w.s.get("/v1/notifications", params={"principal_id": w.ada, "unread": True}))["items"]
+    assert len(items) == 1 and items[0]["kind"] == "approval.waiting" and items[0]["settled"] == ""
+
+    # Decide again -> clears back to 0.
+    ok(w.s.post(f"/v1/approvals/{aid}/decide", json={"principal_id": w.ada, "allow": True}))
+    final_unread = ok(w.s.get("/v1/unread", params={"principal_id": w.ada}))
+    assert final_unread["notifications"] == 0
+    assert final_unread["approval_notifications"] == 0
+
+
+def test_calculator_notification_hidden_when_calculators_disabled_and_settle_indexes_used(w):
+    """L7 + L1: disabling calculators hides unsettled calculator.approval_requested; settle queries use partial indexes."""
+    plat = w.f.principal("cdisplat", "Calc Dis Plat")
+    apr = w.f.principal("cdisapr", "Calc Dis Apr")
+    author = w.f.principal("cdisauth", "Calc Dis Auth")
+    w.f.role(plat, "platform_admin")
+    w.f.role(apr, "platform_admin")
+    div_id = f"cdisdiv_{w.tag}"
+    grp_id = f"cdisgrp_{w.tag}"
+    w.f.group(grp_id, "Calc Dis Group", raw=True)
+    for pid in (plat, apr, author):
+        w.sql("insert into principal_group (principal_id, group_id) values (%s, %s) on conflict do nothing", pid, grp_id)
+    ok(w.s.post("/v1/divisions", json={"actor": "system", "division_id": div_id, "display_name": "Calc Dis Div", "group_ids": [grp_id]}))
+
+    doc = {
+        "title": "Quick Ratio",
+        "description": "Quick ratio",
+        "inputs": [{"name": "a", "label": "A", "type": "number", "default": 10.0}],
+        "formulas": [{"name": "b", "label": "B", "formula": "a * 2", "format": "number", "decimals": 2}],
+        "outputs": [{"name": "b", "label": "B", "format": "number", "decimals": 2, "headline": True}],
+    }
+    tests = [{"name": "Base", "inputs": {"a": 10.0}, "expect": {"b": {"value": 20.0, "tolerance": 0.01}}}]
+    calc = ok(w.s.post("/v1/calculators", json={"actor": author, "slug": f"qr-{w.tag}", "document": doc, "test_cases": tests}))
+    ok(w.s.put(
+        "/v1/calculators/approval-policies/division",
+        json={"actor": plat, "division_id": div_id, "stages": [{"kind": "user", "id": apr, "label": "Approver"}], "allow_self_approve": False},
+    ))
+    ok(w.s.post(
+        f"/v1/calculators/{calc['calc_id']}/promotions",
+        json={"actor": author, "target_scope": "division", "target_division_id": div_id, "target_slug": f"qrp-{w.tag}"},
+    ))
+    before = ok(w.s.get("/v1/unread", params={"principal_id": apr}))
+    assert before["notifications"] == 1 and before["approval_notifications"] == 1
+
+    # Switch calculators off for this approver via feature flag deny rule -> unread drops to 0.
+    prior_enabled = w.sql("select default_enabled from feature_flag where feature_key = 'calculators'")[0]["default_enabled"]
+    try:
+        w.sql("update feature_flag set default_enabled = false where feature_key = 'calculators'")
+        off_unread = ok(w.s.get("/v1/unread", params={"principal_id": apr}))
+        assert off_unread["notifications"] == 0
+        assert off_unread["approval_notifications"] == 0
+        assert ok(w.s.get("/v1/notifications", params={"principal_id": apr, "unread": True}))["items"] == []
+    finally:
+        w.sql("update feature_flag set default_enabled = %s where feature_key = 'calculators'", prior_enabled)
+
+    # L1: verify partial expression indexes exist and are chosen by PostgreSQL when seqscan is off.
+    with w.tx() as conn:
+        conn.execute("set local enable_seqscan = off")
+        for key, idx_name in (
+            ("feature_request_id", "notification_feature_request_idx"),
+            ("calculator_promotion_id", "notification_calculator_promotion_idx"),
+            ("monitor_id", "notification_monitor_idx"),
+        ):
+            plan_rows = conn.execute(
+                f"explain select notification_id from notification where source ->> '{key}' = 'probe' and source ? '{key}'",
+            ).fetchall()
+            plan = "\n".join(next(iter(r.values())) for r in plan_rows)
+            assert idx_name in plan, f"expected {idx_name} in plan:\n{plan}"

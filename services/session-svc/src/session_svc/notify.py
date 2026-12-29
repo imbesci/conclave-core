@@ -170,7 +170,7 @@ def _add_to_group(
     swallowing later news."""
     row = conn.execute(
         """select notification_id, group_count, label_ids, source, dedupe_key from notification
-           where principal_id = %s and group_key = %s and read_at is null and cleared_at is null
+           where principal_id = %s and group_key = %s and read_at is null and cleared_at is null and settled = ''
              and fanned_out_at is null and created_at > now() - make_interval(hours => %s)
            order by created_at desc limit 1 for update""",
         (pid, group_key, GROUP_HOURS),

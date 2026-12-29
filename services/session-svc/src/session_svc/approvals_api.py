@@ -36,6 +36,7 @@ from .config_common import workflow_for_task
 from .features import can_decide_feature_stage
 from .helpers import _context_label_set, _space, _task
 from .live import hub
+from .notify_events import principal_name, settle_approval
 from .permissions import can, permission_scopes
 from .send_gate import approval_requested, may_send, require_passed_approval
 
@@ -190,6 +191,18 @@ def _decide_approval_in_tx(
                 (json.dumps(stages), len(stages), auth_by, clean_reason, approval_id),
             ).fetchone()
     update_bare_card(conn, updated)
+    decider = principal_name(conn, principal_id)
+    if updated["status"] == "pending":
+        settle_approval(
+            conn,
+            updated,
+            f"{decider} approved this step",
+            before_stage=int(updated["current_stage"] or 0),
+            notify_users=(principal_id,),
+        )
+    else:
+        words = "Approved" if updated["status"] == "approved" else "Declined"
+        settle_approval(conn, updated, f"{words} by {decider}", notify_users=(principal_id,))
     hub.publish_space_event(
         task["space_id"], "approval", epoch=int(task["epoch"]), thread_root_id=task.get("thread_root_id"), conn=conn
     )

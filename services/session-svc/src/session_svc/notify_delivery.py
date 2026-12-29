@@ -250,34 +250,133 @@ def _prepare(conn, r: dict, firm: dict, gathered: set[str]) -> tuple[dict | None
     return {**message, "id": n["notification_id"], "to": _address(conn, person, r)}, ""
 
 
-def approval_notification_visible(conn, n: dict, *, for_delivery: bool = False) -> bool:
-    """An ``approval.waiting`` notification is shown and sent only while the person can still decide it
+APPROVAL_REQUEST_KINDS = frozenset({
+    "approval.waiting",
+    "feature.approval_requested",
+    "calculator.approval_requested",
+})
+
+
+def _stage_matches(source: dict[str, Any], expected_stage: int) -> bool:
+    stage = source.get("stage")
+    if stage is None:
+        return True
+    try:
+        return int(stage) == expected_stage
+    except (TypeError, ValueError):
+        return True
+
+
+def approval_notification_visible(
+    conn,
+    n: dict,
+    *,
+    for_delivery: bool = False,
+    cache: dict[tuple[Any, ...], bool] | None = None,
+) -> bool:
+    """An approval-request notification is shown and sent only while the person can still decide that stage
     (or, once settled in-app, only if they requested or decided a stage)."""
-    if n["kind"] != "approval.waiting":
+    kind = n["kind"]
+    if kind not in APPROVAL_REQUEST_KINDS:
         return True
     source = n.get("source") if isinstance(n.get("source"), dict) else {}
-    approval_id = str(source.get("approval_id") or "")
-    if not approval_id:
-        return True
-    from .approval_engine import can_decide_approval_stage
-    from .notify_events import load_approval
-
-    a = load_approval(conn, approval_id)
-    if not a:
-        return False
     pid = n["principal_id"]
     settled = bool(n.get("settled"))
+    ref_key = {
+        "approval.waiting": "approval_id",
+        "feature.approval_requested": "feature_request_id",
+        "calculator.approval_requested": "calculator_promotion_id",
+    }[kind]
+    ref_id = str(source.get(ref_key) or "")
+    if not ref_id:
+        return True
+
+    stage_val = source.get("stage")
+    cache_key = (kind, ref_id, str(stage_val) if stage_val is not None else None, settled, pid, for_delivery)
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+
+    result = _eval_approval_notification_visible(conn, kind, ref_id, source, pid, settled, for_delivery=for_delivery)
+    if cache is not None:
+        cache[cache_key] = result
+    return result
+
+
+def _eval_approval_notification_visible(
+    conn,
+    kind: str,
+    ref_id: str,
+    source: dict[str, Any],
+    pid: str,
+    settled: bool,
+    *,
+    for_delivery: bool,
+) -> bool:
+    if kind == "approval.waiting":
+        from .approval_engine import can_decide_approval_stage
+        from .notify_events import load_approval
+
+        a = load_approval(conn, ref_id)
+        if not a:
+            return False
+        if for_delivery or not settled:
+            return (
+                not settled
+                and a["status"] == "pending"
+                and a["task_status"] == "running"
+                and _stage_matches(source, int(a.get("current_stage") or 0))
+                and can_decide_approval_stage(conn, a, pid)[0]
+            )
+        stages = a.get("stages") or []
+        if any(isinstance(s, dict) and s.get("decided_by") == pid for s in stages):
+            return True
+        return a["approver"] == pid
+
+    if kind == "feature.approval_requested":
+        from .features import can_decide_feature_stage
+
+        req = conn.execute(
+            "select * from feature_change_request where request_id = %s",
+            (ref_id,),
+        ).fetchone()
+        if not req:
+            return False
+        if for_delivery or not settled:
+            if settled or req["status"] != "pending" or not _stage_matches(source, int(req.get("current_stage") or 0) + 1):
+                return False
+            flag = conn.execute(
+                "select * from feature_flag where feature_key = %s",
+                (req["feature_key"],),
+            ).fetchone()
+            return bool(flag and can_decide_feature_stage(conn, req, flag, pid)[0])
+        stages = req.get("stages") or []
+        if any(isinstance(s, dict) and s.get("decided_by") == pid for s in stages):
+            return True
+        return req["requested_by"] == pid
+
+    from .calculator_library import can_decide_promotion_stage
+    from .features import is_feature_enabled
+
+    req = conn.execute(
+        """select request_id, target_scope, target_space_id, target_group_id, target_division_id,
+                  requested_by, stages, current_stage, allow_self_approve, status
+           from calculator_promotion_request where request_id = %s""",
+        (ref_id,),
+    ).fetchone()
+    if not req:
+        return False
     if for_delivery or not settled:
         return (
             not settled
-            and a["status"] == "pending"
-            and a["task_status"] == "running"
-            and can_decide_approval_stage(conn, a, pid)[0]
+            and req["status"] == "pending"
+            and _stage_matches(source, int(req.get("current_stage") or 0) + 1)
+            and is_feature_enabled(conn, "calculators", pid)
+            and can_decide_promotion_stage(conn, dict(req), pid)[0]
         )
-    stages = a.get("stages") or []
+    stages = req.get("stages") or []
     if any(isinstance(s, dict) and s.get("decided_by") == pid for s in stages):
         return True
-    return a["approver"] == pid
+    return req["requested_by"] == pid
 
 
 def visible(conn, n: dict) -> bool:
