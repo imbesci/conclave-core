@@ -430,8 +430,10 @@ def build_principals_router(db: Database) -> APIRouter:
         if ids.strip():
             wanted = [i.strip() for i in ids.split(",") if i.strip()][:500]
             return db.all(
-                "select principal_id, display_name from principal where principal_id = any(%s) order by display_name",
+                """select principal_id, display_name from principal
+                   where principal_id = any(%s) and (%s or not is_service) order by display_name""",
                 wanted,
+                viewer is None,  # a person asking hears of people only
             )
         return db.all(
             """
@@ -1092,7 +1094,7 @@ def build_principals_router(db: Database) -> APIRouter:
             ):
                 pid = None
             # M-6: If this caller is an existing principal who lost the entry group, mark entry_denied in core
-            # so non-HTTP paths (Slack/Teams bridges, scheduled monitors, workflows) also stop serving them.
+            # so non-HTTP paths (Teams bridges, scheduled monitors, workflows) also stop serving them.
             if pid:
                 conn.execute(
                     "update principal set entry_denied = true, entitlements_updated_at = now() where principal_id = %s",

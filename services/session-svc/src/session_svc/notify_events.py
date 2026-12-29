@@ -322,7 +322,7 @@ def _on_task(conn, e: dict) -> None:
     ).fetchone()
     if not t:
         return
-    # Where it was asked, when that was Slack or Teams.
+    # Where it was asked, when that was Teams.
     chat = (
         {"provider": t["chat_provider"], "conversation_id": t["chat_conversation_id"],
          "thread_ref": t["chat_thread_ref"], "binding_id": t["chat_binding_id"]}
@@ -342,7 +342,7 @@ def _on_task(conn, e: dict) -> None:
     redirected = bool(m and m["space_id"] != t["space_id"])
     in_thread = bool(m and m["thread_root_id"])
     # Routine top-level same-room chat completions rely on per-chat unread dots rather than filling the inbox.
-    # Still notify for Slack/Teams DM replies, redirected answers (room changed mid-run -> personal workspace),
+    # Still notify for Teams DM replies, redirected answers (room changed mid-run -> personal workspace),
     # thread answers (top-level room_counts ignores thread replies), and unwatched failures.
     if status == "done" and not direct_chat_bridge and not redirected and not in_thread:
         return

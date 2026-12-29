@@ -383,7 +383,7 @@ def launch_workflow_run(
     # hour, and not when the result goes to the digest or inbox, since the session would stay empty.
     fresh = wf["scope"] == "user" and trigger_kind != "event" and wf["output_mode"] == "room"
     space = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
-    # Otherwise their own workspace opens again for the run, as it does for a question from Slack or Teams.
+    # Otherwise their own workspace opens again for the run, as it does for a question from Teams.
     home = wf["scope"] == "user" and space_id == f"personal_{wf.get('owner_principal_id')}"
     if not space or (space.get("archived_at") is not None and not home and not fresh):
         raise HTTPException(409, "The room or session this workflow runs in is archived or closed. Open it again to run it.")

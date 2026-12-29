@@ -275,16 +275,16 @@ def test_late_joiner_cannot_probe_prejoin_peer_approval_outcome_via_chat_bridge(
     ws_id = f"ws_{t}"
     with _tx() as conn:
         prev_slack = conn.execute(
-            "select enabled from notification_channel where channel = 'slack'"
+            "select enabled from notification_channel where channel = 'teams'"
         ).fetchone()
         prev_conn = conn.execute(
             """select workspace_id, workspace_name, bot_name, conn_state, conn_detail, conn_seen_at
-               from notification_channel where channel = 'slack'"""
+               from notification_channel where channel = 'teams'"""
         ).fetchone()
-        conn.execute("update notification_channel set enabled = true where channel = 'slack'")
+        conn.execute("update notification_channel set enabled = true where channel = 'teams'")
         conn.execute(
             """update notification_channel set workspace_id = %s, workspace_name = 'TestWS', bot_name = 'Conclave',
-                      conn_state = 'ok', conn_seen_at = now() where channel = 'slack'""",
+                      conn_state = 'ok', conn_seen_at = now() where channel = 'teams'""",
             (ws_id,),
         )
         conn.execute(
@@ -306,7 +306,7 @@ def test_late_joiner_cannot_probe_prejoin_peer_approval_outcome_via_chat_bridge(
         )
         conn.execute(
             """insert into chat_account (account_id, provider, workspace_id, external_user_id, principal_id, external_name)
-               values (%s, 'slack', %s, %s, %s, 'Carol'), (%s, 'slack', %s, %s, %s, 'Bob')""",
+               values (%s, 'teams', %s, %s, %s, 'Carol'), (%s, 'teams', %s, %s, %s, 'Bob')""",
             (f"cha_c_{t}", ws_id, f"U_CAROL_{t}", carol, f"cha_b_{t}", ws_id, f"U_BOB_{t}", bob),
         )
 
@@ -315,7 +315,7 @@ def test_late_joiner_cannot_probe_prejoin_peer_approval_outcome_via_chat_bridge(
         s.post(f"/v1/spaces/{room}/members", json={"principal_id": carol, "added_by": alice}).raise_for_status()
 
         r_carol = s.post(
-            "/v1/chat/slack/events",
+            "/v1/chat/teams/events",
             json={
                 "event_id": f"ev_c_{t}",
                 "type": "decide",
@@ -336,7 +336,7 @@ def test_late_joiner_cannot_probe_prejoin_peer_approval_outcome_via_chat_bridge(
 
         # Positive check: epoch-1 member Bob still sees the outcome.
         r_bob = s.post(
-            "/v1/chat/slack/events",
+            "/v1/chat/teams/events",
             json={
                 "event_id": f"ev_b_{t}",
                 "type": "decide",
@@ -356,13 +356,13 @@ def test_late_joiner_cannot_probe_prejoin_peer_approval_outcome_via_chat_bridge(
         with _tx() as conn:
             if prev_slack is not None:
                 conn.execute(
-                    "update notification_channel set enabled = %s where channel = 'slack'",
+                    "update notification_channel set enabled = %s where channel = 'teams'",
                     (prev_slack["enabled"],),
                 )
             conn.execute(
                 """update notification_channel set workspace_id = %s, workspace_name = %s, bot_name = %s,
                           conn_state = %s, conn_detail = %s, conn_seen_at = %s
-                   where channel = 'slack'""",
+                   where channel = 'teams'""",
                 (
                     prev_conn["workspace_id"],
                     prev_conn["workspace_name"],

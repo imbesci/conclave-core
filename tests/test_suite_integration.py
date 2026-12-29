@@ -204,7 +204,7 @@ def test_verification_gate_blocks_share_bridge_and_chat_approval(cf: CoreFactory
 
     ok(s.put(f"/v1/spaces/{sid1}/verification-setting", json={"principal_id": alice, "mode": "required"}), 200)
     binding = ok(s.post("/v1/channel-bindings", json={
-        "actor": alice, "space_id": sid1, "provider": "slack", "external_channel_id": cf.uid("C"),
+        "actor": alice, "space_id": sid1, "provider": "teams", "external_channel_id": cf.uid("C"),
         "external_channel_name": "verified-desk", "allowed_external_users": {"U_ALICE": alice},
         "post_agent_answers": True, "post_approvals": True,
     }), 201)
@@ -247,15 +247,15 @@ def test_verification_gate_blocks_share_bridge_and_chat_approval(cf: CoreFactory
     # Legacy bridge webhook callback -> also 409 check_required (cannot bypass!).
     ts = str(int(time.time()))
     raw = json.dumps({"binding_id": bid, "external_user_id": "U_ALICE", "action": "approval_decide", "approval_id": aid, "allow": True})
-    cb = s.post("/v1/bridges/slack/callback", json={"binding_id": bid, "timestamp": ts, "signature": sign_bridge_payload(bsecret, ts, raw.encode("utf-8")), "raw_body": raw})
+    cb = s.post("/v1/bridges/teams/callback", json={"binding_id": bid, "timestamp": ts, "signature": sign_bridge_payload(bsecret, ts, raw.encode("utf-8")), "raw_body": raw})
     assert ok(cb, 409)["detail"]["error"] == "check_required"
 
     # Chat adapter `outside_block` returns True even if allow_decisions=True on slack!
     with cf.tx() as conn:
-        conn.execute("update notification_channel set enabled = true, allow_decisions = true where channel = 'slack'")
+        conn.execute("update notification_channel set enabled = true, allow_decisions = true where channel = 'teams'")
         loaded = notify_events.load_approval(conn, aid)
         assert send_gate.approval_requires_in_app_check(conn, loaded, sid1) is True
-        assert chat_api.outside_block(conn, "slack", loaded, in_channel=False) is True
+        assert chat_api.outside_block(conn, "teams", loaded, in_channel=False) is True
         card_row = conn.execute("select card_payload from channel_delivery where binding_id = %s and reference_id = %s", (bid, aid)).fetchone()
         assert card_row is not None and "conclave_approve" not in json.dumps(card_row["card_payload"])
 

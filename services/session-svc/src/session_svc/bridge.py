@@ -1,4 +1,4 @@
-"""Microsoft Teams & Slack Channel Bridge with Interactive Multi-Stage Adaptive Cards / Block Kit.
+"""Microsoft Teams channel bridge with interactive multi-stage Adaptive Cards.
 
 Security invariants:
 - Personal workspaces can NEVER be bridged to external channels.
@@ -70,9 +70,9 @@ def _is_public_ip(ip_str: str) -> bool:
     )
 
 
-# Where Slack and Microsoft Teams take incoming webhooks.
+# Where Microsoft Teams takes incoming webhooks.
 _WEBHOOK_HOSTS = (
-    "hooks.slack.com,hooks.slack-gov.com,*.webhook.office.com,*.webhook.office365.us,*.logic.azure.com,"
+    "*.webhook.office.com,*.webhook.office365.us,*.logic.azure.com,"
     "*.logic.azure.us,*.api.powerplatform.com,*.api.powerplatform.us"
 )
 
@@ -86,7 +86,7 @@ def webhook_allowed(url: str) -> bool:
     """Whether the installation lets rooms post to this address.
 
     ``CONCLAVE_BRIDGE_WEBHOOK_HOSTS`` lists hosts (``*.example.com`` for any subdomain), each with an optional path
-    prefix that pins one workspace, such as ``hooks.slack.com/services/T0123/``. Set but empty allows none.
+    prefix that pins one tenant, such as ``acme.webhook.office.com/webhookb2/``. Set but empty allows none.
     """
     parsed = urlparse(url)
     host, path = (parsed.hostname or "").lower().rstrip("."), parsed.path or "/"
@@ -247,13 +247,6 @@ def reply_binding(conn, provider: str, external_channel_id: str, space_id: str) 
     )
 
 
-def _slack_text(text: str) -> str:
-    """Escape what Slack would act on (mentions, links), then turn common Markdown into Slack's own."""
-    safe = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    safe = re.sub(r"\*\*(.+?)\*\*", r"*\1*", safe)
-    return re.sub(r"(?m)^#{1,6}\s+(.+)$", r"*\1*", safe)
-
-
 def _sanitize_approval_for_bridge(approval: dict) -> dict[str, Any]:
     """Return ONLY non-sensitive approval metadata (NEVER summary/body/args — preserves C1/H1 invariant)."""
     return {
@@ -275,7 +268,6 @@ def _teams_card(body: list[dict[str, Any]], actions: list[dict[str, Any]]) -> di
 
 
 def build_approval_card(
-    provider: str,
     binding: dict,
     space: dict,
     approval: dict,
@@ -284,7 +276,7 @@ def build_approval_card(
     link: str = "",
     buttons: bool = True,
 ) -> dict[str, Any]:
-    """A Teams Adaptive Card or Slack Block Kit message for an approval. It never carries the draft itself."""
+    """A Teams Adaptive Card for an approval. It never carries the draft itself."""
     names = names or {}
     summary = approval.get("summary") if isinstance(approval.get("summary"), dict) else {}
     title = str(summary.get("action") or "Approval needed")
@@ -315,46 +307,25 @@ def build_approval_card(
         }
 
     decidable = status == "pending" and buttons
-    if provider == "teams":
-        actions: list[dict[str, Any]] = []
-        if decidable:
-            actions += [
-                {"type": "Action.Submit", "title": "Approve", "style": "positive", "data": press(True)},
-                {"type": "Action.Submit", "title": "Decline", "style": "destructive", "data": press(False)},
-            ]
-        if link:
-            actions.append({"type": "Action.OpenUrl", "title": "Open in Conclave", "url": link})
-        return _teams_card(
-            [
-                {"type": "TextBlock", "text": title, "weight": "Bolder", "size": "Medium", "wrap": True},
-                {"type": "FactSet", "facts": [{"title": k, "value": v} for k, v in facts]},
-                *([{"type": "TextBlock", "text": note, "isSubtle": True, "size": "Small", "wrap": True}] if status == "pending" else []),
-            ],
-            actions,
-        )
-    blocks: list[dict[str, Any]] = [
-        {"type": "header", "text": {"type": "plain_text", "text": title[:150]}},
-        {"type": "section", "fields": [{"type": "mrkdwn", "text": f"*{k}*\n{_slack_text(v)}"} for k, v in facts[:10]]},
-    ]
-    if status == "pending":
-        blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": note}]})
-    elements: list[dict[str, Any]] = []
+    actions: list[dict[str, Any]] = []
     if decidable:
-        elements += [
-            {"type": "button", "text": {"type": "plain_text", "text": "Approve"}, "style": "primary",
-             "action_id": "conclave_approve", "value": json.dumps(press(True))},
-            {"type": "button", "text": {"type": "plain_text", "text": "Decline"}, "style": "danger",
-             "action_id": "conclave_decline", "value": json.dumps(press(False))},
+        actions += [
+            {"type": "Action.Submit", "title": "Approve", "style": "positive", "data": press(True)},
+            {"type": "Action.Submit", "title": "Decline", "style": "destructive", "data": press(False)},
         ]
     if link:
-        elements.append({"type": "button", "text": {"type": "plain_text", "text": "Open in Conclave"}, "action_id": "conclave_open", "url": link})
-    if elements:
-        blocks.append({"type": "actions", "elements": elements})
-    return {"blocks": blocks}
+        actions.append({"type": "Action.OpenUrl", "title": "Open in Conclave", "url": link})
+    return _teams_card(
+        [
+            {"type": "TextBlock", "text": title, "weight": "Bolder", "size": "Medium", "wrap": True},
+            {"type": "FactSet", "facts": [{"title": k, "value": v} for k, v in facts]},
+            *([{"type": "TextBlock", "text": note, "isSubtle": True, "size": "Small", "wrap": True}] if status == "pending" else []),
+        ],
+        actions,
+    )
 
 
 def build_agent_answer_card(
-    provider: str,
     space: dict,
     *,
     message_id: str,
@@ -363,7 +334,7 @@ def build_agent_answer_card(
     diff: dict | None = None,
     omit_text: bool = False,
 ) -> dict[str, Any]:
-    """A Teams Adaptive Card or Slack Block Kit message for an answer that passed the flow check.
+    """A Teams Adaptive Card for an answer that passed the flow check.
 
     A private room's members never agreed to who else reads the channel, so its card says only that there is an answer.
     Division rooms also send a text-free card to webhooks until CONCLAVE_BRIDGE_WEBHOOK_HOSTS pins the firm's hosts.
@@ -382,25 +353,14 @@ def build_agent_answer_card(
     elif omit_text:
         footer = "Set allowed webhook hosts to include answer text in channel posts."
     link = public_url(f"/spaces/{space['space_id']}/messages/{message_id}")
-    if provider == "teams":
-        body: list[dict[str, Any]] = [{"type": "TextBlock", "text": header, "weight": "Bolder", "size": "Medium", "wrap": True}]
-        if changes:
-            body.append({"type": "TextBlock", "text": f"Changes: {changes}", "color": "Attention", "wrap": True})
-        body += [
-            {"type": "TextBlock", "text": preview, "wrap": True},
-            {"type": "TextBlock", "text": footer, "isSubtle": True, "size": "Small", "wrap": True},
-        ]
-        return _teams_card(body, [{"type": "Action.OpenUrl", "title": "Open in Conclave", "url": link}] if link else [])
-    blocks: list[dict[str, Any]] = [{"type": "header", "text": {"type": "plain_text", "text": header[:150]}}]
+    body: list[dict[str, Any]] = [{"type": "TextBlock", "text": header, "weight": "Bolder", "size": "Medium", "wrap": True}]
     if changes:
-        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": f"*Changes:* {_slack_text(changes)[:2900]}"}})
-    blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": _slack_text(preview)[:3000] or "(no text)"}})
-    blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": footer}]})
-    if link:
-        blocks.append({"type": "actions", "elements": [
-            {"type": "button", "text": {"type": "plain_text", "text": "Open in Conclave"}, "action_id": "conclave_open", "url": link}
-        ]})
-    return {"blocks": blocks}
+        body.append({"type": "TextBlock", "text": f"Changes: {changes}", "color": "Attention", "wrap": True})
+    body += [
+        {"type": "TextBlock", "text": preview, "wrap": True},
+        {"type": "TextBlock", "text": footer, "isSubtle": True, "size": "Small", "wrap": True},
+    ]
+    return _teams_card(body, [{"type": "Action.OpenUrl", "title": "Open in Conclave", "url": link}] if link else [])
 
 
 def _record_delivery(
@@ -597,7 +557,7 @@ def publish_space_answer_to_bridges(
     """Publish a delivered agent answer to every enabled channel binding on `space`, enforcing flow & freeze checks."""
     bindings = conn.execute(
         """select * from channel_binding
-           where space_id = %s and enabled = true and deleted_at is null and post_agent_answers = true
+           where space_id = %s and provider = 'teams' and enabled = true and deleted_at is null and post_agent_answers = true
            order by binding_id""",
         (space["space_id"],),
     ).fetchall()
@@ -626,7 +586,7 @@ def publish_space_answer_to_bridges(
             blocked_reason = f"verification required before posting outside: {verify_block[1]}"
         unpinned_webhook = bool(b.get("webhook_url")) and not webhook_hosts_pinned()
         card = build_agent_answer_card(
-            b["provider"], space, message_id=message_id, text=text, sources=sources, diff=diff,
+            space, message_id=message_id, text=text, sources=sources, diff=diff,
             omit_text=unpinned_webhook,
         )
         if not blocked_reason:
@@ -672,14 +632,14 @@ def publish_approval_to_bridges(
     is_update: bool = False,
     task_label_ids: list[int] | None = None,
 ) -> list[dict]:
-    """Emit an interactive Adaptive Card / Slack Block Kit approval card to every enabled bridge on `space`."""
+    """Emit an interactive Adaptive Card for an approval to every enabled bridge on `space`."""
     from .features import is_firm_feature_enabled
 
     if approval["tool"] in FOR_THE_PERSON or not is_firm_feature_enabled(conn, "chat_bridges"):
         return []  # this is between the person and the agent
     bindings = conn.execute(
         """select * from channel_binding
-           where space_id = %s and enabled = true and deleted_at is null and post_approvals = true
+           where space_id = %s and provider = 'teams' and enabled = true and deleted_at is null and post_approvals = true
            order by binding_id""",
         (space["space_id"],),
     ).fetchall()
@@ -728,7 +688,7 @@ def publish_approval_to_bridges(
         if not blocked_reason and space["kind"] == "private" and epoch < private_thread_floor:
             blocked_reason = "pre-join thread approval cannot be posted to a room channel"
         card = build_approval_card(
-            b["provider"], b, space, approval, names=approval_names(conn, approval),
+            b, space, approval, names=approval_names(conn, approval),
             link=public_url(f"/inbox/{approval['approval_id']}"),
             buttons=not outside_block(conn, b["provider"], loaded_apr, in_channel=True),
         )
@@ -818,7 +778,7 @@ def _runs_relay(conn, space: dict, holder: str | None) -> bool:
 
 
 def sign_bridge_payload(secret: str, timestamp: str, raw_body: bytes) -> str:
-    """Compute `sha256=<hex>` HMAC over `<timestamp>.<raw_body>` (used by Teams/Slack bridge webhooks & tests)."""
+    """Compute `sha256=<hex>` HMAC over `<timestamp>.<raw_body>` (used by Teams bridge webhooks & tests)."""
     mac = hmac.new(secret.encode("utf-8"), f"{timestamp}.".encode() + raw_body, hashlib.sha256).hexdigest()
     return f"sha256={mac}"
 
@@ -826,7 +786,7 @@ def sign_bridge_payload(secret: str, timestamp: str, raw_body: bytes) -> str:
 class ChannelBindingIn(BaseModel):
     actor: str
     space_id: str
-    provider: Literal["teams", "slack"]
+    provider: Literal["teams"]
     external_channel_id: str = Field(min_length=2, max_length=120)
     external_channel_name: str = Field(default="", max_length=120)
     webhook_url: str = Field(default="", max_length=500)
@@ -992,7 +952,7 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
 
     @router.post("/v1/channel-bindings/{binding_id}/confirm-link")
     def confirm_channel_user_link(binding_id: str, body: ConfirmLinkIn, _=EdgeOrCoreCaller) -> dict:
-        """Self-confirmation endpoint (C2): a principal explicitly confirms their own external Teams/Slack user ID."""
+        """Self-confirmation endpoint (C2): a principal explicitly confirms their own external Teams user ID."""
         with db.tx() as conn:
             person = _require_active(conn, body.actor)
             if person.get("is_service"):
@@ -1084,7 +1044,7 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                 select b.*, s.name as space_name, s.kind as space_kind, s.division_id as division_id
                 from channel_binding b
                 join space s on s.space_id = b.space_id
-                where b.deleted_at is null and (%s::text is null or b.space_id = %s)
+                where b.deleted_at is null and b.provider = 'teams' and (%s::text is null or b.space_id = %s)
                 order by b.created_at desc
                 """,
                 (space_id, space_id),
@@ -1229,7 +1189,7 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
 
     @router.post("/v1/bridges/{provider}/callback")
     def handle_bridge_callback(
-        provider: Literal["teams", "slack"], body: BridgeCallbackIn, _=EdgeOrCoreCaller
+        provider: Literal["teams"], body: BridgeCallbackIn, _=EdgeOrCoreCaller
     ) -> dict:
         """Verify HMAC signature + replay nonce + self-confirmed mapping and execute through conclave-core."""
         try:
@@ -1348,7 +1308,7 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                     )
                 decided_loaded = {**apr_row, **decided}
                 updated_card = build_approval_card(
-                    provider, binding, space, decided, names=approval_names(conn, decided),
+                    binding, space, decided, names=approval_names(conn, decided),
                     link=public_url(f"/inbox/{approval_id}"),
                     buttons=not outside_block(conn, provider, decided_loaded, in_channel=True),
                 )

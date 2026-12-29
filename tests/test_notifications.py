@@ -757,6 +757,15 @@ def test_the_brief_is_sent_once_a_day_and_not_when_it_is_far_too_late(w, mailbox
     assert ok(w.s.get("/v1/notification-settings", params={"principal_id": w.ben}))["brief_channels"] == []
 
 
+def test_a_brief_once_sent_to_slack_can_still_be_changed(w):
+    """Slack was removed; a choice of it that was saved before is left out, so that the page can save what it is given."""
+    w.prefs(w.ben, brief_channels=["email"])
+    w.sql("update user_preference set brief_channels = '{slack,email}' where principal_id = %s", w.ben)
+    got = ok(w.s.get("/v1/notification-settings", params={"principal_id": w.ben}))["brief_channels"]
+    assert got == ["email"]
+    w.prefs(w.ben, brief_channels=got)
+
+
 def test_the_stop_switch_holds_everything_that_leaves_the_app(w, push):
     ok(push.subscribe(w.ben))
     _alert(w, w.ben)

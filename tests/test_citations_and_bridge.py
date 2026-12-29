@@ -1,7 +1,7 @@
 """Tests for Feature #5 (including all Claude Opus 5.5 audit hardening invariants):
 1. Click-to-Verify Citation Drawer (C1 query-param/server allow-list, H2 message label check, H3 same-space task
    binding on shared messages, M5 strict zero private-room god-mode, live viewer_permitted revocation, joined_epoch).
-2. Microsoft Teams Adaptive Card v1.5 & Slack Block Kit Channel Bridge (C2 self-confirmed links & SoD secret isolation,
+2. Microsoft Teams Adaptive Card v1.5 Channel Bridge (C2 self-confirmed links & SoD secret isolation,
    H1 zero draft body in webhook responses, H6 private-room empty-map block, H7 secret stripped from WORM audit_event
    + secret rotation, M1 kill-switch on approval cards, M2 replay nonce cache, M4 non-manager redaction, M6 soft-delete
    preserving immutable deliveries, M13 numeric/SSRF webhook rejection, L1 non-ASCII HMAC 401, L2 uniform 401 oracle).
@@ -126,7 +126,7 @@ def test_click_to_verify_citation_drawer_live_recheck_and_epoch_gates(apps, f5_w
         ok(s.post(f"/v1/spaces/{div}/members", json={"principal_id": "f5_bob", "added_by": "f5_alice"}))
 
 
-def test_teams_and_slack_channel_bridge_cards_hmac_and_multistage_approvals(apps, f5_world):
+def test_teams_channel_bridge_cards_hmac_and_multistage_approvals(apps, f5_world):
     from session_svc.bridge import sign_bridge_payload
 
     f, s = f5_world["f"], apps["session"]
@@ -163,7 +163,7 @@ def test_teams_and_slack_channel_bridge_cards_hmac_and_multistage_approvals(apps
     finally:
         ok(s.delete(f"/v1/channel-bindings/{empty_priv_b['binding_id']}", params={"actor": "f5_alice"}))
 
-    # 5. Independent platform_admin (f5_frank) creates Teams & Slack bindings on div; users self-confirm links (C2)!
+    # 5. Independent platform_admin (f5_frank) creates two Teams bindings on div; users self-confirm links (C2)!
     teams_b = ok(
         bind(
             "f5_frank", div, "teams", "19:f5-credit@thread.tacv2", external_channel_name="#f5-credit-teams",
@@ -195,9 +195,9 @@ def test_teams_and_slack_channel_bridge_cards_hmac_and_multistage_approvals(apps
     assert all(sp["kind"] == "division" and sp["space_id"] != priv for sp in frank_divs)
     assert ok(s.get("/v1/admin/division-spaces", params={"viewer": "f5_bob"})) == []
 
-    slack_b = ok(bind(
-        "f5_frank", div, "slack", "C0F5CREDIT", external_channel_name="#f5-credit-slack",
-        allowed_external_users={"U_SLACK_ALICE": "f5_alice"}, post_agent_answers=True, post_approvals=True,
+    second_b = ok(bind(
+        "f5_frank", div, "teams", "C0F5CREDIT", external_channel_name="#f5-credit-two",
+        allowed_external_users={"U_SECOND_ALICE": "f5_alice"}, post_agent_answers=True, post_approvals=True,
     ))
 
     # Add a 2-stage requester -> compliance policy on actions.email_send, opted in for outside-app bridge decisions.
@@ -209,14 +209,14 @@ def test_teams_and_slack_channel_bridge_cards_hmac_and_multistage_approvals(apps
     ok(s.patch("/v1/notification-channels/teams", json={"actor": "f5_frank", "enabled": True, "allow_decisions": True}))
 
     try:
-        # Delivering an agent answer publishes an Adaptive Card v1.5 (Teams) and Block Kit card (Slack).
+        # Delivering an agent answer publishes an Adaptive Card v1.5 to both channels.
         task_id = f.task(div, "f5_alice", role="f5_lead")["task_id"]
         ok(s.post(f"/v1/tasks/{task_id}/reads", json={"server": "store1", "items": [{"object_ref": "exp-f5-nw", "label_id": cr_lbl}]}))
         ok(s.post(f"/v1/tasks/{task_id}/deliver", json={"body": {"text": "F5 Credit summary: Northwind exposure is $15m."}}))
 
         ans_card = next(d for d in ok(delivs(teams_b["binding_id"])) if d["kind"] == "agent_answer")
         assert ans_card["card_payload"]["type"] == "AdaptiveCard" and ans_card["card_payload"]["version"] == "1.5"
-        assert any(d["kind"] == "agent_answer" and "blocks" in d["card_payload"] for d in ok(delivs(slack_b["binding_id"])))
+        assert any(d["kind"] == "agent_answer" and d["card_payload"]["type"] == "AdaptiveCard" for d in ok(delivs(second_b["binding_id"])))
 
         # Multi-stage approval publishes Adaptive Card + Block Kit WITHOUT leaking email body (C1)!
         t2 = f.task(div, "f5_alice", role="f5_lead")
@@ -299,4 +299,4 @@ def test_teams_and_slack_channel_bridge_cards_hmac_and_multistage_approvals(apps
         ok(s.patch("/v1/notification-channels/teams", json={"actor": "f5_frank", "allow_decisions": False}))
         ok(s.patch(f"/v1/approval-policies/{pol['policy_id']}", json={"actor": "f5_elena", "enabled": False}))
         ok(s.delete(f"/v1/channel-bindings/{teams_b['binding_id']}", params={"actor": "f5_frank"}))
-        ok(s.delete(f"/v1/channel-bindings/{slack_b['binding_id']}", params={"actor": "f5_frank"}))
+        ok(s.delete(f"/v1/channel-bindings/{second_b['binding_id']}", params={"actor": "f5_frank"}))

@@ -226,14 +226,14 @@ def test_a_briefs_deliveries_hang_on_its_notification(w, monkeypatch):
     from session_svc import notify_delivery
     from session_svc.notify import notify_one
 
-    usable = {ch: {"usable": ch == "email", "enabled": True, "allow_body": False} for ch in ("push", "email", "slack", "teams")}
+    usable = {ch: {"usable": ch == "email", "enabled": True, "allow_body": False} for ch in ("push", "email", "teams")}
     monkeypatch.setattr(notify_delivery, "firm_channels", lambda conn: usable)
-    monkeypatch.setattr(notify_delivery, "reachable", lambda conn, pid: {"push": False, "email": True, "slack": False, "teams": False})
+    monkeypatch.setattr(notify_delivery, "reachable", lambda conn, pid: {"push": False, "email": True, "teams": False})
     with w.f.tx() as conn:
         first = notify_one(conn, w.ann, kind="brief", title="Your morning brief", dedupe_key=f"brief:{w.tag}")
         assert first and notify_one(conn, w.ann, kind="brief", title="Again", dedupe_key=f"brief:{w.tag}") == first
         assert notify_one(conn, f"nobody_{w.tag}", kind="brief", title="x") is None
-        notify_delivery.queue_brief(conn, first, w.ann, ["email", "slack"])
+        notify_delivery.queue_brief(conn, first, w.ann, ["email", "teams", "slack"])  # Slack: chosen before it was removed
         notify_delivery.queue_brief(conn, first, w.ann, ["email"])  # once for each channel and address
     rows = w.sql("select kind, channel, principal_id from notification_delivery where notification_id = %s", first)
     assert rows == [{"kind": "brief", "channel": "email", "principal_id": w.ann}]
@@ -679,8 +679,8 @@ def test_a_brief_whose_notification_is_gone_is_still_named_when_it_is_sent(w, mo
     from session_svc import notify_delivery
     from session_svc.notify import notify_one
 
-    firm = {ch: {"usable": ch == "email", "enabled": True, "allow_body": False} for ch in ("push", "email", "slack", "teams")}
-    monkeypatch.setattr(notify_delivery, "reachable", lambda conn, pid: {"push": False, "email": True, "slack": False, "teams": False})
+    firm = {ch: {"usable": ch == "email", "enabled": True, "allow_body": False} for ch in ("push", "email", "teams")}
+    monkeypatch.setattr(notify_delivery, "reachable", lambda conn, pid: {"push": False, "email": True, "teams": False})
     with undone() as conn:
         def queued(delivery_id: str, notification_id: str | None) -> dict:
             return conn.execute(

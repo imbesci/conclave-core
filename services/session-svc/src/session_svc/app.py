@@ -64,6 +64,7 @@ from .spaces_api import build_spaces_router
 from .spend import build_spend_router
 from .supervised import build_supervised_router
 from .tasks_api import _create_task_in_tx, _post_task_message_in_tx, build_tasks_router
+from .tool_catalog import build_tool_catalog_router
 from .uploads import build_uploads_router
 from .verification_api import build_verification_router
 from .workflows_api import build_workflows_router
@@ -137,6 +138,7 @@ app.include_router(build_spend_router(db))
 app.include_router(build_file_sources_router(db))
 app.include_router(build_features_router(db))
 app.include_router(build_agent_tools_router())
+app.include_router(build_tool_catalog_router(db))
 
 
 @app.exception_handler(psycopg.DatabaseError)

@@ -2,7 +2,7 @@
 
 A row in ``notification_delivery`` is one send of one thing to one address. Replicas claim rows with ``for update skip
 locked`` and a lease, send outside the transaction, and record the result against the attempt they claimed. Push and
-email are sent from here, and so are rooms' channel webhooks; other Slack and Teams rows are claimed by the chat adapter through ``chat_api``. What may leave is
+email are sent from here, and so are rooms' channel webhooks; other Teams rows are claimed by the chat adapter through ``chat_api``. What may leave is
 decided at claim time, right before sending: the person's access, the firm's channel rules, and whether they have
 already read it in the app.
 """

@@ -2,7 +2,7 @@
 
 Covers every tool that sends something out (``actions.*``) and releases of an answer into another room. The check is
 bound to the approval's own digest, so it is about exactly the words that will be sent. The gate sits inside the one
-function that records a decision, so the web app, Slack and Teams all pass through it.
+function that records a decision, so the web app and Teams both pass through it.
 """
 
 from __future__ import annotations
@@ -460,7 +460,7 @@ def message_requires_verification(conn, msg: dict) -> bool:
 def message_egress_block(
     conn, msg: dict, *, start_if_missing: bool = False, target_space_id: str | None = None
 ) -> tuple[str, str] | None:
-    """Why an agent answer may not leave its room (sharing, notifications or Teams/Slack bridge), or ``None`` if allowed."""
+    """Why an agent answer may not leave its room (sharing, notifications or Teams bridge), or ``None`` if allowed."""
     if msg.get("kind") != "agent":
         return None
     prov = _message_provenance(conn, msg)

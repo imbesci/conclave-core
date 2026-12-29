@@ -13,7 +13,7 @@ The `core` namespace of Conclave, the multiplayer-agents platform: the label mod
 | `packages/conclave-db` | Connection pool (RDS IAM auth on AWS), SQL migrations, service-to-service auth (static token locally, Kubernetes TokenReview on EKS). |
 | `packages/conclave-policy` | Label catalog, epoch scope computation, flow checks, Cedar policies for admission and tool use. |
 | `packages/conclave-service` | FastAPI app factory: health checks, service auth, OpenTelemetry (IDs and metadata only, never content). |
-| `services/session-svc` | Spaces, membership, epochs, entitlement events, tasks, read log & click-to-verify citations, delivery, messages, artifacts, multi-stage approvals, agent questions, playbook scheduler, and Teams/Slack channel bridges. |
+| `services/session-svc` | Spaces, membership, epochs, entitlement events, tasks, read log & click-to-verify citations, delivery, messages, artifacts, multi-stage approvals, agent questions, playbook scheduler, and Teams channel bridges. |
 | `services/policy-svc` | Label interning, permitted sets and flow checks for other repos. |
 | `services/broker-svc` | Mints 5-minute, audience-bound task tokens per tool call; JWKS for MCP servers. KMS-signed on AWS. |
 | `deploy/helm/conclave-core` | One chart, three Deployments from one image, a migration Job and default-deny network policy. |
@@ -27,7 +27,7 @@ The `core` namespace of Conclave, the multiplayer-agents platform: the label mod
 - **Broker.** Checks the task is running and its epoch wasn't revoked, the tool is in the task's scope, and Cedar lets the requester use the tool. Every mint and denial is logged for the maze view.
 - **Running agents.** `GET /v1/admin/runs` lists every run that goes on and `POST /v1/admin/runs/{id}/stop` ends one, for people with `runs.manage` (super and platform admins). The permission opens no room: the prompt is there only for someone who may read it in the room or oversees division rooms, and the room's name only for its members and those overseers. A stop ends the run in core whether or not its agent still reacts, tells the person who asked, and is kept in the audit trail (stream `run_stop`). `POST /v1/tasks/stopped` tells the agents which of their open workflows belong to a stopped run.
 - **Work that Temporal looks after.** Core keeps every state change of an approval in stages (features, calculators), an answer check, a review grid and a monitor check, but no loops that watch over them. `GET /v1/supervised` lists what is open; the agents service keeps one workflow for each and calls `POST /v1/supervised/{kind}/{id}/tend` for the next step of a job. A new kind of job registers itself with `supervise(...)` in `supervised.py`. While Temporal is away these wait, and they catch up afterwards.
-- **Agent questions.** A lead run that somebody started in the conversation can ask the people in its room one of nine kinds of question and wait up to 3 days. `questions.py` says what a good question and a good answer look like; `questions_api.py` decides how each question ends, in one transaction: answered on the card, answered in a message, out of time, feature turned off, or the run ended. The card is a message of kind `question` and carries the labels of everything the run has read. A run may ask only if it was created with `can_ask`, so older apps, Slack, Teams, schedules and features never leave one waiting. An answer gives no permission: approvals are separate. Turn it off under Admin > Features ("Agent questions").
+- **Agent questions.** A lead run that somebody started in the conversation can ask the people in its room one of nine kinds of question and wait up to 3 days. `questions.py` says what a good question and a good answer look like; `questions_api.py` decides how each question ends, in one transaction: answered on the card, answered in a message, out of time, feature turned off, or the run ended. The card is a message of kind `question` and carries the labels of everything the run has read. A run may ask only if it was created with `can_ask`, so older apps, Teams, schedules and features never leave one waiting. An answer gives no permission: approvals are separate. Turn it off under Admin > Features ("Agent questions").
 
 ## Run locally
 
@@ -60,8 +60,8 @@ The integration suite walks the design's scenario with A {1,2,3} and B {1,2,4}: 
 | `CONCLAVE_FIRST_SUPER_ADMIN` | unset | Id or sign-in name of the person who becomes super admin while nobody is one. Set it for a new firm; it is also the way back in if the last super admin leaves. Super admins make roles and give them to people under Admin > Access |
 | `CONCLAVE_BROKER_KMS_KEY_ID` | unset | KMS key for signing; unset = local ES256 key file |
 | `CONCLAVE_MCP_AUDIENCE_BASE` | `https://mcp.conclave.internal/` | Token audience prefix; audience = base + server |
-| `CONCLAVE_PUBLIC_URL` | unset | Address people open Conclave at, for links in email, Slack and Teams |
-| `CONCLAVE_BRIDGE_WEBHOOK_HOSTS` | Slack's and Microsoft's webhook hosts | Where a room's channel may post. Comma list of hosts, `*.` for subdomains, each with an optional path prefix that pins one workspace: `hooks.slack.com/services/T0123/`. Empty = nowhere |
+| `CONCLAVE_PUBLIC_URL` | unset | Address people open Conclave at, for links in email and Teams |
+| `CONCLAVE_BRIDGE_WEBHOOK_HOSTS` | Microsoft's webhook hosts | Where a room's channel may post. Comma list of hosts, `*.` for subdomains, each with an optional path prefix that pins one tenant: `acme.webhook.office.com/webhookb2/`. Empty = nowhere |
 | `CONCLAVE_VAPID_PRIVATE_KEY`, `CONCLAVE_VAPID_SUBJECT` | unset | Browser push. See below |
 | `CONCLAVE_PUSH_HOSTS` | unset | Extra push services besides those of Chrome, Edge, Firefox and Safari |
 | `CONCLAVE_EMAIL_FROM`, `CONCLAVE_EMAIL_DOMAIN` | unset | Email sender, and the domains mail may go to |
@@ -75,7 +75,7 @@ Features call `notify()` (`session_svc/notify.py`) inside their transaction. Eve
 - **What leaves the app** is the short title, the kind and a link. A platform admin can allow the text itself per channel; even then it only goes out from division rooms and only when nothing in it is restricted. Access is checked again right before each send.
 - **Delivery** is a queue in Postgres (`notification_delivery`). Rows are claimed with a lease, sent outside the transaction, and retried with growing pauses. Several replicas share the work.
 - **Stop switch.** Pausing the platform's actions, or disabling `notifications`, holds everything back until it is lifted.
-- **Teams and Slack** are spoken by `conclave-edge/services/chat-adapter`, which may only call `/v1/chat/*` here.
+- **Teams** is spoken by `conclave-edge/services/chat-adapter`, which may only call `/v1/chat/*` here.
 - **Morning brief.** A feature adds its own section with `@brief_section(name, title, order=)` in `session_svc/brief.py`.
 
 A push key pair is made once per installation. Only the private half is configured:

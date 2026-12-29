@@ -9,12 +9,12 @@ from zoneinfo import ZoneInfo
 
 from . import mailer, webpush
 
-OUTSIDE = ("push", "email", "slack", "teams")
+OUTSIDE = ("push", "email", "teams")
 
 # (id, name shown in settings, channels on by default)
 CATEGORIES: list[tuple[str, str, set[str]]] = [
-    ("approvals", "Approvals waiting for you", {"push", "slack", "teams"}),
-    ("alerts", "Alerts", {"push", "slack", "teams"}),
+    ("approvals", "Approvals waiting for you", {"push", "teams"}),
+    ("alerts", "Alerts", {"push", "teams"}),
     ("mentions", "Mentions", set()),
     ("replies", "Replies and comments", set()),
     ("finished", "Finished work", set()),
@@ -92,7 +92,7 @@ def firm_channels(conn) -> dict[str, dict]:
             (CHAT_STALE_SECONDS,),
         ).fetchall()
     }
-    # What the chat adapter last reported for Slack and Teams, kept on the channel's row. Nothing until it has.
+    # What the chat adapter last reported for Teams, kept on the channel's row. Nothing until it has.
     chats = {
         ch: {
             "provider": ch, "workspace_id": r["workspace_id"], "workspace_name": r["workspace_name"],
@@ -100,7 +100,7 @@ def firm_channels(conn) -> dict[str, dict]:
             "seen_at": r["conn_seen_at"], "fresh": bool(r["fresh"]),
         }
         for ch, r in rows.items()
-        if ch in ("slack", "teams") and r["conn_seen_at"] is not None
+        if ch == "teams" and r["conn_seen_at"] is not None
     }
     out = {}
     for ch in OUTSIDE:
@@ -132,7 +132,7 @@ def reachable(conn, principal_id: str) -> dict[str, bool]:
     ).fetchone()
     return {
         "push": bool(devices), "email": bool(person and mailer.address_of(person)),
-        "slack": "slack" in linked, "teams": "teams" in linked,
+        "teams": "teams" in linked,
     }
 
 

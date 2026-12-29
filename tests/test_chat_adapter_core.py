@@ -1,4 +1,4 @@
-"""Core's side of Teams and Slack: linking accounts, asking, deciding, and what may be sent there."""
+"""Core's side of Microsoft Teams: linking accounts, asking, deciding, and what may be sent there."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ class Chat(World):
     def __init__(self, apps) -> None:
         super().__init__(apps)
         self.n = 0
-        self.report("slack")
         self.report("teams")
 
     def post(self, path: str, body: dict | None = None):
@@ -23,7 +22,7 @@ class Chat(World):
     def report(self, provider: str, state: str = "ok") -> None:
         _ok(self.post(f"/v1/chat/{provider}/connection", {"workspace_id": "W1", "workspace_name": "Firm", "bot_name": "Conclave", "state": state}))
 
-    def event(self, user: str, text: str = "", *, provider: str = "slack", channel: str = "", type: str = "message", **kw) -> list[dict]:
+    def event(self, user: str, text: str = "", *, provider: str = "teams", channel: str = "", type: str = "message", **kw) -> list[dict]:
         self.n += 1
         body = {
             "event_id": f"{self.tag}-{self.n}", "type": type, "workspace_id": "W1", "user_id": user, "user_name": f"{user} name",
@@ -32,7 +31,7 @@ class Chat(World):
         }
         return _ok(self.post(f"/v1/chat/{provider}/events", body))["replies"]
 
-    def link(self, person: str, provider: str = "slack") -> str:
+    def link(self, person: str, provider: str = "teams") -> str:
         """Link a chat account the way a person does; returns the chat user id."""
         user = f"U{person}"
         [r] = self.event(user, "hello", provider=provider)
@@ -42,19 +41,19 @@ class Chat(World):
         assert "Connected as" in self.event(user, f" {code} ", provider=provider)[0]["text"]
         return user
 
-    def outbox(self, provider: str = "slack") -> list[dict]:
+    def outbox(self, provider: str = "teams") -> list[dict]:
         self.settle()
         self.job("notification-fanout")
         _due(self)
         return _ok(self.post(f"/v1/chat/{provider}/outbox", {"limit": 25}))
 
-    def sent(self, item: dict, provider: str = "slack", ok: bool = True, **kw):
+    def sent(self, item: dict, provider: str = "teams", ok: bool = True, **kw):
         return self.post(f"/v1/chat/{provider}/outbox/{item['delivery_id']}", {"attempt": item["attempt"], "ok": ok, **kw})
 
     def ch(self, name: str) -> str:
         return f"{name}-{self.tag}"
 
-    def bind(self, space: str, channel: str, provider: str = "slack", **kw) -> str:
+    def bind(self, space: str, channel: str, provider: str = "teams", **kw) -> str:
         return _ok(self.s.post("/v1/channel-bindings", json={
             "actor": self.ada if space == self.room else self.admin(), "space_id": space, "provider": provider, "external_channel_id": channel,
             "external_channel_name": "desk-credit", **kw,
@@ -89,18 +88,18 @@ def test_the_adapter_reaches_nothing_but_its_own_corner(c):
     ):
         r = c.s.request(method, path, headers=ADAPTER, json={} if method == "post" else None)
         assert r.status_code in (403, 404), (path, r.status_code)
-    assert c.s.post("/v1/chat/slack/outbox", json={}, headers={"Authorization": "Bearer nope"}).status_code == 401
+    assert c.s.post("/v1/chat/teams/outbox", json={}, headers={"Authorization": "Bearer nope"}).status_code == 401
 
 
 def test_an_unlinked_person_gets_a_link_and_nothing_else(c):
     c.bind(c.desk, c.ch("C1"))
     before = _ok(c.s.get("/v1/unread", params={"principal_id": c.ada}))
-    [r] = c.event("Ustranger", "what moved?", channel=c.ch("C1"))
-    assert r["private"] and r["links"][0]["url"].startswith("https://conclave.firm.example/connect/slack#") and "Desk" not in json.dumps(r)
+    [r] = c.event("Ustranger", "what moved?")
+    assert r["private"] and r["links"][0]["url"].startswith("https://conclave.firm.example/connect/teams#") and "Desk" not in json.dumps(r)
     [r] = c.event("Ustranger", type="decide", approval_id="apr_x", allow=True)
     assert "Connect your Conclave account" in r["text"]
     # Everyone in a Teams channel sees the answer, so there the link is only offered in a direct message.
-    [r] = c.event("Ustranger", "hi", provider="teams", channel="19:abc@thread.tacv2")
+    [r] = c.event("Ustranger", "what moved?", channel=c.ch("C1"))
     assert r["links"] == [] and "direct message" in r["text"]
     assert _ok(c.s.get("/v1/unread", params={"principal_id": c.ada})) == before
     with c.tx() as conn:
@@ -132,7 +131,7 @@ def test_linking_and_disconnecting(c):
     user = c.link(c.ben)
     assert "is now connected" in c.news(c.ben)[0]["title"]
     got = _ok(c.s.get("/v1/notification-settings", params={"principal_id": c.ben}))
-    assert next(ch for ch in got["channels"] if ch["id"] == "slack")["account"] == f"{user} name"
+    assert next(ch for ch in got["channels"] if ch["id"] == "teams")["account"] == f"{user} name"
     assert "Ask me a question" in c.event(user, "Hello!")[0]["text"]
     # Somebody else linking the same chat account takes it over; one account never acts for two people.
     with c.tx() as conn:
@@ -144,14 +143,20 @@ def test_linking_and_disconnecting(c):
     assert "Connect your" in c.event(user, "waiting")[0]["text"]
 
 
+def test_only_teams_can_be_connected(c):
+    body = {"actor": c.admin(), "space_id": c.desk, "provider": "slack", "external_channel_id": "C1"}
+    assert c.s.post("/v1/channel-bindings", json=body).status_code == 422
+    assert c.post("/v1/chat/slack/outbox").status_code == 422
+
+
 def test_a_repeated_delivery_runs_once(c):
     user = c.link(c.ben)
     body = {
         "event_id": f"same-{c.tag}", "type": "message", "workspace_id": "W1", "user_id": user, "scope": "personal",
         "conversation_id": f"D-{user}", "text": "Summarise Q4",
     }
-    assert "On it" in _ok(c.post("/v1/chat/slack/events", body))["replies"][0]["text"]
-    assert _ok(c.post("/v1/chat/slack/events", body)) == {"duplicate": True, "replies": []}
+    assert "On it" in _ok(c.post("/v1/chat/teams/events", body))["replies"][0]["text"]
+    assert _ok(c.post("/v1/chat/teams/events", body)) == {"duplicate": True, "replies": []}
     with c.tx() as conn:
         assert conn.execute("select count(*) as n from task where requested_by = %s", (c.ben,)).fetchone()["n"] == 1
 
@@ -180,7 +185,7 @@ def test_a_direct_question_runs_and_only_a_link_comes_back(c):
     [again] = c.outbox()
     assert again["attempt"] == 2 and _ok(c.sent(item))["status"] is None
     assert _ok(c.sent(again, ref="171.2"))["status"] == "sent" and c.outbox() == []
-    assert c.sent(again, provider="teams").status_code == 404
+    assert c.post(f"/v1/chat/slack/outbox/{again['delivery_id']}", {"attempt": 2, "ok": True}).status_code == 422
 
 
 def test_a_question_that_never_starts_is_reported_back(c):
@@ -206,9 +211,10 @@ def test_a_channel_answers_only_for_people_in_its_room(c):
     [run] = [r for r in _claim(c) if r["requested_by"] == c.ben]
     _ok(c.s.post(f"/v1/tasks/{run['task_id']}/deliver", json={"body": {"text": "Spreads <!channel> widened **a lot**"}}))
     [item] = c.outbox()
-    assert item["kind"] == "room" and item["to"] == {"conversation_id": c.ch("C9"), "service_url": "", "thread_ref": "55.1", "update_ref": "", "scope": "channel"}
+    assert item["kind"] == "room" and item["to"] == {"conversation_id": c.ch("C9"), "service_url": "https://smba.trafficmanager.net/amer/", "thread_ref": "55.1", "update_ref": "", "scope": "channel"}
     text = json.dumps(item["card"])
-    assert "&lt;!channel&gt;" in text and "*a lot*" in text  # nobody gets pinged by what a document said
+    # The words are there, but nobody gets pinged by what a document said: a mention needs an entity list.
+    assert "widened **a lot**" in text and "entities" not in text and "msteams" not in text
     _ok(c.sent(item, ref="55.2"))
     with c.tx() as conn:
         assert conn.execute("select status from channel_delivery where space_id = %s", (c.desk,)).fetchone()["status"] == "delivered"
@@ -237,7 +243,7 @@ def test_the_channel_rules_are_checked_again_at_the_last_moment(c):
             [item] = c.outbox()  # held back, not lost
             _ok(c.sent(item))
         else:
-            _ok(c.s.patch("/v1/notification-channels/slack", json={"actor": c.admin(), "enabled": False}))
+            _ok(c.s.patch("/v1/notification-channels/teams", json={"actor": c.admin(), "enabled": False}))
             assert c.outbox() == [] and "switched off" in c.event(ben, "hi")[0]["text"]
 
 
@@ -255,7 +261,7 @@ def test_deciding_from_chat_needs_the_firm_and_the_policy_to_allow_it(c):
         [item] = [i for i in c.outbox() if i["to"]["user_id"] == ada]
         assert item["approval_id"] is None and "Q4 numbers" not in json.dumps(item)  # a link only: decisions are off
         assert "decided in Conclave" in press(ada)["text"]
-        _ok(c.s.patch("/v1/notification-channels/slack", json={"actor": admin, "allow_decisions": True}))
+        _ok(c.s.patch("/v1/notification-channels/teams", json={"actor": admin, "allow_decisions": True}))
         assert "decided in Conclave" in press(ada)["text"]  # the policy's owner hasn't agreed
         url = f"/v1/approval-policies/{pol['policy_id']}/outside"
         assert c.s.put(url, json={"actor": admin, "allowed": True}).status_code == 403
@@ -310,15 +316,17 @@ def test_an_approval_card_in_a_channel_is_updated_in_place(c):
 def test_the_admin_page_shows_the_state_of_each_channel(c):
     admin = c.admin()
     c.link(c.ben)
-    c.report("teams", "error")
     out = _ok(c.s.get("/v1/notification-channels", params={"viewer": admin}))
     by = {x["channel"]: x for x in out["channels"]}
-    assert by["slack"]["state"] == "ready" and by["slack"]["workspace_name"] == "Firm" and by["slack"]["linked_people"] >= 1
+    assert by["teams"]["state"] == "ready" and by["teams"]["workspace_name"] == "Firm" and by["teams"]["linked_people"] >= 1
+    assert "slack" not in by
+    c.report("teams", "error")
+    by = {x["channel"]: x for x in _ok(c.s.get("/v1/notification-channels", params={"viewer": admin}))["channels"]}
     assert by["teams"]["state"] == "problem" and by["push"]["state"] == "off" and by["email"]["state"] == "off"
     with c.tx() as conn:
         conn.execute("update notification_channel set conn_seen_at = now() - interval '10 minutes' where conn_seen_at is not null")
     by = {x["channel"]: x for x in _ok(c.s.get("/v1/notification-channels", params={"viewer": admin}))["channels"]}
-    assert by["slack"]["state"] == "problem" and "stopped reporting" in by["slack"]["detail"]
+    assert by["teams"]["state"] == "problem" and "stopped reporting" in by["teams"]["detail"]
     assert c.s.get("/v1/notification-channels", params={"viewer": c.ben}).status_code == 403
 
 
@@ -441,17 +449,17 @@ def test_outside_decisions_fail_closed_without_opted_in_policy_and_on_legacy_bri
     with c.tx() as conn:
         old_policies = conn.execute("select policy_id, enabled from approval_policy").fetchall()
         conn.execute("update approval_policy set enabled = false")
-        conn.execute("update notification_channel set enabled = true, allow_decisions = true where channel = 'slack'")
+        conn.execute("update notification_channel set enabled = true, allow_decisions = true where channel = 'teams'")
     try:
         apr = _approval(c, c.task(c.ada), key=f"nopol-{c.tag}")
         assert _ok(c.s.get(f"/v1/approvals/{apr}"))["policy_id"] is None
         with c.tx() as conn:
             loaded = load_approval(conn, apr)
-            assert outside_block(conn, "slack", loaded, in_channel=False) is True
-            assert outside_block(conn, "slack", loaded, in_channel=True) is True
+            assert outside_block(conn, "teams", loaded, in_channel=False) is True
+            assert outside_block(conn, "teams", loaded, in_channel=True) is True
     finally:
         with c.tx() as conn:
-            conn.execute("update notification_channel set allow_decisions = false where channel = 'slack'")
+            conn.execute("update notification_channel set allow_decisions = false where channel = 'teams'")
             for row in old_policies:
                 conn.execute("update approval_policy set enabled = %s where policy_id = %s", (row["enabled"], row["policy_id"]))
 
@@ -462,7 +470,7 @@ def test_outside_decisions_fail_closed_without_opted_in_policy_and_on_legacy_bri
             json={
                 "actor": c.ada,
                 "space_id": c.room,
-                "provider": "slack",
+                "provider": "teams",
                 "external_channel_id": c.ch("C-leg"),
                 "external_channel_name": "desk",
                 "allowed_external_users": {"U_ADA": c.ada},
@@ -502,31 +510,31 @@ def test_outside_decisions_fail_closed_without_opted_in_policy_and_on_legacy_bri
         ts = str(int(time.time()) + nonce_offset)
         sig = sign_bridge_payload(binding["signing_secret"], ts, raw.encode("utf-8"))
         return c.s.post(
-            "/v1/bridges/slack/callback",
+            "/v1/bridges/teams/callback",
             json={"binding_id": binding["binding_id"], "timestamp": ts, "signature": sig, "raw_body": raw},
         )
 
     try:
         # Channel off + allow_decisions off + policy decide_outside_app off -> blocked!
         with c.tx() as conn:
-            conn.execute("update notification_channel set enabled = false, allow_decisions = false where channel = 'slack'")
+            conn.execute("update notification_channel set enabled = false, allow_decisions = false where channel = 'teams'")
         assert post_cb(0).status_code in (403, 409)
         # Channel on + allow_decisions on, but policy not opted in -> still blocked!
         with c.tx() as conn:
-            conn.execute("update notification_channel set enabled = true, allow_decisions = true where channel = 'slack'")
+            conn.execute("update notification_channel set enabled = true, allow_decisions = true where channel = 'teams'")
         assert post_cb(1).status_code == 403
         # Policy opted in, but channel switched off -> still blocked!
         _ok(c.s.put(f"/v1/approval-policies/{pol['policy_id']}/outside", json={"actor": admin, "allowed": True}))
         with c.tx() as conn:
-            conn.execute("update notification_channel set enabled = false, allow_decisions = true where channel = 'slack'")
+            conn.execute("update notification_channel set enabled = false, allow_decisions = true where channel = 'teams'")
         assert post_cb(2).status_code == 403
         # All three on -> succeeds!
         with c.tx() as conn:
-            conn.execute("update notification_channel set enabled = true, allow_decisions = true where channel = 'slack'")
+            conn.execute("update notification_channel set enabled = true, allow_decisions = true where channel = 'teams'")
         assert post_cb(3).status_code == 200
     finally:
         with c.tx() as conn:
-            conn.execute("update notification_channel set enabled = true, allow_decisions = false where channel = 'slack'")
+            conn.execute("update notification_channel set enabled = true, allow_decisions = false where channel = 'teams'")
             conn.execute("delete from approval_policy where policy_id = %s", (pol["policy_id"],))
 
 
@@ -535,7 +543,7 @@ def test_chat_events_reject_foreign_workspace_before_recording_anything(c):
     ev_id = f"foreign-{c.tag}"
     conv_id = f"C_FOREIGN_{c.tag}"
     r = c.post(
-        "/v1/chat/slack/events",
+        "/v1/chat/teams/events",
         {
             "event_id": ev_id,
             "type": "message",
@@ -548,7 +556,7 @@ def test_chat_events_reject_foreign_workspace_before_recording_anything(c):
     )
     assert r.status_code == 403
     with c.tx() as conn:
-        assert conn.execute("select 1 from replay_guard where scope = 'chat:slack' and key = %s", (ev_id,)).fetchone() is None
+        assert conn.execute("select 1 from replay_guard where scope = 'chat:teams' and key = %s", (ev_id,)).fetchone() is None
         assert conn.execute("select 1 from chat_conversation where conversation_id = %s", (conv_id,)).fetchone() is None
 
 

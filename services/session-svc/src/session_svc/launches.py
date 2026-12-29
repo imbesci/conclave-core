@@ -390,7 +390,7 @@ class _RoomBusy(Exception):
 
 class ClaimIn(BaseModel):
     limit: int = Field(default=4, ge=1, le=20)
-    # False while Temporal is away: queued runs keep waiting. A question from Slack or Teams is handed out all the same,
+    # False while Temporal is away: queued runs keep waiting. A question from Teams is handed out all the same,
     # so the person who asked hears that it couldn't start.
     queued: bool = True
 

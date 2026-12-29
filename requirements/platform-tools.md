@@ -94,7 +94,7 @@ Various internal systems would call the same tools through MCP. Before that, it 
 - **A20** Where an admin's rule asks for an approval of a draft, others in the room see only that one is awaited, and other members of the room can't give it.
 - **A19** Each time an agent is asked to change a draft it saves a new one. Only the person edits or deletes drafts. An edited workflow is still shown as a draft to read, until it is turned on.
 - **A6** In a division room, Find my work covers that room and division rooms with the same or easier entry, because people who join later can read back. A room with members on one side of an information barrier is left out unless this room is set to the same side.
-- **A7** In a room linked to a Slack or Teams channel, it covers only that room, because Conclave doesn't know everyone who reads the channel.
+- **A7** In a room linked to a Teams channel, it covers only that room, because Conclave doesn't know everyone who reads the channel.
 
 ## Open questions
 - **Q1** Should existing approvals, such as sending an email, also be able to hide their details from the rest of a shared room? v1 leaves them as they are — resolved by Kevin

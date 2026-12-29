@@ -250,7 +250,7 @@ def test_dynamic_connectors_secrets_refresh_scope_cedar_and_write_approval(apps,
             # F3 DLP: Export deny regex blocks matching arguments sent to a custom connector!
             ok(_plat(s, "cfg_plat", "dlp custom check", export_deny_regex="RESTRICTED_SSN"))
             try:
-                assert ok(_gate(s, tid, "netsuite.list_invoices", {"vendor": "RESTRICTED_SSN-123"}, call_id="c_dlp"), 200)["status"] == "blocked"
+                assert ok(_gate(s, tid, "netsuite.list_invoices", {"vendor": "Restricted_ssn-123"}, call_id="c_dlp"), 200)["status"] == "blocked"
             finally:
                 ok(_plat(s, "cfg_plat", "clear dlp check", export_deny_regex=""))
 
@@ -443,6 +443,7 @@ def test_audit_hardening_invariants_and_bypass_prevention(apps, cfg_world):
     #    division_admin cannot relax strict -> per_person!
     assert s.post("/v1/connectors", json={"actor": "cfg_plat", "server_id": "sandbox", "display_name": "Sandbox", "replay_safe_tools": ["sandbox.exec"]}).status_code == 400
     assert _plat(s, "cfg_plat", "bad regex", export_deny_regex="[unclosed").status_code == 400
+    assert _plat(s, "cfg_plat", "stops everything", export_deny_regex="falcon| ").status_code == 400
     assert s.patch("/v1/spaces/div_credit-gen/admission", json={"actor": "cfg_div", "admission": [["cfg-cr"]], "label_mode": "per_person"}).status_code == 403
 
     # 7. Role revocation works and clears is_compliance; invalid playbook cron rejected.
@@ -606,15 +607,106 @@ def test_admin_delete_policy_rbac_division_space_metadata_and_bridge_patch(apps,
 
     # 4. PATCH /v1/channel-bindings/{id} updates external_channel_name & webhook_url (enforcing HTTPS/SSRF guard).
     b = s.post("/v1/channel-bindings", json={
-        "actor": "cfg_div", "space_id": sp["space_id"], "provider": "slack",
+        "actor": "cfg_div", "space_id": sp["space_id"], "provider": "teams",
         "external_channel_id": "C998877", "external_channel_name": "#old-desk",
     }).json()
     patched = ok(s.patch(f"/v1/channel-bindings/{b['binding_id']}", json={
         "actor": "cfg_div", "external_channel_name": "#credit-desk-renamed",
-        "webhook_url": "https://hooks.slack.com/services/T000/B000/XXX", "post_agent_answers": False,
+        "webhook_url": "https://firm.webhook.office.com/webhookb2/T000/XXX", "post_agent_answers": False,
     }), 200)
     assert (patched["external_channel_name"], patched["webhook_url"], patched["post_agent_answers"]) == (
-        "#credit-desk-renamed", "https://hooks.slack.com/services/T000/B000/XXX", False,
+        "#credit-desk-renamed", "https://firm.webhook.office.com/webhookb2/T000/XXX", False,
     )
     assert s.patch(f"/v1/channel-bindings/{b['binding_id']}", json={"actor": "cfg_div", "webhook_url": "http://127.0.0.1/evil"}).status_code == 400
     ok(s.delete(f"/v1/channel-bindings/{b['binding_id']}", params={"actor": "cfg_div"}))
+
+
+def test_a_division_takes_only_real_groups_and_tools(apps, cfg_world):
+    """Groups come from the directory and tools from the catalogue. What a room still relies on can't be taken away."""
+    from session_svc.app import db
+
+    s = apps["session"]
+    div = lambda: next(d for d in ok(s.get("/v1/divisions")) if d["division_id"] == "div_credit")
+    before = div()
+
+    r = _div(s, "cfg_plat", group_ids=["cfg-res", "cfg-cr", "cfg-crdit"])
+    assert r.status_code == 400 and "cfg-crdit" in r.text
+    r = _div(s, "cfg_plat", enabled_tools=["store1.*", "sandbx.*"])
+    assert r.status_code == 400 and "sandbx.*" in r.text and "store1" not in r.text
+    assert _div(s, "cfg_plat", enabled_tools=["store1.serch"]).status_code == 400
+    made = s.post("/v1/divisions", json={"actor": "cfg_plat", "division_id": "div_typo", "display_name": "T", "group_ids": ["nope"]})
+    assert made.status_code == 400
+    assert div()["group_ids"] == before["group_ids"] and div()["enabled_tools"] == before["enabled_tools"]
+
+    room = ok(s.post("/v1/divisions/div_credit/spaces", json={"actor": "cfg_div", "name": "Group Keeper", "admission": [["cfg-cr"]]}))
+    r = _div(s, "cfg_plat", group_ids=["cfg-res"])
+    assert r.status_code == 409 and "Group Keeper" in r.text
+    assert ok(_div(s, "cfg_plat", group_ids=[" cfg-cr", "cfg-res", "cfg-cr", "cfg-eq"]))["group_ids"] == ["cfg-cr", "cfg-res", "cfg-eq"]
+    ok(_div(s, "cfg_plat", group_ids=before["group_ids"]))
+
+    # A name saved before the check stays, so the rest of the division can still be edited.
+    with db.tx() as conn:
+        conn.execute("update division set enabled_tools = enabled_tools || '{old_server.*}' where division_id = 'div_credit'")
+    ok(_div(s, "cfg_plat", enabled_tools=[*before["enabled_tools"], "old_server.*", "crm.get"]))
+    ok(_div(s, "cfg_plat", enabled_tools=before["enabled_tools"]))
+
+    groups = {g["group_id"]: g for g in ok(s.get("/v1/divisions/div_credit/choices", params={"viewer": "cfg_plat"}))["groups"]}
+    assert groups["cfg-cr"]["display_name"] == "Credit" and groups["cfg-cr"]["people"] == 2
+    assert "Group Keeper" in groups["cfg-cr"]["rooms"] and groups["cfg-res"]["also_in"] == ["Equities Division"]
+    assert "cfg-deal" in groups
+    limited = ok(s.get("/v1/divisions/div_credit/choices", params={"viewer": "cfg_div"}))
+    own = {g["group_id"] for g in limited["groups"]}
+    assert limited["barriers"] == []
+    assert {"public", "private"} <= set(ok(s.get("/v1/divisions/div_credit/choices", params={"viewer": "cfg_comp"}))["barriers"])
+    assert own == set(before["group_ids"])  # a division admin doesn't get the firm's directory
+    assert s.get("/v1/divisions/div_equities/choices", params={"viewer": "cfg_div"}).status_code == 403
+    assert room["space_id"]
+
+
+def test_the_tool_catalog_lists_every_tool_an_agent_can_have(apps, cfg_world):
+    from session_svc.agent_tools_api import AGENT_TOOLS_MANIFEST
+
+    s = apps["session"]
+    listed = ok(s.get("/v1/tool-catalog", params={"viewer": "cfg_plat"}))
+    names = {t["name"] for server in listed for t in server["tools"]}
+    # Nothing that no list can turn off is offered.
+    exempt = ("workflow_state.", "digest.", "events.")
+    assert {t["name"] for t in AGENT_TOOLS_MANIFEST if not t["name"].startswith(exempt)} <= names
+    assert not any(n.startswith(exempt) for n in names)
+    assert {s["server_id"] for s in listed if s["firm_only"]} == {"history"}
+    assert {"store1.search", "sandbox.python", "actions.email_send", "room_files.read", "memory.read"} <= names
+    # A tool a division can't choose is refused there, though it is a real one.
+    refused = s.patch("/v1/divisions/div_credit", json={"actor": "cfg_plat", "enabled_tools": ["history.read"]})
+    assert refused.status_code == 400 and "history.read" in refused.text
+
+    # A division's admin hears only of the connectors that division can use.
+    from session_svc.app import db
+
+    with db.tx() as conn:
+        conn.execute("""insert into connector_config (server_id, display_name, url, enabled, rollout_scope, allowed_divisions) values
+                          ('cat_all', 'Cat all', 'https://a.example/mcp', true, 'global', '{}'),
+                          ('cat_off', 'Cat off', 'https://a.example/mcp', false, 'global', '{}'),
+                          ('cat_credit', 'Cat credit', 'https://a.example/mcp', true, 'divisions', '{div_credit}'),
+                          ('cat_other', 'Cat other', 'https://a.example/mcp', true, 'divisions', '{div_equities}')""")
+    try:
+        def cats(viewer: str) -> set[str]:
+            return {x["server_id"] for x in ok(s.get("/v1/tool-catalog", params={"viewer": viewer})) if x["server_id"].startswith("cat_")}
+
+        assert cats("cfg_plat") == {"cat_all", "cat_off", "cat_credit", "cat_other"}
+        assert cats("cfg_div") == {"cat_all", "cat_credit"}
+    finally:
+        with db.tx() as conn:
+            conn.execute("delete from connector_config where server_id like 'cat\\_%'")
+    assert s.get("/v1/tool-catalog", params={"viewer": "cfg_user"}).status_code == 403
+
+
+def test_group_names_are_shown_only_to_people_who_write_rules_about_them(apps, cfg_world):
+    s = apps["session"]
+
+    def names(viewer: str) -> set[str]:
+        return {g["group_id"] for g in ok(s.get("/v1/group-names", params={"viewer": viewer}))}
+
+    credit = next(d for d in ok(s.get("/v1/divisions")) if d["division_id"] == "div_credit")
+    assert names("cfg_div") and names("cfg_div") <= set(credit["group_ids"])
+    assert names("cfg_div") < names("cfg_comp")
+    assert s.get("/v1/group-names", params={"viewer": "cfg_user"}).status_code == 403
