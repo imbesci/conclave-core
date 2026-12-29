@@ -270,6 +270,15 @@ def test_layer3_promotion_workflow_snapshot_immutability_sod_and_private_room_in
     assert _decide(s, g_id, "plat").status_code == 403
     assert ok(_decide(s, g_id, "comp"), 200)["applied"] is True
 
+    # A decision after the window doesn't count, also when nothing expired the request in the meantime.
+    late_id = ok(_promote(s, cid, "ana", "division", "credit-late", target_division_id=P + "credit", rationale="Late"), 201)["request"]["request_id"]
+    from session_svc.app import db
+
+    with db.tx() as conn:
+        conn.execute("update calculator_promotion_request set created_at = now() - interval '400 days' where request_id = %s", (late_id,))
+    assert _decide(s, late_id, "divadmin").status_code == 409
+    assert s.get(f"/v1/calculator-promotions/{late_id}", params={"viewer": P + "ana"}).json()["status"] == "expired"
+
 
 def test_three_feature_flags_hierarchy_and_room_files_separation(env):
     s = env["s"]

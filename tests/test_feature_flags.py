@@ -368,6 +368,21 @@ def test_a_scheduled_change_that_can_no_longer_be_applied_ends_and_says_so(core)
     assert len(told) == 1 and "could not be applied" in told[0]["title"]
 
 
+def test_a_decision_after_the_window_does_not_count_even_if_nothing_expired_the_request(core):
+    """Temporal expires requests, and it may be away for a while."""
+    _sql(
+        """insert into feature_change_request (request_id, feature_key, action, desired_state, reason, requested_by, stages,
+                                               current_stage, status, created_at)
+           values ('freq_overdue', 'digest', 'disable', '{}', '', %s, '[{"kind": "owner", "status": "pending"}]', 0, 'pending',
+                   now() - interval '400 days')""",
+        P + "plat",
+    )
+    late = core.post("/v1/feature-requests/freq_overdue/decide", json={"principal_id": P + "super", "allow": True})
+    assert late.status_code == 409 and "is over" in late.json()["detail"]
+    assert _sql("select status from feature_change_request where request_id = 'freq_overdue'")[0]["status"] == "expired"
+    assert _sql("select default_enabled from feature_flag where feature_key = 'digest'")[0]["default_enabled"] is True
+
+
 def test_rules_that_ran_out_are_removed(core):
     from session_svc.app import db
     from session_svc.jobs import run_job

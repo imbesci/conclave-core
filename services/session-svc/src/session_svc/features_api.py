@@ -31,7 +31,13 @@ from .features import (
 )
 from .notify import notify
 from .permissions import can, can_any, require_permission
-from .stage_approval import CancelRequestIn, NotifyReminderIn, advance_stage_decision
+from .stage_approval import (
+    WINDOW_OVER,
+    CancelRequestIn,
+    NotifyReminderIn,
+    advance_stage_decision,
+    window_over,
+)
 
 RequestStatus = Literal["pending", "approved", "scheduled", "applied", "declined", "expired", "cancelled"]
 
@@ -88,6 +94,33 @@ class FeatureDecisionIn(BaseModel):
 
 FeatureNotifyIn = NotifyReminderIn
 FeatureCancelIn = CancelRequestIn
+
+
+def _expire(conn, row: dict[str, Any]) -> dict[str, Any]:
+    request_id = row["request_id"]
+    updated = conn.execute(
+        """
+        update feature_change_request
+        set status = 'expired', decision_reason = 'Approval window expired', updated_at = now()
+        where request_id = %s
+        returning *
+        """,
+        (request_id,),
+    ).fetchone()
+    flag = conn.execute("select * from feature_flag where feature_key = %s", (row["feature_key"],)).fetchone()
+    if flag:
+        notify(
+            conn,
+            [row["requested_by"]],
+            kind="approval.decided",
+            severity="info",
+            title=f"Feature request expired: {flag['display_name']}",
+            body="No decision was recorded before the approval window elapsed.",
+            link="/admin/features",
+            dedupe_key=f"feat_exp:{request_id}",
+            source={"feature_request_id": request_id, "feature_key": flag["feature_key"]},
+        )
+    return updated
 
 
 def _needs_approval(
@@ -672,6 +705,17 @@ def build_features_router(db: Database) -> APIRouter:
     def decide_feature_request(request_id: str, body: FeatureDecisionIn, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             _require_active(conn, body.principal_id)
+            late = conn.execute(
+                """select r.*, f.approval_policy from feature_change_request r join feature_flag f using (feature_key)
+                   where r.request_id = %s for update of r""",
+                (request_id,),
+            ).fetchone()
+            expired = bool(late) and window_over(late, (late["approval_policy"] or {}).get("ttl_hours"))
+            if expired:
+                _expire(conn, late)
+        if expired:  # outside the transaction, so that it stays expired
+            raise HTTPException(409, WINDOW_OVER)
+        with db.tx() as conn:
             row = conn.execute(
                 "select * from feature_change_request where request_id = %s for update", (request_id,)
             ).fetchone()
@@ -885,29 +929,7 @@ def build_features_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "unknown feature request")
             if row["status"] != "pending":
                 return row
-            updated = conn.execute(
-                """
-                update feature_change_request
-                set status = 'expired', decision_reason = 'Approval window expired', updated_at = now()
-                where request_id = %s
-                returning *
-                """,
-                (request_id,),
-            ).fetchone()
-            flag = conn.execute("select * from feature_flag where feature_key = %s", (row["feature_key"],)).fetchone()
-            if flag:
-                notify(
-                    conn,
-                    [row["requested_by"]],
-                    kind="approval.decided",
-                    severity="info",
-                    title=f"Feature request expired: {flag['display_name']}",
-                    body="No decision was recorded before the approval window elapsed.",
-                    link="/admin/features",
-                    dedupe_key=f"feat_exp:{request_id}",
-                    source={"feature_request_id": request_id, "feature_key": flag["feature_key"]},
-                )
-            return updated
+            return _expire(conn, row)
 
     @router.post("/v1/feature-requests/{request_id}/cancel")
     def cancel_feature_request(request_id: str, body: FeatureCancelIn, _=EdgeOrCoreCaller) -> dict:

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -22,6 +22,14 @@ from .permissions import can
 
 class NotifyReminderIn(BaseModel):
     reminder: bool = False
+
+
+WINDOW_OVER = "the time to decide on this request is over"
+
+
+def window_over(row: dict[str, Any], ttl_hours: Any) -> bool:
+    """A request nobody decided in time. Temporal expires it, but a decision that comes first must not count either."""
+    return row["status"] == "pending" and row["created_at"] + timedelta(hours=int(ttl_hours or 168)) <= datetime.now(UTC)
 
 
 class CancelRequestIn(BaseModel):

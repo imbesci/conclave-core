@@ -39,7 +39,13 @@ from .scenarios_api import (
     _serialize_scenario,
     _visible_versions,
 )
-from .stage_approval import CancelRequestIn, NotifyReminderIn, advance_stage_decision
+from .stage_approval import (
+    WINDOW_OVER,
+    CancelRequestIn,
+    NotifyReminderIn,
+    advance_stage_decision,
+    window_over,
+)
 from .uploads import _division_upload_labels
 from .viewer_access import room_scope
 
@@ -285,6 +291,36 @@ def _promotion_viewer_access(conn, rd: dict[str, Any], viewer: str) -> tuple[boo
         and (is_requester or can_decide or decided_by_me)
     )
     return can_view_meta, can_view_snapshot, can_decide, why_not
+
+
+def _expire(conn, row: dict[str, Any]) -> dict[str, Any]:
+    request_id = row["request_id"]
+    # H2: Redact snapshot on expiry.
+    updated = conn.execute(
+        """
+        update calculator_promotion_request
+        set status = 'expired',
+            document_snapshot = null,
+            test_cases_snapshot = null,
+            decision_reason = 'Approval window expired',
+            updated_at = now()
+        where request_id = %s
+        returning *
+        """,
+        (request_id,),
+    ).fetchone()
+    notify(
+        conn,
+        [row["requested_by"]],
+        kind="approval.decided",
+        severity="info",
+        title=f"Calculator promotion expired: {row['title']}",
+        body="The approval window expired before all stages were decided.",
+        link="/scenarios",
+        dedupe_key=f"calc_promo_dec:{request_id}:expired",
+        source={"calculator_promotion_id": request_id},
+    )
+    return updated
 
 
 _PROMO_META_COLUMNS = """
@@ -1858,6 +1894,15 @@ def build_calculator_library_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             require_active_human(conn, body.principal_id)
             lib.require_calculators_enabled(conn, body.principal_id)
+            late = conn.execute(
+                "select * from calculator_promotion_request where request_id = %s for update", (request_id,)
+            ).fetchone()
+            expired = bool(late) and window_over(late, late["ttl_hours"])
+            if expired:
+                _expire(conn, late)
+        if expired:  # outside the transaction, so that it stays expired
+            raise HTTPException(409, WINDOW_OVER)
+        with db.tx() as conn:
             row = conn.execute(
                 "select * from calculator_promotion_request where request_id = %s for update",
                 (request_id,),
@@ -2084,31 +2129,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 out.pop("document_snapshot", None)
                 out.pop("test_cases_snapshot", None)
                 return out
-            # H2: Redact snapshot on expiry.
-            updated = conn.execute(
-                """
-                update calculator_promotion_request
-                set status = 'expired',
-                    document_snapshot = null,
-                    test_cases_snapshot = null,
-                    decision_reason = 'Approval window expired',
-                    updated_at = now()
-                where request_id = %s
-                returning *
-                """,
-                (request_id,),
-            ).fetchone()
-            notify(
-                conn,
-                [row["requested_by"]],
-                kind="approval.decided",
-                severity="info",
-                title=f"Calculator promotion expired: {row['title']}",
-                body="The approval window expired before all stages were decided.",
-                link="/scenarios",
-                dedupe_key=f"calc_promo_dec:{request_id}:expired",
-                source={"calculator_promotion_id": request_id},
-            )
+            updated = _expire(conn, row)
             out = dict(updated)
             out.pop("document_snapshot", None)
             out.pop("test_cases_snapshot", None)
