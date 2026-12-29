@@ -40,6 +40,7 @@ from .helpers import (
     _task,
     intersect_scope,
     log,
+    task_has_untrusted_reads,
 )
 from .house_calculators import Checked, check_for_delivery, without_the_room
 from .jobs import periodic
@@ -160,6 +161,8 @@ class TaskIn(BaseModel):
 class SteerScreenIn(BaseModel):
     author: str = Field(min_length=1, max_length=120)
     text: str = Field(min_length=1, max_length=120_000)
+    mode: Literal["steer", "follow_up"] = "steer"
+    steer_id: str | None = Field(default=None, max_length=80)
 
 
 _INTERNAL_READ_SERVERS = frozenset({
@@ -831,7 +834,8 @@ def build_tasks_router(db: Database) -> APIRouter:
 
     @router.post("/v1/tasks/{task_id}/steer:screen")
     def screen_steer(task_id: str, body: SteerScreenIn, _=AppCaller) -> dict:
-        """Screen live steer/follow-up text against room DLP & admission rules and taint read_log (P2-H3)."""
+        """Screen live steer/follow-up text against room DLP & admission rules, persist as a first-class message,
+        and record sound IFC/FIDES taint (author != requester is always untrusted; requester's own steer is trusted)."""
         from .content_guard import classify_and_check_room_content, space_admission_labels
 
         with db.tx() as conn:
@@ -852,9 +856,46 @@ def build_tasks_router(db: Database) -> APIRouter:
                 include_space_admission=True,
             )
             taint = sorted(set(labels) | set(space_admission_labels(conn, space)))
-            if taint:
-                log_reads(conn, task, "steer", [("steer", taint, {})])
-            return {"allowed": True, "label_ids": taint}
+            is_untrusted = body.author != task["requested_by"]
+            msg_id = new_id("msg")
+            msg_body: dict[str, Any] = {"text": body.text, "mode": body.mode}
+            if body.steer_id:
+                msg_body["steer_id"] = body.steer_id
+            conn.execute(
+                """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id, thread_root_id)
+                   values (%s, %s, %s, %s, 'steer', %s, %s, %s, %s)""",
+                (
+                    msg_id,
+                    task["space_id"],
+                    int(task["epoch"]),
+                    body.author,
+                    json.dumps(msg_body),
+                    taint,
+                    task["task_id"],
+                    task.get("thread_root_id"),
+                ),
+            )
+            read_lids = taint or ([int(intern_label(conn, Label.of([], [])))] if is_untrusted else [])
+            if read_lids:
+                log_reads(
+                    conn,
+                    task,
+                    "steer",
+                    [
+                        (
+                            msg_id,
+                            read_lids,
+                            {
+                                "kind": "steer",
+                                "author": body.author,
+                                "message_id": msg_id,
+                                **({"steer_id": body.steer_id} if body.steer_id else {}),
+                                "untrusted": is_untrusted,
+                            },
+                        )
+                    ],
+                )
+            return {"allowed": True, "label_ids": taint, "message_id": msg_id, "untrusted": is_untrusted}
 
 
     @router.get("/v1/tasks/{task_id}", response_model=TaskRecord)
@@ -1185,15 +1226,8 @@ def build_tasks_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             task = _task(conn, task_id)
             ids = _context_label_set(conn, task)
-            row = conn.execute(
-                """select exists (
-                     select 1 from read_log
-                     where root_task_id = %s
-                       and (server not in ('memory', 'history', 'prompt') or coalesce((evidence->>'untrusted')::boolean, false) = true)
-                   ) as tainted""",
-                (task["root_task_id"],),
-            ).fetchone()
-            return {"label_ids": ids, "untrusted_data_read": bool(row["tainted"])}
+            tainted = task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=True)
+            return {"label_ids": ids, "untrusted_data_read": tainted}
 
     @router.post("/v1/tasks/{task_id}/deliver")
     def deliver(task_id: str, payload: DeliverIn, _=AppCaller) -> dict:

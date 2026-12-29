@@ -44,7 +44,7 @@ from . import events
 from .compliance import expire_wall_crossings
 from .config_common import workflow_for_task
 from .epochs import epoch_info
-from .helpers import _context_label_set, _task
+from .helpers import _context_label_set, _task, task_has_untrusted_reads, tasks_with_untrusted_reads
 from .jobs import periodic
 from .permissions import can_any, permission_scopes, require_permission
 from .secrets_crypto import (
@@ -265,20 +265,7 @@ def _domain_event_causation(conn, rows: list[dict]) -> dict[int, tuple[int, str,
         }
     # A run that a trusted event started is tainted all the same once it has read anything from outside its memory.
     unsure = sorted(task_id for task_id, r in runs.items() if not r["untrusted_trigger"])
-    read_outside: set[str] = set()
-    if unsure:
-        read_outside = {
-            r["task_id"]
-            for r in conn.execute(
-                """select t.task_id from unnest(%s::text[]) as t (task_id)
-                   where exists (
-                     select 1 from read_log l
-                     where l.root_task_id = t.task_id
-                       and (l.server not in ('memory', 'prompt') or coalesce((l.evidence->>'untrusted')::boolean, false) = true)
-                   )""",
-                (unsure,),
-            ).fetchall()
-        }
+    read_outside = tasks_with_untrusted_reads(conn, unsure, exempt_history=False)
     out: dict[int, tuple[int, str, bool]] = {}
     for row in rows:
         table = _TASK_OF.get(row["kind"], ("", ""))[0]
@@ -1168,14 +1155,7 @@ def build_event_bus_router(db: Database) -> APIRouter:
                 raise HTTPException(409, f"task is {task['status']}")
             causation_id = task["task_id"]
             label_ids = _context_label_set(conn, task)
-            tainted = conn.execute(
-                """select exists (
-                     select 1 from read_log
-                     where root_task_id = %s
-                       and (server not in ('memory', 'prompt') or coalesce((evidence->>'untrusted')::boolean, false) = true)
-                   ) as u""",
-                (task["root_task_id"],),
-            ).fetchone()
+            tainted = task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=False)
             p = conn.execute("select is_service from principal where principal_id = %s", (task["requested_by"],)).fetchone()
             wf = workflow_for_task(conn, task)
             if wf:
@@ -1185,7 +1165,7 @@ def build_event_bus_router(db: Database) -> APIRouter:
                     raise HTTPException(409, f"workflow event chain depth limit ({MAX_CHAIN_DEPTH}) exceeded")
             # Only clean service-workflow tasks emit internal_verified events; member-run tasks are external_untrusted (H1).
             is_clean_service_wf = bool(
-                p and p.get("is_service") and wf and not wf.get("untrusted_trigger") and not (tainted and tainted["u"])
+                p and p.get("is_service") and wf and not wf.get("untrusted_trigger") and not tainted
             )
             trust_level = "internal_verified" if is_clean_service_wf else "external_untrusted"
             if p and not p.get("is_service"):

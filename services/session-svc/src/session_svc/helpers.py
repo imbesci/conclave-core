@@ -636,6 +636,8 @@ def rooms_behind(conn, *, runs: list[str] = (), things: list[str] = ()) -> list[
                      union all
                      select task_id from memory where memory_id = n.id
                      union all
+                     select task_id from memory_evidence where memory_id = n.id and task_id is not null
+                     union all
                      select task_id from agent_made where object_id = n.id)
                  ) x (kind, id)
                )
@@ -644,6 +646,9 @@ def rooms_behind(conn, *, runs: list[str] = (), things: list[str] = ()) -> list[
                  union
                  select l.evidence ->> 'from_space' from n join read_log l on l.root_task_id = n.id
                  where n.kind = 'run' and l.evidence ? 'from_space'
+                 union
+                 select e.space_id from n join memory_evidence e on e.memory_id = n.id
+                 where n.kind = 'thing' and e.space_id is not null
                  union
                  select v.origin from n join message m on m.message_id = n.id cross join lateral (values
                    (m.body ->> 'shared_from_space_id'), (m.body ->> 'forked_from_space_id'), (m.body ->> 'origin_space_id')) v (origin)
@@ -696,6 +701,71 @@ def _task(conn, task_id: str) -> dict:
     if not row:
         raise HTTPException(404, "unknown task")
     return row
+
+
+TRUSTED_READ_SERVERS_CHAT = ("memory", "history", "prompt", "steer")
+TRUSTED_READ_SERVERS_STRICT = ("memory", "prompt")
+
+
+def task_has_untrusted_reads(
+    conn,
+    root_task_id: str,
+    *,
+    exempt_history: bool = True,
+    exclude_servers: tuple[str, ...] = (),
+) -> bool:
+    """Single source of truth for FIDES untrusted-data taint checks on a root task's read_log.
+
+    * ``exempt_history=True``: chat approvals, monitors, memory pinning, history replay, platform making.
+      ``memory``, ``history``, ``prompt``, and ``steer`` rows are trusted UNLESS ``evidence->>'untrusted' = 'true'``.
+    * ``exempt_history=False``: strict Tier-1 auto-internal workflows, event bus, and workflow state.
+      Only ``memory`` and ``prompt`` rows without ``evidence->>'untrusted' = 'true'`` are trusted.
+    """
+    trusted = list(TRUSTED_READ_SERVERS_CHAT if exempt_history else TRUSTED_READ_SERVERS_STRICT)
+    if exclude_servers:
+        row = conn.execute(
+            """select exists (
+                 select 1 from read_log
+                 where root_task_id = %s
+                   and server <> all(%s)
+                   and (server <> all(%s) or coalesce((evidence->>'untrusted')::boolean, false) = true)
+               ) as u""",
+            (root_task_id, list(exclude_servers), trusted),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            """select exists (
+                 select 1 from read_log
+                 where root_task_id = %s
+                   and (server <> all(%s) or coalesce((evidence->>'untrusted')::boolean, false) = true)
+               ) as u""",
+            (root_task_id, trusted),
+        ).fetchone()
+    return bool(row and row["u"])
+
+
+def tasks_with_untrusted_reads(
+    conn,
+    root_task_ids: list[str],
+    *,
+    exempt_history: bool = False,
+) -> set[str]:
+    """Batch version of ``task_has_untrusted_reads`` for event-bus dispatch."""
+    if not root_task_ids:
+        return set()
+    trusted = list(TRUSTED_READ_SERVERS_CHAT if exempt_history else TRUSTED_READ_SERVERS_STRICT)
+    return {
+        r["task_id"]
+        for r in conn.execute(
+            """select t.task_id from unnest(%s::text[]) as t (task_id)
+               where exists (
+                 select 1 from read_log l
+                 where l.root_task_id = t.task_id
+                   and (l.server <> all(%s) or coalesce((l.evidence->>'untrusted')::boolean, false) = true)
+               )""",
+            (root_task_ids, trusted),
+        ).fetchall()
+    }
 
 
 def _close_children(conn, root_task_id: str) -> None:

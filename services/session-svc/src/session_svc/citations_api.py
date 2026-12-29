@@ -32,7 +32,8 @@ def _task_sources(conn, root_task_id: str) -> list[dict]:
             and object_ref is not null
             and object_ref <> ''
             and object_ref <> 'derived'
-            and server not in ('skills', 'history', 'prompt')
+            and server not in ('skills', 'history', 'prompt', 'steer')
+            and (evidence ->> 'private_to_owner') is null
           order by server, object_ref, (evidence <> '{}'::jsonb) desc, id desc
         ) dedup
         order by (server = 'memory') asc, server asc, object_ref asc
@@ -294,14 +295,22 @@ def _load_citation_evidence(
                         raise HTTPException(404, "citation not found")
 
             if referenced_mem_ids:
+                from .memory_engine import can_viewer_read_memory
+
+                # Also reject private_to_owner memory citations for anyone other than the owner.
+                priv_owner = evidence.get("private_to_owner")
+                if priv_owner and priv_owner != viewer:
+                    raise HTTPException(404, "citation not found")
                 src_mems = conn.execute(
-                    "select memory_id, epoch, label_ids from memory where memory_id = any(%s) and space_id = %s",
-                    (sorted(referenced_mem_ids), src_space_id),
+                    "select * from memory where memory_id = any(%s)",
+                    (sorted(referenced_mem_ids),),
                 ).fetchall()
-                by_mid = {m["memory_id"]: m for m in src_mems}
+                by_mid = {m["memory_id"]: dict(m) for m in src_mems}
                 for mid in referenced_mem_ids:
                     m = by_mid.get(mid)
-                    if not m or int(m["epoch"]) < src_min_epoch or not label_set_readable(m["label_ids"], mine):
+                    if not m or not can_viewer_read_memory(
+                        conn, m, viewer, space=src_space, min_epoch=src_min_epoch, mine=mine
+                    ):
                         raise HTTPException(404, "citation not found")
 
             src_task_ep_row = conn.execute(

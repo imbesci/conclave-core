@@ -34,7 +34,7 @@ from .grid_questions import AnswerType, Question
 from .grid_read import MAX_COLUMNS, MAX_ROWS
 from .grid_runs import readable_by_space
 from .grids_api import grid_room, make_grid
-from .helpers import _context_label_set, _principal, rooms_behind
+from .helpers import _context_label_set, _principal, rooms_behind, task_has_untrusted_reads
 from .live import hub
 from .messages_api import share_answer, shareable_answer
 from .platform_tools import SERVER, check_person, is_alone
@@ -279,11 +279,7 @@ def _start(conn, ask: Ask, _plan: dict) -> tuple[str, str]:
 def _carry_reads(conn, source: dict, room: dict, run: dict) -> None:
     """The brief comes from what the source run read, so the new run starts out as if it had read that too: with the same
     labels, the rooms it came from, and outside content still counted as such."""
-    outside = conn.execute(
-        """select exists (select 1 from read_log where root_task_id = %s and (server not in ('memory', 'history', 'prompt')
-             or coalesce((evidence ->> 'untrusted')::boolean, false))) as u""",
-        (source["root_task_id"],),
-    ).fetchone()["u"]
+    outside = task_has_untrusted_reads(conn, source["root_task_id"], exempt_history=True)
     read = conn.execute(
         "select distinct label_id from read_log where root_task_id = %s", (source["root_task_id"],)
     ).fetchall()

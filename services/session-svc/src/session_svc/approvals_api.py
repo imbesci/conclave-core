@@ -9,6 +9,7 @@ from typing import Literal
 
 import psycopg
 from conclave_db import Database
+from conclave_labels import label_set_readable
 from conclave_policy import viewer_permitted
 from conclave_service import AppCaller, EdgeOrCoreCaller, ServiceCaller, new_id, require_caller_roles
 from fastapi import APIRouter, HTTPException
@@ -644,11 +645,79 @@ def build_approvals_router(db: Database) -> APIRouter:
                                 "can_decide": True,
                             }
                         )
+            # Pending memory change requests (agent removals, room directive upgrades, division publications)
+            # and incoming memory share offers / re-acceptances / N>=2 candidate graduations.
+            from .memory_engine import REPETITION_GRADUATION_SESSIONS, can_decide_memory_change_stage
+
+            memory_change_requests = []
+            pending_mcr_rows = conn.execute(
+                """
+                select r.*, coalesce(p.display_name, r.requested_by) as requested_by_name,
+                       d.display_name as target_division_name, s.name as target_space_name
+                from memory_change_request r
+                left join principal p on p.principal_id = r.requested_by
+                left join division d on d.division_id = r.target_division_id
+                left join space s on s.space_id = r.target_space_id
+                where r.status = 'pending'
+                order by r.created_at desc
+                limit 100
+                """
+            ).fetchall()
+            for mr in pending_mcr_rows:
+                mrd = dict(mr)
+                if can_decide_memory_change_stage(conn, mrd, principal_id)[0]:
+                    memory_change_requests.append({**mrd, "can_decide": True})
+
+            mine_for_shares = set(viewer_permitted(conn, principal_id))
+            memory_shares_pending = [
+                {k: v for k, v in dict(r).items() if k != "label_ids"}
+                for r in conn.execute(
+                    """
+                    select sh.*, m.title, m.body, m.kind, m.authority, m.version, m.body_sha256, m.label_ids,
+                           coalesce(p.display_name, sh.owner_id) as owner_name,
+                           (sh.status = 'accepted' and sh.accepted_version is not null and m.version > sh.accepted_version) as needs_reacceptance
+                    from memory_share sh
+                    join memory m on m.memory_id = sh.memory_id
+                    left join principal p on p.principal_id = sh.owner_id
+                    where sh.recipient_id = %s
+                      and m.status = 'active'
+                      and (
+                        sh.status = 'offered'
+                        or (sh.status = 'accepted' and sh.accepted_version is not null and m.version > sh.accepted_version)
+                      )
+                    order by sh.updated_at desc
+                    limit 20
+                    """,
+                    (principal_id,),
+                ).fetchall()
+                if label_set_readable(r["label_ids"] or [], mine_for_shares)
+            ]
+
+            memory_graduation_ready = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    select m.memory_id, m.title, m.body, m.kind, m.subject_key, m.updated_at,
+                           count(distinct e.space_id)::int as distinct_sessions
+                    from memory m
+                    join memory_evidence e on e.memory_id = m.memory_id and e.space_id is not null
+                    where m.scope = 'personal' and m.owner_id = %s and m.status = 'candidate'
+                    group by m.memory_id
+                    having count(distinct e.space_id) >= %s
+                    order by m.updated_at desc
+                    limit 15
+                    """,
+                    (principal_id, REPETITION_GRADUATION_SESSIONS),
+                ).fetchall()
+            ]
         return {
             "approvals": approvals,
             "questions": questions,
             "feature_requests": feature_requests[:20],
             "calculator_promotions": calculator_promotions[:20],
+            "memory_change_requests": memory_change_requests[:20],
+            "memory_shares_pending": memory_shares_pending[:20],
+            "memory_graduation_ready": memory_graduation_ready[:15],
             "alerts": alerts,
             "finished": finished,
             "mentions": mentions,

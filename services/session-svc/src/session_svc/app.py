@@ -38,6 +38,7 @@ from .helpers import _ensure_personal_space, _rescope_principal_spaces, _space
 from .jobs import JobLoop
 from .launches import build_launches_router
 from .live import hub
+from .memory_api import build_memory_router
 from .memory_history_api import build_memory_history_router
 from .messages_api import build_messages_router
 from .monitors_api import build_monitors_router
@@ -97,6 +98,7 @@ app.include_router(build_promote_router(db))
 app.include_router(build_citations_router(db))
 app.include_router(build_tasks_router(db))
 app.include_router(build_messages_router(db))
+app.include_router(build_memory_router(db))
 app.include_router(build_memory_history_router(db))
 app.include_router(build_approvals_router(db))
 app.include_router(build_questions_router(db))

@@ -37,7 +37,13 @@ _BUILT_IN: dict[str, tuple[str, str, dict[str, str]]] = {
     "diagrams": ("Diagrams", "Shared drawings in a room", {}),
     "monitors": ("Monitors", "Checks that run on a timer", {}),
     "skills": ("Skills", "The firm's written instructions for a task", {"load": "Use a skill"}),
-    "memory": ("Memory", "Notes a room keeps. In a chat, only the firm-wide setting turns this off", {"read": "Read memory"}),
+    "memory": ("Memory", "Session, personal, room, and division memories. Autonomous writes can be turned off via feature flags", {
+        "read": "Read memory",
+        "search": "Search memories",
+        "remember": "Save a memory",
+        "update": "Update a memory",
+        "request_removal": "Request memory removal",
+    }),
     "history": ("Earlier messages", "What was said before in the same chat. Only the firm-wide setting turns this off", {
         "read": "Read earlier messages",
     }),

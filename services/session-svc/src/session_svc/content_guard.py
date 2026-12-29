@@ -816,10 +816,19 @@ def reclassify_artifact_content(
         if touched_msg_ids:
             conn.execute(
                 """update memory
-                      set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1)
-                    where source_message_id = any(%s)""",
-                (labels_to_add, sorted(touched_msg_ids)),
+                      set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1),
+                          shared_room_opt_in = false
+                    where source_message_id = any(%s)
+                       or memory_id in (select memory_id from memory_evidence where message_id = any(%s))""",
+                (labels_to_add, sorted(touched_msg_ids), sorted(touched_msg_ids)),
             )
+        conn.execute(
+            """update memory
+                  set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1),
+                      shared_room_opt_in = false
+                where memory_id in (select memory_id from memory_evidence where artifact_id = any(%s))""",
+            (labels_to_add, ordered_ids),
+        )
         reader_tasks = conn.execute(
             """select distinct t.task_id, t.root_task_id, t.space_id, t.epoch, t.status
                from read_log rl join task t on t.task_id = rl.task_id
@@ -840,11 +849,27 @@ def reclassify_artifact_content(
                         json.dumps({"reclassified": True, "artifact_id": locked_art["artifact_id"]}),
                     ),
                 )
-            conn.execute(
+            relabelled_msgs = conn.execute(
                 """update message
                       set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1)
-                    where task_id = %s""",
+                    where task_id = %s
+                    returning message_id""",
                 (labels_to_add, t["task_id"]),
+            ).fetchall()
+            relabelled_msg_ids = [r["message_id"] for r in relabelled_msgs]
+            # Propagate retroactive file labels to ANY memory created by this reader task, pinned from its
+            # delivered answers, or referencing it in memory_evidence (closing the answer-pin relabelling gap).
+            conn.execute(
+                """update memory
+                      set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1),
+                          shared_room_opt_in = false
+                    where task_id = %s
+                       or source_message_id = any(%s)
+                       or memory_id in (
+                            select memory_id from memory_evidence
+                            where task_id = %s or message_id = any(%s)
+                          )""",
+                (labels_to_add, t["task_id"], relabelled_msg_ids, t["task_id"], relabelled_msg_ids),
             )
             if t["status"] == "running":
                 t_ep = epoch_info(conn, t["space_id"], int(t["epoch"]))
