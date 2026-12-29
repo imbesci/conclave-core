@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
+from conclave_telemetry import inject_trace_headers
 
 
 @dataclass(frozen=True)
@@ -75,10 +76,10 @@ class ServiceAuth:
 
 
 def outbound_headers(service_name: str) -> dict[str, str]:
-    """Headers for calling another Conclave service, in either mode."""
+    """Headers for calling another Conclave service, in either mode, including active W3C traceparent."""
     mode = os.environ.get("CONCLAVE_SERVICE_AUTH", "static")
     if mode == "k8s":
         token = Path(os.environ.get("CONCLAVE_PROJECTED_TOKEN", "/var/run/secrets/conclave/token")).read_text().strip()
     else:
         token = os.environ.get("CONCLAVE_SERVICE_TOKEN", "dev-service-token")
-    return {"Authorization": f"Bearer {token}", "X-Conclave-Service": service_name}
+    return inject_trace_headers({"Authorization": f"Bearer {token}", "X-Conclave-Service": service_name})

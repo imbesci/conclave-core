@@ -136,21 +136,24 @@ class AccessWatch:
             self._since, self._last, self._read_at = None, None, float("-inf")
 
     def _run(self, conn_factory) -> None:
+        from conclave_telemetry import suppress_tracing
+
         wait = POLL_SECONDS
-        while not self._stop.is_set():
-            try:
-                with conn_factory() as conn:
-                    conn.autocommit = True
-                    conn.execute("set statement_timeout = '5s'")
-                    self._last = None  # perhaps another server by now, whose transactions say nothing about the last one's
-                    while not self._stop.is_set():
-                        self.read(conn)
-                        wait = POLL_SECONDS
-                        self._stop.wait(POLL_SECONDS)
-            except Exception as exc:  # noqa: BLE001 - whatever it was, streams look after themselves meanwhile
-                log.warning("reading access changes failed, trying again: %s", exc)
-                self._stop.wait(wait)
-                wait = min(wait * 2, 15.0)
+        with suppress_tracing():
+            while not self._stop.is_set():
+                try:
+                    with conn_factory() as conn:
+                        conn.autocommit = True
+                        conn.execute("set statement_timeout = '5s'")
+                        self._last = None  # perhaps another server by now, whose transactions say nothing about the last one's
+                        while not self._stop.is_set():
+                            self.read(conn)
+                            wait = POLL_SECONDS
+                            self._stop.wait(POLL_SECONDS)
+                except Exception as exc:  # noqa: BLE001 - whatever it was, streams look after themselves meanwhile
+                    log.warning("reading access changes failed, trying again: %s", exc)
+                    self._stop.wait(wait)
+                    wait = min(wait * 2, 15.0)
 
 
 def _value(row, name: str, index: int) -> str:

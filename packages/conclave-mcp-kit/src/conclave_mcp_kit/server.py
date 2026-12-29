@@ -6,6 +6,7 @@ import threading
 from collections.abc import Callable
 
 import uvicorn
+from conclave_telemetry import instrument_asgi_app, setup_telemetry
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 from starlette.concurrency import run_in_threadpool
@@ -28,6 +29,8 @@ def build_server(
     """An MCP server that accepts only task tokens the broker minted for it.
 
     ``ready`` raises while the server can't reach what it needs. ``/readyz`` asks it until it succeeds once."""
+    service_name = os.environ.get("OTEL_SERVICE_NAME") or f"conclave-mcp-{name}"
+    setup_telemetry(service_name)
     audience = audience_for(name)
     issuer = os.environ.get("CONCLAVE_BROKER_ISSUER", "https://broker.conclave.internal")
     jwks_url = None if jwks else os.environ.get("CONCLAVE_BROKER_JWKS_URL", "http://localhost:8103/.well-known/jwks.json")
@@ -61,8 +64,20 @@ def build_server(
 
 def http_app(server: MCPServer):
     """Stateless JSON over Streamable HTTP: any replica can answer any call, so the servers scale horizontally."""
-    return server.streamable_http_app(streamable_http_path="/mcp", stateless_http=True, json_response=True, host="0.0.0.0")
+    base = server.name.removeprefix("conclave-")
+    default_svc = f"conclave-mcp-{base}" if not base.startswith("mcp-") else f"conclave-{base}"
+    service_name = os.environ.get("OTEL_SERVICE_NAME") or default_svc
+    setup_telemetry(service_name)
+    app = server.streamable_http_app(
+        streamable_http_path="/mcp", stateless_http=True, json_response=True, host="0.0.0.0"
+    )
+    return instrument_asgi_app(app, service_name=service_name)
 
 
 def serve(server: MCPServer, port: int) -> None:
-    uvicorn.run(http_app(server), host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", port)))
+    uvicorn.run(
+        http_app(server),
+        host=os.environ.get("HOST", "127.0.0.1"),
+        port=int(os.environ.get("PORT", port)),
+        log_config=None,
+    )

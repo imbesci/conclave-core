@@ -177,6 +177,7 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
             "sandbox.office_mutate",
             "sandbox.render_deliverable",
             "sandbox.office_inspect",
+            "sandbox.office_preview_slides",
             "sandbox.office_export_html",
             "sandbox.office_slide_packs",
             "sandbox.office_slide_pack_inspect",

@@ -650,7 +650,9 @@ def build_chat_router(db: Database) -> APIRouter:
             firm = firm_channels(conn)
             for c in claim(conn, [provider], body.limit, prepare_room=_prepare_room):
                 m = c["message"]
-                item = {"delivery_id": c["delivery_id"], "attempt": c["attempt"], "kind": c["kind"]}
+                item: dict[str, Any] = {"delivery_id": c["delivery_id"], "attempt": c["attempt"], "kind": c["kind"]}
+                if c.get("traceparent"):
+                    item["traceparent"] = c["traceparent"]
                 if c["kind"] == "room":
                     out.append({**item, "to": m["to"], "card": m["card"], "title": m["title"]})
                     continue

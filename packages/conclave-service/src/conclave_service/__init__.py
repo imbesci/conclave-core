@@ -17,6 +17,7 @@ from typing import Any
 from urllib.parse import unquote
 
 from conclave_db.service_auth import ServiceAuth, ServiceAuthError, ServiceIdentity
+from conclave_telemetry import bind_log_context, instrument_asgi_app, setup_telemetry
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -43,6 +44,7 @@ _Verified = Depends(require_service)
 
 
 def _confined(request: Request, identity: ServiceIdentity = _Verified) -> ServiceIdentity:
+    bind_log_context(caller_service=identity.name)
     corner = _CONFINED.get(identity.name)
     if corner and not request.url.path.startswith(corner):
         raise HTTPException(status_code=403, detail=f"service {identity.name} is not authorized for this route")
@@ -85,23 +87,6 @@ def require_app_caller(identity: ServiceIdentity) -> None:
 
 def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:20]}"
-
-
-def _setup_tracing(app: FastAPI, name: str) -> None:
-    endpoint = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT")
-    if not endpoint:
-        return
-    from opentelemetry import trace
-    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-    from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
-    from opentelemetry.sdk.resources import Resource
-    from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.export import BatchSpanProcessor
-
-    provider = TracerProvider(resource=Resource.create({"service.name": name, "service.namespace": "conclave"}))
-    provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
-    trace.set_tracer_provider(provider)
-    FastAPIInstrumentor.instrument_app(app, excluded_urls="healthz,readyz")
 
 
 MAX_JSON_DEPTH = 32
@@ -269,8 +254,11 @@ def _redact_validation_errors(errs: Any, path: str = "") -> Any:
 def create_app(name: str, *, ready: Callable[[], object] | None = None, **kwargs) -> FastAPI:
     """``ready`` raises while the service can't work yet. It is asked until it succeeds once: a new release that can't
     reach its database never replaces the old pods, and a busy or restarting database doesn't take every pod out."""
-    logging.basicConfig(
-        level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(name)s %(levelname)s %(message)s"
+    service_name = os.environ.get("OTEL_SERVICE_NAME") or name
+    setup_telemetry(service_name)
+    kwargs.setdefault(
+        "telemetry",
+        {"tracing": False, "operation_spans": False, "logs": False, "metrics": False},
     )
     app = FastAPI(title=name, **kwargs)
     app.add_middleware(_JsonSafetyMiddleware)
@@ -301,7 +289,7 @@ def create_app(name: str, *, ready: Callable[[], object] | None = None, **kwargs
             started.set()
         return {"ok": True}
 
-    _setup_tracing(app, name)
+    instrument_asgi_app(app, service_name=service_name)
     return app
 
 

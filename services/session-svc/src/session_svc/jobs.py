@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from conclave_db import Database
+from conclave_telemetry import domain_context, suppress_tracing
 
 log = logging.getLogger("conclave.jobs")
 
@@ -55,13 +56,16 @@ def periodic(name: str, *, seconds: float, needs_tx: bool = True) -> Callable:
 def run_job(db: Database, name: str) -> Any:
     """Run one job now. Returns ``None`` when another replica holds it."""
     job = _JOBS[name]
-    if not job.needs_tx:
-        return job.fn(db)
-    with db.tx() as conn:
-        got = conn.execute(
-            "select pg_try_advisory_xact_lock(%s) as ok", (zlib.crc32(f"conclave.job.{name}".encode()),)
-        ).fetchone()
-        return job.fn(conn) if got["ok"] else None
+    # Keep high-frequency periodic poll ticks span-free when idle; jobs that resume an originating
+    # trace (event_bus, notification-send, launches) attach an unsuppressed trace context for real work.
+    with suppress_tracing(), domain_context(job=name):
+        if not job.needs_tx:
+            return job.fn(db)
+        with db.tx(bind_trace=False) as conn:
+            got = conn.execute(
+                "select pg_try_advisory_xact_lock(%s) as ok", (zlib.crc32(f"conclave.job.{name}".encode()),)
+            ).fetchone()
+            return job.fn(conn) if got["ok"] else None
 
 
 class JobLoop:

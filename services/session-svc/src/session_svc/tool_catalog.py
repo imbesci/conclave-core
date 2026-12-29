@@ -58,6 +58,7 @@ _BUILT_IN: dict[str, tuple[str, str, dict[str, str]]] = {
         "job_status": "Check a background job", "write_file": "Write a file", "read_file": "Read a file",
         "list_files": "List files", "export": "Export a file", "snapshot": "Save the whole folder (needs Export a file)",
         "office_inspect": "Inspect an Office file (needs Load data for a room's file)",
+        "office_preview_slides": "Preview PowerPoint slides visually (needs Load data for a room's file)",
         "office_export_html": "Extract an Office file's content (needs Load data for a room's file)",
         "office_slide_packs": "List corporate slide packs",
         "office_slide_pack_inspect": "Inspect a corporate slide pack",

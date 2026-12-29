@@ -17,6 +17,7 @@ conclave-db = { workspace = true }
 conclave-policy = { workspace = true }
 conclave-service = { workspace = true }
 conclave-mcp-kit = { workspace = true }
+conclave-telemetry = { workspace = true }
 
 [dependency-groups]
 dev = [

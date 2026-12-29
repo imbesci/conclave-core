@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import httpx
 from conclave_contracts import EpochInfo, TaskTokenClaims, tool_matches
+from conclave_telemetry import bind_log_context
 
 from .auth import current_claims
 from .core_client import CoreClient
@@ -43,6 +44,16 @@ class Guard:
     async def check(self, tool: str) -> Call:
         claims = current_claims()
         full = f"{self.server}.{tool}"
+        bind_log_context(
+            task_id=claims.task_id,
+            root_task_id=claims.root_task,
+            space_id=claims.space,
+            epoch=claims.epoch,
+            principal_id=claims.requested_by,
+            agent=claims.agent,
+            jti=claims.jti,
+            tool=full,
+        )
         if not claims.allows(full):
             raise PermissionError(f"this token does not allow {full}")
         epoch = await self.core.epoch(claims.space, claims.epoch, max_age=0)

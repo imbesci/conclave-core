@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from conclave_telemetry import start_span, suppress_tracing
 from psycopg import sql
 
 from .core_client import CoreClient
@@ -51,52 +52,56 @@ async def poll_change_log(
     conn = await connect(url, application_name=spec.app_name)
     try:
         total = 0
-        while True:
-            async with conn.transaction():
-                xmin = (
-                    await (await conn.execute("select pg_snapshot_xmin(pg_current_snapshot())::text as x")).fetchone()
-                )["x"]
-                await conn.execute(
-                    sql.SQL(
-                        "insert into {t} (consumer, last_txid, last_seq) values (%s, %s::xid8, 0) "
-                        "on conflict (consumer) do nothing"
-                    ).format(t=cursor_tbl),
-                    (consumer_id, xmin),
-                )
-                cur = await (
+        with suppress_tracing():
+            while True:
+                async with conn.transaction():
+                    xmin = (
+                        await (await conn.execute("select pg_snapshot_xmin(pg_current_snapshot())::text as x")).fetchone()
+                    )["x"]
                     await conn.execute(
                         sql.SQL(
-                            "select last_txid::text as last_txid, last_seq from {t} "
-                            "where consumer = %s for update skip locked"
+                            "insert into {t} (consumer, last_txid, last_seq) values (%s, %s::xid8, 0) "
+                            "on conflict (consumer) do nothing"
                         ).format(t=cursor_tbl),
-                        (consumer_id,),
+                        (consumer_id, xmin),
                     )
-                ).fetchone()
-                if not cur:
-                    return total
-                rows = await (
+                    cur = await (
+                        await conn.execute(
+                            sql.SQL(
+                                "select last_txid::text as last_txid, last_seq from {t} "
+                                "where consumer = %s for update skip locked"
+                            ).format(t=cursor_tbl),
+                            (consumer_id,),
+                        )
+                    ).fetchone()
+                    if not cur:
+                        return total
+                    rows = await (
+                        await conn.execute(
+                            sql.SQL(
+                                "select txid::text as txid, seq, {cols} from {t} "
+                                "where (txid, seq) > (%s::xid8, %s) and txid < %s::xid8 "
+                                "order by txid, seq limit %s"
+                            ).format(cols=extra_cols, t=log_tbl),
+                            (cur["last_txid"], cur["last_seq"], xmin, limit),
+                        )
+                    ).fetchall()
+                    if not rows:
+                        return total
+                    events = spec.build_events(rows)
+                    with start_span(
+                        f"changes.emit.{spec.app_name}", attributes={"conclave.change_count": len(events)}
+                    ):
+                        recorded = await core.emit_events(events) if events else 0
                     await conn.execute(
                         sql.SQL(
-                            "select txid::text as txid, seq, {cols} from {t} "
-                            "where (txid, seq) > (%s::xid8, %s) and txid < %s::xid8 "
-                            "order by txid, seq limit %s"
-                        ).format(cols=extra_cols, t=log_tbl),
-                        (cur["last_txid"], cur["last_seq"], xmin, limit),
+                            "update {t} set last_txid = %s::xid8, last_seq = %s, updated_at = now() where consumer = %s"
+                        ).format(t=cursor_tbl),
+                        (rows[-1]["txid"], rows[-1]["seq"], consumer_id),
                     )
-                ).fetchall()
-                if not rows:
+                total += recorded
+                if len(rows) < limit:
                     return total
-                events = spec.build_events(rows)
-                recorded = await core.emit_events(events) if events else 0
-                await conn.execute(
-                    sql.SQL(
-                        "update {t} set last_txid = %s::xid8, last_seq = %s, updated_at = now() where consumer = %s"
-                    ).format(t=cursor_tbl),
-                    (rows[-1]["txid"], rows[-1]["seq"], consumer_id),
-                )
-            total += recorded
-            if len(rows) < limit:
-                return total
     finally:
         await conn.close()
 
@@ -107,12 +112,13 @@ async def prune_change_log(url: str, spec: ChangeLogSpec) -> int:
     prune_query = sql.SQL("select {}() as n").format(sql.Identifier(spec.prune_fn))
     try:
         total = 0
-        while True:
-            async with conn.transaction():
-                gone = (await (await conn.execute(prune_query)).fetchone())["n"]
-            total += gone
-            if gone < 5000:
-                return total
+        with suppress_tracing():
+            while True:
+                async with conn.transaction():
+                    gone = (await (await conn.execute(prune_query)).fetchone())["n"]
+                total += gone
+                if gone < 5000:
+                    return total
     finally:
         await conn.close()
 

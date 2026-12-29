@@ -552,9 +552,12 @@ def _effective_policy_tools(tool: str, args: dict[str, Any]) -> list[str]:
         and args.get("export_artifact", True)
     ):
         tools.append("sandbox.export")
-    if tool in ("sandbox.office_inspect", "sandbox.office_export_html", "sandbox.office_mutate") and args.get(
-        "artifact_id"
-    ):
+    if tool in (
+        "sandbox.office_inspect",
+        "sandbox.office_preview_slides",
+        "sandbox.office_export_html",
+        "sandbox.office_mutate",
+    ) and args.get("artifact_id"):
         tools.append("sandbox.load_data")
     return tools
 

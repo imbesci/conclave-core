@@ -483,7 +483,7 @@ def build_questions_router(db: Database) -> APIRouter:
                    where w.kind = 'question' and q.question_id = w.ref_id
                      and w.ref_id in (select ref_id from run_wake where kind = 'question' and not_before <= now()
                                       order by not_before limit 20 for update skip locked)
-                   returning q.question_id, q.task_id, q.call_id, q.workflow_id"""
+                   returning q.question_id, q.task_id, q.call_id, q.workflow_id, w.traceparent"""
             ).fetchall()
 
     @router.post("/v1/question-wakes/{question_id}/done")

@@ -529,33 +529,42 @@ def wait_for_sends(timeout: float = 10) -> None:
 
 
 def _send(c: dict) -> None:
+    from conclave_telemetry import start_span
+
     from .bridge import WebhookGone, post_webhook
     from .chat_api import room_sent
 
-    outcome: dict[str, Any] = {"ok": True}
-    try:
-        if c["channel"] == "webhook":
-            post_webhook(c["message"]["webhook_url"], c["message"]["card"])
-        elif c["channel"] == "push":
-            _send_push(c)
-        else:
-            _send_email(c)
-    except WebhookGone as exc:
-        outcome = {"ok": False, "gone": True, "error": str(exc)}
-    except webpush.PushGone:
-        outcome = {"ok": False, "gone": True, "error": "this device stopped accepting notifications"}
-    except smtplib.SMTPRecipientsRefused:
-        outcome = {"ok": False, "gone": True, "error": "the mail server refused the address"}
-    except Exception as exc:  # noqa: BLE001 - retried with back-off; the name only, messages can carry addresses
-        log.warning("sending %s by %s failed: %s", c["delivery_id"], c["channel"], type(exc).__name__)
-        outcome = {"ok": False, "error": str(exc)[:120] if isinstance(exc, RuntimeError) else type(exc).__name__}
-    try:
-        assert _db is not None
-        with _db.tx() as conn:
-            status = record_result(conn, c["delivery_id"], c["attempt"], **outcome)
-            room_sent(conn, c["room_delivery_id"], status, outcome.get("error", ""))
-    except Exception:
-        log.exception("could not record the result of %s", c["delivery_id"])
+    parent_carrier = {"traceparent": c["traceparent"]} if c.get("traceparent") else None
+    with start_span(
+        f"notification.send.{c['channel']}",
+        parent_carrier=parent_carrier,
+        delivery_id=c["delivery_id"],
+        kind=c["kind"],
+    ):
+        outcome: dict[str, Any] = {"ok": True}
+        try:
+            if c["channel"] == "webhook":
+                post_webhook(c["message"]["webhook_url"], c["message"]["card"])
+            elif c["channel"] == "push":
+                _send_push(c)
+            else:
+                _send_email(c)
+        except WebhookGone as exc:
+            outcome = {"ok": False, "gone": True, "error": str(exc)}
+        except webpush.PushGone:
+            outcome = {"ok": False, "gone": True, "error": "this device stopped accepting notifications"}
+        except smtplib.SMTPRecipientsRefused:
+            outcome = {"ok": False, "gone": True, "error": "the mail server refused the address"}
+        except Exception as exc:  # noqa: BLE001 - retried with back-off; the name only, messages can carry addresses
+            log.warning("sending %s by %s failed: %s", c["delivery_id"], c["channel"], type(exc).__name__)
+            outcome = {"ok": False, "error": str(exc)[:120] if isinstance(exc, RuntimeError) else type(exc).__name__}
+        try:
+            assert _db is not None
+            with _db.tx() as conn:
+                status = record_result(conn, c["delivery_id"], c["attempt"], **outcome)
+                room_sent(conn, c["room_delivery_id"], status, outcome.get("error", ""))
+        except Exception:
+            log.exception("could not record the result of %s", c["delivery_id"])
 
 
 def _send_push(c: dict) -> None:

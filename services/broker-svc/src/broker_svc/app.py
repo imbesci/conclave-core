@@ -12,6 +12,7 @@ Revocation is a refusal to mint: an ended epoch or a cancelled task gets nothing
 
 from __future__ import annotations
 
+import logging
 import os
 import time
 import uuid
@@ -33,10 +34,12 @@ from conclave_policy import (
     intern_label,
 )
 from conclave_service import AppCaller, create_app
+from conclave_telemetry import bind_log_context, log_event
 from fastapi import HTTPException
 
 from .signer import make_signer
 
+log = logging.getLogger("conclave.broker")
 app = create_app("broker-svc", ready=lambda: db.check())
 db = Database()
 signer = make_signer()
@@ -70,11 +73,19 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
         raise HTTPException(400, str(exc)) from exc
     audience = audience_for(server)
     jti = uuid.uuid4().hex
+    bind_log_context(task_id=req.task_id, tool=req.tool, jti=jti)
     denial: str | None = None
     with db.tx() as conn:
         task = conn.execute("select * from task where task_id = %s", (req.task_id,)).fetchone()
         if not task:
             raise HTTPException(404, "unknown task")
+        bind_log_context(
+            root_task_id=task["root_task_id"],
+            space_id=task["space_id"],
+            epoch=task["epoch"],
+            principal_id=task["requested_by"],
+            agent=task["agent_role"],
+        )
         epoch = conn.execute(
             "select * from epoch where space_id = %s and epoch = %s", (task["space_id"], task["epoch"])
         ).fetchone()
@@ -355,6 +366,10 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
                 (jti, req.task_id, audience, req.tool),
             )
     if denial:
+        bind_log_context(decision="denied", reason=denial)
+        log_event(log, logging.WARNING, "token.denied", f"denied token for {req.tool}: {denial}")
         # Committed above so the denial shows in the task's maze view; the caller gets a 403 it can report.
         raise HTTPException(403, {"error": "token_denied", "reason": denial})
+    bind_log_context(decision="allowed")
+    log_event(log, logging.INFO, "token.minted", f"minted token for {req.tool}")
     return TaskTokenResponse(token=signer.sign(claims), expires_at=claims["exp"], audience=audience)
