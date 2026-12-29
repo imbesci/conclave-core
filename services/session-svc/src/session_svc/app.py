@@ -59,6 +59,7 @@ from .scheduler import build_scheduler_router
 from .scim import build_scim_router
 from .search_api import build_search_router
 from .skills import build_skills_router
+from .slide_packs_api import build_slide_packs_router
 from .spaces_api import build_spaces_router
 from .spend import build_spend_router
 from .supervised import build_supervised_router
@@ -110,6 +111,7 @@ app.include_router(build_file_text_router(db))
 app.include_router(build_room_files_router(db))
 app.include_router(build_artifacts_router(db, _space))
 app.include_router(build_skills_router(db, _space))
+app.include_router(build_slide_packs_router(db))
 app.include_router(build_diffs_router(db, _space))
 app.include_router(build_realtime_router(db))
 app.include_router(build_events_router(db))

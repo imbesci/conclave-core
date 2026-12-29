@@ -169,3 +169,15 @@ class CoreClient:
                 return None
             r.raise_for_status()
             return r.json()
+
+    async def list_task_slide_packs(self, task_id: str) -> list[dict[str, Any]]:
+        return await self._get(f"{self.session_url}/v1/tasks/{task_id}/slide-packs")
+
+    async def resolve_task_slide_pack(self, task_id: str, ref: str | None = None) -> dict[str, Any] | None:
+        params = {"ref": ref} if ref else None
+        async with self._client() as c:
+            r = await c.get(f"{self.session_url}/v1/tasks/{task_id}/slide-packs/resolve", params=params)
+            if r.status_code == 404:
+                return None
+            r.raise_for_status()
+            return r.json()

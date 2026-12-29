@@ -122,6 +122,12 @@ ROLE_CHECK_ALLOWLIST: dict[tuple[str, str], str] = {
     ("PATCH", "/v1/skills/{skill_id}"): "skill edit (global/division admin; personal is owner-only)",
     ("DELETE", "/v1/skills/{skill_id}"): "skill delete (global/division admin; personal is owner-only)",
     ("POST", "/v1/skills/{skill_id}/render"): "skill render (global/division; personal is owner-only)",
+    # Corporate Slide Pack Registry (global/division/group governed by slide_packs.manage; space gated by room_scope + membership)
+    ("GET", "/v1/slide-packs"): "slide pack catalog filtered by barrier-valid division, group, space membership, and viewer_permitted",
+    ("GET", "/v1/slide-packs/{pack_id}"): "slide pack detail enforcing scope visibility and viewer_permitted",
+    ("POST", "/v1/slide-packs"): "slide pack creation gated by slide_packs.manage or room_scope membership",
+    ("PATCH", "/v1/slide-packs/{pack_id}"): "slide pack update gated by scoped slide_packs.manage or space membership",
+    ("DELETE", "/v1/slide-packs/{pack_id}"): "slide pack archive gated by scoped slide_packs.manage or space membership",
     ("GET", "/v1/channel-bindings"): "bridge management (member-only on private, False on personal)",
     ("POST", "/v1/channel-bindings"): "bridge creation (member-only on private, False on personal)",
     ("PATCH", "/v1/channel-bindings/{binding_id}"): "bridge update (member-only on private, False on personal)",
