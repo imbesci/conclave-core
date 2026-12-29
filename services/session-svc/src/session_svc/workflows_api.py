@@ -7,6 +7,7 @@ import logging
 import re
 from datetime import UTC, datetime
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 from conclave_db import Database
 from conclave_labels import Label, label_set_readable
@@ -25,12 +26,13 @@ from .config_common import (
 )
 from .epochs import epoch_info
 from .event_bus import MAX_CHAIN_DEPTH, next_cron_time
-from .helpers import _context_label_set, _ensure_personal_space, _task, made_for_whom
+from .helpers import _context_label_set, _ensure_personal_space, _event, _task, made_for_whom
 from .launches import cancel_runs, enqueue_workflow_run
 from .model_pool import require_enabled_model
 from .permissions import can, can_any, require_permission
 from .scheduler import ensure_scheduler_principal
 from .skills import may_read_draft
+from .spaces_api import open_personal_session
 from .uploads import _room_file_min_epoch
 from .viewer_access import require_active_principal, room_scope
 
@@ -337,6 +339,25 @@ def _build_workflow_prompt(
     return "\n\n".join(parts)
 
 
+def _session_for_run(conn, wf: dict, trigger_kind: str) -> dict:
+    """A new session of the owner for one run, named after the workflow and the day."""
+    cron = conn.execute(
+        "select timezone from workflow_trigger where workflow_id = %s and kind = 'cron' order by created_at limit 1",
+        (wf["workflow_id"],),
+    ).fetchone()
+    now = datetime.now(ZoneInfo((cron and cron["timezone"]) or "America/New_York"))
+    title = f"{wf['name'][:95]} · {now:%b} {now.day}"
+    if conn.execute(
+        "select 1 from space where kind = 'personal' and created_by = %s and name = %s limit 1",
+        (wf["owner_principal_id"], title),
+    ).fetchone():
+        title += f", {now:%H:%M}"
+    new = open_personal_session(conn, wf["owner_principal_id"], title)
+    how = "on its schedule" if trigger_kind == "cron" else "because you ran it"
+    _event(conn, new["space_id"], new["epoch"], f"Your workflow started {how}.")
+    return conn.execute("select * from space where space_id = %s", (new["space_id"],)).fetchone()
+
+
 def launch_workflow_run(
     conn,
     wf: dict,
@@ -354,10 +375,13 @@ def launch_workflow_run(
     space_id = wf.get("space_id")
     if not space_id:
         raise HTTPException(400, "workflow has no target space")
+    # A person's own workflow starts fresh in a session of its own each time. Not on events, which can come many times an
+    # hour, and not when the result goes to the digest or inbox, since the session would stay empty.
+    fresh = wf["scope"] == "user" and trigger_kind != "event" and wf["output_mode"] == "room"
     space = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
-    # A person's own workspace opens again for the run, as it does for a question from Slack or Teams.
+    # Otherwise their own workspace opens again for the run, as it does for a question from Slack or Teams.
     home = wf["scope"] == "user" and space_id == f"personal_{wf.get('owner_principal_id')}"
-    if not space or (space.get("archived_at") is not None and not home):
+    if not space or (space.get("archived_at") is not None and not home and not fresh):
         raise HTTPException(409, "The room or session this workflow runs in is archived or closed. Open it again to run it.")
 
     if wf["run_as"] == "space_service":
@@ -380,7 +404,10 @@ def launch_workflow_run(
         if not may_read_draft(conn, wf, owner):
             raise HTTPException(403, "this workflow was written from information that its owner may no longer see")
         requested_by = owner
-        if home:
+        if fresh:
+            space = _session_for_run(conn, wf, trigger_kind)
+            space_id = space["space_id"]
+        elif home:
             conn.execute("update space set archived_at = null where space_id = %s and archived_at is not null", (space_id,))
 
     event_label_ids: list[int] = []
@@ -482,7 +509,13 @@ def finalize_workflow_run(
         (status, epoch, eff_labels, eff_summary, eff_summary, error[:500], error[:500], row["run_id"]),
     ).fetchone()
     if emit_event and status == "done" and int(row.get("chain_depth") or 0) < MAX_CHAIN_DEPTH:
-        wf = conn.execute("select slug, name from workflow_agent where workflow_id = %s", (row["workflow_id"],)).fetchone()
+        wf = conn.execute(
+            """select w.slug, w.name, w.scope, w.space_id, s.current_epoch
+               from workflow_agent w left join space s using (space_id) where w.workflow_id = %s""",
+            (row["workflow_id"],),
+        ).fetchone()
+        # A run in a session of its own is announced where the workflow belongs, so the person's other workflows hear of it.
+        at_home = bool(wf and wf["scope"] == "user" and wf["space_id"] and wf["space_id"] != row["space_id"])
         tainted_row = conn.execute(
             """select exists (
                  select 1 from read_log
@@ -504,8 +537,8 @@ def finalize_workflow_run(
             (
                 new_id("bev"),
                 wf["slug"] if wf else row["workflow_id"],
-                row["space_id"],
-                updated.get("epoch"),
+                wf["space_id"] if at_home else row["space_id"],
+                wf["current_epoch"] if at_home else updated.get("epoch"),
                 eff_labels,
                 json.dumps(
                     {

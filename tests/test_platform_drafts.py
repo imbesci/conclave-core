@@ -120,39 +120,71 @@ def test_a_draft_that_is_edited_is_still_a_draft_until_it_is_turned_on(m):
     assert ok(m.s.patch(f"/v1/workflows/{own['workflow_id']}", json={"actor": ivy, "name": "By me"}))["version"] == 2
 
 
-def test_it_runs_in_the_persons_workspace_even_after_they_archived_that(m):
+def test_each_run_gets_a_new_session_named_after_the_workflow(m):
+    from session_svc.event_bus import dispatch_event_bus
+
     task = m.run()
     flow = item(m.save(task, FLOW))
     m.done(task)
     m.turn_on("workflow", flow)
-    home = m.workflows()[flow]["space_id"]
+    wf = m.workflows()[flow]
+    home = wf["space_id"]
 
-    def archived(at: str) -> None:
-        m.f.sql(f"update space set archived_at = {at} where space_id = %s", home)
+    def space(space_id: str) -> dict:
+        return m.f.sql("select * from space where space_id = %s", space_id)[0]
 
-    archived("now()")
-    run = m.launched(m.run_workflow(flow))
-    assert m.f.sql("select archived_at from space where space_id = %s", home)[0]["archived_at"] is None
-    m.done(run)
-    # On its schedule too.
+    def on_schedule() -> dict:
+        m.f.sql("update workflow_trigger set next_run_at = now() - interval '1 minute' where workflow_id = %s", flow)
+        with m.tx() as conn:
+            dispatch_event_bus(conn)
+        return m.f.sql("select * from workflow_run where workflow_id = %s and trigger_kind = 'cron' order by started_at desc", flow)[0]
+
+    # Whether the workspace is archived makes no difference, and it stays that way.
+    m.f.sql("update space set archived_at = now() where space_id = %s", home)
+    ran = []
+    try:
+        for start in (lambda: m.run_workflow(flow), lambda: m.run_workflow(flow), on_schedule):
+            run = start()
+            task = m.launched(run)
+            assert m.f.sql("select space_id from task where task_id = %s", task)[0]["space_id"] == run["space_id"]
+            m.done(task)
+            m.f.sql("update workflow_run set status = 'done' where run_id = %s", run["run_id"])
+            ran.append(space(run["space_id"]))
+        assert len({home, *(r["space_id"] for r in ran)}) == 4 and len({r["name"] for r in ran[:2]}) == 2
+        for new in ran:
+            assert (new["kind"], new["created_by"], new["archived_at"]) == ("personal", m.id("ivy"), None)
+            assert new["name"].startswith(f"{wf['name']} · ")
+            assert m.f.sql("select principal_id from space_member where space_id = %s", new["space_id"]) == [{"principal_id": m.id("ivy")}]
+        assert space(home)["archived_at"] is not None
+        # The digest and inbox don't use the session, so none is made and the workspace opens again.
+        ok(m.s.patch(f"/v1/workflows/{flow}", json={"actor": m.id("ivy"), "output_mode": "digest"}))
+        run = m.run_workflow(flow)
+        assert run["space_id"] == home and space(home)["archived_at"] is None
+        m.done(m.launched(run))
+    finally:
+        m.f.sql("update space set archived_at = null where space_id = %s", home)
+
+
+def test_another_workflow_of_theirs_still_hears_that_a_run_finished(m):
     from session_svc.event_bus import dispatch_event_bus
 
-    archived("now()")
-    m.f.sql("update workflow_run set status = 'done' where workflow_id = %s", flow)
-    m.f.sql("update workflow_trigger set next_run_at = now() - interval '1 minute' where workflow_id = %s", flow)
+    ivy = m.id("ivy")
+    make = lambda name, triggers: ok(
+        m.s.post("/v1/workflows", json={"actor": ivy, "name": name, "instructions": "Go", "triggers": triggers})
+    )["workflow_id"]
+    first = make("First", [])
+    second = make("Second", [{"kind": "event", "event_pattern": "workflow.completed"}])
+    task = m.launched(m.run_workflow(first))
+    m.f.sql("update bus_event set dispatched = true")  # what other tests left waiting
+    ok(m.s.post(f"/v1/tasks/{task}/deliver", json={"author": "agent:lead", "body": {"text": "All fine"}, "label_ids": []}))
     with m.tx() as conn:
         dispatch_event_bus(conn)
-    ran = m.f.sql("select status from workflow_run where workflow_id = %s and trigger_kind = 'cron'", flow)
-    assert [r["status"] for r in ran] == ["queued"]
-    assert m.f.sql("select archived_at from space where space_id = %s", home)[0]["archived_at"] is None
-    # Any other session that was archived stays so.
-    m.f.sql("update workflow_agent set space_id = %s where workflow_id = %s", m.mine, flow)
-    m.f.sql("update space set archived_at = now() where space_id = %s", m.mine)
-    try:
-        assert "archived" in m.run_workflow(flow, 409)["detail"]
-    finally:
-        m.f.sql("update space set archived_at = null where space_id = %s", m.mine)
-        m.f.sql("update agent_launch set status = 'cancelled' where group_key = %s and status = 'queued'", f"workflow:{flow}")
+        conn.execute("update workflow_trigger_batch set due_at = now()")
+        dispatch_event_bus(conn)
+    (heard,) = m.f.sql("select status, space_id, launch_id from workflow_run where workflow_id = %s", second)
+    assert (heard["status"], heard["space_id"]) == ("queued", m.workflows()[second]["space_id"])
+    m.f.sql("update workflow_agent set enabled = false where workflow_id = any(%s)", [first, second])
+    m.f.sql("update agent_launch set status = 'cancelled' where launch_id = %s", heard["launch_id"])
 
 
 def test_nothing_the_agent_sends_changes_whose_it_is_or_turns_it_on(m):
