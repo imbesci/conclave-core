@@ -352,6 +352,8 @@ def build_platform_config_router(db: Database) -> APIRouter:
 
     @router.post("/v1/config/platform")
     def update_platform_config(body: PlatformConfigIn, _=EdgeOrCoreCaller) -> dict:
+        if body.export_deny_regex is not None:
+            body.export_deny_regex = body.export_deny_regex.strip()  # as it is when used
         if body.export_deny_regex:
             _validate_regex(body.export_deny_regex, "export_deny_regex", max_len=500)
             if re.search(body.export_deny_regex, ""):

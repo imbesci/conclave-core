@@ -50,19 +50,19 @@ _BUILT_IN: dict[str, tuple[str, str, dict[str, str]]] = {
         "acquire": "Start the sandbox", "load_data": "Load data", "seed_from_parent": "Take files from the main agent",
         "copy_from_subagent": "Take files from a helper", "exec": "Run a command", "python": "Run Python",
         "job_status": "Check a background job", "write_file": "Write a file", "read_file": "Read a file",
-        "list_files": "List files", "export": "Export a file", "snapshot": "Save the whole folder",
-        "office_inspect": "Inspect an Office file", "office_export_html": "Extract an Office file's content",
+        "list_files": "List files", "export": "Export a file", "snapshot": "Save the whole folder (needs Export a file)",
+        "office_inspect": "Inspect an Office file (needs Load data for a room's file)",
+        "office_export_html": "Extract an Office file's content (needs Load data for a room's file)",
         "office_create": "Create an Office file (needs Export a file)",
         "office_mutate": "Edit an Office file (needs Load data and Export a file)",
         "render_deliverable": "Make a finished deliverable (needs Export a file)", "reset": "Start fresh", "release": "Shut down",
     }),
-    "workflow_state": ("Workflow memory", "What a workflow keeps from one run to the next", {}),
-    "digest": ("Daily digest", "What workflows put in the digest", {}),
-    "events": ("Events", "What workflows tell other workflows", {}),
     "actions": ("Outgoing actions", "What leaves Conclave", {"email_send": "Send an email"}),
 }
-# A division's tool list doesn't apply to these: they can only be turned off for the firm.
-_FIRM_ONLY = frozenset({"history", "workflow_state", "digest", "events"})
+# A division's tool list doesn't apply to it: it can only be turned off for the firm.
+_FIRM_ONLY = frozenset({"history"})
+# Part of a workflow's own running. No tool list applies to them: the "Autonomous workflows" feature turns them off.
+_NOT_OFFERED = frozenset({"workflow_state", "digest", "events"})
 
 _CHOOSES_TOOLS = (
     "divisions.settings", "divisions.manage", "safety.pause", "connectors.manage", "models.manage",
@@ -77,8 +77,9 @@ def _in_words(leaf: str) -> str:
 def _built_in_tools() -> dict[str, dict[str, str]]:
     tools = {server: dict(names) for server, (_, _, names) in _BUILT_IN.items()}
     for t in AGENT_TOOLS_MANIFEST:
-        leaf = t["name"].split(".", 1)[1]
-        tools.setdefault(server_of_tool(t["name"]), {}).setdefault(leaf, _in_words(leaf))
+        server, leaf = server_of_tool(t["name"]), t["name"].split(".", 1)[1]
+        if server not in _NOT_OFFERED:
+            tools.setdefault(server, {}).setdefault(leaf, _in_words(leaf))
     return tools
 
 

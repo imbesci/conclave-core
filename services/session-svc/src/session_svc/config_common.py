@@ -450,7 +450,7 @@ def check_tool_policy_allowed(
     if server not in _BUILTIN_MCP_SERVERS and args and (pc.get("export_deny_regex") or "").strip():
         try:
             serialized = json.dumps(args, sort_keys=True, default=str)
-            if re.search(pc["export_deny_regex"], serialized, re.IGNORECASE | re.DOTALL):
+            if re.search(pc["export_deny_regex"], serialized, re.IGNORECASE):
                 return "arguments matched platform export DLP deny policy"
         except re.error:
             pass

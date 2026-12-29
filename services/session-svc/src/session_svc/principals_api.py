@@ -270,8 +270,10 @@ def build_principals_router(db: Database) -> APIRouter:
         if ids.strip():
             wanted = [i.strip() for i in ids.split(",") if i.strip()][:500]
             return db.all(
-                "select principal_id, display_name from principal where principal_id = any(%s) order by display_name",
+                """select principal_id, display_name from principal
+                   where principal_id = any(%s) and (%s or not is_service) order by display_name""",
                 wanted,
+                viewer is None,  # a person asking hears of people only
             )
         return db.all(
             """

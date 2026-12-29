@@ -443,7 +443,7 @@ def test_audit_hardening_invariants_and_bypass_prevention(apps, cfg_world):
     #    division_admin cannot relax strict -> per_person!
     assert s.post("/v1/connectors", json={"actor": "cfg_plat", "server_id": "sandbox", "display_name": "Sandbox", "replay_safe_tools": ["sandbox.exec"]}).status_code == 400
     assert _plat(s, "cfg_plat", "bad regex", export_deny_regex="[unclosed").status_code == 400
-    assert _plat(s, "cfg_plat", "stops everything", export_deny_regex="falcon|").status_code == 400
+    assert _plat(s, "cfg_plat", "stops everything", export_deny_regex="falcon| ").status_code == 400
     assert s.patch("/v1/spaces/div_credit-gen/admission", json={"actor": "cfg_div", "admission": [["cfg-cr"]], "label_mode": "per_person"}).status_code == 403
 
     # 7. Role revocation works and clears is_compliance; invalid playbook cron rejected.
@@ -669,12 +669,15 @@ def test_the_tool_catalog_lists_every_tool_an_agent_can_have(apps, cfg_world):
     s = apps["session"]
     listed = ok(s.get("/v1/tool-catalog", params={"viewer": "cfg_plat"}))
     names = {t["name"] for server in listed for t in server["tools"]}
-    assert {t["name"] for t in AGENT_TOOLS_MANIFEST} <= names
-    assert {s["server_id"] for s in listed if s["firm_only"]} == {"history", "workflow_state", "digest", "events"}
+    # Nothing that no list can turn off is offered.
+    exempt = ("workflow_state.", "digest.", "events.")
+    assert {t["name"] for t in AGENT_TOOLS_MANIFEST if not t["name"].startswith(exempt)} <= names
+    assert not any(n.startswith(exempt) for n in names)
+    assert {s["server_id"] for s in listed if s["firm_only"]} == {"history"}
     assert {"store1.search", "sandbox.python", "actions.email_send", "room_files.read", "memory.read"} <= names
     # A tool a division can't choose is refused there, though it is a real one.
-    refused = s.patch("/v1/divisions/div_credit", json={"actor": "cfg_plat", "enabled_tools": ["digest.publish"]})
-    assert refused.status_code == 400 and "digest.publish" in refused.text
+    refused = s.patch("/v1/divisions/div_credit", json={"actor": "cfg_plat", "enabled_tools": ["history.read"]})
+    assert refused.status_code == 400 and "history.read" in refused.text
 
     # A division's admin hears only of the connectors that division can use.
     from session_svc.app import db
