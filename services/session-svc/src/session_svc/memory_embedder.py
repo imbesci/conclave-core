@@ -416,7 +416,8 @@ def _select_pending_rows(conn, emb: MemoryEmbedder, batch_size: int) -> list[dic
     )
     rows = conn.execute(
         f"""
-        select m.memory_id, m.title, m.body, m.keywords, m.subject_key, e.content_sha256 as existing_hash
+        select m.memory_id, m.title, m.body, m.keywords, m.subject_key, m.updated_at as mem_updated_at,
+               e.content_sha256 as existing_hash
         from memory m
         left join memory_embedding e
           on e.memory_id = m.memory_id and e.model_id = %s
@@ -429,31 +430,32 @@ def _select_pending_rows(conn, emb: MemoryEmbedder, batch_size: int) -> list[dic
         (emb.model_id, max(1, min(batch_size * 4, 256))),
     ).fetchall()
     out: list[dict[str, Any]] = []
-    unchanged_ids: list[str] = []
+    unchanged_rows: list[tuple[str, Any]] = []
     limit_out = max(1, min(batch_size, 64))
     for r in rows:
         ch = embedding_content_hash(r["title"], r["body"], list(r.get("keywords") or []), r.get("subject_key") or "")
         if r.get("existing_hash") == ch:
-            unchanged_ids.append(r["memory_id"])
+            unchanged_rows.append((r["memory_id"], r["mem_updated_at"]))
             continue
         if len(out) >= limit_out:
             continue
         if _should_skip_backoff(r["memory_id"], ch):
             continue
         out.append({**dict(r), "target_hash": ch})
-    # Low-5: Touch updated_at for rows whose metadata changed without content hash changes so they converge
-    # out of the SQL `e.updated_at < m.updated_at` window immediately instead of crowding edited rows out!
-    if unchanged_ids:
+    # Low-5: Touch updated_at ONLY when m.updated_at still matches the snapshot we hashed so unchanged metadata
+    # bumps converge out immediately without ever masking a concurrent content edit!
+    for mid, seen_ts in unchanged_rows:
         conn.execute(
             """
             update memory_embedding e
-            set updated_at = greatest(now(), m.updated_at)
+            set updated_at = greatest(e.updated_at, m.updated_at)
             from memory m
             where e.memory_id = m.memory_id
               and e.model_id = %s
-              and e.memory_id = any(%s)
+              and e.memory_id = %s
+              and m.updated_at = %s
             """,
-            (emb.model_id, unchanged_ids),
+            (emb.model_id, mid, seen_ts),
         )
     return out
 

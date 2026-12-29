@@ -1484,12 +1484,14 @@ def build_memory_router(db: Database) -> APIRouter:
                     if not can_viewer_read_memory(conn, dict(mem_row), viewer, space=space, min_epoch=min_ep, mine=mine):
                         continue
                     is_deleted = mem_row["status"] in ("removed", "expired")
-                    # Accepted shared memories: show the recipient's accepted version (matching what runtime actually served!)
+                    # Accepted/muted shared memories: show the recipient's accepted version (matching what runtime actually served!)
                     if ev_scope == "shared" and mem_row.get("owner_id") != viewer:
                         sh_row = conn.execute(
                             """select accepted_title, accepted_body, accepted_authority
                                from memory_share
-                               where memory_id = %s and recipient_id = %s and status = 'accepted'
+                               where memory_id = %s and recipient_id = %s
+                                 and status in ('accepted', 'muted')
+                                 and accepted_body is not null
                                limit 1""",
                             (mem_row["memory_id"], viewer),
                         ).fetchone()

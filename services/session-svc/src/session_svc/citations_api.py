@@ -325,7 +325,9 @@ def _load_citation_evidence(
                         sh_row = conn.execute(
                             """select accepted_title, accepted_body, accepted_authority
                                from memory_share
-                               where memory_id = %s and recipient_id = %s and status = 'accepted'
+                               where memory_id = %s and recipient_id = %s
+                                 and status in ('accepted', 'muted')
+                                 and accepted_body is not null
                                limit 1""",
                             (lm["memory_id"], viewer),
                         ).fetchone()
