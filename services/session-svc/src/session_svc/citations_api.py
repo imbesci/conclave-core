@@ -34,6 +34,7 @@ def _task_sources(conn, root_task_id: str) -> list[dict]:
             and object_ref <> 'derived'
             and server not in ('skills', 'history', 'prompt', 'steer')
             and (evidence ->> 'private_to_owner') is null
+            and not (server = 'memory' and coalesce(evidence ->> 'scope', '') in ('personal', 'session', 'shared'))
           order by server, object_ref, (evidence <> '{}'::jsonb) desc, id desc
         ) dedup
         order by (server = 'memory') asc, server asc, object_ref asc
@@ -312,6 +313,19 @@ def _load_citation_evidence(
                         conn, m, viewer, space=src_space, min_epoch=src_min_epoch, mine=mine
                     ):
                         raise HTTPException(404, "citation not found")
+                # C3: Personal/session/shared read_log evidence stores only metadata+hash (zero plaintext in WORM),
+                # so hydrate title/body live from the authorized memory row for the viewer.
+                if srv == "memory" and ref in by_mid:
+                    lm = by_mid[ref]
+                    evidence = {
+                        **evidence,
+                        "memory_id": lm["memory_id"],
+                        "scope": lm.get("scope") or evidence.get("scope") or "space",
+                        "kind": lm.get("kind") or evidence.get("kind") or "reference",
+                        "authority": lm.get("authority") or evidence.get("authority") or "data",
+                        "title": lm.get("title") or "",
+                        "snippet": (lm.get("body") or "")[:2000],
+                    }
 
             src_task_ep_row = conn.execute(
                 "select epoch from task where task_id = %s", (root_task_id,)

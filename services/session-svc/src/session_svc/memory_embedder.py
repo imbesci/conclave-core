@@ -9,17 +9,23 @@ Supports three modes selected via ``CONCLAVE_MEMORY_EMBEDDER``:
 - ``local_onnx``: Zero-egress local CPU embeddings via ``fastembed`` (default ``BAAI/bge-small-en-v1.5``, 384d).
 - ``none`` / ``off`` / ``disabled``: Disabled (tests, CI, or lexical-only mode).
 
-Every embedding row stores ``(memory_id, model_id, dims, content_sha256, embedding vector)``. Because retrieval runs an
-exact post-filter cosine scan over the task's small IFC-eligible memory set, swapping models or dimensions requires
-zero DDL migrations and avoids HNSW filter starvation.
+Security & Reliability invariants (M7, L12):
+- Embedding HTTP calls run strictly OUTSIDE Postgres transactions with tight timeouts and a circuit breaker.
+- Labelled or untrusted memories NEVER egress to external embedding APIs (OpenRouter); only local ONNX embeds them.
+- Content hash covers title + subject_key + keywords + body so keyword edits trigger re-embedding.
+- Non-finite (NaN/Inf) or zero-norm vectors are rejected; failed memory items enter exponential backoff.
+- Vectors for removed, expired, or superseded memories are deleted automatically.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
 import threading
+import time
+import zlib
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -36,6 +42,18 @@ DEFAULT_LOCAL_ONNX_MODEL = "BAAI/bge-small-en-v1.5"
 DEFAULT_LOCAL_ONNX_DIMS = 384
 OPENROUTER_EMBEDDINGS_URL = "https://openrouter.ai/api/v1/embeddings"
 MAX_EMBED_TEXT_CHARS = 8_000
+QUERY_EMBED_TIMEOUT_SECONDS = 2.5
+BATCH_EMBED_TIMEOUT_SECONDS = 6.0
+
+_CIRCUIT_LOCK = threading.Lock()
+_CIRCUIT_CONSECUTIVE_FAILURES = 0
+_CIRCUIT_OPEN_UNTIL = 0.0
+_CIRCUIT_THRESHOLD = 3
+_CIRCUIT_COOLDOWN_SECONDS = 60.0
+
+# Per-(memory_id, content_hash) exponential backoff: {key: (attempt_count, retry_after_monotonic)}
+_BACKOFF_LOCK = threading.Lock()
+_EMBED_BACKOFF: dict[tuple[str, str], tuple[int, float]] = {}
 
 
 class MemoryEmbedder(Protocol):
@@ -45,29 +63,94 @@ class MemoryEmbedder(Protocol):
     @property
     def dims(self) -> int: ...
 
-    def embed(self, texts: list[str]) -> list[list[float]]: ...
+    @property
+    def is_external_egress(self) -> bool: ...
+
+    def embed(self, texts: list[str], *, timeout_seconds: float | None = None) -> list[list[float]]: ...
 
 
-def _l2_normalize(vec: list[float]) -> list[float]:
-    norm = math.sqrt(sum(v * v for v in vec))
-    if not norm or not math.isfinite(norm):
-        return vec
-    return [float(v) / norm for v in vec]
+def _circuit_is_open() -> bool:
+    with _CIRCUIT_LOCK:
+        return time.monotonic() < _CIRCUIT_OPEN_UNTIL
+
+
+def _record_circuit_success() -> None:
+    global _CIRCUIT_CONSECUTIVE_FAILURES, _CIRCUIT_OPEN_UNTIL
+    with _CIRCUIT_LOCK:
+        _CIRCUIT_CONSECUTIVE_FAILURES = 0
+        _CIRCUIT_OPEN_UNTIL = 0.0
+
+
+def _record_circuit_failure() -> None:
+    global _CIRCUIT_CONSECUTIVE_FAILURES, _CIRCUIT_OPEN_UNTIL
+    with _CIRCUIT_LOCK:
+        _CIRCUIT_CONSECUTIVE_FAILURES += 1
+        if _CIRCUIT_CONSECUTIVE_FAILURES >= _CIRCUIT_THRESHOLD:
+            _CIRCUIT_OPEN_UNTIL = time.monotonic() + _CIRCUIT_COOLDOWN_SECONDS
+            log.warning(
+                "memory embedder circuit opened for %ss after %d failures",
+                _CIRCUIT_COOLDOWN_SECONDS,
+                _CIRCUIT_CONSECUTIVE_FAILURES,
+            )
+
+
+def _should_skip_backoff(memory_id: str, content_hash: str) -> bool:
+    now = time.monotonic()
+    with _BACKOFF_LOCK:
+        entry = _EMBED_BACKOFF.get((memory_id, content_hash))
+        if entry is None:
+            return False
+        return now < entry[1]
+
+
+def _mark_backoff_failure(memory_id: str, content_hash: str) -> None:
+    now = time.monotonic()
+    with _BACKOFF_LOCK:
+        attempts, _ = _EMBED_BACKOFF.get((memory_id, content_hash), (0, 0.0))
+        attempts += 1
+        delay = min(3600.0, 60.0 * (2 ** min(attempts - 1, 6)))
+        if len(_EMBED_BACKOFF) > 4096:
+            _EMBED_BACKOFF.clear()
+        _EMBED_BACKOFF[(memory_id, content_hash)] = (attempts, now + delay)
+
+
+def _clear_backoff(memory_id: str, content_hash: str) -> None:
+    with _BACKOFF_LOCK:
+        _EMBED_BACKOFF.pop((memory_id, content_hash), None)
+
+
+def _validate_and_normalize_vector(vec: list[float]) -> list[float]:
+    if not isinstance(vec, list) or not (32 <= len(vec) <= 4096):
+        raise ValueError("embedding vector dimensions must be between 32 and 4096")
+    floats: list[float] = []
+    sq_sum = 0.0
+    for x in vec:
+        v = float(x)
+        if not math.isfinite(v):
+            raise ValueError("embedding vector contains non-finite value (NaN or Inf)")
+        floats.append(v)
+        sq_sum += v * v
+    norm = math.sqrt(sq_sum)
+    if not math.isfinite(norm) or norm < 1e-8:
+        raise ValueError("embedding vector has zero or non-finite norm")
+    return [v / norm for v in floats]
 
 
 def to_pgvector(vec: list[float]) -> str:
-    return "[" + ",".join(f"{float(v):.6f}" for v in vec) + "]"
+    normed = _validate_and_normalize_vector(vec)
+    return "[" + ",".join(f"{v:.6f}" for v in normed) + "]"
 
 
 def cosine_similarity(a: list[float], b: list[float]) -> float:
     if not a or len(a) != len(b):
         return 0.0
-    dot = sum(x * y for x, y in zip(a, b, strict=True))
-    na = math.sqrt(sum(x * x for x in a))
-    nb = math.sqrt(sum(y * y for y in b))
-    if not na or not nb:
+    try:
+        na = _validate_and_normalize_vector(a)
+        nb = _validate_and_normalize_vector(b)
+    except ValueError:
         return 0.0
-    return max(-1.0, min(1.0, dot / (na * nb)))
+    dot = sum(x * y for x, y in zip(na, nb, strict=True))
+    return max(-1.0, min(1.0, dot))
 
 
 @dataclass
@@ -75,7 +158,7 @@ class OpenRouterMemoryEmbedder:
     api_key: str
     _model_id: str = DEFAULT_OPENROUTER_EMBED_MODEL
     _dims: int = DEFAULT_OPENROUTER_EMBED_DIMS
-    timeout_seconds: float = 8.0
+    timeout_seconds: float = BATCH_EMBED_TIMEOUT_SECONDS
 
     @property
     def model_id(self) -> str:
@@ -85,9 +168,15 @@ class OpenRouterMemoryEmbedder:
     def dims(self) -> int:
         return self._dims
 
-    def embed(self, texts: list[str]) -> list[list[float]]:
+    @property
+    def is_external_egress(self) -> bool:
+        return True
+
+    def embed(self, texts: list[str], *, timeout_seconds: float | None = None) -> list[list[float]]:
         if not texts:
             return []
+        if _circuit_is_open():
+            raise RuntimeError("OpenRouter embeddings circuit breaker is open")
         cleaned = [t[:MAX_EMBED_TEXT_CHARS] if t else " " for t in texts]
         payload: dict[str, Any] = {
             "model": self._model_id,
@@ -96,33 +185,39 @@ class OpenRouterMemoryEmbedder:
         # OpenAI text-embedding-3-* and Qwen3 embedding models accept explicit `dimensions`.
         if self._dims > 0 and ("text-embedding-3" in self._model_id or "qwen3-embedding" in self._model_id):
             payload["dimensions"] = self._dims
-        with httpx.Client(timeout=self.timeout_seconds) as client:
-            resp = client.post(
-                OPENROUTER_EMBEDDINGS_URL,
-                headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "Content-Type": "application/json",
-                    "HTTP-Referer": "https://conclave.local",
-                    "X-Title": "Conclave Memory",
-                },
-                json=payload,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-        items = data.get("data") or []
-        items_sorted = sorted(items, key=lambda x: int(x.get("index", 0)))
-        out: list[list[float]] = []
-        for item in items_sorted:
-            raw = item.get("embedding")
-            if not isinstance(raw, list) or not raw:
-                raise ValueError("OpenRouter embeddings response missing vector")
-            vec = _l2_normalize([float(x) for x in raw])
-            if self._dims <= 0:
-                self._dims = len(vec)
-            out.append(vec)
-        if len(out) != len(texts):
-            raise ValueError(f"OpenRouter embeddings count mismatch: expected {len(texts)}, got {len(out)}")
-        return out
+        t_out = timeout_seconds if timeout_seconds is not None else self.timeout_seconds
+        try:
+            with httpx.Client(timeout=t_out) as client:
+                resp = client.post(
+                    OPENROUTER_EMBEDDINGS_URL,
+                    headers={
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Content-Type": "application/json",
+                        "HTTP-Referer": "https://conclave.local",
+                        "X-Title": "Conclave Memory",
+                    },
+                    json=payload,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            items = data.get("data") or []
+            items_sorted = sorted(items, key=lambda x: int(x.get("index", 0)))
+            out: list[list[float]] = []
+            for item in items_sorted:
+                raw = item.get("embedding")
+                if not isinstance(raw, list) or not raw:
+                    raise ValueError("OpenRouter embeddings response missing vector")
+                vec = _validate_and_normalize_vector(raw)
+                if self._dims <= 0:
+                    self._dims = len(vec)
+                out.append(vec)
+            if len(out) != len(texts):
+                raise ValueError(f"OpenRouter embeddings count mismatch: expected {len(texts)}, got {len(out)}")
+            _record_circuit_success()
+            return out
+        except Exception:
+            _record_circuit_failure()
+            raise
 
 
 _LOCAL_ONNX_LOCK = threading.Lock()
@@ -144,6 +239,10 @@ class LocalOnnxMemoryEmbedder:
     def dims(self) -> int:
         return self._dims
 
+    @property
+    def is_external_egress(self) -> bool:
+        return False
+
     def _load(self) -> Any:
         with _LOCAL_ONNX_LOCK:
             cached = _LOCAL_ONNX_CACHE.get(self._model_name)
@@ -155,12 +254,12 @@ class LocalOnnxMemoryEmbedder:
             _LOCAL_ONNX_CACHE[self._model_name] = inst
             return inst
 
-    def embed(self, texts: list[str]) -> list[list[float]]:
+    def embed(self, texts: list[str], *, timeout_seconds: float | None = None) -> list[list[float]]:
         if not texts:
             return []
         model = self._load()
         cleaned = [t[:MAX_EMBED_TEXT_CHARS] if t else " " for t in texts]
-        vectors = [_l2_normalize([float(x) for x in vec]) for vec in model.embed(cleaned)]
+        vectors = [_validate_and_normalize_vector(list(vec)) for vec in model.embed(cleaned)]
         if vectors:
             self._dims = len(vectors[0])
         return vectors
@@ -239,10 +338,42 @@ def memory_embedding_text(title: str, body: str, keywords: list[str] | None = No
     return "\n".join(parts)[:MAX_EMBED_TEXT_CHARS]
 
 
+def embedding_content_hash(title: str, body: str, keywords: list[str] | None = None, subject_key: str = "") -> str:
+    """Deterministic SHA-256 over every field fed into the embedder (L12: includes keywords & subject_key)."""
+    txt = memory_embedding_text(title, body, keywords, subject_key)
+    return hashlib.sha256(txt.encode("utf-8")).hexdigest()
+
+
+def embed_query_outside_tx(
+    db,
+    query: str,
+    *,
+    allow_external_egress: bool = True,
+) -> tuple[list[float] | None, str | None]:
+    """Resolve the active embedder in a short read tx, then embed ``query`` OUTSIDE any Postgres tx (M7).
+
+    Returns ``(vector, model_id)`` or ``(None, None)`` on disabled/egress-blocked/circuit-open/timeout.
+    """
+    q = (query or "").strip()
+    if not q:
+        return None, None
+    with db.tx() as conn:
+        emb = resolve_memory_embedder(conn)
+    if emb is None:
+        return None, None
+    if emb.is_external_egress and not allow_external_egress:
+        return None, None
+    try:
+        vecs = emb.embed([q], timeout_seconds=QUERY_EMBED_TIMEOUT_SECONDS)
+        if vecs:
+            return vecs[0], emb.model_id
+    except Exception as exc:
+        log.debug("query embedding skipped (%s): %s", emb.model_id, exc)
+    return None, None
+
+
 def upsert_memory_embedding(conn, memory_id: str, *, model_id: str, content_sha256: str, vector: list[float]) -> None:
-    if not vector or not (32 <= len(vector) <= 4096):
-        raise ValueError("embedding vector dimensions must be between 32 and 4096")
-    normed = _l2_normalize(vector)
+    normed = _validate_and_normalize_vector(vector)
     conn.execute(
         """
         insert into memory_embedding (memory_id, model_id, dims, content_sha256, embedding, updated_at)
@@ -253,47 +384,143 @@ def upsert_memory_embedding(conn, memory_id: str, *, model_id: str, content_sha2
               embedding = excluded.embedding,
               updated_at = now()
         """,
-        (memory_id, model_id, len(normed), content_sha256, to_pgvector(normed)),
+        (memory_id, model_id, len(normed), content_sha256, "[" + ",".join(f"{v:.6f}" for v in normed) + "]"),
     )
 
 
-def embed_pending_memories(conn, *, batch_size: int = 24) -> int:
-    """Embed active/candidate memories missing an up-to-date vector for the active embedder."""
-    emb = resolve_memory_embedder(conn)
-    if emb is None:
-        return 0
-    rows = conn.execute(
+def delete_stale_memory_embeddings(conn) -> int:
+    """Remove embeddings belonging to non-active/non-candidate memories (L12)."""
+    res = conn.execute(
         """
-        select m.memory_id, m.title, m.body, m.keywords, m.subject_key, m.body_sha256
+        delete from memory_embedding e
+        using memory m
+        where e.memory_id = m.memory_id
+          and m.status not in ('active', 'candidate')
+        returning e.memory_id
+        """
+    ).fetchall()
+    return len(res)
+
+
+def _select_pending_rows(conn, emb: MemoryEmbedder, batch_size: int) -> list[dict[str, Any]]:
+    # M7: Never send labelled or untrusted memories to an external embedding API (OpenRouter).
+    egress_filter = (
+        "and coalesce(cardinality(m.label_ids), 0) = 0 and not m.untrusted"
+        if emb.is_external_egress
+        else ""
+    )
+    rows = conn.execute(
+        f"""
+        select m.memory_id, m.title, m.body, m.keywords, m.subject_key, e.content_sha256 as existing_hash
         from memory m
         left join memory_embedding e
           on e.memory_id = m.memory_id and e.model_id = %s
         where m.status in ('active', 'candidate')
-          and (e.memory_id is null or e.content_sha256 <> m.body_sha256)
+          {egress_filter}
         order by m.updated_at desc
         limit %s
         """,
-        (emb.model_id, max(1, min(batch_size, 64))),
+        (emb.model_id, max(1, min(batch_size * 4, 256))),
     ).fetchall()
-    if not rows:
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        ch = embedding_content_hash(r["title"], r["body"], list(r.get("keywords") or []), r.get("subject_key") or "")
+        if r.get("existing_hash") == ch:
+            continue
+        if _should_skip_backoff(r["memory_id"], ch):
+            continue
+        out.append({**dict(r), "target_hash": ch})
+        if len(out) >= max(1, min(batch_size, 64)):
+            break
+    return out
+
+
+def embed_pending_memories_with_db(db, *, batch_size: int = 24) -> int:
+    """Two-phase embedding backfill that NEVER holds a DB transaction open during HTTP calls (M7)."""
+    lock_key = zlib.crc32(b"conclave.job.memory-embeddings")
+    with db.tx() as conn:
+        got = conn.execute("select pg_try_advisory_xact_lock(%s) as ok", (lock_key,)).fetchone()
+        if not got or not got["ok"]:
+            return 0
+        delete_stale_memory_embeddings(conn)
+        emb = resolve_memory_embedder(conn)
+        if emb is None:
+            return 0
+        pending = _select_pending_rows(conn, emb, batch_size)
+    if not pending:
+        return 0
+
+    texts = [
+        memory_embedding_text(r["title"], r["body"], list(r.get("keywords") or []), r.get("subject_key") or "")
+        for r in pending
+    ]
+    try:
+        vectors = emb.embed(texts, timeout_seconds=BATCH_EMBED_TIMEOUT_SECONDS)
+    except Exception as exc:
+        log.warning("memory embedding batch skipped (%s): %s", emb.model_id, exc)
+        for r in pending:
+            _mark_backoff_failure(r["memory_id"], r["target_hash"])
+        return 0
+
+    saved = 0
+    with db.tx() as conn:
+        for row, vec in zip(pending, vectors, strict=True):
+            try:
+                # Re-verify memory still active/candidate before writing.
+                alive = conn.execute(
+                    "select 1 from memory where memory_id = %s and status in ('active', 'candidate')",
+                    (row["memory_id"],),
+                ).fetchone()
+                if not alive:
+                    continue
+                upsert_memory_embedding(
+                    conn,
+                    row["memory_id"],
+                    model_id=emb.model_id,
+                    content_sha256=row["target_hash"],
+                    vector=vec,
+                )
+                _clear_backoff(row["memory_id"], row["target_hash"])
+                saved += 1
+            except ValueError as exc:
+                log.warning("discarding invalid embedding for %s: %s", row["memory_id"], exc)
+                _mark_backoff_failure(row["memory_id"], row["target_hash"])
+    return saved
+
+
+def embed_pending_memories(conn, *, batch_size: int = 24) -> int:
+    """Single-connection helper (used only by explicit tests/internal backfill when db object is unavailable)."""
+    delete_stale_memory_embeddings(conn)
+    emb = resolve_memory_embedder(conn)
+    if emb is None:
+        return 0
+    pending = _select_pending_rows(conn, emb, batch_size)
+    if not pending:
         return 0
     texts = [
         memory_embedding_text(r["title"], r["body"], list(r.get("keywords") or []), r.get("subject_key") or "")
-        for r in rows
+        for r in pending
     ]
     try:
-        vectors = emb.embed(texts)
+        vectors = emb.embed(texts, timeout_seconds=BATCH_EMBED_TIMEOUT_SECONDS)
     except Exception as exc:
         log.warning("memory embedding batch skipped (%s): %s", emb.model_id, exc)
+        for r in pending:
+            _mark_backoff_failure(r["memory_id"], r["target_hash"])
         return 0
     saved = 0
-    for row, vec in zip(rows, vectors, strict=True):
-        upsert_memory_embedding(
-            conn,
-            row["memory_id"],
-            model_id=emb.model_id,
-            content_sha256=row["body_sha256"],
-            vector=vec,
-        )
-        saved += 1
+    for row, vec in zip(pending, vectors, strict=True):
+        try:
+            upsert_memory_embedding(
+                conn,
+                row["memory_id"],
+                model_id=emb.model_id,
+                content_sha256=row["target_hash"],
+                vector=vec,
+            )
+            _clear_backoff(row["memory_id"], row["target_hash"])
+            saved += 1
+        except ValueError as exc:
+            log.warning("discarding invalid embedding for %s: %s", row["memory_id"], exc)
+            _mark_backoff_failure(row["memory_id"], row["target_hash"])
     return saved

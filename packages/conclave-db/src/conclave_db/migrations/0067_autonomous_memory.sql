@@ -31,7 +31,7 @@ values (
   'Autonomous agent memory',
   'Allow agents to autonomously capture session corrections, learn repeated preferences, search eligible memories, and request removals.',
   true,
-  '[]'::jsonb,
+  '[{"kind":"role","id":"platform_admin"}]'::jsonb,
   '{"enable_stages":[{"kind":"owner","label":"Feature owner"}],"disable_requires_approval":false,"allow_owner_self_approve":true,"reminder_hours":24,"ttl_hours":168}'::jsonb
 )
 on conflict (feature_key) do nothing;
@@ -103,24 +103,19 @@ drop trigger if exists trg_memory_maintain_fields on memory;
 create trigger trg_memory_maintain_fields before insert or update on memory
   for each row execute function conclave_memory_maintain_fields();
 
--- Backfill tsv & body_sha256 for any existing rows (currently 0 locally, safe on production).
-update memory set updated_at = coalesce(updated_at, created_at) where body_sha256 = '';
-
-create index if not exists memory_scope_status_idx on memory (scope, status, updated_at desc);
-create index if not exists memory_owner_status_idx on memory (owner_id, status, updated_at desc) where owner_id is not null;
-create index if not exists memory_division_status_idx on memory (division_id, status, updated_at desc) where division_id is not null;
-create index if not exists memory_session_idx on memory (space_id, owner_id, status) where scope = 'session';
-create index if not exists memory_subject_key_idx on memory (owner_id, scope, subject_key) where subject_key <> '';
-create index if not exists memory_tsv_idx on memory using gin (tsv);
-create index if not exists memory_trgm_idx on memory using gin ((title || ' ' || body) gin_trgm_ops);
-
--- 3. Closed-room trigger: short-circuit cleanly when space_id is NULL (personal/division memories).
+-- 3. Closed-room trigger (defined BEFORE backfill — H5):
+--    - Short-circuit cleanly when space_id is NULL (personal/division memories).
+--    - Allow internal system lifecycle/reclassification/migration updates on `memory` when the
+--      transaction explicitly sets `conclave.system_memory_op = '1'` (human edits still fail with CL001).
 create or replace function conclave_refuse_closed_room() returns trigger language plpgsql as $$
 declare
   sid  text := case when tg_op = 'DELETE' then old.space_id else new.space_id end;
   shut text;
 begin
   if sid is null then
+    return case when tg_op = 'DELETE' then old else new end;
+  end if;
+  if tg_table_name = 'memory' and current_setting('conclave.system_memory_op', true) = '1' then
     return case when tg_op = 'DELETE' then old else new end;
   end if;
   if tg_table_name = 'message' and tg_op = 'INSERT' and to_jsonb(new) ->> 'kind' = 'event' then
@@ -133,6 +128,31 @@ begin
   return case when tg_op = 'DELETE' then old else new end;
 end;
 $$;
+
+-- Backfill tsv & body_sha256 for any existing rows safely even in closed rooms (H5).
+select set_config('conclave.system_memory_op', '1', true);
+update memory set updated_at = coalesce(updated_at, created_at) where body_sha256 = '';
+select set_config('conclave.system_memory_op', '0', true);
+
+create index if not exists memory_scope_status_idx on memory (scope, status, updated_at desc);
+create index if not exists memory_owner_status_idx on memory (owner_id, status, updated_at desc) where owner_id is not null;
+create index if not exists memory_division_status_idx on memory (division_id, status, updated_at desc) where division_id is not null;
+create index if not exists memory_session_idx on memory (space_id, owner_id, status) where scope = 'session';
+create index if not exists memory_subject_key_idx on memory (owner_id, scope, subject_key) where subject_key <> '';
+create unique index if not exists memory_active_personal_subject_uq
+  on memory (owner_id, subject_key)
+  where scope = 'personal' and status = 'active' and owner_id is not null and subject_key <> '';
+create unique index if not exists memory_active_session_subject_uq
+  on memory (owner_id, space_id, coalesce(thread_root_id, ''), subject_key)
+  where scope = 'session' and status = 'active' and owner_id is not null and space_id is not null and subject_key <> '';
+create index if not exists memory_tsv_idx on memory using gin (tsv);
+create index if not exists memory_trgm_idx on memory using gin ((title || ' ' || body) gin_trgm_ops);
+
+-- L3: Steer messages are internal mid-run history records and must not trigger `message.posted` workflow events.
+drop trigger if exists trg_event_message on message;
+create trigger trg_event_message after insert on message
+  for each row when (new.kind <> 'steer')
+  execute function conclave_emit_domain_event();
 
 -- 4. Room search_entry trigger: index ONLY active space-scoped memories (which have space_id & epoch).
 create or replace function conclave_index_note() returns trigger
@@ -178,7 +198,6 @@ begin
       'kind', src -> 'kind',
       'authority', src -> 'authority',
       'status', src -> 'status',
-      'subject_key', src -> 'subject_key',
       'version', src -> 'version',
       'supersedes_id', src -> 'supersedes_id',
       'body_sha256', src -> 'body_sha256',
@@ -290,6 +309,9 @@ create table if not exists memory_change_request (
   snapshot_subject_key text not null default '',
   snapshot_sha256      text not null default '',
   snapshot_version     int not null default 1,
+  snapshot_label_ids   int[] not null default '{}',
+  snapshot_epoch       int,
+  snapshot_untrusted   boolean not null default false,
   rationale            text not null default '',
   requested_by         text not null,
   source_task_id       text references task(task_id) on delete set null,
@@ -311,7 +333,8 @@ create index if not exists memory_change_req_status_idx on memory_change_request
 create index if not exists memory_change_req_source_idx on memory_change_request (source_memory_id, status);
 create index if not exists memory_change_req_task_idx on memory_change_request (source_task_id) where source_task_id is not null;
 
--- Metadata-only / hash-redacted WORM audit for memory_change_request when source_scope is personal/session.
+-- Metadata-only / hash-redacted WORM audit for memory_change_request whenever source_scope is personal/session
+-- OR request_kind is remove_active (C3: zero personal/session plaintext in WORM audit, even on publish requests).
 create or replace function conclave_record_memory_change_audit_event() returns trigger
 language plpgsql as $$
 declare
@@ -320,8 +343,8 @@ declare
   act text := nullif(current_setting('conclave.actor', true), '');
   payload jsonb;
 begin
-  if coalesce(src ->> 'source_scope', '') in ('personal', 'session') and coalesce(src ->> 'request_kind', '') = 'remove_active' then
-    payload := src - 'snapshot_title' - 'snapshot_body' - 'snapshot_keywords';
+  if coalesce(src ->> 'source_scope', '') in ('personal', 'session') or coalesce(src ->> 'request_kind', '') = 'remove_active' then
+    payload := src - 'snapshot_title' - 'snapshot_body' - 'snapshot_keywords' - 'snapshot_subject_key' - 'rationale' - 'decision_reason';
   else
     payload := src;
   end if;
@@ -338,11 +361,11 @@ drop trigger if exists trg_audit_memory_change_request on memory_change_request;
 create trigger trg_audit_memory_change_request after insert or update or delete on memory_change_request
   for each row execute function conclave_record_memory_change_audit_event();
 
--- Metadata-only WORM audit for memory_share (never copies accepted_title/accepted_body into WORM audit).
+-- Metadata-only WORM audit for memory_share (never copies accepted_title/accepted_body/note into WORM audit).
 create or replace function conclave_record_memory_share_audit_event() returns trigger
 language plpgsql as $$
 declare
-  src jsonb := (case when tg_op = 'DELETE' then to_jsonb(old) else to_jsonb(new) end) - 'accepted_title' - 'accepted_body';
+  src jsonb := (case when tg_op = 'DELETE' then to_jsonb(old) else to_jsonb(new) end) - 'accepted_title' - 'accepted_body' - 'note';
   rid text := coalesce(src ->> 'share_id', '');
   act text := nullif(current_setting('conclave.actor', true), '');
 begin

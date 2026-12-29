@@ -26,6 +26,7 @@ class Job:
     name: str
     seconds: float
     fn: Callable[[Any], Any]
+    needs_tx: bool = True
     next_at: float = field(default=0.0)
 
 
@@ -41,11 +42,11 @@ def wake_job(name: str) -> None:
         _WAKE.set()
 
 
-def periodic(name: str, *, seconds: float) -> Callable:
-    """Register ``fn(conn)`` to run about every ``seconds``, in one transaction, on one replica at a time."""
+def periodic(name: str, *, seconds: float, needs_tx: bool = True) -> Callable:
+    """Register ``fn(conn)`` (or ``fn(db)`` when ``needs_tx=False``) to run about every ``seconds``."""
 
     def register(fn: Callable[[Any], Any]) -> Callable[[Any], Any]:
-        _JOBS[name] = Job(name, seconds, fn)
+        _JOBS[name] = Job(name, seconds, fn, needs_tx=needs_tx)
         return fn
 
     return register
@@ -54,6 +55,8 @@ def periodic(name: str, *, seconds: float) -> Callable:
 def run_job(db: Database, name: str) -> Any:
     """Run one job now. Returns ``None`` when another replica holds it."""
     job = _JOBS[name]
+    if not job.needs_tx:
+        return job.fn(db)
     with db.tx() as conn:
         got = conn.execute(
             "select pg_try_advisory_xact_lock(%s) as ok", (zlib.crc32(f"conclave.job.{name}".encode()),)

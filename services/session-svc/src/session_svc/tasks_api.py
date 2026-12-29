@@ -857,6 +857,24 @@ def build_tasks_router(db: Database) -> APIRouter:
             )
             taint = sorted(set(labels) | set(space_admission_labels(conn, space)))
             is_untrusted = body.author != task["requested_by"]
+            # L3: Deduplicate retries on steer_id so duplicate steer rows are never created.
+            existing_steer = (
+                conn.execute(
+                    """select message_id from message
+                       where task_id = %s and kind = 'steer' and body ->> 'steer_id' = %s
+                       limit 1""",
+                    (task["task_id"], body.steer_id),
+                ).fetchone()
+                if body.steer_id
+                else None
+            )
+            if existing_steer:
+                return {
+                    "allowed": True,
+                    "label_ids": taint,
+                    "message_id": existing_steer["message_id"],
+                    "untrusted": is_untrusted,
+                }
             msg_id = new_id("msg")
             msg_body: dict[str, Any] = {"text": body.text, "mode": body.mode}
             if body.steer_id:
@@ -1314,6 +1332,25 @@ def build_tasks_router(db: Database) -> APIRouter:
             )
             sources = _task_sources(conn, task["root_task_id"])
             enriched_body = {**payload.body}
+            # C3 / L2: Strip personal/session memory titles from correction_warnings before persisting
+            # into WORM-audited `message.body` (keep only memory_id + fixed non-PII notice).
+            if isinstance(enriched_body.get("correction_warnings"), list):
+                sanitized_cw: list[dict[str, str]] = []
+                for cw in enriched_body["correction_warnings"][:6]:
+                    if not isinstance(cw, dict):
+                        continue
+                    mid_w = str(cw.get("memory_id") or "").strip()[:80]
+                    if mid_w:
+                        sanitized_cw.append(
+                            {
+                                "memory_id": mid_w,
+                                "detail": "An active session correction may not have been fully followed.",
+                            }
+                        )
+                if sanitized_cw:
+                    enriched_body["correction_warnings"] = sanitized_cw
+                else:
+                    enriched_body.pop("correction_warnings", None)
             if sources and "sources" not in enriched_body:
                 enriched_body["sources"] = sources
             if isinstance(enriched_body.get("artifacts"), list):

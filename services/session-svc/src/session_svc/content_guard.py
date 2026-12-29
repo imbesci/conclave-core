@@ -813,6 +813,8 @@ def reclassify_artifact_content(
                 where c.row_id = r.row_id and r.artifact_id = any(%s)""",
             (labels_to_add, ordered_ids),
         )
+        # H5: Allow retroactive relabelling on memories even in closed rooms without hitting CL001.
+        conn.execute("select set_config('conclave.system_memory_op', '1', true)")
         if touched_msg_ids:
             conn.execute(
                 """update memory
@@ -859,6 +861,7 @@ def reclassify_artifact_content(
             relabelled_msg_ids = [r["message_id"] for r in relabelled_msgs]
             # Propagate retroactive file labels to ANY memory created by this reader task, pinned from its
             # delivered answers, or referencing it in memory_evidence (closing the answer-pin relabelling gap).
+            conn.execute("select set_config('conclave.system_memory_op', '1', true)")
             conn.execute(
                 """update memory
                       set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1),

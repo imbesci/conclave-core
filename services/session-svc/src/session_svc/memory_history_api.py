@@ -380,7 +380,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
                 conn, space_id, actor, not_member_status=404, not_member_detail="unknown memory"
             )
             row = conn.execute(
-                "select * from memory where memory_id = %s and space_id = %s",
+                "select * from memory where memory_id = %s and space_id = %s and scope = 'space' and status = 'active'",
                 (memory_id, space_id),
             ).fetchone()
             if not row or row["epoch"] < min_epoch or not label_set_readable(row["label_ids"], mine):
@@ -743,7 +743,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
 
             def _is_trusted_requester_turn(r: dict) -> bool:
                 body = r["body"] if isinstance(r["body"], dict) else {}
-                if body.get("via_bridge") or body.get("shared_from") or body.get("untrusted"):
+                if body.get("via_bridge") or body.get("shared_from") or body.get("untrusted") or body.get("by_agent"):
                     return False
                 if r["author"] != task["requested_by"]:
                     return False

@@ -49,7 +49,11 @@ from .features import is_feature_enabled
 from .helpers import _context_label_set, _principal, _space, act_as, task_has_untrusted_reads
 from .jobs import periodic
 from .live import hub
-from .memory_embedder import embed_pending_memories, resolve_memory_embedder, to_pgvector
+from .memory_embedder import (
+    delete_stale_memory_embeddings,
+    embed_pending_memories_with_db,
+    to_pgvector,
+)
 from .notify import notify
 from .permissions import can
 from .stage_approval import (
@@ -73,9 +77,20 @@ SESSION_MEMORY_IDLE_DAYS = 14
 MAX_AGENT_REMOVALS_PER_RUN = 3
 MAX_STANDING_CORRECTIONS = 12
 MAX_ACTIVE_DIRECTIVES = 12
+MAX_ACTIVE_DIRECTIVES_PER_SCOPE = 4
 MAX_DIRECTORY_ITEMS = 30
 MAX_RECALLED_ITEMS = 6
 MIN_RECALL_RRF_SCORE = 0.008
+
+# Core-side deterministic permanence matcher for quote-verified explicit permanent requests (C1).
+_EXPLICIT_PERMANENT_RE = re.compile(
+    r"(?i)\b(?:"
+    r"always|never|from now on|going forward|permanently|every time|in future|across sessions|by default"
+    r"|remember\s+(?:that|to|this|my)\b"
+    r"|save\s+(?:this|that)\s+(?:as\s+a\s+)?(?:preference|memory|rule|default)"
+    r"|don'?t\s+ever"
+    r")\b"
+)
 
 # Hard "never store" credential/secret patterns.
 _SECRET_PATTERNS = (
@@ -155,9 +170,29 @@ def assert_no_secrets(*texts: str) -> None:
         )
 
 
+def _clean_invisible(text: str) -> str:
+    return re.sub(r"[\x00-\x1f\x7f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]+", " ", text or "")
+
+
 def _norm_quote(text: str) -> str:
-    s = re.sub(r"[\x00-\x1f\x7f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]+", " ", text or "")
-    return re.sub(r"\s+", " ", s).strip().lower()
+    return re.sub(r"\s+", " ", _clean_invisible(text)).strip().lower()
+
+
+def _extract_verbatim_quote(raw_text: str, quote: str) -> str | None:
+    """Extract the exact verbatim substring from ``raw_text`` matching ``quote`` token-for-token."""
+    clean_raw = _clean_invisible(raw_text)
+    q_tokens = [t for t in re.split(r"\s+", _clean_invisible(quote).strip()) if t]
+    if not q_tokens:
+        return None
+    pattern = r"\s+".join(re.escape(tok) for tok in q_tokens)
+    m = re.search(pattern, clean_raw, re.IGNORECASE)
+    if not m:
+        return None
+    return re.sub(r"\s+", " ", clean_raw[m.start() : m.end()]).strip()
+
+
+def _quote_is_explicit_permanent(quote: str) -> bool:
+    return bool(_EXPLICIT_PERMANENT_RE.search(quote or ""))
 
 
 def _message_plain_text(msg: dict[str, Any]) -> str:
@@ -173,30 +208,45 @@ def verify_requester_quote(
     space_id: str,
     requester_id: str,
     quote: str,
+    root_task_id: str | None = None,
     source_message_id: str | None = None,
     source_steer_id: str | None = None,
     min_epoch: int = 0,
     max_epoch: int | None = None,
 ) -> dict[str, Any] | None:
-    """Deterministically verify that ``quote`` is a verbatim substring of a non-bridged message or steer
-    authored directly by ``requester_id`` in ``space_id`` within ``[min_epoch, max_epoch]``.
+    """Deterministically verify that ``quote`` is a verbatim span of a non-bridged, non-agent-authored
+    message or steer written directly by ``requester_id`` in ``space_id`` within ``[min_epoch, max_epoch]``.
 
-    Returns the matching ``message`` row when verified, or ``None`` if verification fails.
+    Hardening (C1, H3, H6):
+    - Excludes bridged messages using safe string null-check (never boolean cast on provider names like ``'teams'``).
+    - Excludes agent-written session briefs (``body.by_agent = true``), forwarded shares, and untrusted turns.
+    - When ``root_task_id`` is provided, restricts candidates strictly to that task's prompt and steers.
+    - Requires substantial quote length (>= 18 chars or >= 4 tokens with >= 12 chars), unless the quote matches
+      the entire message/steer verbatim (>= 8 chars).
+    - Returns the matching ``message`` row with ``matched_quote`` set to the exact verbatim span from the message.
     """
     nq = _norm_quote(quote)
-    if len(nq) < 6:
+    q_tokens = nq.split()
+    if len(nq) < 8:
         return None
+    substantial_substring = (len(nq) >= 18) or (len(q_tokens) >= 4 and len(nq) >= 12)
 
     params: list[Any] = [space_id, requester_id, int(min_epoch)]
     clauses = [
         "space_id = %s",
         "author = %s",
         "epoch >= %s",
-        "kind in ('task', 'chat', 'steer')",
-        "coalesce((body->>'via_bridge')::boolean, false) = false",
-        "coalesce((body->>'shared_from') is null, true) = true",
-        "coalesce((body->>'untrusted')::boolean, false) = false",
+        "coalesce(nullif(trim(body->>'via_bridge'), ''), '') = ''",
+        "(body->>'shared_from') is null",
+        "coalesce(body->>'untrusted', 'false') <> 'true'",
+        "coalesce(body->>'by_agent', 'false') <> 'true'",
     ]
+    if root_task_id:
+        clauses.append("task_id = %s")
+        clauses.append("kind in ('task', 'steer')")
+        params.append(root_task_id)
+    else:
+        clauses.append("kind in ('task', 'chat', 'steer')")
     if max_epoch is not None:
         clauses.append("epoch <= %s")
         params.append(int(max_epoch))
@@ -213,22 +263,27 @@ def verify_requester_quote(
         from message
         where {' and '.join(clauses)}
         order by created_at desc
-        limit 60
+        limit 20
         """,
         tuple(params),
     ).fetchall()
     for r in rows:
-        txt = _norm_quote(_message_plain_text(r))
-        if nq in txt:
-            return dict(r)
+        raw_txt = _message_plain_text(r)
+        norm_txt = _norm_quote(raw_txt)
+        if not substantial_substring and nq != norm_txt:
+            continue
+        matched = _extract_verbatim_quote(raw_txt, quote)
+        if matched:
+            return {**dict(r), "matched_quote": matched}
     return None
 
 
-def _is_teams_bridged(conn, space_id: str) -> bool:
+def _is_bridged_space(conn, space_id: str) -> bool:
+    """True if the space has ANY enabled external channel bridge (Teams, Slack, etc.) — L1."""
     return (
         conn.execute(
             """select 1 from channel_binding
-               where space_id = %s and provider = 'teams' and enabled and deleted_at is null
+               where space_id = %s and enabled and deleted_at is null
                limit 1""",
             (space_id,),
         ).fetchone()
@@ -236,24 +291,29 @@ def _is_teams_bridged(conn, space_id: str) -> bool:
     )
 
 
+def share_barriers_compatible(conn, owner_id: str, recipient_id: str) -> bool:
+    """Verify no ethical-wall barrier conflict exists between ``owner_id`` and ``recipient_id`` (M4)."""
+    if owner_id == recipient_id:
+        return True
+    b_owner = set(barriers_of(conn, owner_id))
+    b_rec = set(barriers_of(conn, recipient_id))
+    if not b_owner or not b_rec:
+        return True
+    conflicts = barrier_conflicts(conn)
+    for bo in b_owner:
+        for br in b_rec:
+            if (bo, br) in conflicts or (br, bo) in conflicts:
+                return False
+    return True
+
+
 def member_divisions(conn, viewer: str, person: dict[str, Any] | None = None) -> set[str]:
-    """Divisions a viewer holds barrier-valid membership/admission in (strictly group + barrier checks, no admin bypass)."""
+    """Divisions a viewer holds permanent barrier-valid membership/admission in (no admin bypass, no wall-crossing guest bleed — L7)."""
     expire_wall_crossings(conn, principal_id=viewer)
     if person is None:
         person = conn.execute("select * from principal where principal_id = %s", (viewer,)).fetchone()
     if not person or not person.get("active", True):
         return set()
-    divs: set[str] = set()
-    for r in conn.execute(
-        """
-        select distinct s.division_id
-        from space_member sm
-        join space s on s.space_id = sm.space_id
-        where sm.principal_id = %s and s.kind = 'division' and s.division_id is not null
-        """,
-        (viewer,),
-    ).fetchall():
-        divs.add(r["division_id"])
     g = set(groups_of(conn, viewer))
     conflicts = barrier_conflicts(conn)
     div_spaces = conn.execute(
@@ -267,10 +327,35 @@ def member_divisions(conn, viewer: str, person: dict[str, Any] | None = None) ->
 
     def _barrier_ok_for_space(sp: dict[str, Any], qualifies: bool) -> bool:
         barriers = space_member_barriers(conn, sp["space_id"])
-        crossed = has_active_wall_crossing(conn, viewer, sp["space_id"])
+        # L7: Never treat a temporary wall-crossing guest of one room as a permanent division member.
         return authorize_join(
-            person_b, sp, barriers, qualifies, has_wall_crossing=crossed, conflict_pairs=conflicts
+            person_b, sp, barriers, qualifies, has_wall_crossing=False, conflict_pairs=conflicts
         ).allowed
+
+    divs: set[str] = set()
+    # Direct division space membership only counts when not present solely via a temporary wall crossing
+    # AND without conflicting ethical-wall barriers.
+    for r in conn.execute(
+        """
+        select distinct s.*
+        from space_member sm
+        join space s on s.space_id = sm.space_id
+        where sm.principal_id = %s
+          and s.kind = 'division'
+          and s.division_id is not null
+          and not exists (
+            select 1 from wall_crossing wc
+            where wc.space_id = s.space_id
+              and wc.principal_id = sm.principal_id
+              and wc.revoked_at is null
+              and wc.expires_at > now()
+          )
+        """,
+        (viewer,),
+    ).fetchall():
+        sp_dict = dict(r)
+        if _barrier_ok_for_space(sp_dict, True):
+            divs.add(sp_dict["division_id"])
 
     for d in conn.execute("select division_id, group_ids from division").fetchall():
         did = d["division_id"]
@@ -334,12 +419,15 @@ def can_viewer_read_memory(
         if mem.get("owner_id") == viewer:
             return True
         sh = conn.execute(
-            """select 1 from memory_share
-               where memory_id = %s and recipient_id = %s and status in ('offered', 'accepted', 'muted')
+            """select sh.owner_id from memory_share sh
+               join principal p on p.principal_id = sh.owner_id
+               where sh.memory_id = %s and sh.recipient_id = %s
+                 and sh.status in ('offered', 'accepted', 'muted')
+                 and p.active and not p.is_service
                limit 1""",
             (mem["memory_id"], viewer),
         ).fetchone()
-        return sh is not None
+        return sh is not None and share_barriers_compatible(conn, sh["owner_id"], viewer)
     if scope == "session":
         if mem.get("owner_id") == viewer:
             return True
@@ -394,7 +482,7 @@ def eligible_memories_for_context(
     sp_kind = space["kind"]
     user_permitted = set(viewer_permitted(conn, acting_user))
     eff_permitted = set(permitted_label_ids) & user_permitted
-    has_teams = _is_teams_bridged(conn, sp_id)
+    has_bridge = _is_bridged_space(conn, sp_id)
     agent_min_epoch = _room_file_min_epoch(conn, space)
     personal_min_epoch = _personal_min_non_revoked_epoch(conn, sp_id, epoch_num) if sp_kind == "personal" else agent_min_epoch
     now = datetime.now(UTC)
@@ -407,8 +495,8 @@ def eligible_memories_for_context(
         if space.get("division_id"):
             allowed_divs = {str(space["division_id"])}
     else:
-        # Private room: strict intersection across all active non-service members, suppressed on Teams-bridged rooms.
-        if not has_teams:
+        # Private room: strict intersection across all active non-service members, suppressed on any bridged room (L1).
+        if not has_bridge:
             allowed_divs = _private_room_allowed_divisions(conn, sp_id, acting_user)
 
     eligible: list[dict[str, Any]] = []
@@ -538,8 +626,8 @@ def eligible_memories_for_context(
             _add_exclusion(rd, "Expired")
             continue
         if sp_kind != "personal":
-            if has_teams:
-                _add_exclusion(rd, "Suppressed in Teams-bridged rooms")
+            if has_bridge:
+                _add_exclusion(rd, "Suppressed in bridged rooms")
                 continue
             if not rd.get("shared_room_opt_in"):
                 _add_exclusion(rd, "Personal memory (not opted in for shared rooms)")
@@ -554,7 +642,7 @@ def eligible_memories_for_context(
         eligible.append(rd)
         seen_ids.add(rd["memory_id"])
 
-    # 4. Accepted live shares (`memory_share`) with version-pinned re-acceptance on directive edits.
+    # 4. Accepted live shares (`memory_share`) with version-pinned re-acceptance, active-owner & barrier checks (M4).
     share_rows = conn.execute(
         """
         select m.*, sh.share_id, sh.owner_id as share_owner_id, sh.accepted_version, sh.accepted_sha256,
@@ -563,10 +651,12 @@ def eligible_memories_for_context(
                coalesce(u.hit_count, 0) as hit_count, u.last_used_at
         from memory_share sh
         join memory m on m.memory_id = sh.memory_id
-        left join principal p on p.principal_id = sh.owner_id
+        join principal p on p.principal_id = sh.owner_id
         left join memory_usage u on u.memory_id = m.memory_id
         where sh.recipient_id = %s
           and sh.status = 'accepted'
+          and p.active
+          and not p.is_service
           and m.status = 'active'
         order by sh.updated_at desc
         limit 200
@@ -583,6 +673,8 @@ def eligible_memories_for_context(
             # Shared personal memories stay in the recipient's personal workspace (never leaked to third-party rooms).
             continue
         if not label_set_readable(rd.get("label_ids") or [], eff_permitted):
+            continue
+        if not share_barriers_compatible(conn, rd["share_owner_id"], acting_user):
             continue
         # Live link with version-pinned re-acceptance: if author updated the memory since recipient accepted,
         # keep serving the exact version/body/authority the recipient accepted until they review and re-accept!
@@ -639,7 +731,7 @@ def eligible_memories_for_context(
 # ---------------------------------------------------------------- Hybrid RRF Ranking (Phase 3)
 
 
-def _build_or_tsquery(query: str) -> str:
+def _query_tokens(query: str) -> list[str]:
     tokens = [t.lower() for t in _TOKEN_RE.findall(query or "")]
     filtered = [t for t in tokens if t not in _STOPWORDS] or tokens
     unique: list[str] = []
@@ -650,9 +742,12 @@ def _build_or_tsquery(query: str) -> str:
             unique.append(t)
         if len(unique) >= 18:
             break
-    if not unique:
-        return ""
-    return " | ".join(unique)
+    return unique
+
+
+def _build_or_tsquery(query: str) -> str:
+    unique = _query_tokens(query)
+    return " | ".join(unique) if unique else ""
 
 
 _SCOPE_PRIOR: dict[str, float] = {
@@ -673,11 +768,12 @@ def rank_memories_hybrid(
     embedding_model_id: str | None = None,
     limit: int = 10,
     min_score: float = 0.0,
+    strict_recall: bool = False,
 ) -> list[dict[str, Any]]:
-    """Rank strictly pre-filtered ``eligible`` memories via Reciprocal Rank Fusion:
-    1. OR-scored stemmed + simple FTS over ``title || keywords || body`` (`memory.tsv`)
-    2. ``pg_trgm`` word/full similarity for codes, tickers, acronyms, and typos
-    3. Exact post-filter cosine scan over ``memory_embedding`` (100% recall, zero HNSW filter starvation)
+    """Rank strictly pre-filtered ``eligible`` memories via Reciprocal Rank Fusion (M6, M7):
+    1. OR-scored stemmed + simple FTS over ``title || keywords || body`` (`memory.tsv`) with absolute gating
+    2. ``pg_trgm`` bidirectional similarity for codes, tickers, acronyms, short titles in long prompts, and typos
+    3. Exact post-filter cosine scan over ``memory_embedding`` using pre-computed query vector (ZERO HTTP in DB tx!)
     4. Scope prior + human-confirmed prior + mild recency decay on fact/reference only
     """
     if not eligible:
@@ -687,7 +783,6 @@ def rank_memories_hybrid(
     ids = list(by_id.keys())
 
     if not q:
-        # Without a query, rank by scope prior + authority + recency.
         ranked = sorted(
             eligible,
             key=lambda m: (
@@ -698,9 +793,10 @@ def rank_memories_hybrid(
         )
         return [{**m, "score": 1.0} for m in ranked[:limit]]
 
-    # Lane 1: Stemmed + simple OR-scored FTS.
+    # Lane 1: Stemmed + simple OR-scored FTS with absolute relevance gate (M6).
     fts_ranks: dict[str, int] = {}
-    tsq = _build_or_tsquery(q)
+    q_toks = _query_tokens(q)
+    tsq = " | ".join(q_toks)
     if tsq:
         fts_rows = conn.execute(
             """
@@ -708,58 +804,66 @@ def rank_memories_hybrid(
                    greatest(
                      ts_rank_cd(m.tsv, to_tsquery('pg_catalog.english', %s), 32),
                      ts_rank_cd(m.tsv, to_tsquery('pg_catalog.simple', %s), 32)
-                   ) as rnk
+                   ) as rnk,
+                   (
+                     select count(*)::int from unnest(%s::text[]) tok
+                     where m.tsv @@ plainto_tsquery('pg_catalog.english', tok)
+                        or m.tsv @@ plainto_tsquery('pg_catalog.simple', tok)
+                   ) as matched_toks
             from memory m
             where m.memory_id = any(%s)
               and (
                 m.tsv @@ to_tsquery('pg_catalog.english', %s)
                 or m.tsv @@ to_tsquery('pg_catalog.simple', %s)
               )
-            order by rnk desc, m.updated_at desc
+            order by matched_toks desc, rnk desc, m.updated_at desc
             """,
-            (tsq, tsq, ids, tsq, tsq),
+            (tsq, tsq, q_toks, ids, tsq, tsq),
         ).fetchall()
-        for idx, r in enumerate(fts_rows, start=1):
-            if float(r["rnk"] or 0.0) > 0:
-                fts_ranks[r["memory_id"]] = idx
+        f_idx = 0
+        for r in fts_rows:
+            rnk = float(r["rnk"] or 0.0)
+            mtoks = int(r["matched_toks"] or 0)
+            if rnk <= 0:
+                continue
+            if strict_recall and len(q_toks) >= 2:
+                # Auto-push gate: require >= 2 distinct matched query tokens OR a strong title/keyword match.
+                if mtoks < 2 and rnk < 0.16:
+                    continue
+            f_idx += 1
+            fts_ranks[r["memory_id"]] = f_idx
 
-    # Lane 2: pg_trgm similarity (great for tickers, codes, acronyms, typos).
+    # Lane 2: pg_trgm similarity (bidirectional so short memory titles match long prompts AND short queries match long memories — M6).
     trgm_ranks: dict[str, int] = {}
     q_clip = q[:240]
+    trgm_threshold = 0.42 if strict_recall else 0.26
     trgm_rows = conn.execute(
         """
         select m.memory_id,
                greatest(
-                 word_similarity(%s, m.title),
                  word_similarity(%s, m.title || ' ' || m.body),
+                 case when length(m.title) >= 6 then word_similarity(m.title, %s) else 0.0 end,
+                 case when length(m.subject_key) >= 4 then word_similarity(m.subject_key, %s) else 0.0 end,
                  similarity(%s, m.subject_key)
                ) as sim
         from memory m
         where m.memory_id = any(%s)
         order by sim desc, m.updated_at desc
         """,
-        (q_clip, q_clip, q_clip, ids),
+        (q_clip, q_clip, q_clip, q_clip, ids),
     ).fetchall()
     trgm_idx = 0
     for r in trgm_rows:
-        if float(r["sim"] or 0.0) >= 0.24:
+        if float(r["sim"] or 0.0) >= trgm_threshold:
             trgm_idx += 1
             trgm_ranks[r["memory_id"]] = trgm_idx
 
-    # Lane 3: Exact post-filter cosine scan over memory_embedding (no HNSW index needed!).
+    # Lane 3: Exact post-filter cosine scan using pre-computed query embedding (never calls HTTP inside DB tx — M7).
     vec_ranks: dict[str, int] = {}
     vec_sims: dict[str, float] = {}
-    if query_embedding is None:
-        emb = resolve_memory_embedder(conn)
-        if emb is not None:
-            try:
-                vecs = emb.embed([q])
-                if vecs:
-                    query_embedding = vecs[0]
-                    embedding_model_id = emb.model_id
-            except Exception:
-                query_embedding = None
+    cos_threshold = 0.42 if strict_recall else 0.30
     if query_embedding and embedding_model_id:
+        vec_str = to_pgvector(query_embedding)
         vec_rows = conn.execute(
             """
             select e.memory_id, 1.0 - (e.embedding <=> %s::vector) as cos_sim
@@ -769,12 +873,12 @@ def rank_memories_hybrid(
               and e.dims = %s
             order by e.embedding <=> %s::vector asc
             """,
-            (to_pgvector(query_embedding), ids, embedding_model_id, len(query_embedding), to_pgvector(query_embedding)),
+            (vec_str, ids, embedding_model_id, len(query_embedding), vec_str),
         ).fetchall()
         v_idx = 0
         for r in vec_rows:
             sim = float(r["cos_sim"] or 0.0)
-            if sim >= 0.28:
+            if sim >= cos_threshold:
                 v_idx += 1
                 vec_ranks[r["memory_id"]] = v_idx
                 vec_sims[r["memory_id"]] = sim
@@ -816,29 +920,46 @@ def record_memory_read(
     space: dict[str, Any],
     mem: dict[str, Any],
 ) -> None:
-    """Stamp IFC labels, taint metadata, and unaudited usage hit counter for one surfaced memory."""
+    """Stamp IFC labels, taint metadata, and unaudited usage hit counter for one surfaced memory.
+
+    C3 / Decision #4 compliance:
+    - For ``personal``, ``session``, and ``shared`` memories, NEVER write ``title`` or ``body``/``text`` into
+      ``read_log.evidence`` (because ``trg_audit_read_log`` copies ``read_log`` into the immutable WORM audit ledger).
+      Store ONLY metadata + ``body_sha256`` + ``owner_id``; UI/citation reads hydrate text live from ``memory``.
+    - For ``space`` and ``division`` memories, store full evidence metadata (matching Decision #4).
+    """
     lids = list(mem.get("label_ids") or [])
     if not lids:
         lids = [int(intern_label(conn, Label.of([], [])))]
     eff_scope = mem.get("effective_scope") or mem.get("scope") or "space"
-    # Privacy invariant: personal/shared memories surfaced in a shared room are marked private_to_owner
-    # so public room message.body.sources never exposes their existence or titles to teammates!
-    private_owner = (
-        mem.get("owner_id") or task["requested_by"]
-        if (eff_scope in ("personal", "shared") and space["kind"] != "personal")
-        else None
-    )
-    ev: dict[str, Any] = {
-        "kind": "memory",
-        "memory_id": mem["memory_id"],
-        "scope": eff_scope,
-        "authority": mem.get("authority") or "data",
-        "memory_kind": mem.get("kind") or "reference",
-        "title": mem.get("title") or "Memory",
-        "text": (mem.get("body") or "")[:2000],
-        "created_by": mem.get("created_by_name") or mem.get("created_by") or "",
-        "untrusted": bool(mem.get("untrusted", False)),
-    }
+    is_private_scope = eff_scope in ("personal", "session", "shared")
+    owner_id = mem.get("owner_id") or task["requested_by"]
+    # L8 / Decision #2: personal, shared, AND session memories surfaced in a non-personal room are owner-private.
+    private_owner = owner_id if (is_private_scope and space["kind"] != "personal") else None
+
+    if is_private_scope:
+        ev: dict[str, Any] = {
+            "kind": "memory",
+            "memory_id": mem["memory_id"],
+            "scope": eff_scope,
+            "authority": mem.get("authority") or "data",
+            "memory_kind": mem.get("kind") or "reference",
+            "body_sha256": mem.get("body_sha256") or compute_memory_sha256(mem.get("title") or "", mem.get("body") or ""),
+            "owner_id": owner_id,
+            "untrusted": bool(mem.get("untrusted", False)),
+        }
+    else:
+        ev = {
+            "kind": "memory",
+            "memory_id": mem["memory_id"],
+            "scope": eff_scope,
+            "authority": mem.get("authority") or "data",
+            "memory_kind": mem.get("kind") or "reference",
+            "title": mem.get("title") or "Memory",
+            "text": (mem.get("body") or "")[:2000],
+            "created_by": mem.get("created_by_name") or mem.get("created_by") or "",
+            "untrusted": bool(mem.get("untrusted", False)),
+        }
     if private_owner:
         ev["private_to_owner"] = private_owner
     if mem.get("space_id") and mem["space_id"] != task["space_id"]:
@@ -897,57 +1018,47 @@ def _serialize_runtime_memory(m: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def build_task_memory_context(
+def _mem_recency_key(m: dict[str, Any]) -> float:
+    ts = m.get("updated_at") or m.get("created_at")
+    return ts.timestamp() if ts is not None else 0.0
+
+
+def classify_memory_lanes(
     conn,
+    eligible: list[dict[str, Any]],
     *,
-    task: dict[str, Any],
-    space: dict[str, Any],
-    epoch_row: dict[str, Any] | None,
+    baseline_labels: set[int],
     prompt: str = "",
     autonomous_enabled: bool = True,
+    query_embedding: list[float] | None = None,
+    embedding_model_id: str | None = None,
 ) -> dict[str, Any]:
-    """Build the 4-lane cache-friendly memory context pack for an active task.
+    """Single deterministic 4-lane classifier shared by runtime context AND pre-flight inspector (M5, M6, M8).
 
-    Zero silent Turn-0 taint escalation:
-    - Autonomous lanes (`standing_corrections`, `active_directives`, `directory`, `recalled`) NEVER push
-      `untrusted=True` rows or rows whose `label_ids` would exceed the task's current baseline label set.
-    - Explicitly human-pinned room notes (`scope='space', pinned=True`) remain surfaced in `pinned_room_notes`
-      (honoring Decision #9 and existing room-pin behavior).
-    - Label-raising or untrusted eligible memories remain discoverable via `memory__search` + `memory__read`.
-    - `read_log` is written ONLY for surfaced full memories (`standing_corrections`, `active_directives`,
-      `pinned_room_notes`, `recalled`), NEVER for directory-only titles or suppressed lanes.
+    - Newest standing corrections win (top 12 by updated_at desc, then chronological for prompt clarity).
+    - Active directives are capped per scope (4 division, 4 space, 4 personal/shared) newest-first so division
+      directives can never starve personal directives, then deterministically sorted for cache stability.
+    - Eligible Memory Directory is computed strictly from ``remaining_safe`` INDEPENDENT of ``recalled`` so
+      Lane 2 prompt cache prefix never churns per turn!
     """
-    permitted = set(epoch_row["permitted_label_ids"]) if epoch_row else set()
-    eligible, _ = eligible_memories_for_context(
-        conn,
-        space=space,
-        acting_user=task["requested_by"],
-        epoch_num=int(task["epoch"]),
-        permitted_label_ids=permitted,
-        thread_root_id=task.get("thread_root_id"),
-    )
-
     if not autonomous_enabled:
-        pinned_only = [
-            m for m in eligible
-            if (m.get("effective_scope") or m.get("scope")) == "space"
-            and bool(m.get("pinned"))
-        ][:10]
-        for m in pinned_only:
-            record_memory_read(conn, task, space, m)
+        pinned_only = sorted(
+            [
+                m for m in eligible
+                if (m.get("effective_scope") or m.get("scope")) == "space"
+                and bool(m.get("pinned"))
+            ],
+            key=lambda m: (-_mem_recency_key(m), m["memory_id"]),
+        )[:10]
         return {
-            "standing_corrections": [],
-            "active_directives": [],
-            "pinned_room_notes": [_serialize_runtime_memory(m) for m in pinned_only],
-            "directory": [],
-            "recalled": [],
-            "eligible_count": len(pinned_only),
+            "standing_raw": [],
+            "directives_raw": [],
+            "pinned_raw": pinned_only,
+            "directory_raw": [],
+            "recalled_raw": [],
+            "remaining_discoverable": [],
             "has_restricted_discoverable": False,
-            "autonomous_memory_enabled": False,
         }
-
-    # Current task baseline labels (existing read_log labels) — automatic pushes never raise beyond this set.
-    baseline_labels = set(_context_label_set(conn, task))
 
     def _safe_for_auto_push(m: dict[str, Any]) -> bool:
         if m.get("untrusted"):
@@ -957,55 +1068,127 @@ def build_task_memory_context(
 
     used_ids: set[str] = set()
 
-    # Lane 3 (Trusted): Standing session corrections (directive, non-untrusted, non-label-raising).
-    standing_raw = [
+    # Lane 3 (Trusted): Newest 12 standing session corrections (M5).
+    standing_candidates = [
         m for m in eligible
         if (m.get("effective_scope") or m.get("scope")) == "session"
         and m.get("authority") == "directive"
         and _safe_for_auto_push(m)
-    ][:MAX_STANDING_CORRECTIONS]
+    ]
+    standing_candidates.sort(key=lambda m: (-_mem_recency_key(m), m["memory_id"]))
+    standing_raw = sorted(standing_candidates[:MAX_STANDING_CORRECTIONS], key=lambda m: (_mem_recency_key(m), m["memory_id"]))
     used_ids.update(m["memory_id"] for m in standing_raw)
 
-    # Lane 1 (Stable, cached): Core verified directives (division + personal + shared, deterministically sorted).
+    # Lane 1 (Stable, cached): Per-scope capped verified directives (M5: newest first per scope, deterministic cache order).
+    directive_pool = [
+        m for m in eligible
+        if m["memory_id"] not in used_ids
+        and m.get("authority") == "directive"
+        and (m.get("effective_scope") or m.get("scope")) in ("division", "space", "personal", "shared")
+        and _safe_for_auto_push(m)
+    ]
+    by_bucket: dict[str, list[dict[str, Any]]] = {"division": [], "space": [], "personal_shared": []}
+    for m in directive_pool:
+        sc = m.get("effective_scope") or m.get("scope") or ""
+        b = "personal_shared" if sc in ("personal", "shared") else sc
+        by_bucket[b].append(m)
+    picked_directives: list[dict[str, Any]] = []
+    for b in ("division", "space", "personal_shared"):
+        by_bucket[b].sort(key=lambda m: (-_mem_recency_key(m), m["memory_id"]))
+        picked_directives.extend(by_bucket[b][:MAX_ACTIVE_DIRECTIVES_PER_SCOPE])
     directives_raw = sorted(
-        [
-            m for m in eligible
-            if m["memory_id"] not in used_ids
-            and m.get("authority") == "directive"
-            and (m.get("effective_scope") or m.get("scope")) in ("division", "personal", "shared", "space")
-            and _safe_for_auto_push(m)
-        ],
+        picked_directives[:MAX_ACTIVE_DIRECTIVES],
         key=lambda m: (
             {"division": 0, "space": 1, "personal": 2, "shared": 3}.get(m.get("effective_scope") or m.get("scope") or "", 9),
             m["memory_id"],
         ),
-    )[:MAX_ACTIVE_DIRECTIVES]
+    )
     used_ids.update(m["memory_id"] for m in directives_raw)
 
     # Lane 3 (Room Pins): Human-pinned space notes (preserving existing pin semantics & taint propagation).
-    pinned_raw = [
-        m for m in eligible
-        if m["memory_id"] not in used_ids
-        and (m.get("effective_scope") or m.get("scope")) == "space"
-        and bool(m.get("pinned"))
-    ][:10]
+    pinned_raw = sorted(
+        [
+            m for m in eligible
+            if m["memory_id"] not in used_ids
+            and (m.get("effective_scope") or m.get("scope")) == "space"
+            and bool(m.get("pinned"))
+        ],
+        key=lambda m: (-_mem_recency_key(m), m["memory_id"]),
+    )[:10]
     used_ids.update(m["memory_id"] for m in pinned_raw)
 
-    # Lane 4 (Volatile tail): Per-turn hybrid-ranked push for remaining safe-to-push memories.
+    # Remaining safe-to-push memories.
     remaining_safe = [m for m in eligible if m["memory_id"] not in used_ids and _safe_for_auto_push(m)]
+
+    # Lane 2 (Stable, cached): Eligible Memory Directory is INDEPENDENT of per-turn recall (M6: zero cache churn!).
+    directory_raw = sorted(
+        remaining_safe,
+        key=lambda m: (m.get("effective_scope") or m.get("scope") or "", m["memory_id"]),
+    )[:MAX_DIRECTORY_ITEMS]
+
+    # Lane 4 (Volatile tail): Strict-gated per-turn hybrid-ranked push for relevant remaining memories.
     recalled_raw = (
-        rank_memories_hybrid(conn, remaining_safe, prompt, limit=MAX_RECALLED_ITEMS, min_score=MIN_RECALL_RRF_SCORE)
+        rank_memories_hybrid(
+            conn,
+            remaining_safe,
+            prompt,
+            query_embedding=query_embedding,
+            embedding_model_id=embedding_model_id,
+            limit=MAX_RECALLED_ITEMS,
+            min_score=MIN_RECALL_RRF_SCORE,
+            strict_recall=True,
+        )
         if prompt.strip() and remaining_safe
         else []
     )
-    recalled_ids = {m["memory_id"] for m in recalled_raw}
+    remaining_discoverable = [m for m in eligible if m["memory_id"] not in used_ids]
+    return {
+        "standing_raw": standing_raw,
+        "directives_raw": directives_raw,
+        "pinned_raw": pinned_raw,
+        "directory_raw": directory_raw,
+        "recalled_raw": recalled_raw,
+        "remaining_discoverable": remaining_discoverable,
+        "has_restricted_discoverable": any(not _safe_for_auto_push(m) for m in remaining_discoverable),
+    }
 
-    # Lane 2 (Stable, cached): Eligible Memory Directory (compact index of remaining non-label-raising memories,
-    # deterministically sorted so prompt cache stays warm across turns!).
-    directory_raw = sorted(
-        [m for m in remaining_safe if m["memory_id"] not in recalled_ids],
-        key=lambda m: (m.get("effective_scope") or m.get("scope") or "", m["memory_id"]),
-    )[:MAX_DIRECTORY_ITEMS]
+
+def build_task_memory_context(
+    conn,
+    *,
+    task: dict[str, Any],
+    space: dict[str, Any],
+    epoch_row: dict[str, Any] | None,
+    prompt: str = "",
+    autonomous_enabled: bool = True,
+    query_embedding: list[float] | None = None,
+    embedding_model_id: str | None = None,
+) -> dict[str, Any]:
+    """Build the 4-lane cache-friendly memory context pack for an active task."""
+    permitted = set(epoch_row["permitted_label_ids"]) if epoch_row else set()
+    eligible, _ = eligible_memories_for_context(
+        conn,
+        space=space,
+        acting_user=task["requested_by"],
+        epoch_num=int(task["epoch"]),
+        permitted_label_ids=permitted,
+        thread_root_id=task.get("thread_root_id"),
+    )
+    baseline_labels = set(_context_label_set(conn, task))
+    lanes = classify_memory_lanes(
+        conn,
+        eligible,
+        baseline_labels=baseline_labels,
+        prompt=prompt,
+        autonomous_enabled=autonomous_enabled,
+        query_embedding=query_embedding,
+        embedding_model_id=embedding_model_id,
+    )
+    standing_raw = lanes["standing_raw"]
+    directives_raw = lanes["directives_raw"]
+    pinned_raw = lanes["pinned_raw"]
+    directory_raw = lanes["directory_raw"]
+    recalled_raw = lanes["recalled_raw"]
 
     # Log reads ONLY for surfaced full memories (never directory-only titles).
     for m in (*standing_raw, *directives_raw, *pinned_raw, *recalled_raw):
@@ -1027,9 +1210,9 @@ def build_task_memory_context(
             for m in directory_raw
         ],
         "recalled": [_serialize_runtime_memory(m) for m in recalled_raw],
-        "eligible_count": len(eligible),
-        "has_restricted_discoverable": any(not _safe_for_auto_push(m) for m in eligible if m["memory_id"] not in used_ids),
-        "autonomous_memory_enabled": True,
+        "eligible_count": len(eligible) if autonomous_enabled else len(pinned_raw),
+        "has_restricted_discoverable": bool(lanes["has_restricted_discoverable"]),
+        "autonomous_memory_enabled": bool(autonomous_enabled),
     }
 
 
@@ -1165,12 +1348,12 @@ def create_or_reinforce_autonomous_memory(
         raise HTTPException(400, "memory body cannot be empty")
     if not clean_title:
         clean_title = clean_memory_title(clean_body.splitlines()[0])[:90] or "Saved memory"
-    assert_no_secrets(clean_title, clean_body, quote)
-
     subj = normalize_subject_key(subject_key)
     kws = clean_keywords(keywords)
+    assert_no_secrets(clean_title, clean_body, quote, *kws)
 
-    # Deterministic quote verification against requester's own non-bridged message/steer within visible epoch bounds.
+    # Deterministic quote verification against requester's own non-bridged, non-agent message/steer
+    # strictly within the current root_task_id and visible epoch bounds (C1, H3, H6).
     quote_min_epoch = (
         _personal_min_non_revoked_epoch(conn, space["space_id"], int(task["epoch"]))
         if space["kind"] == "personal"
@@ -1182,6 +1365,7 @@ def create_or_reinforce_autonomous_memory(
             space_id=space["space_id"],
             requester_id=requester,
             quote=quote,
+            root_task_id=task["root_task_id"],
             source_message_id=source_message_id,
             source_steer_id=source_steer_id,
             min_epoch=quote_min_epoch,
@@ -1192,16 +1376,45 @@ def create_or_reinforce_autonomous_memory(
     )
 
     task_untrusted = task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=True)
-    if verified_msg is not None:
-        # Quote-verified: eligible for `directive` authority, inherits ONLY the source message's labels!
+    # C1: Agent tool calls after untrusted reads can NEVER grant directive authority or bypass untrusted taint.
+    # The out-of-band extractor sees ONLY the requester's own prompt/steers (zero assistant/tool output).
+    can_grant_trusted = (verified_msg is not None) and (origin == "extractor" or not task_untrusted)
+    matched_verbatim = clean_memory_body(verified_msg["matched_quote"]) if verified_msg else ""
+
+    if can_grant_trusted and matched_verbatim and kind in ("correction", "preference", "procedure"):
+        # C1: Bind the authoritative directive body strictly to the requester's verbatim quote!
+        clean_body = matched_verbatim
         labels = list(verified_msg.get("label_ids") or [])
         mem_untrusted = False
-        authority = "directive" if kind in ("correction", "preference", "procedure") else "data"
+        authority = "directive"
+        body_is_verbatim = True
+    elif can_grant_trusted and matched_verbatim and _norm_quote(clean_body) == _norm_quote(matched_verbatim):
+        clean_body = matched_verbatim
+        labels = list(verified_msg.get("label_ids") or [])
+        mem_untrusted = False
+        authority = "data"
+        body_is_verbatim = True
     else:
-        # Unverified / paraphrased: STRICTLY `data` authority, inherits full task read_log labels & untrusted flag!
-        labels = sorted(set(_context_label_set(conn, task)))
+        # Unverified, paraphrased, or untrusted-run agent tool call: STRICTLY `data` authority,
+        # inherits full task read_log labels & untrusted flag!
+        labels = sorted(
+            set(_context_label_set(conn, task))
+            | (set(verified_msg.get("label_ids") or []) if verified_msg else set())
+        )
         mem_untrusted = bool(task_untrusted)
         authority = "data"
+        body_is_verbatim = False
+
+    # C1: Derive permanence strictly from the verified verbatim quote (never trust caller's explicit_permanent flag alone).
+    core_explicit_permanent = bool(
+        can_grant_trusted and matched_verbatim and _quote_is_explicit_permanent(matched_verbatim)
+    )
+    if scope == "personal" and core_explicit_permanent and not body_is_verbatim and matched_verbatim:
+        # Bind explicit permanent personal memory to the verified quote so no arbitrary body activates immediately.
+        clean_body = matched_verbatim
+        labels = list(verified_msg.get("label_ids") or [])
+        mem_untrusted = False
+        body_is_verbatim = True
 
     # Run DLP content classification against room rules (no admission label attached to personal scope unless DLP fires).
     labels = classify_and_check_room_content(
@@ -1219,28 +1432,48 @@ def create_or_reinforce_autonomous_memory(
 
     # Determine initial lifecycle status (3-tier salience, Locked Decision #6).
     if scope == "session":
-        # Same-session corrections activate immediately if verified; unverified session notes stay data/active.
         status = "active"
-    elif explicit_permanent and verified_msg is not None:
-        # Explicit "always / remember / from now on" verified from requester activates immediately (with Undo).
+    elif core_explicit_permanent and body_is_verbatim:
         status = "active"
     else:
-        # Inferred preference or unverified personal heuristic stages in candidate reinforcement buffer.
         status = "candidate"
         authority = "data"
 
+    eff_source_msg_id: str | None = verified_msg["message_id"] if verified_msg else None
+    if eff_source_msg_id is None and source_message_id:
+        valid_msg = conn.execute(
+            "select 1 from message where message_id = %s and space_id = %s",
+            (source_message_id, space["space_id"]),
+        ).fetchone()
+        if valid_msg:
+            eff_source_msg_id = source_message_id
+
     act_as(conn, requester)
 
-    # Candidate reinforcement across distinct sessions (`N = 2` -> graduation_ready).
-    if status == "candidate" and subj:
-        existing_cand = conn.execute(
-            """
-            select * from memory
-            where scope = 'personal' and owner_id = %s and subject_key = %s and status = 'candidate'
-            order by updated_at desc limit 1
-            """,
-            (requester, subj),
-        ).fetchone()
+    # Candidate reinforcement across distinct sessions (`N = 2` -> graduation_ready, M16: key OR trigram similarity).
+    if status == "candidate":
+        existing_cand = None
+        if subj:
+            existing_cand = conn.execute(
+                """
+                select * from memory
+                where scope = 'personal' and owner_id = %s and subject_key = %s and status = 'candidate'
+                order by updated_at desc limit 1
+                """,
+                (requester, subj),
+            ).fetchone()
+        if existing_cand is None:
+            cand_probe = f"{clean_title} {clean_body}"[:400]
+            existing_cand = conn.execute(
+                """
+                select *, similarity(title || ' ' || body, %s) as sim
+                from memory
+                where scope = 'personal' and owner_id = %s and kind = %s and status = 'candidate'
+                  and similarity(title || ' ' || body, %s) >= 0.62
+                order by sim desc, updated_at desc limit 1
+                """,
+                (cand_probe, requester, kind, cand_probe),
+            ).fetchone()
         if existing_cand:
             merged_labels = sorted(set(existing_cand["label_ids"] or []) | set(labels))
             merged_kw = clean_keywords(list(existing_cand.get("keywords") or []) + kws)
@@ -1265,11 +1498,11 @@ def create_or_reinforce_autonomous_memory(
                 memory_id=existing_cand["memory_id"],
                 kind="reinforcement",
                 space_id=space["space_id"],
-                message_id=verified_msg["message_id"] if verified_msg else source_message_id,
+                message_id=eff_source_msg_id,
                 task_id=task["task_id"],
                 steer_id=source_steer_id,
                 speaker_id=requester if verified_msg else None,
-                quote=quote.strip() if verified_msg else "",
+                quote=matched_verbatim if verified_msg else "",
                 label_ids=labels,
             )
             distinct_sessions = count_distinct_evidence_sessions(conn, existing_cand["memory_id"])
@@ -1280,10 +1513,11 @@ def create_or_reinforce_autonomous_memory(
                     [requester],
                     kind="memory_graduation_ready",
                     title="Save recurring preference across sessions?",
+                    safe_title="Save recurring preference across sessions?",
                     body=f"\"{clean_title}\" came up in {distinct_sessions} separate sessions. Confirm it in Memories to apply it automatically.",
                     severity="action",
-                    space_id=space["space_id"],
-                    label_ids=labels,
+                    space_id=None,
+                    label_ids=merged_labels,
                     source={"kind": "memory", "id": existing_cand["memory_id"]},
                     dedupe_key=f"mem_grad:{existing_cand['memory_id']}:{distinct_sessions}",
                     link="/memories?tab=candidates",
@@ -1296,7 +1530,7 @@ def create_or_reinforce_autonomous_memory(
                 "graduation_ready": graduation_ready,
             }
 
-    # Check for exact-content dedup or subject_key contradiction superseding on active memories.
+    # Check for exact-content dedup or subject_key contradiction superseding on active memories (M10, M15).
     superseded_id: str | None = None
     if status == "active" and subj:
         if scope == "session":
@@ -1306,7 +1540,7 @@ def create_or_reinforce_autonomous_memory(
                 where scope = 'session' and space_id = %s and owner_id = %s
                   and subject_key = %s and status = 'active'
                   and coalesce(thread_root_id, '') = coalesce(%s, '')
-                order by updated_at desc limit 1
+                order by updated_at desc limit 1 for update
                 """,
                 (space["space_id"], requester, subj, task.get("thread_root_id")),
             ).fetchone()
@@ -1316,24 +1550,23 @@ def create_or_reinforce_autonomous_memory(
                 select * from memory
                 where scope = 'personal' and owner_id = %s
                   and subject_key = %s and status = 'active'
-                order by updated_at desc limit 1
+                order by updated_at desc limit 1 for update
                 """,
                 (requester, subj),
             ).fetchone()
         if prior:
             new_sha = compute_memory_sha256(clean_title, clean_body)
-            if prior["body_sha256"] == new_sha:
-                # Identical memory already active — just record reinforcement evidence.
+            if prior["body_sha256"] == new_sha or _norm_quote(prior["body"]) == _norm_quote(clean_body):
                 add_memory_evidence(
                     conn,
                     memory_id=prior["memory_id"],
                     kind="reinforcement",
                     space_id=space["space_id"],
-                    message_id=verified_msg["message_id"] if verified_msg else source_message_id,
+                    message_id=eff_source_msg_id,
                     task_id=task["task_id"],
                     steer_id=source_steer_id,
                     speaker_id=requester if verified_msg else None,
-                    quote=quote.strip() if verified_msg else "",
+                    quote=matched_verbatim if verified_msg else "",
                     label_ids=labels,
                 )
                 return {
@@ -1343,12 +1576,29 @@ def create_or_reinforce_autonomous_memory(
                     "distinct_sessions": count_distinct_evidence_sessions(conn, prior["memory_id"]),
                     "graduation_ready": False,
                 }
-            if supersede_existing and verified_msg is not None:
+            # M15: Require fresh verified quote strictly NEWER than prior memory (and non-untrusted agent run) to supersede!
+            can_supersede = (
+                supersede_existing
+                and can_grant_trusted
+                and verified_msg is not None
+                and verified_msg["created_at"] > prior["created_at"]
+            )
+            if can_supersede:
                 superseded_id = prior["memory_id"]
                 conn.execute(
                     "update memory set status = 'superseded', updated_at = now(), updated_by = %s where memory_id = %s",
                     (requester, superseded_id),
                 )
+                conn.execute("delete from memory_embedding where memory_id = %s", (superseded_id,))
+            else:
+                # Active memory exists for this subject_key without a newer verified quote to replace it.
+                return {
+                    **dict(prior),
+                    "action": "kept_existing",
+                    "quote_verified": verified_msg is not None,
+                    "distinct_sessions": count_distinct_evidence_sessions(conn, prior["memory_id"]),
+                    "graduation_ready": False,
+                }
 
     memory_id = new_id("mem")
     mem_space_id = space["space_id"] if scope == "session" else None
@@ -1377,7 +1627,7 @@ def create_or_reinforce_autonomous_memory(
             mem_space_id,
             mem_epoch,
             task["task_id"],
-            verified_msg["message_id"] if verified_msg else source_message_id,
+            eff_source_msg_id,
             labels,
             clean_title,
             clean_body,
@@ -1402,18 +1652,31 @@ def create_or_reinforce_autonomous_memory(
     add_memory_evidence(
         conn,
         memory_id=memory_id,
-        kind="quote" if verified_msg is not None else "agent_note",
+        kind="quote" if (verified_msg is not None and body_is_verbatim) else "agent_note",
         space_id=space["space_id"],
-        message_id=verified_msg["message_id"] if verified_msg else source_message_id,
+        message_id=eff_source_msg_id,
         task_id=task["task_id"],
         steer_id=source_steer_id,
         speaker_id=requester if verified_msg else None,
-        quote=quote.strip() if verified_msg else "",
+        quote=matched_verbatim if verified_msg else "",
         label_ids=labels,
     )
-    if scope == "session":
-        hub.publish_space_event(
-            space["space_id"], "memory", epoch=int(task["epoch"]), vis_epoch=int(task["epoch"]), vis_labels=labels, conn=conn
+    # M15: Notify owner with Undo link whenever an active personal memory is created or superseded autonomously.
+    # (L8: Never publish room WS 'memory' events for private session memories.)
+    if scope == "personal" and status == "active" and origin in ("agent", "extractor"):
+        notify(
+            conn,
+            [requester],
+            kind="memory_saved",
+            title="Personal memory updated" if superseded_id else "Personal memory saved",
+            safe_title="Personal memory updated" if superseded_id else "Personal memory saved",
+            body=f"Saved \"{clean_title}\". Open Memories to review or undo.",
+            severity="info",
+            space_id=None,
+            label_ids=labels,
+            source={"kind": "memory", "id": memory_id},
+            dedupe_key=f"mem_saved:{memory_id}",
+            link=f"/memories/{memory_id}",
         )
     return {
         **mem,
@@ -1428,23 +1691,68 @@ def create_or_reinforce_autonomous_memory(
 # ---------------------------------------------------------------- Governed Change Requests (Decisions #3, #8, #9)
 
 
-def _redact_declined_snapshot(conn, request_id: str) -> None:
-    """Erase frozen memory body on decline/cancel/expiry while keeping snapshot_sha256 for audit."""
-    conn.execute(
+def _copy_source_evidence(conn, source_memory_id: str | None, target_memory_id: str) -> None:
+    """Propagate provenance evidence (artifact_id/message_id/task_id) onto published copies so retroactive
+    reclassification reaches them (H8)."""
+    if not source_memory_id:
+        return
+    rows = conn.execute(
+        """
+        select kind, space_id, message_id, task_id, artifact_id, steer_id, speaker_id, quote, quote_sha256, label_ids
+        from memory_evidence
+        where memory_id = %s
+        order by created_at asc
+        limit 50
+        """,
+        (source_memory_id,),
+    ).fetchall()
+    for r in rows:
+        conn.execute(
+            """
+            insert into memory_evidence (
+              evidence_id, memory_id, kind, space_id, message_id, task_id, artifact_id,
+              steer_id, speaker_id, quote, quote_sha256, label_ids
+            )
+            values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                new_id("mev"),
+                target_memory_id,
+                r["kind"],
+                r["space_id"],
+                r["message_id"],
+                r["task_id"],
+                r["artifact_id"],
+                r["steer_id"],
+                r["speaker_id"],
+                r["quote"],
+                r["quote_sha256"],
+                list(r.get("label_ids") or []),
+            ),
+        )
+
+
+def _redact_snapshot(conn, request_id: str) -> dict[str, Any]:
+    """Erase frozen memory body/keywords/subject/rationale while keeping snapshot_sha256 for audit (M13)."""
+    row = conn.execute(
         """
         update memory_change_request
         set snapshot_title = '',
             snapshot_body = '',
             snapshot_keywords = '{}'::text[],
+            snapshot_subject_key = '',
+            rationale = '',
             updated_at = now()
         where request_id = %s
+        returning *
         """,
         (request_id,),
-    )
+    ).fetchone()
+    return dict(row)
 
 
 def can_decide_memory_change_stage(conn, req_row: dict[str, Any], principal_id: str) -> tuple[bool, str | None]:
-    return can_decide_staged_request(
+    ok, err = can_decide_staged_request(
         conn,
         req_row,
         principal_id,
@@ -1454,6 +1762,38 @@ def can_decide_memory_change_stage(conn, req_row: dict[str, Any], principal_id: 
         scoped_roles=True,
         self_deny_msg="separation of duties: requester cannot approve their own memory change request",
     )
+    if not ok:
+        return False, err
+
+    # H4: Approver must hold all snapshot label entitlements AND (for room-scoped/source requests) be authorized
+    # to read the source memory and its room epoch (no pre-join or label leak via Inbox/notifications!).
+    snap_labels = list(req_row.get("snapshot_label_ids") or [])
+    mine = set(viewer_permitted(conn, principal_id))
+    if snap_labels and not label_set_readable(snap_labels, mine):
+        return False, "approver lacks required label entitlements for this memory"
+
+    snap_epoch = req_row.get("snapshot_epoch")
+    t_space = req_row.get("target_space_id")
+    if t_space and snap_epoch is not None and req_row.get("request_kind") in ("upgrade_room_directive", "remove_active"):
+        sp = conn.execute("select kind from space where space_id = %s", (t_space,)).fetchone()
+        mem_row = conn.execute(
+            "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+            (t_space, principal_id),
+        ).fetchone()
+        if sp and sp["kind"] == "private":
+            if not mem_row or int(snap_epoch) < int(mem_row["joined_epoch"]):
+                return False, "memory predates your room join epoch"
+
+    src_mid = req_row.get("source_memory_id")
+    if src_mid and req_row.get("request_kind") in ("upgrade_room_directive", "remove_active"):
+        src_mem = conn.execute("select * from memory where memory_id = %s", (src_mid,)).fetchone()
+        if src_mem:
+            is_div_mgr = src_mem["scope"] == "division" and can(
+                conn, principal_id, "memory.manage", division_id=src_mem.get("division_id")
+            )
+            if not is_div_mgr and not can_viewer_read_memory(conn, dict(src_mem), principal_id, mine=mine):
+                return False, "not authorized to read the source memory"
+    return True, None
 
 
 def create_agent_removal_request(
@@ -1485,6 +1825,7 @@ def create_agent_removal_request(
             "update memory set status = 'removed', updated_at = now(), updated_by = %s where memory_id = %s",
             (requester, memory_id),
         )
+        conn.execute("delete from memory_embedding where memory_id = %s", (memory_id,))
         return {"removed_directly": True, "memory_id": memory_id, "status": "removed"}
 
     if mem["status"] != "active":
@@ -1552,7 +1893,8 @@ def create_agent_removal_request(
           request_id, request_kind, source_memory_id, source_scope,
           target_space_id, target_division_id, target_authority, target_kind,
           snapshot_title, snapshot_body, snapshot_keywords, snapshot_subject_key,
-          snapshot_sha256, snapshot_version, rationale, requested_by,
+          snapshot_sha256, snapshot_version, snapshot_label_ids, snapshot_epoch, snapshot_untrusted,
+          rationale, requested_by,
           source_task_id, untrusted_source, stages, current_stage,
           allow_self_approve, reminder_hours, ttl_hours, status
         )
@@ -1560,7 +1902,8 @@ def create_agent_removal_request(
           %s, 'remove_active', %s, %s,
           %s, %s, %s, %s,
           %s, %s, %s, %s,
-          %s, %s, %s, %s,
+          %s, %s, %s, %s, %s,
+          %s, %s,
           %s, %s, %s::jsonb, 0,
           %s, 24, 168, 'pending'
         )
@@ -1580,6 +1923,9 @@ def create_agent_removal_request(
             mem.get("subject_key") or "",
             mem["body_sha256"],
             int(mem.get("version") or 1),
+            list(mem.get("label_ids") or []),
+            mem.get("epoch"),
+            bool(mem.get("untrusted", False)),
             (rationale or "").strip()[:500],
             requester,
             task["task_id"],
@@ -1627,8 +1973,10 @@ def create_publish_or_upgrade_request(
         sp = _space(conn, mem["space_id"], for_update=False)
         if not (sp["kind"] == "division" and can(conn, actor, "content.moderate", sp.get("division_id"))):
             raise HTTPException(403, "only the note author can request upgrading this room note")
+    if mem["scope"] == "division" and not can(conn, actor, "memory.manage", mem.get("division_id")):
+        raise HTTPException(403, "only division memory managers can republish division memories")
 
-    assert_no_secrets(mem["title"], mem["body"])
+    assert_no_secrets(mem["title"], mem["body"], *list(mem.get("keywords") or []))
     mine = set(viewer_permitted(conn, actor))
     if mem.get("label_ids") and not label_set_readable(mem["label_ids"], mine):
         raise HTTPException(403, "actor lacks required label entitlements")
@@ -1638,10 +1986,18 @@ def create_publish_or_upgrade_request(
     t_div: str | None = None
     stages: list[dict[str, Any]] = []
     allow_self = False
+    snap_labels: list[int] = list(mem.get("label_ids") or [])
+    snap_epoch: int | None = mem.get("epoch")
+    snap_untrusted = bool(mem.get("untrusted", False))
 
     if request_kind == "upgrade_room_directive":
         if mem["scope"] != "space" or not mem.get("space_id"):
             raise HTTPException(400, "only room-scoped notes can be upgraded to a room directive")
+        if snap_untrusted:
+            raise HTTPException(
+                403,
+                "Untrusted room notes derived from external data cannot be upgraded to a directive. Rewrite and verify the content first.",
+            )
         sp = _space(conn, mem["space_id"], for_update=False)
         if sp.get("closed_by"):
             raise HTTPException(409, "this room is closed")
@@ -1655,7 +2011,6 @@ def create_publish_or_upgrade_request(
             (sp["space_id"], actor),
         ).fetchone()["n"]
         if peer_cnt == 0:
-            # Solo room: no second member exists; apply immediately.
             act_as(conn, actor)
             updated = conn.execute(
                 """update memory set authority = 'directive', version = version + 1, updated_at = now(), updated_by = %s
@@ -1670,6 +2025,11 @@ def create_publish_or_upgrade_request(
     elif request_kind == "publish_space":
         if not target_space_id:
             raise HTTPException(400, "target_space_id is required")
+        if target_authority == "directive" and snap_untrusted:
+            raise HTTPException(
+                403,
+                "Untrusted memories derived from external data cannot be published as a room directive.",
+            )
         sp = _space(conn, target_space_id, for_update=False)
         if sp.get("closed_by"):
             raise HTTPException(409, "target room is closed")
@@ -1679,7 +2039,6 @@ def create_publish_or_upgrade_request(
         ).fetchone()
         if not is_member:
             raise HTTPException(403, "not a member of target room")
-        # Full DLP & epoch label check against target room!
         labels = classify_and_check_room_content(
             conn,
             space=sp,
@@ -1695,6 +2054,8 @@ def create_publish_or_upgrade_request(
         ep = epoch_info(conn, target_space_id, int(sp["current_epoch"]))
         if not ep or not label_set_readable(labels, set(ep["permitted_label_ids"])):
             raise HTTPException(403, "memory labels exceed target room scope")
+        snap_labels = list(labels)
+        snap_epoch = int(sp["current_epoch"])
         t_scope = "space"
         t_space = target_space_id
         peer_cnt = conn.execute(
@@ -1707,7 +2068,6 @@ def create_publish_or_upgrade_request(
             stages = [{"stage": 0, "kind": "room_peer", "label": "Second room member", "status": "pending"}]
             allow_self = False
         elif peer_cnt == 0 or target_authority == "data":
-            # Publishing plain data note (or into a solo room) applies immediately as a room memory!
             act_as(conn, actor)
             new_mid = new_id("mem")
             inserted = conn.execute(
@@ -1728,7 +2088,7 @@ def create_publish_or_upgrade_request(
                     mem["title"],
                     mem["body"],
                     actor,
-                    bool(mem.get("untrusted", False)),
+                    snap_untrusted,
                     mem["kind"],
                     target_authority,
                     mem.get("subject_key") or "",
@@ -1737,6 +2097,7 @@ def create_publish_or_upgrade_request(
                 ),
             ).fetchone()
             _record_version(conn, dict(inserted), edited_by=actor, change_note=f"Published from {memory_id}")
+            _copy_source_evidence(conn, memory_id, new_mid)
             add_memory_evidence(
                 conn,
                 memory_id=new_mid,
@@ -1759,18 +2120,17 @@ def create_publish_or_upgrade_request(
             raise HTTPException(404, "unknown division")
         if target_division_id not in member_divisions(conn, actor) and not can(conn, actor, "memory.manage", target_division_id):
             raise HTTPException(403, "you do not belong to the target division")
-        # Locked Decision #9: Refuse ANY labelled memory (or DLP-matched sensitive text) for division publication!
+        # Locked Decision #9: Refuse ANY labelled or untrusted memory for division publication!
         if mem.get("label_ids"):
             raise HTTPException(
                 403,
                 "Labelled or restricted memories cannot be published to a division. Create an unlabelled version first.",
             )
-        if mem.get("untrusted"):
+        if snap_untrusted:
             raise HTTPException(
                 403,
                 "Untrusted memories derived from external data cannot be published to a division.",
             )
-        # Screen against firm/group DLP rules so sensitive deal names cannot sneak into a division memory.
         dlp_labels = classify_and_check_room_content(
             conn,
             space={"space_id": f"div_check_{target_division_id}", "kind": "division", "division_id": target_division_id, "admission": []},
@@ -1788,6 +2148,8 @@ def create_publish_or_upgrade_request(
                 403,
                 "DLP classified restricted content in this memory; labelled memories cannot be published to a division.",
             )
+        snap_labels = []
+        snap_epoch = None
         t_scope = "division"
         t_div = target_division_id
         stages = [{"stage": 0, "kind": "permission", "id": "memory.manage", "label": f"{div['display_name']} memory manager", "status": "pending"}]
@@ -1802,7 +2164,8 @@ def create_publish_or_upgrade_request(
           target_scope, target_space_id, target_division_id,
           target_authority, target_kind,
           snapshot_title, snapshot_body, snapshot_keywords, snapshot_subject_key,
-          snapshot_sha256, snapshot_version, rationale, requested_by,
+          snapshot_sha256, snapshot_version, snapshot_label_ids, snapshot_epoch, snapshot_untrusted,
+          rationale, requested_by,
           untrusted_source, stages, current_stage, allow_self_approve,
           reminder_hours, ttl_hours, status
         )
@@ -1811,8 +2174,9 @@ def create_publish_or_upgrade_request(
           %s, %s, %s,
           %s, %s,
           %s, %s, %s, %s,
-          %s, %s, %s, %s,
-          false, %s::jsonb, 0, %s,
+          %s, %s, %s, %s, %s,
+          %s, %s,
+          %s, %s::jsonb, 0, %s,
           24, 168, 'pending'
         )
         returning *
@@ -1833,8 +2197,12 @@ def create_publish_or_upgrade_request(
             mem.get("subject_key") or "",
             mem["body_sha256"],
             int(mem.get("version") or 1),
+            snap_labels,
+            snap_epoch,
+            snap_untrusted,
             (rationale or "").strip()[:500],
             actor,
+            snap_untrusted,
             json.dumps(stages),
             allow_self,
         ),
@@ -1852,40 +2220,46 @@ def notify_memory_change_stage(conn, req_row: dict[str, Any], *, reminder: bool 
     if idx >= len(stages):
         return []
     stage = stages[idx]
-    targets = resolve_target_principals(
+    raw_targets = resolve_target_principals(
         conn,
         stage,
         division_id=req_row.get("target_division_id"),
         space_id=req_row.get("target_space_id"),
         scoped_roles=True,
     )
-    if not req_row.get("allow_self_approve"):
-        targets = [p for p in targets if p != req_row["requested_by"]]
+    # H4: Notify ONLY principals who pass the full live label/epoch/readability decision check!
+    targets = [p for p in raw_targets if can_decide_memory_change_stage(conn, req_row, p)[0]]
     if not targets:
         return []
     kind = req_row["request_kind"]
     prefix = "Reminder: " if reminder else ""
     if kind == "remove_active":
         title = f"{prefix}Approve agent memory removal"
+        safe_title = title
         warn = " (Flagged: run read untrusted external data)" if req_row.get("untrusted_source") else ""
         body = f"An agent proposed removing \"{req_row.get('snapshot_title') or 'a memory'}\"{warn}."
     elif kind == "upgrade_room_directive":
         title = f"{prefix}Confirm room-wide memory directive"
+        safe_title = title
         body = f"Confirm promoting \"{req_row.get('snapshot_title') or 'room note'}\" into a shared room directive."
     elif kind == "publish_division":
         title = f"{prefix}Approve division memory publication"
+        safe_title = title
         body = f"Review and approve publishing \"{req_row.get('snapshot_title') or 'memory'}\" to the division."
     else:
         title = f"{prefix}Approve room memory publication"
+        safe_title = title
         body = f"Review and approve publishing \"{req_row.get('snapshot_title') or 'memory'}\" to the room."
     notify(
         conn,
         targets,
         kind="memory_change_request",
         title=title,
+        safe_title=safe_title,
         body=body,
         severity="action",
         space_id=req_row.get("target_space_id"),
+        epoch=req_row.get("snapshot_epoch"),
         label_ids=list(req_row.get("snapshot_label_ids") or []),
         source={"kind": "memory_change_request", "id": req_row["request_id"]},
         dedupe_key=f"mem_req:{req_row['request_id']}:s{req_row.get('current_stage', 0)}:{'rem' if reminder else 'init'}",
@@ -1917,7 +2291,6 @@ def decide_memory_change_in_tx(
     if not ok_decide:
         raise HTTPException(403, err or "not authorized to decide this request")
 
-    # Require SHA-256 attestation when approving publication or room directive upgrade.
     if allow and req["request_kind"] in ("publish_division", "publish_space", "upgrade_room_directive"):
         if not reviewed_sha256 or reviewed_sha256.strip() != req["snapshot_sha256"]:
             raise HTTPException(
@@ -1934,7 +2307,7 @@ def decide_memory_change_in_tx(
     )
     act_as(conn, actor)
     if outcome == "declined":
-        updated = conn.execute(
+        conn.execute(
             """
             update memory_change_request
             set stages = %s::jsonb,
@@ -1942,12 +2315,11 @@ def decide_memory_change_in_tx(
                 decision_reason = %s,
                 updated_at = now()
             where request_id = %s
-            returning *
             """,
             (json.dumps(stages), (reason or "").strip()[:500], request_id),
-        ).fetchone()
-        _redact_declined_snapshot(conn, request_id)
-        return dict(updated)
+        )
+        # M13: Return the REDACTED row so declined snapshots never leak in the response!
+        return _redact_snapshot(conn, request_id)
 
     if outcome == "next_stage":
         updated = conn.execute(
@@ -1965,7 +2337,6 @@ def decide_memory_change_in_tx(
         notify_memory_change_stage(conn, res, reminder=False)
         return res
 
-    # All stages approved: mark approved and apply atomically!
     conn.execute(
         """
         update memory_change_request
@@ -1979,6 +2350,14 @@ def decide_memory_change_in_tx(
         (json.dumps(stages), next_idx, (reason or "").strip()[:500], request_id),
     )
     return apply_memory_change_in_tx(conn, request_id, actor=actor)
+
+
+def _cancel_on_apply_drift(conn, request_id: str, reason: str) -> dict[str, Any]:
+    conn.execute(
+        "update memory_change_request set status = 'cancelled', decision_reason = %s, updated_at = now() where request_id = %s",
+        (reason, request_id),
+    )
+    return _redact_snapshot(conn, request_id)
 
 
 def apply_memory_change_in_tx(conn, request_id: str, *, actor: str = "system") -> dict[str, Any]:
@@ -1995,8 +2374,12 @@ def apply_memory_change_in_tx(conn, request_id: str, *, actor: str = "system") -
         raise HTTPException(409, f"cannot apply request in status {cur['status']}")
 
     act_as(conn, actor)
+    # H5: Allow system-governed memory apply updates even if a room was closed during approval.
+    conn.execute("select set_config('conclave.system_memory_op', '1', true)")
     kind = cur["request_kind"]
     applied_mid: str | None = None
+    snap_labels = sorted(set(cur.get("snapshot_label_ids") or []))
+    snap_untrusted = bool(cur.get("snapshot_untrusted", False))
 
     if kind == "remove_active":
         mid = cur.get("source_memory_id")
@@ -2007,7 +2390,8 @@ def apply_memory_change_in_tx(conn, request_id: str, *, actor: str = "system") -
                     "update memory set status = 'removed', updated_at = now(), updated_by = %s where memory_id = %s",
                     (actor, mid),
                 )
-                if mem.get("space_id"):
+                conn.execute("delete from memory_embedding where memory_id = %s", (mid,))
+                if mem["scope"] == "space" and mem.get("space_id"):
                     hub.publish_space_event(
                         mem["space_id"],
                         "memory",
@@ -2021,14 +2405,18 @@ def apply_memory_change_in_tx(conn, request_id: str, *, actor: str = "system") -
     elif kind == "upgrade_room_directive":
         mid = cur.get("source_memory_id")
         mem = conn.execute("select * from memory where memory_id = %s for update", (mid,)).fetchone() if mid else None
-        if not mem or mem["status"] != "active" or mem["body_sha256"] != cur["snapshot_sha256"]:
-            # Memory changed or was deleted after request creation — cancel cleanly so stale approval never applies!
-            updated = conn.execute(
-                "update memory_change_request set status = 'cancelled', decision_reason = 'source memory changed before approval', updated_at = now() where request_id = %s returning *",
-                (request_id,),
-            ).fetchone()
-            _redact_declined_snapshot(conn, request_id)
-            return dict(updated)
+        if (
+            not mem
+            or mem["status"] != "active"
+            or mem["body_sha256"] != cur["snapshot_sha256"]
+            or bool(mem.get("untrusted", False))
+            or snap_untrusted
+            or sorted(set(mem.get("label_ids") or [])) != snap_labels
+        ):
+            return _cancel_on_apply_drift(conn, request_id, "source memory changed, relabelled, or untrusted before approval")
+        sp = _space(conn, mem["space_id"], for_update=False) if mem.get("space_id") else None
+        if not sp or sp.get("closed_by"):
+            return _cancel_on_apply_drift(conn, request_id, "room unavailable or closed before approval")
         up = conn.execute(
             """update memory
                set authority = 'directive', version = version + 1, updated_at = now(), updated_by = %s
@@ -2051,27 +2439,29 @@ def apply_memory_change_in_tx(conn, request_id: str, *, actor: str = "system") -
         sp_id = cur.get("target_space_id")
         sp = _space(conn, sp_id, for_update=False) if sp_id else None
         if not sp or sp.get("closed_by"):
-            updated = conn.execute(
-                "update memory_change_request set status = 'cancelled', decision_reason = 'target room unavailable or closed', updated_at = now() where request_id = %s returning *",
-                (request_id,),
-            ).fetchone()
-            _redact_declined_snapshot(conn, request_id)
-            return dict(updated)
-        src_labels: list[int] = []
-        if cur.get("source_memory_id"):
-            src_row = conn.execute(
-                "select label_ids from memory where memory_id = %s",
-                (cur["source_memory_id"],),
-            ).fetchone()
-            if src_row:
-                src_labels = list(src_row.get("label_ids") or [])
+            return _cancel_on_apply_drift(conn, request_id, "target room unavailable or closed")
+        # H8: Re-read source memory FOR UPDATE and cancel on any deletion, edit, relabel, or untrusted drift!
+        src_row = (
+            conn.execute("select * from memory where memory_id = %s for update", (cur["source_memory_id"],)).fetchone()
+            if cur.get("source_memory_id")
+            else None
+        )
+        if not src_row or src_row["status"] != "active" or src_row["body_sha256"] != cur["snapshot_sha256"]:
+            return _cancel_on_apply_drift(conn, request_id, "source memory changed or removed before approval")
+        src_labels = sorted(set(src_row.get("label_ids") or []))
+        src_untrusted = bool(src_row.get("untrusted", False))
+        if cur["target_authority"] == "directive" and (src_untrusted or snap_untrusted):
+            return _cancel_on_apply_drift(conn, request_id, "untrusted source cannot be published as a room directive")
+        if src_untrusted != snap_untrusted or (set(src_labels) - set(snap_labels)):
+            return _cancel_on_apply_drift(conn, request_id, "source memory labels or trust changed before approval")
+        merged_existing_labels = sorted(set(snap_labels) | set(src_labels))
         try:
             pub_labels = classify_and_check_room_content(
                 conn,
                 space=sp,
                 actor=None,
                 texts=[cur["snapshot_title"], cur["snapshot_body"], *list(cur.get("snapshot_keywords") or [])],
-                existing_label_ids=src_labels,
+                existing_label_ids=merged_existing_labels,
                 epoch=int(sp["current_epoch"]),
                 enforce_actor=False,
                 enforce_epoch=True,
@@ -2079,20 +2469,10 @@ def apply_memory_change_in_tx(conn, request_id: str, *, actor: str = "system") -
                 include_space_admission=True,
             )
         except HTTPException:
-            updated = conn.execute(
-                "update memory_change_request set status = 'cancelled', decision_reason = 'memory labels exceed target room scope on apply', updated_at = now() where request_id = %s returning *",
-                (request_id,),
-            ).fetchone()
-            _redact_declined_snapshot(conn, request_id)
-            return dict(updated)
+            return _cancel_on_apply_drift(conn, request_id, "memory labels exceed target room scope on apply")
         ep = epoch_info(conn, sp_id, int(sp["current_epoch"]))
         if not ep or not label_set_readable(pub_labels, set(ep["permitted_label_ids"])):
-            updated = conn.execute(
-                "update memory_change_request set status = 'cancelled', decision_reason = 'memory labels exceed target room scope on apply', updated_at = now() where request_id = %s returning *",
-                (request_id,),
-            ).fetchone()
-            _redact_declined_snapshot(conn, request_id)
-            return dict(updated)
+            return _cancel_on_apply_drift(conn, request_id, "memory labels exceed target room scope on apply")
         applied_mid = new_id("mem")
         inserted = conn.execute(
             """
@@ -2101,7 +2481,7 @@ def apply_memory_change_in_tx(conn, request_id: str, *, actor: str = "system") -
               scope, owner_id, division_id, kind, authority, status, subject_key, keywords,
               version, origin, updated_by
             )
-            values (%s, %s, %s, %s, %s, %s, %s, true, false, 'space', null, null, %s, %s, 'active', %s, %s, 1, 'published', %s)
+            values (%s, %s, %s, %s, %s, %s, %s, true, %s, 'space', null, null, %s, %s, 'active', %s, %s, 1, 'published', %s)
             returning *
             """,
             (
@@ -2112,6 +2492,7 @@ def apply_memory_change_in_tx(conn, request_id: str, *, actor: str = "system") -
                 cur["snapshot_title"],
                 cur["snapshot_body"],
                 cur["requested_by"],
+                bool(snap_untrusted or src_untrusted),
                 cur["target_kind"],
                 cur["target_authority"],
                 cur["snapshot_subject_key"],
@@ -2120,6 +2501,7 @@ def apply_memory_change_in_tx(conn, request_id: str, *, actor: str = "system") -
             ),
         ).fetchone()
         _record_version(conn, dict(inserted), edited_by=actor, change_note=f"Published to room ({request_id})")
+        _copy_source_evidence(conn, cur.get("source_memory_id"), applied_mid)
         add_memory_evidence(
             conn,
             memory_id=applied_mid,
@@ -2137,13 +2519,19 @@ def apply_memory_change_in_tx(conn, request_id: str, *, actor: str = "system") -
         div_id = cur.get("target_division_id")
         div = conn.execute("select 1 from division where division_id = %s", (div_id,)).fetchone() if div_id else None
         if not div:
-            updated = conn.execute(
-                "update memory_change_request set status = 'cancelled', decision_reason = 'target division no longer exists', updated_at = now() where request_id = %s returning *",
-                (request_id,),
-            ).fetchone()
-            _redact_declined_snapshot(conn, request_id)
-            return dict(updated)
-        # Re-check DLP before final write (defense in depth).
+            return _cancel_on_apply_drift(conn, request_id, "target division no longer exists")
+        # H8: Re-read source memory FOR UPDATE — refuse if deleted, changed, relabelled, or untrusted!
+        src_row = (
+            conn.execute("select * from memory where memory_id = %s for update", (cur["source_memory_id"],)).fetchone()
+            if cur.get("source_memory_id")
+            else None
+        )
+        if not src_row or src_row["status"] != "active" or src_row["body_sha256"] != cur["snapshot_sha256"]:
+            return _cancel_on_apply_drift(conn, request_id, "source memory changed or removed before approval")
+        if src_row.get("label_ids") or snap_labels or src_row.get("untrusted") or snap_untrusted:
+            return _cancel_on_apply_drift(
+                conn, request_id, "source memory is now labelled or untrusted and cannot be published to a division"
+            )
         dlp = classify_and_check_room_content(
             conn,
             space={"space_id": f"div_check_{div_id}", "kind": "division", "division_id": div_id, "admission": []},
@@ -2157,12 +2545,7 @@ def apply_memory_change_in_tx(conn, request_id: str, *, actor: str = "system") -
             include_space_admission=False,
         )
         if dlp:
-            updated = conn.execute(
-                "update memory_change_request set status = 'cancelled', decision_reason = 'DLP detected restricted content on apply', updated_at = now() where request_id = %s returning *",
-                (request_id,),
-            ).fetchone()
-            _redact_declined_snapshot(conn, request_id)
-            return dict(updated)
+            return _cancel_on_apply_drift(conn, request_id, "DLP detected restricted content on apply")
         applied_mid = new_id("mem")
         inserted = conn.execute(
             """
@@ -2188,6 +2571,7 @@ def apply_memory_change_in_tx(conn, request_id: str, *, actor: str = "system") -
             ),
         ).fetchone()
         _record_version(conn, dict(inserted), edited_by=actor, change_note=f"Published to division ({request_id})")
+        _copy_source_evidence(conn, cur.get("source_memory_id"), applied_mid)
         add_memory_evidence(
             conn,
             memory_id=applied_mid,
@@ -2208,6 +2592,9 @@ def apply_memory_change_in_tx(conn, request_id: str, *, actor: str = "system") -
         """,
         (applied_mid, request_id),
     ).fetchone()
+    # M13: Redact personal/session/remove_active snapshots immediately on apply so personal text does not linger!
+    if cur.get("source_scope") in ("personal", "session") or kind == "remove_active":
+        return _redact_snapshot(conn, request_id)
     return dict(updated)
 
 
@@ -2220,19 +2607,17 @@ def expire_memory_change_in_tx(conn, request_id: str) -> dict[str, Any]:
         raise HTTPException(404, "unknown memory change request")
     if row["status"] != "pending":
         return dict(row)
-    updated = conn.execute(
+    conn.execute(
         """
         update memory_change_request
         set status = 'expired',
             decision_reason = 'expired before decision',
             updated_at = now()
         where request_id = %s
-        returning *
         """,
         (request_id,),
-    ).fetchone()
-    _redact_declined_snapshot(conn, request_id)
-    return dict(updated)
+    )
+    return _redact_snapshot(conn, request_id)
 
 
 def cancel_memory_change_in_tx(conn, request_id: str, *, actor: str, reason: str = "") -> dict[str, Any]:
@@ -2244,22 +2629,26 @@ def cancel_memory_change_in_tx(conn, request_id: str, *, actor: str, reason: str
         raise HTTPException(404, "unknown memory change request")
     if row["status"] != "pending":
         raise HTTPException(409, f"cannot cancel request in status {row['status']}")
-    if row["requested_by"] != actor and not can(conn, actor, "memory.manage", row.get("target_division_id")):
-        raise HTTPException(403, "only the requester or a memory manager can cancel this request")
+    # M13: Global/division memory.manage admins may ONLY cancel division-scoped requests, NEVER another user's personal requests!
+    can_admin_cancel = (
+        row.get("target_scope") == "division"
+        and bool(row.get("target_division_id"))
+        and can(conn, actor, "memory.manage", row.get("target_division_id"))
+    )
+    if row["requested_by"] != actor and not can_admin_cancel:
+        raise HTTPException(403, "only the requester or a division memory manager can cancel this request")
     act_as(conn, actor)
-    updated = conn.execute(
+    conn.execute(
         """
         update memory_change_request
         set status = 'cancelled',
             decision_reason = %s,
             updated_at = now()
         where request_id = %s
-        returning *
         """,
         ((reason or "cancelled by requester").strip()[:500], request_id),
-    ).fetchone()
-    _redact_declined_snapshot(conn, request_id)
-    return dict(updated)
+    )
+    return _redact_snapshot(conn, request_id)
 
 
 def _open_memory_changes(conn) -> list[dict]:
@@ -2280,50 +2669,58 @@ supervise("memory_change", open=_open_memory_changes)
 @periodic("memory-hygiene", seconds=3600)
 def run_memory_hygiene(conn) -> int:
     """Expire unreinforced candidates (>30d), valid_until memories, cold session memories (>14d idle),
-    and timed-out memory_change_requests."""
+    stale embeddings, and timed-out memory_change_requests (H5: system_memory_op + per-step savepoints)."""
     changed = 0
-    cand = conn.execute(
-        """
-        update memory
-        set status = 'expired', updated_at = now(), updated_by = 'system'
-        where status = 'candidate'
-          and updated_at < now() - make_interval(days => %s)
-        returning memory_id
-        """,
-        (CANDIDATE_EXPIRY_DAYS,),
-    ).fetchall()
-    changed += len(cand)
+    conn.execute("select set_config('conclave.system_memory_op', '1', true)")
 
-    vu = conn.execute(
-        """
-        update memory
-        set status = 'expired', updated_at = now(), updated_by = 'system'
-        where status = 'active'
-          and valid_until is not null
-          and valid_until <= now()
-        returning memory_id
-        """
-    ).fetchall()
-    changed += len(vu)
+    with conn.transaction():
+        cand = conn.execute(
+            """
+            update memory
+            set status = 'expired', updated_at = now(), updated_by = 'system'
+            where status = 'candidate'
+              and updated_at < now() - make_interval(days => %s)
+            returning memory_id
+            """,
+            (CANDIDATE_EXPIRY_DAYS,),
+        ).fetchall()
+        changed += len(cand)
 
-    # Retire session memories whose space has had no message/task activity for SESSION_MEMORY_IDLE_DAYS.
-    sess = conn.execute(
-        """
-        update memory m
-        set status = 'expired', updated_at = now(), updated_by = 'system'
-        where m.scope = 'session'
-          and m.status = 'active'
-          and m.updated_at < now() - make_interval(days => %s)
-          and not exists (
-            select 1 from message msg
-            where msg.space_id = m.space_id
-              and msg.created_at >= now() - make_interval(days => %s)
-          )
-        returning m.memory_id
-        """,
-        (SESSION_MEMORY_IDLE_DAYS, SESSION_MEMORY_IDLE_DAYS),
-    ).fetchall()
-    changed += len(sess)
+    with conn.transaction():
+        vu = conn.execute(
+            """
+            update memory
+            set status = 'expired', updated_at = now(), updated_by = 'system'
+            where status = 'active'
+              and valid_until is not null
+              and valid_until <= now()
+            returning memory_id
+            """
+        ).fetchall()
+        changed += len(vu)
+
+    with conn.transaction():
+        sess = conn.execute(
+            """
+            update memory m
+            set status = 'expired', updated_at = now(), updated_by = 'system'
+            where m.scope = 'session'
+              and m.status = 'active'
+              and m.updated_at < now() - make_interval(days => %s)
+              and not exists (
+                select 1 from message msg
+                where msg.space_id = m.space_id
+                  and msg.created_at >= now() - make_interval(days => %s)
+              )
+            returning m.memory_id
+            """,
+            (SESSION_MEMORY_IDLE_DAYS, SESSION_MEMORY_IDLE_DAYS),
+        ).fetchall()
+        changed += len(sess)
+
+    # L12: Prune embeddings for expired/removed/superseded memories.
+    with conn.transaction():
+        delete_stale_memory_embeddings(conn)
 
     # Backup expiry for memory_change_request rows if Temporal was unavailable.
     stale_reqs = conn.execute(
@@ -2335,13 +2732,14 @@ def run_memory_hygiene(conn) -> int:
         """
     ).fetchall()
     for sr in stale_reqs:
-        expire_memory_change_in_tx(conn, sr["request_id"])
-        changed += 1
+        with conn.transaction():
+            expire_memory_change_in_tx(conn, sr["request_id"])
+            changed += 1
 
     return changed
 
 
-@periodic("memory-embeddings", seconds=30)
-def run_memory_embeddings_backfill(conn) -> int:
-    """Asynchronously embed newly created or updated active/candidate memories."""
-    return embed_pending_memories(conn, batch_size=24)
+@periodic("memory-embeddings", seconds=30, needs_tx=False)
+def run_memory_embeddings_backfill(db) -> int:
+    """Asynchronously embed newly created or updated active/candidate memories OUTSIDE DB transactions (M7)."""
+    return embed_pending_memories_with_db(db, batch_size=24)
