@@ -37,7 +37,7 @@ from .memory_engine import (
     _norm_quote,
     _personal_min_non_revoked_epoch,
     _record_version,
-    _task_read_other_author_space_note,
+    _task_has_shared_or_teammate_exposure,
     add_memory_evidence,
     apply_memory_change_in_tx,
     assert_no_secrets,
@@ -1287,13 +1287,20 @@ def build_memory_router(db: Database) -> APIRouter:
             act_as(conn, actor)
             conn.execute(
                 """update memory_change_request
-                   set status = 'cancelled', decision_reason = '',
+                   set status = 'cancelled',
+                       decision_reason = case
+                         when source_scope in ('personal', 'session') or request_kind = 'remove_active' then ''
+                         else 'memory deleted by user'
+                       end,
                        snapshot_title = '', snapshot_body = '', snapshot_keywords = '{}',
                        snapshot_subject_key = '', rationale = '',
-                       stages = coalesce(
-                         (select jsonb_agg(elem - 'reason') from jsonb_array_elements(coalesce(stages, '[]'::jsonb)) as elem),
-                         '[]'::jsonb
-                       ),
+                       stages = case
+                         when source_scope in ('personal', 'session') or request_kind = 'remove_active' then coalesce(
+                           (select jsonb_agg(elem - 'reason') from jsonb_array_elements(coalesce(stages, '[]'::jsonb)) as elem),
+                           '[]'::jsonb
+                         )
+                         else stages
+                       end,
                        updated_at = now()
                    where source_memory_id = %s and status = 'pending'""",
                 (memory_id,),
@@ -1476,11 +1483,25 @@ def build_memory_router(db: Database) -> APIRouter:
                 if mem_row:
                     if not can_viewer_read_memory(conn, dict(mem_row), viewer, space=space, min_epoch=min_ep, mine=mine):
                         continue
-                    title = mem_row["title"] or "Memory"
-                    snippet = (mem_row["body"] or "")[:240]
                     is_deleted = mem_row["status"] in ("removed", "expired")
-                    scope_out = mem_row["scope"]
-                    auth_out = mem_row["authority"]
+                    # Accepted shared memories: show the recipient's accepted version (matching what runtime actually served!)
+                    if ev_scope == "shared" and mem_row.get("owner_id") != viewer:
+                        sh_row = conn.execute(
+                            """select accepted_title, accepted_body, accepted_authority
+                               from memory_share
+                               where memory_id = %s and recipient_id = %s and status = 'accepted'
+                               limit 1""",
+                            (mem_row["memory_id"], viewer),
+                        ).fetchone()
+                        title = (sh_row["accepted_title"] if sh_row and sh_row.get("accepted_title") else mem_row["title"]) or "Memory"
+                        snippet = ((sh_row["accepted_body"] if sh_row and sh_row.get("accepted_body") is not None else mem_row["body"]) or "")[:240]
+                        scope_out = "shared"
+                        auth_out = (sh_row["accepted_authority"] if sh_row and sh_row.get("accepted_authority") else mem_row["authority"]) or "data"
+                    else:
+                        title = mem_row["title"] or "Memory"
+                        snippet = (mem_row["body"] or "")[:240]
+                        scope_out = mem_row["scope"]
+                        auth_out = mem_row["authority"]
                     kind_out = mem_row["kind"]
                 else:
                     # Deleted memory: personal/session/shared rows have NO plaintext in read_log (C3);
@@ -1749,8 +1770,8 @@ def build_memory_router(db: Database) -> APIRouter:
                 else None
             )
             task_untrusted = task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=True)
-            other_author_note_read = _task_read_other_author_space_note(conn, task["root_task_id"], requester)
-            agent_tainted = task_untrusted or other_author_note_read
+            teammate_exposed = _task_has_shared_or_teammate_exposure(conn, task, space, requester)
+            agent_tainted = task_untrusted or teammate_exposed
             matched_verbatim = clean_memory_body(verified_msg["matched_quote"]) if verified_msg else ""
 
             if row["status"] == "active":

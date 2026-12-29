@@ -429,15 +429,32 @@ def _select_pending_rows(conn, emb: MemoryEmbedder, batch_size: int) -> list[dic
         (emb.model_id, max(1, min(batch_size * 4, 256))),
     ).fetchall()
     out: list[dict[str, Any]] = []
+    unchanged_ids: list[str] = []
+    limit_out = max(1, min(batch_size, 64))
     for r in rows:
         ch = embedding_content_hash(r["title"], r["body"], list(r.get("keywords") or []), r.get("subject_key") or "")
         if r.get("existing_hash") == ch:
+            unchanged_ids.append(r["memory_id"])
+            continue
+        if len(out) >= limit_out:
             continue
         if _should_skip_backoff(r["memory_id"], ch):
             continue
         out.append({**dict(r), "target_hash": ch})
-        if len(out) >= max(1, min(batch_size, 64)):
-            break
+    # Low-5: Touch updated_at for rows whose metadata changed without content hash changes so they converge
+    # out of the SQL `e.updated_at < m.updated_at` window immediately instead of crowding edited rows out!
+    if unchanged_ids:
+        conn.execute(
+            """
+            update memory_embedding e
+            set updated_at = greatest(now(), m.updated_at)
+            from memory m
+            where e.memory_id = m.memory_id
+              and e.model_id = %s
+              and e.memory_id = any(%s)
+            """,
+            (emb.model_id, unchanged_ids),
+        )
     return out
 
 

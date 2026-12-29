@@ -314,17 +314,34 @@ def _load_citation_evidence(
                     ):
                         raise HTTPException(404, "citation not found")
                 # C3: Personal/session/shared read_log evidence stores only metadata+hash (zero plaintext in WORM),
-                # so hydrate title/body live from the authorized memory row for the viewer.
+                # so hydrate title/body live from the authorized memory row (or accepted share copy) for the viewer.
                 if srv == "memory" and ref in by_mid:
                     lm = by_mid[ref]
+                    hyd_title = lm.get("title") or ""
+                    hyd_body = lm.get("body") or ""
+                    hyd_auth = lm.get("authority") or evidence.get("authority") or "data"
+                    hyd_scope = lm.get("scope") or evidence.get("scope") or "space"
+                    if evidence.get("scope") == "shared" and lm.get("owner_id") != viewer:
+                        sh_row = conn.execute(
+                            """select accepted_title, accepted_body, accepted_authority
+                               from memory_share
+                               where memory_id = %s and recipient_id = %s and status = 'accepted'
+                               limit 1""",
+                            (lm["memory_id"], viewer),
+                        ).fetchone()
+                        if sh_row and sh_row.get("accepted_body") is not None:
+                            hyd_title = sh_row.get("accepted_title") or hyd_title
+                            hyd_body = sh_row["accepted_body"]
+                            hyd_auth = sh_row.get("accepted_authority") or hyd_auth
+                            hyd_scope = "shared"
                     evidence = {
                         **evidence,
                         "memory_id": lm["memory_id"],
-                        "scope": lm.get("scope") or evidence.get("scope") or "space",
+                        "scope": hyd_scope,
                         "kind": lm.get("kind") or evidence.get("kind") or "reference",
-                        "authority": lm.get("authority") or evidence.get("authority") or "data",
-                        "title": lm.get("title") or "",
-                        "snippet": (lm.get("body") or "")[:2000],
+                        "authority": hyd_auth,
+                        "title": hyd_title,
+                        "snippet": hyd_body[:2000],
                     }
 
             src_task_ep_row = conn.execute(

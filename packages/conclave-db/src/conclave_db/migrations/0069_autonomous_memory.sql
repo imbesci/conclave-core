@@ -1,4 +1,4 @@
--- 0067_autonomous_memory.sql:
+-- 0069_autonomous_memory.sql:
 -- Autonomous, IFC-safe, governed agent memory system (Phases 1-4):
 -- 1. Enable pgvector (`vector`) for exact post-filter cosine similarity with pluggable embeddings.
 -- 2. Grant `memory.manage` permission to super_admin, platform_admin, and division_admin roles.

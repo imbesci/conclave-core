@@ -178,19 +178,26 @@ def _norm_quote(text: str) -> str:
     return re.sub(r"\s+", " ", _clean_invisible(text)).strip().lower()
 
 
-_NEGATION_PREFIX_RE = re.compile(
+_NEGATION_CLAUSE_RE = re.compile(
     r"(?i)(?:^|[\s,;(\"'—–-])(?:"
-    r"not|n't|don'?t|do\s+not|does\s+not|doesn'?t|did\s+not|didn'?t"
+    r"not|n't|don't|do\s+not|does\s+not|doesn't|did\s+not|didn't"
+    r"|can't|cannot|won't|wouldn't|shouldn't|mustn't"
     r"|never|stop|avoid|no\s+longer|without|except|instead\s+of|rather\s+than|refrain\s+from"
-    r")\s+(?:(?:to|say|want(?:\s+to)?|mean(?:\s+to)?|need(?:\s+to)?|prefer(?:\s+to)?)\s+)?$"
+    r"|(?:is|was|be|are|were)\s+(?:wrong|incorrect|false|bad|a\s+mistake)"
+    r"|(?:claims?|claimed|alleged)"
+    r")(?:\s+(?!and\b|but\b|or\b|yet\b|so\b)[a-z']+){0,4}\s*$"
 )
+
+
+def _normalize_apostrophes(text: str) -> str:
+    return re.sub(r"[\u2018\u2019\u02bc\u2032]", "'", text)
 
 
 def _extract_verbatim_quote(raw_text: str, quote: str) -> str | None:
     """Extract the exact verbatim substring from ``raw_text`` matching ``quote`` token-for-token.
 
-    Enforces word boundaries and rejects matches immediately preceded by an unincluded negation/inversion
-    cue (e.g., ``"do not always use USD"`` must not verify ``"always use USD"``).
+    Enforces word boundaries and rejects matches immediately preceded in the same clause by an
+    unincluded negation, prohibition, or third-party attribution cue (normalizing curly apostrophes).
     """
     clean_raw = _clean_invisible(raw_text)
     q_tokens = [t for t in re.split(r"\s+", _clean_invisible(quote).strip()) if t]
@@ -202,8 +209,9 @@ def _extract_verbatim_quote(raw_text: str, quote: str) -> str | None:
             continue
         if m.end() < len(clean_raw) and clean_raw[m.end() - 1].isalnum() and clean_raw[m.end()].isalnum():
             continue
-        prefix = clean_raw[max(0, m.start() - 36) : m.start()]
-        if _NEGATION_PREFIX_RE.search(prefix):
+        prefix = clean_raw[max(0, m.start() - 64) : m.start()]
+        clause_prefix = _normalize_apostrophes(re.split(r"[.!?;:\n]", prefix)[-1])
+        if _NEGATION_CLAUSE_RE.search(clause_prefix):
             continue
         return re.sub(r"\s+", " ", clean_raw[m.start() : m.end()]).strip()
     return None
@@ -217,24 +225,74 @@ def space_baseline_labels(conn, space: dict[str, Any]) -> set[int]:
     return base
 
 
-def _task_read_other_author_space_note(conn, root_task_id: str, requester_id: str) -> bool:
-    """True if this task read a space-scoped memory authored by someone other than the requester (N-H1)."""
-    return (
-        conn.execute(
+def _task_has_shared_or_teammate_exposure(
+    conn,
+    task: dict[str, Any],
+    space: dict[str, Any],
+    requester_id: str,
+) -> bool:
+    """True if an agent run is in a shared/multi-member room or has been exposed to another user's
+    room notes, directory titles, or chat messages (R3-M2 & N-H1).
+
+    Independent of whether a teammate's note was logged, unpinned (directory-only), or deleted mid-run:
+    agent-origin tool calls in shared rooms cannot self-grant directives or supersede active memories,
+    leaving directive capture in shared rooms strictly to the out-of-band requester-only extractor.
+    """
+    sp_kind = space.get("kind")
+    if sp_kind == "division":
+        return True
+    if sp_kind != "personal":
+        other_member = conn.execute(
             """
             select 1
-            from read_log rl
-            join memory m on m.memory_id = rl.object_ref
-            where rl.root_task_id = %s
-              and rl.server = 'memory'
-              and m.scope = 'space'
-              and m.created_by <> %s
+            from space_member sm
+            join principal p on p.principal_id = sm.principal_id
+            where sm.space_id = %s
+              and sm.principal_id <> %s
+              and p.active
+              and not p.is_service
             limit 1
             """,
-            (root_task_id, requester_id),
+            (space["space_id"], requester_id),
         ).fetchone()
-        is not None
-    )
+        if other_member is not None:
+            return True
+    # Immutable read_log check (survives mid-run note deletion or member removal).
+    logged_other = conn.execute(
+        """
+        select 1
+        from read_log
+        where root_task_id = %s
+          and server = 'memory'
+          and coalesce(evidence->>'scope', '') = 'space'
+          and coalesce(nullif(evidence->>'created_by_id', ''), nullif(evidence->>'created_by', '')) is not null
+          and coalesce(nullif(evidence->>'created_by_id', ''), evidence->>'created_by') <> %s
+        limit 1
+        """,
+        (task["root_task_id"], requester_id),
+    ).fetchone()
+    if logged_other is not None:
+        return True
+    # Active/candidate teammate space note (including unpinned directory-only notes) or teammate chat turn.
+    other_note = conn.execute(
+        """
+        select 1 from memory
+        where space_id = %s and scope = 'space' and created_by <> %s and status in ('active', 'candidate')
+        limit 1
+        """,
+        (space["space_id"], requester_id),
+    ).fetchone()
+    if other_note is not None:
+        return True
+    other_msg = conn.execute(
+        """
+        select 1 from message
+        where space_id = %s and author <> %s and kind in ('chat', 'task', 'steer')
+        limit 1
+        """,
+        (space["space_id"], requester_id),
+    ).fetchone()
+    return other_msg is not None
 
 
 def _quote_is_explicit_permanent(quote: str) -> bool:
@@ -1008,6 +1066,7 @@ def record_memory_read(
             "title": mem.get("title") or "Memory",
             "text": (mem.get("body") or "")[:2000],
             "created_by": mem.get("created_by_name") or mem.get("created_by") or "",
+            "created_by_id": mem.get("created_by") or "",
             "untrusted": bool(mem.get("untrusted", False)),
         }
         if eff_scope == "division" and mem.get("division_id"):
@@ -1426,11 +1485,11 @@ def create_or_reinforce_autonomous_memory(
     )
 
     task_untrusted = task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=True)
-    # N-H1: Teammate-authored room notes are not trusted for agent-origin directive granting.
-    other_author_note_read = _task_read_other_author_space_note(conn, task["root_task_id"], requester)
-    agent_tainted = task_untrusted or other_author_note_read
-    # C1 & N-H1: Agent tool calls after untrusted reads or teammate room notes can NEVER grant directive authority.
-    # The out-of-band extractor sees ONLY the requester's own prompt/steers (zero assistant/tool/room-note output).
+    # N-H1 & R3-M2: Shared rooms or any teammate note/directory/chat exposure taints agent-origin directive writes
+    # (independent of read_log or live row deletion); the out-of-band extractor sees ONLY requester text.
+    teammate_exposed = _task_has_shared_or_teammate_exposure(conn, task, space, requester)
+    agent_tainted = task_untrusted or teammate_exposed
+    # C1, N-H1 & R3-M2: Agent tool calls after untrusted reads or teammate/shared-room exposure can NEVER grant directives.
     can_grant_trusted = (verified_msg is not None) and (origin == "extractor" or not agent_tainted)
     matched_verbatim = clean_memory_body(verified_msg["matched_quote"]) if verified_msg else ""
 
@@ -1457,7 +1516,7 @@ def create_or_reinforce_autonomous_memory(
             set(_context_label_set(conn, task))
             | (set(verified_msg.get("label_ids") or []) if verified_msg else set())
         )
-        mem_untrusted = bool(task_untrusted or (origin == "agent" and other_author_note_read))
+        mem_untrusted = bool(task_untrusted or (origin == "agent" and teammate_exposed))
         authority = "data"
         body_is_verbatim = False
 
@@ -1586,10 +1645,37 @@ def create_or_reinforce_autonomous_memory(
                 "graduation_ready": graduation_ready,
             }
 
-    # Check for normalized-body deduplication (even with empty/different subject_key — N-M3)
+    # Check for eligibility-aware normalized-body deduplication (N-M3, R3-M1)
     # and subject_key contradiction superseding on active memories (M10, M15, N-M2b).
     superseded_id: str | None = None
     if status == "active":
+        now_ts = datetime.now(UTC)
+        ep_info_now = epoch_info(conn, space["space_id"], int(task["epoch"]))
+        eff_permitted = (
+            (set(ep_info_now["permitted_label_ids"]) if ep_info_now else set())
+            & set(viewer_permitted(conn, requester))
+        )
+        task_ep = int(task["epoch"])
+
+        def _row_expired_or_stale_epoch(r: dict[str, Any]) -> bool:
+            if r.get("valid_until") and r["valid_until"] <= now_ts:
+                return True
+            if scope == "session":
+                ep = int(r.get("epoch") or 1)
+                if ep < quote_min_epoch or ep > task_ep:
+                    return True
+            return False
+
+        def _row_labels_readable_now(r: dict[str, Any]) -> bool:
+            return label_set_readable(r.get("label_ids") or [], eff_permitted)
+
+        def _retire_ineligible_row(mid: str) -> None:
+            conn.execute(
+                "update memory set status = 'expired', updated_at = now(), updated_by = %s where memory_id = %s",
+                (requester, mid),
+            )
+            conn.execute("delete from memory_embedding where memory_id = %s", (mid,))
+
         norm_new_body = _norm_quote(clean_body)
         if scope == "session":
             body_pool = conn.execute(
@@ -1612,9 +1698,20 @@ def create_or_reinforce_autonomous_memory(
                 (requester,),
             ).fetchall()
         for existing_same in body_pool:
-            if _norm_quote(existing_same["body"]) == norm_new_body and (
-                existing_same["authority"] == authority or existing_same["authority"] == "directive"
-            ):
+            if _norm_quote(existing_same["body"]) != norm_new_body:
+                continue
+            # R3-M1: Never swallow a restated memory into an expired, pre-epoch, or unreadable row!
+            if _row_expired_or_stale_epoch(existing_same):
+                _retire_ineligible_row(existing_same["memory_id"])
+                continue
+            if not _row_labels_readable_now(existing_same):
+                if scope == "session":
+                    _retire_ineligible_row(existing_same["memory_id"])
+                continue
+            # Dedupe-squat guard: never deduplicate a clean/verified memory into a prior untrusted row!
+            if existing_same.get("untrusted") and not mem_untrusted:
+                continue
+            if existing_same["authority"] == authority or existing_same["authority"] == "directive":
                 add_memory_evidence(
                     conn,
                     memory_id=existing_same["memory_id"],
@@ -1635,78 +1732,102 @@ def create_or_reinforce_autonomous_memory(
                     "graduation_ready": False,
                 }
 
-    if status == "active" and subj:
-        if scope == "session":
-            prior = conn.execute(
-                """
-                select * from memory
-                where scope = 'session' and space_id = %s and owner_id = %s
-                  and subject_key = %s and status = 'active'
-                  and coalesce(thread_root_id, '') = coalesce(%s, '')
-                order by updated_at desc limit 1 for update
-                """,
-                (space["space_id"], requester, subj, task.get("thread_root_id")),
-            ).fetchone()
-        else:
-            prior = conn.execute(
-                """
-                select * from memory
-                where scope = 'personal' and owner_id = %s
-                  and subject_key = %s and status = 'active'
-                order by updated_at desc limit 1 for update
-                """,
-                (requester, subj),
-            ).fetchone()
-        if prior:
-            new_sha = compute_memory_sha256(clean_title, clean_body)
-            if (prior["body_sha256"] == new_sha or _norm_quote(prior["body"]) == _norm_quote(clean_body)) and (
-                prior["authority"] == authority or prior["authority"] == "directive"
-            ):
-                add_memory_evidence(
-                    conn,
-                    memory_id=prior["memory_id"],
-                    kind="reinforcement",
-                    space_id=space["space_id"],
-                    message_id=eff_source_msg_id,
-                    task_id=task["task_id"],
-                    steer_id=source_steer_id,
-                    speaker_id=requester if verified_msg else None,
-                    quote=matched_verbatim if verified_msg else "",
-                    label_ids=labels,
-                )
-                return {
-                    **dict(prior),
-                    "action": "deduplicated",
-                    "quote_verified": verified_msg is not None,
-                    "distinct_sessions": count_distinct_evidence_sessions(conn, prior["memory_id"]),
-                    "graduation_ready": False,
-                }
-            # M15 & N-M2b: Require fresh verified VERBATIM quote strictly NEWER than prior memory in a clean run,
-            # AND never allow a weaker `data` row to supersede an active `directive` (Decision #3 bypass)!
-            can_supersede = (
-                supersede_existing
-                and can_grant_trusted
-                and body_is_verbatim
-                and verified_msg is not None
-                and verified_msg["created_at"] > prior["created_at"]
-                and (prior["authority"] != "directive" or authority == "directive")
-            )
-            if can_supersede:
-                superseded_id = prior["memory_id"]
-                conn.execute(
-                    "update memory set status = 'superseded', updated_at = now(), updated_by = %s where memory_id = %s",
-                    (requester, superseded_id),
-                )
-                conn.execute("delete from memory_embedding where memory_id = %s", (superseded_id,))
+        if subj:
+            if scope == "session":
+                prior = conn.execute(
+                    """
+                    select * from memory
+                    where scope = 'session' and space_id = %s and owner_id = %s
+                      and subject_key = %s and status = 'active'
+                      and coalesce(thread_root_id, '') = coalesce(%s, '')
+                    order by updated_at desc limit 1 for update
+                    """,
+                    (space["space_id"], requester, subj, task.get("thread_root_id")),
+                ).fetchone()
             else:
-                # Active memory exists for this subject_key without a newer verified verbatim quote of matching authority.
-                return {
-                    **dict(prior),
-                    "action": "kept_existing",
-                    "quote_verified": verified_msg is not None,
-                    "distinct_sessions": count_distinct_evidence_sessions(conn, prior["memory_id"]),
-                    "graduation_ready": False,
-                }
+                prior = conn.execute(
+                    """
+                    select * from memory
+                    where scope = 'personal' and owner_id = %s
+                      and subject_key = %s and status = 'active'
+                    order by updated_at desc limit 1 for update
+                    """,
+                    (requester, subj),
+                ).fetchone()
+            if prior:
+                # R3-M1: Retire expired / pre-epoch (or unreadable session) prior row so the restated memory
+                # inserts cleanly at the current epoch without tripping the active subject_key unique index!
+                if _row_expired_or_stale_epoch(prior) or (scope == "session" and not _row_labels_readable_now(prior)):
+                    _retire_ineligible_row(prior["memory_id"])
+                    prior = None
+            if prior:
+                if not _row_labels_readable_now(prior):
+                    return {
+                        **dict(prior),
+                        "action": "kept_existing",
+                        "quote_verified": verified_msg is not None,
+                        "distinct_sessions": count_distinct_evidence_sessions(conn, prior["memory_id"]),
+                        "graduation_ready": False,
+                    }
+                new_sha = compute_memory_sha256(clean_title, clean_body)
+                same_body = prior["body_sha256"] == new_sha or _norm_quote(prior["body"]) == norm_new_body
+                if (
+                    same_body
+                    and not (prior.get("untrusted") and not mem_untrusted)
+                    and (prior["authority"] == authority or prior["authority"] == "directive")
+                ):
+                    add_memory_evidence(
+                        conn,
+                        memory_id=prior["memory_id"],
+                        kind="reinforcement",
+                        space_id=space["space_id"],
+                        message_id=eff_source_msg_id,
+                        task_id=task["task_id"],
+                        steer_id=source_steer_id,
+                        speaker_id=requester if verified_msg else None,
+                        quote=matched_verbatim if verified_msg else "",
+                        label_ids=labels,
+                    )
+                    return {
+                        **dict(prior),
+                        "action": "deduplicated",
+                        "quote_verified": verified_msg is not None,
+                        "distinct_sessions": count_distinct_evidence_sessions(conn, prior["memory_id"]),
+                        "graduation_ready": False,
+                    }
+                # M15 & N-M2b: Require fresh verified VERBATIM quote strictly NEWER than prior memory in a clean run,
+                # AND never allow a weaker `data` row to supersede an active `directive` (Decision #3 bypass)!
+                replacing_untrusted_squat = (
+                    bool(prior.get("untrusted"))
+                    and not mem_untrusted
+                    and prior["authority"] != "directive"
+                    and verified_msg is not None
+                    and verified_msg["created_at"] >= prior["created_at"]
+                )
+                can_supersede = (
+                    supersede_existing
+                    and can_grant_trusted
+                    and body_is_verbatim
+                    and verified_msg is not None
+                    and (verified_msg["created_at"] > prior["created_at"] or replacing_untrusted_squat)
+                    and (prior["authority"] != "directive" or authority == "directive")
+                )
+                if can_supersede:
+                    superseded_id = prior["memory_id"]
+                    conn.execute(
+                        "update memory set status = 'superseded', updated_at = now(), updated_by = %s where memory_id = %s",
+                        (requester, superseded_id),
+                    )
+                    conn.execute("delete from memory_embedding where memory_id = %s", (superseded_id,))
+                else:
+                    # Active memory exists for this subject_key without a newer verified verbatim quote of matching authority.
+                    return {
+                        **dict(prior),
+                        "action": "kept_existing",
+                        "quote_verified": verified_msg is not None,
+                        "distinct_sessions": count_distinct_evidence_sessions(conn, prior["memory_id"]),
+                        "graduation_ready": False,
+                    }
 
     memory_id = new_id("mem")
     mem_space_id = space["space_id"] if scope == "session" else None
@@ -1849,7 +1970,12 @@ def _copy_source_evidence(conn, source_memory_id: str | None, target_memory_id: 
 
 
 def _redact_snapshot(conn, request_id: str) -> dict[str, Any]:
-    """Erase frozen memory body/keywords/subject/rationale/decision_reason/stage reasons while keeping snapshot_sha256 for audit (M13, N-M2)."""
+    """Erase frozen memory body/keywords/subject/rationale while keeping snapshot_sha256 for audit (M13, N-M2).
+
+    For ``personal``/``session`` sources or ``remove_active`` requests, ALSO blank ``decision_reason`` and
+    every stage's ``reason`` (Decision #4); for ``space``/``division`` publications, preserve the reviewer's
+    decline/cancel reason so the requester can see why their team publication was declined.
+    """
     row = conn.execute(
         """
         update memory_change_request
@@ -1858,11 +1984,17 @@ def _redact_snapshot(conn, request_id: str) -> dict[str, Any]:
             snapshot_keywords = '{}'::text[],
             snapshot_subject_key = '',
             rationale = '',
-            decision_reason = '',
-            stages = coalesce(
-              (select jsonb_agg(elem - 'reason') from jsonb_array_elements(coalesce(stages, '[]'::jsonb)) as elem),
-              '[]'::jsonb
-            ),
+            decision_reason = case
+              when source_scope in ('personal', 'session') or request_kind = 'remove_active' then ''
+              else decision_reason
+            end,
+            stages = case
+              when source_scope in ('personal', 'session') or request_kind = 'remove_active' then coalesce(
+                (select jsonb_agg(elem - 'reason') from jsonb_array_elements(coalesce(stages, '[]'::jsonb)) as elem),
+                '[]'::jsonb
+              )
+              else stages
+            end,
             updated_at = now()
         where request_id = %s
         returning *
