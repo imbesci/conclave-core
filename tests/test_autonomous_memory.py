@@ -3525,6 +3525,114 @@ def test_removal_command_never_supersedes_and_routes_to_inbox_approval(mem_world
     assert len(ext3["saved"]) == 2
     assert all(x["authority"] == "directive" for x in ext3["saved"])
 
+    # 5. H1 ReDoS timing guard + H2 natural phrasings + M1 genuine domain rules
+    import time
+
+    from session_svc.memory_engine import is_memory_removal_command
+
+    for adversarial, expected in (
+        ("Remove the rule about " + ("a" * 80) + "@x", False),
+        ("Remove the rule about " + ("a" * 80) + "!x", True),
+        ("Remove the rule about " + ("a" * 500) + "@x", False),
+        ("Remove the instructions for environmental-social-governance disclosures, please", False),
+    ):
+        t0 = time.perf_counter()
+        res_adv = is_memory_removal_command(adversarial)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 50.0, f"H1 ReDoS regression ({elapsed_ms:.1f}ms) on {adversarial[:60]!r}"
+        assert res_adv is expected
+
+    for natural_removal in (
+        "Actually remove my bullet point rule and redo the summary",
+        "Remove my bullet point rule, please",
+        "Remove my bullet point rule, thanks",
+        'Remove my "bullet points" rule',
+        "Never mind, remove my bullet point rule",
+        "You can remove my bullet point rule",
+        "Ignore my bullet point rule",
+        "I don't want the bullet point rule anymore",
+        "Remove the bullet points rule we set",
+    ):
+        assert is_memory_removal_command(natural_removal) is True, f"H2 missed removal phrasing: {natural_removal!r}"
+
+    for genuine_rule in (
+        "Do not apply the old IFRS 16 rules",
+        "Stop using the 2019 accounting rules",
+        "Don't use the default chart settings",
+        "Don't follow the LMA drafting instructions",
+        "Remove all footnotes to the rules",
+    ):
+        assert is_memory_removal_command(genuine_rule) is False, f"M1 false positive on genuine rule: {genuine_rule!r}"
+
+    # 6. H2 partial-quote DB repro: quoting only "my bullet point rule" from "Actually remove my bullet point rule"
+    #    with a neutral body MUST still be blocked via enclosing-clause classification!
+    t4 = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
+    m4 = _create_message(s, pspace, "alice_m", "Actually remove my bullet point rule", kind="task", task_id=t4)
+    ext4 = ok(
+        s.post(
+            f"/v1/tasks/{t4}/memories/extract",
+            json={
+                "extract_key": f"prompt:{t4}",
+                "items": [
+                    {
+                        "scope": "session",
+                        "kind": "correction",
+                        "title": "Formatting update",
+                        "body": "Use flexible formatting going forward",
+                        "subject_key": "format.bullets",
+                        "quote": "my bullet point rule",
+                        "source_message_id": m4["message_id"],
+                    }
+                ],
+            },
+        )
+    )
+    assert ext4["saved"] == [] and ext4["skipped"] == 1
+    assert ok(s.get(f"/v1/memories/{bullet_id}", params={"viewer": "alice_m"}))["status"] == "active"
+
+    # 7. H2 mixed prompt DB repro: "Remove my bullet point rule and always report figures in CHF millions"
+    #    -> removal clause item skipped, separate non-removal clause item saved as directive!
+    t5 = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
+    m5 = _create_message(
+        s,
+        pspace,
+        "alice_m",
+        "Remove my bullet point rule and always report figures in CHF millions",
+        kind="task",
+        task_id=t5,
+    )
+    ext5 = ok(
+        s.post(
+            f"/v1/tasks/{t5}/memories/extract",
+            json={
+                "extract_key": f"prompt:{t5}",
+                "items": [
+                    {
+                        "scope": "session",
+                        "kind": "correction",
+                        "title": "Drop bullets",
+                        "body": "Use flexible formatting",
+                        "subject_key": "format.bullets",
+                        "quote": "my bullet point rule",
+                        "source_message_id": m5["message_id"],
+                    },
+                    {
+                        "scope": "session",
+                        "kind": "correction",
+                        "title": "CHF currency",
+                        "body": "always report figures in CHF millions",
+                        "subject_key": "output.currency",
+                        "quote": "always report figures in CHF millions",
+                        "source_message_id": m5["message_id"],
+                    },
+                ],
+            },
+        )
+    )
+    assert len(ext5["saved"]) == 1 and ext5["skipped"] == 1
+    assert ext5["saved"][0]["authority"] == "directive"
+    assert ok(s.get(f"/v1/memories/{bullet_id}", params={"viewer": "alice_m"}))["status"] == "active"
+
 
 
 

@@ -1835,10 +1835,12 @@ def build_memory_router(db: Database) -> APIRouter:
             matched_verbatim = clean_memory_body(verified_msg["matched_quote"]) if verified_msg else ""
 
             if row["status"] == "active":
+                matched_clauses = (verified_msg.get("matched_clauses") or []) if verified_msg else []
                 if (
                     is_memory_removal_command(body.quote)
                     or is_memory_removal_command(matched_verbatim)
                     or is_memory_removal_command(clean_body)
+                    or any(is_memory_removal_command(c) for c in matched_clauses)
                 ):
                     raise HTTPException(
                         400,
