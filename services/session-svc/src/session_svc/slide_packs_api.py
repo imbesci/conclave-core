@@ -6,16 +6,19 @@ and accessibility-labeled corporate icons), and set a default pack globally or f
 
 Security & IFC invariants:
 * Every stored asset URI (`template_uri`, `logo_*_uri`, `fonts[*].uri`) is validated to lie strictly inside
-  `CONCLAVE_ARTIFACT_BASE` (`file://` or `s3://`).
+  `CONCLAVE_ARTIFACT_BASE` (`file://` with empty netloc, or `s3://` matching bucket/prefix).
 * Labels (`label_ids`) are derived strictly server-side from scope (`division` admission groups, `group` id, or
   `space` upload labels); callers never supply labels.
 * Visibility enforces strict Scope x Room zero-leakage (matching `calculator_library.visible_library_for_task`):
   - `global`: visible everywhere when enabled.
-  - `division`: visible to division members/managers; in private rooms ONLY when ALL active non-service members hold
-    barrier-valid access to that division.
+  - `division`: visible to barrier-valid division members; in private rooms ONLY when ALL active non-service members
+    hold barrier-valid access to that division.
   - `group`: visible to group members; in division/private rooms ONLY when ALL active non-service members belong to
     that group (and within division groups for division spaces).
   - `space`: visible only in that space, respecting private-room `joined_epoch` (`created_epoch >= min_ep`).
+* `GET /v1/tasks/{task_id}/slide-packs?for_prompt=true` omits non-public-label packs (matching `skills.py`) so
+  labelled metadata never enters the model system prompt unlogged; `office_slide_packs` (`for_prompt=false`) and
+  `office_create` (`/resolve`) return/apply labelled packs with full IFC read-log & taint tracking.
 * Every mutation records transaction-local `conclave.actor` for the `trg_audit_slide_pack` WORM trigger.
 """
 
@@ -30,21 +33,27 @@ from urllib.parse import urlparse
 
 from conclave_db import Database
 from conclave_labels import Label, label_set_readable
-from conclave_policy import authorize_join, groups_of, intern_label, meets_admission, viewer_permitted
+from conclave_policy import (
+    authorize_join,
+    barriers_of,
+    groups_of,
+    intern_label,
+    meets_admission,
+    space_member_barriers,
+    viewer_permitted,
+)
 from conclave_service import EdgeOrCoreCaller, new_id, require_caller_roles
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .compliance import expire_wall_crossings, has_active_wall_crossing
 from .config_api import check_tool_policy_allowed
+from .config_common import barrier_conflicts
 from .permissions import can, permission_scopes, require_permission
 from .room_files import active_task
-from .uploads import _division_upload_labels
+from .uploads import _division_upload_labels, _room_file_min_epoch
 from .viewer_access import require_active_principal, room_scope
 
-AgentsOrCoreCaller = require_caller_roles(
-    "agents:conclave-agents-worker", "agents:conclave-agents-api", "core:conclave-core"
-)
 SandboxOrAgentsOrCoreCaller = require_caller_roles(
     "sandbox:conclave-sandbox-mcp",
     "agents:conclave-agents-worker",
@@ -57,8 +66,9 @@ _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _WS_RUN_RE = re.compile(r"[\r\n\t]+")
 
-MAX_TEMPLATE_BYTES = 10_000_000
-MAX_FONT_BYTES = 5_000_000
+# Aligned with sandbox-mcp's MAX_PPTX_AUX_ASSETS_BYTES (9.5 MB) so uploaded packs always fit runtime budget (H4).
+MAX_TEMPLATE_BYTES = 9_500_000
+MAX_FONT_BYTES = 4_000_000
 MAX_FONTS_PER_PACK = 4
 MAX_PACKS_IN_CONTEXT = 20
 MAX_CATALOG_JSON_BYTES = 250_000
@@ -77,11 +87,20 @@ def _clean_line(val: str | None, max_len: int) -> str:
     return s[:max_len]
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return default
+
+
 def _validate_slug(raw: str) -> str:
     slug = (raw or "").strip().lower()
     if not _SLUG_RE.fullmatch(slug):
         raise HTTPException(400, "slug must be 2-48 lowercase letters, digits, or hyphens (starting with a letter/digit)")
-    if slug in ("none", "default", "null"):
+    if slug in ("none", "default", "null", "off", "false"):
         raise HTTPException(400, f"slug {slug!r} is reserved")
     return slug
 
@@ -91,7 +110,7 @@ def _validate_sha256(raw: str | None, field: str, *, required: bool = False) -> 
         if required:
             raise HTTPException(400, f"{field} must be a 64-character hex sha256")
         return None
-    val = str(raw).strip().lower()
+    val = str(raw).strip().lower().removeprefix("sha256:")
     if not _SHA256_RE.fullmatch(val):
         raise HTTPException(400, f"{field} must be a 64-character hex sha256")
     return val
@@ -108,6 +127,8 @@ def _validate_storage_uri(uri: str | None, field: str, *, required: bool = False
     parsed = urlparse(u)
     base = urlparse(os.environ.get("CONCLAVE_ARTIFACT_BASE", "file:///tmp/conclave-artifacts").rstrip("/"))
     if parsed.scheme == base.scheme == "file":
+        if parsed.netloc not in ("", base.netloc):
+            raise HTTPException(400, f"{field} must reside inside Conclave artifact storage")
         try:
             resolved = Path(parsed.path).resolve()
             base_resolved = Path(base.path).resolve()
@@ -171,7 +192,11 @@ def _require_active_human(conn, principal_id: str) -> dict:
 
 
 def _member_divisions(conn, viewer: str, person: dict | None = None) -> set[str]:
-    """Divisions a principal holds barrier-valid membership or admission to (pure membership, no admin bypass)."""
+    """Divisions a principal holds barrier-valid membership or admission to (pure membership, no admin bypass).
+
+    Mirrors `calculator_library.viewer_divisions` barrier evaluation using `barriers_of`,
+    `space_member_barriers`, `barrier_conflicts`, and `authorize_join(...).allowed` (C3).
+    """
     expire_wall_crossings(conn, principal_id=viewer)
     if person is None:
         person = conn.execute("select * from principal where principal_id = %s", (viewer,)).fetchone()
@@ -188,22 +213,40 @@ def _member_divisions(conn, viewer: str, person: dict | None = None) -> set[str]
         (viewer,),
     ).fetchall():
         divs.add(r["division_id"])
+
     g = groups_of(conn, viewer)
-    for sp in conn.execute("select * from space where kind = 'division' and division_id is not null").fetchall():
+    conflicts = barrier_conflicts(conn)
+    person_b = {**dict(person), "barriers": barriers_of(conn, viewer)}
+    div_spaces = conn.execute(
+        "select * from space where kind = 'division' and division_id is not null"
+    ).fetchall()
+    spaces_by_div: dict[str, list[dict[str, Any]]] = {}
+    for sp in div_spaces:
+        spaces_by_div.setdefault(sp["division_id"], []).append(dict(sp))
+
+    def _barrier_ok(sp: dict[str, Any], qualifies: bool) -> bool:
+        barriers = space_member_barriers(conn, sp["space_id"])
+        crossed = has_active_wall_crossing(conn, viewer, sp["space_id"])
+        return authorize_join(
+            person_b, sp, barriers, qualifies, has_wall_crossing=crossed, conflict_pairs=conflicts
+        ).allowed
+
+    for d in conn.execute("select division_id, group_ids from division").fetchall():
+        did = d["division_id"]
+        if did in divs:
+            continue
+        if set(d["group_ids"] or []) & g:
+            cand_spaces = spaces_by_div.get(did) or []
+            if not cand_spaces or any(_barrier_ok(sp, True) for sp in cand_spaces):
+                divs.add(did)
+
+    for sp in div_spaces:
         if sp["division_id"] in divs:
             continue
-        if not meets_admission(g, sp["admission"] or []):
+        qualifies = meets_admission(g, sp["admission"] or [])
+        if not qualifies:
             continue
-        barriers = [
-            r["barrier"]
-            for r in conn.execute(
-                "select p.barrier from space_member m join principal p using (principal_id) where m.space_id = %s",
-                (sp["space_id"],),
-            ).fetchall()
-            if r["barrier"]
-        ]
-        crossed = has_active_wall_crossing(conn, viewer, sp["space_id"])
-        if authorize_join(person.get("barrier"), barriers, crossed):
+        if _barrier_ok(dict(sp), qualifies):
             divs.add(sp["division_id"])
     return divs
 
@@ -239,20 +282,21 @@ def _can_manage_scope(
     group_id: str | None = None,
     space_id: str | None = None,
 ) -> bool:
+    """Authorization matching `calculator_library.can_manage_calculator` (M1, M2):
+    - `global` & `group`: firm-wide `slide_packs.manage` (prevents division admin overriding shared group across divisions).
+    - `division`: `slide_packs.manage` for that division (or firm-wide).
+    - `space`:
+      * `personal`: the personal space's owner (only member).
+      * `division`: `slide_packs.manage` for that space's division.
+      * `private`: firm-wide `slide_packs.manage` AND active membership in the private room (zero-god-mode + prevents
+        arbitrary room members from hijacking other members' decks).
+    """
     if scope == "global":
         return can(conn, actor, "slide_packs.manage")
     if scope == "division":
         return bool(division_id) and can(conn, actor, "slide_packs.manage", division_id)
     if scope == "group":
-        if can(conn, actor, "slide_packs.manage"):
-            return True
-        if not group_id:
-            return False
-        # Division admins who manage a division that owns this group may manage group-scoped packs for it.
-        divs = conn.execute(
-            "select division_id from division where %s = any(group_ids)", (group_id,)
-        ).fetchall()
-        return any(can(conn, actor, "slide_packs.manage", d["division_id"]) for d in divs)
+        return bool(group_id) and can(conn, actor, "slide_packs.manage")
     if scope == "space":
         if not space_id:
             return False
@@ -261,13 +305,57 @@ def _can_manage_scope(
             return False
         if sp["kind"] == "division":
             return bool(sp.get("division_id")) and can(conn, actor, "slide_packs.manage", sp["division_id"])
-        # Personal or private room: active member with room_scope access may manage space-level packs.
         mem = conn.execute(
             "select 1 from space_member where space_id = %s and principal_id = %s",
             (space_id, actor),
         ).fetchone()
-        return mem is not None
+        if mem is None:
+            return False
+        if sp["kind"] == "personal":
+            return True
+        # Private room: require slide_packs.manage (firm-wide) in addition to room membership (M2)
+        return can(conn, actor, "slide_packs.manage")
     return False
+
+
+def _visible_pack_for_viewer(
+    conn,
+    pack_id: str,
+    viewer: str,
+    person: dict[str, Any],
+    *,
+    for_update: bool = False,
+) -> dict[str, Any]:
+    """Fetch a non-archived pack only if visible to `viewer` under scope, private-room epoch, and label rules (H2).
+
+    Missing and invisible packs both raise 404 to prevent existence oracles.
+    """
+    lock = " for update" if for_update else ""
+    row = conn.execute(
+        f"select * from slide_pack where pack_id = %s and archived_at is null{lock}",
+        (pack_id,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "slide pack not found")
+    rd = dict(row)
+    sc = rd["scope"]
+    if sc == "division":
+        if rd["division_id"] not in _viewer_divisions(conn, viewer, person):
+            raise HTTPException(404, "slide pack not found")
+    elif sc == "group":
+        if rd["group_id"] not in set(groups_of(conn, viewer)) and not can(conn, viewer, "slide_packs.manage"):
+            raise HTTPException(404, "slide pack not found")
+    elif sc == "space":
+        mems = _viewer_space_memberships(conn, viewer)
+        info = mems.get(rd["space_id"])
+        if not info:
+            raise HTTPException(404, "slide pack not found")
+        sp_kind, joined_ep = info
+        if sp_kind == "private" and int(rd.get("created_epoch") or 0) < joined_ep:
+            raise HTTPException(404, "slide pack not found")
+    if rd.get("label_ids") and not label_set_readable(rd["label_ids"], viewer_permitted(conn, viewer)):
+        raise HTTPException(404, "slide pack not found")
+    return rd
 
 
 def _derive_pack_labels(
@@ -367,19 +455,21 @@ def _catalog_stats(catalog: dict[str, Any]) -> dict[str, Any]:
         if isinstance(ic, dict) and (ic.get("label") or ic.get("id"))
     ]
     theme = catalog.get("theme") if isinstance(catalog.get("theme"), dict) else {}
+    h_font = _clean_line(theme.get("heading_font") or theme.get("major_font"), 64)
+    b_font = _clean_line(theme.get("body_font") or theme.get("minor_font"), 64)
     return {
-        "layout_count": int(catalog.get("layout_count") or len(layouts)),
-        "sample_slide_count": int(catalog.get("sample_slide_count") or len(samples)),
-        "icon_count": int(catalog.get("icon_count") or len(icons)),
+        "layout_count": _safe_int(catalog.get("layout_count"), len(layouts)),
+        "sample_slide_count": _safe_int(catalog.get("sample_slide_count"), len(samples)),
+        "icon_count": _safe_int(catalog.get("icon_count"), len(icons)),
         "icon_categories": icon_cats,
         "sample_icon_labels": sample_icon_labels,
-        "styling_mode": str(catalog.get("styling_mode") or "theme_layouts"),
+        "styling_mode": _clean_line(catalog.get("styling_mode"), 32) or "theme_master",
         "slide_size": catalog.get("slide_size") if isinstance(catalog.get("slide_size"), dict) else {},
         "theme_summary": {
-            "heading_font": str(theme.get("heading_font") or ""),
-            "body_font": str(theme.get("body_font") or ""),
+            "heading_font": h_font,
+            "body_font": b_font,
             "colors": {
-                k: str(v)
+                k: _clean_line(str(v), 12)
                 for k, v in (theme.get("colors") or {}).items()
                 if k in ("dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3", "accent4")
             }
@@ -387,6 +477,19 @@ def _catalog_stats(catalog: dict[str, Any]) -> dict[str, Any]:
             else {},
         },
     }
+
+
+def _pack_all_uris(row: dict[str, Any]) -> list[str]:
+    uris: list[str] = []
+    for col in ("template_uri", "logo_light_uri", "logo_dark_uri"):
+        u = row.get(col)
+        if u:
+            uris.append(str(u))
+    fonts = row["fonts"] if isinstance(row.get("fonts"), list) else json.loads(row.get("fonts") or "[]")
+    for f in fonts:
+        if isinstance(f, dict) and f.get("uri"):
+            uris.append(str(f["uri"]))
+    return list(dict.fromkeys(uris))
 
 
 def _visible_packs_for_task(
@@ -428,8 +531,6 @@ def _visible_packs_for_task(
                 grp_sets = [set(groups_of(conn, mid)) for mid in member_ids]
                 allowed_groups = div_groups & (set.intersection(*grp_sets) if grp_sets else set())
     else:
-        # Private room: strict intersection across ALL active non-service members so a division/group-restricted
-        # slide pack never leaks into a room that includes an outsider.
         members = conn.execute(
             """
             select sm.principal_id
@@ -533,6 +634,16 @@ def _clear_scope_defaults(
         )
 
 
+def _unique_conflict_detail(exc: Exception, slug: str | None = None) -> str:
+    diag = getattr(exc, "diag", None)
+    cname = (getattr(diag, "constraint_name", "") or str(exc)).lower()
+    if "default_uq" in cname:
+        return "another slide pack was set as default concurrently; please retry"
+    if slug:
+        return f"a slide pack with slug {slug!r} already exists in this scope"
+    return "a slide pack with that slug already exists in this scope"
+
+
 def _serialize_pack_core(
     row: dict[str, Any],
     *,
@@ -540,6 +651,7 @@ def _serialize_pack_core(
     include_catalog: bool = False,
     include_uris: bool = False,
     effective_default_id: str | None = None,
+    epoch_restricted: bool = False,
 ) -> dict[str, Any]:
     cat = row["catalog"] if isinstance(row.get("catalog"), dict) else json.loads(row.get("catalog") or "{}")
     fonts = row["fonts"] if isinstance(row.get("fonts"), list) else json.loads(row.get("fonts") or "[]")
@@ -558,6 +670,7 @@ def _serialize_pack_core(
         "tags": list(row.get("tags") or []),
         "is_default": bool(row.get("is_default")),
         "is_effective_default": bool(effective_default_id and row["pack_id"] == effective_default_id),
+        **({"epoch_restricted": True} if epoch_restricted else {}),
         "enabled": bool(row.get("enabled", True)),
         "label_ids": list(row.get("label_ids") or []),
         "template_filename": row["template_filename"],
@@ -601,6 +714,7 @@ def _serialize_pack(
     include_catalog: bool = False,
     include_uris: bool = False,
     effective_default_id: str | None = None,
+    epoch_restricted: bool = False,
 ) -> dict[str, Any]:
     out = _serialize_pack_core(
         row,
@@ -608,6 +722,7 @@ def _serialize_pack(
         include_catalog=include_catalog,
         include_uris=include_uris,
         effective_default_id=effective_default_id,
+        epoch_restricted=epoch_restricted,
     )
     if viewer is not None:
         out["can_edit"] = _can_manage_scope(
@@ -627,7 +742,7 @@ def _serialize_pack(
 class FontAssetIn(BaseModel):
     uri: str = Field(min_length=1, max_length=1024)
     filename: str = Field(min_length=1, max_length=140)
-    sha256: str = Field(min_length=64, max_length=64)
+    sha256: str = Field(min_length=64, max_length=71)
     size_bytes: int = Field(gt=0, le=MAX_FONT_BYTES)
 
 
@@ -646,14 +761,14 @@ class SlidePackCreateIn(BaseModel):
     enabled: bool = True
     template_uri: str = Field(min_length=1, max_length=1024)
     template_filename: str = Field(min_length=1, max_length=200)
-    template_sha256: str = Field(min_length=64, max_length=64)
+    template_sha256: str = Field(min_length=64, max_length=71)
     template_size_bytes: int = Field(gt=0, le=MAX_TEMPLATE_BYTES)
     logo_light_uri: str | None = Field(default=None, max_length=1024)
     logo_light_filename: str | None = Field(default=None, max_length=200)
-    logo_light_sha256: str | None = Field(default=None, max_length=64)
+    logo_light_sha256: str | None = Field(default=None, max_length=71)
     logo_dark_uri: str | None = Field(default=None, max_length=1024)
     logo_dark_filename: str | None = Field(default=None, max_length=200)
-    logo_dark_sha256: str | None = Field(default=None, max_length=64)
+    logo_dark_sha256: str | None = Field(default=None, max_length=71)
     logo_position: LogoPosKind = "top_right"
     logo_width_in: float | None = Field(default=None, ge=0.4, le=4.0)
     brand_name: str = Field(default="", max_length=80)
@@ -676,19 +791,18 @@ class SlidePackPatchIn(BaseModel):
     clear_logo_width: bool = False
     brand_name: str | None = Field(default=None, max_length=80)
     footer_text: str | None = Field(default=None, max_length=140)
-    # Optional file replacements (bump version when changed)
     template_uri: str | None = Field(default=None, max_length=1024)
     template_filename: str | None = Field(default=None, max_length=200)
-    template_sha256: str | None = Field(default=None, max_length=64)
+    template_sha256: str | None = Field(default=None, max_length=71)
     template_size_bytes: int | None = Field(default=None, gt=0, le=MAX_TEMPLATE_BYTES)
     catalog: dict[str, Any] | None = None
     logo_light_uri: str | None = Field(default=None, max_length=1024)
     logo_light_filename: str | None = Field(default=None, max_length=200)
-    logo_light_sha256: str | None = Field(default=None, max_length=64)
+    logo_light_sha256: str | None = Field(default=None, max_length=71)
     clear_logo_light: bool = False
     logo_dark_uri: str | None = Field(default=None, max_length=1024)
     logo_dark_filename: str | None = Field(default=None, max_length=200)
-    logo_dark_sha256: str | None = Field(default=None, max_length=64)
+    logo_dark_sha256: str | None = Field(default=None, max_length=71)
     clear_logo_dark: bool = False
     fonts: list[FontAssetIn] | None = Field(default=None, max_length=MAX_FONTS_PER_PACK)
 
@@ -698,6 +812,86 @@ class SlidePackPatchIn(BaseModel):
 
 def build_slide_packs_router(db: Database) -> APIRouter:
     router = APIRouter()
+
+    # ------------------------------------------------------------ Pre-upload authorization check (M10)
+
+    @router.get("/v1/slide-packs/authorize")
+    def authorize_slide_pack_write(
+        actor: str,
+        pack_id: str | None = None,
+        scope: ScopeKind | None = None,
+        division_id: str | None = None,
+        group_id: str | None = None,
+        space_id: str | None = None,
+        _=EdgeOrCoreCaller,
+    ) -> dict[str, Any]:
+        """Lightweight pre-upload permission check so edge rejects unauthorized uploads before storing or indexing."""
+        with db.tx() as conn:
+            person = _require_active_human(conn, actor)
+            if pack_id:
+                rd = _visible_pack_for_viewer(conn, pack_id, actor, person)
+                if not _can_manage_scope(
+                    conn,
+                    actor,
+                    rd["scope"],
+                    division_id=rd.get("division_id"),
+                    group_id=rd.get("group_id"),
+                    space_id=rd.get("space_id"),
+                ):
+                    raise HTTPException(403, "you do not have permission to edit this slide pack")
+                return {"allowed": True, "pack_id": pack_id}
+
+            if scope is not None:
+                target_space: dict[str, Any] | None = None
+                div_id = division_id if scope == "division" else None
+                grp_id = group_id if scope == "group" else None
+                sp_id = space_id if scope == "space" else None
+                if scope == "division":
+                    if not div_id:
+                        raise HTTPException(400, "division_id is required for division scope")
+                    if not conn.execute("select 1 from division where division_id = %s", (div_id,)).fetchone():
+                        raise HTTPException(404, "division not found")
+                elif scope == "group":
+                    if not grp_id:
+                        raise HTTPException(400, "group_id is required for group scope")
+                    if not conn.execute("select 1 from acg_group where group_id = %s", (grp_id,)).fetchone():
+                        raise HTTPException(404, "group not found")
+                elif scope == "space":
+                    if not sp_id:
+                        raise HTTPException(400, "space_id is required for space scope")
+                    target_space, _, _ = room_scope(conn, sp_id, actor)
+                if not _can_manage_scope(
+                    conn,
+                    actor,
+                    scope,
+                    division_id=div_id,
+                    group_id=grp_id,
+                    space_id=sp_id,
+                ):
+                    raise HTTPException(403, "you do not have permission to create slide packs in this scope")
+                labels = _derive_pack_labels(
+                    conn, scope, division_id=div_id, group_id=grp_id, space=target_space
+                )
+                if labels and not label_set_readable(labels, viewer_permitted(conn, actor)):
+                    raise HTTPException(403, "you do not hold label access required for this scope")
+                return {"allowed": True}
+
+            # Generic create pre-check (when multipart scope hasn't been parsed yet): must hold slide_packs.manage
+            # anywhere OR own an active personal space.
+            if permission_scopes(conn, actor, "slide_packs.manage"):
+                return {"allowed": True}
+            has_personal = conn.execute(
+                """
+                select 1 from space_member sm
+                join space s on s.space_id = sm.space_id
+                where sm.principal_id = %s and s.kind = 'personal' and s.archived_at is null
+                limit 1
+                """,
+                (actor,),
+            ).fetchone()
+            if has_personal:
+                return {"allowed": True}
+            raise HTTPException(403, "you do not have permission to manage slide packs")
 
     # ------------------------------------------------------------ Human / Admin CRUD
 
@@ -718,10 +912,10 @@ def build_slide_packs_router(db: Database) -> APIRouter:
             manage_scopes = permission_scopes(conn, viewer, "slide_packs.manage")
             can_manage_global = "*" in manage_scopes
 
-            # If querying for a specific space, validate room_scope first and mirror task-time Scope x Room rules.
             target_space: dict[str, Any] | None = None
             target_allowed_divs: set[str] | None = None
             target_allowed_groups: set[str] | None = None
+            target_min_ep: int | None = None
             if space_id:
                 target_space, _, _ = room_scope(conn, space_id, viewer)
                 if target_space["kind"] == "division":
@@ -738,13 +932,14 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                     common_g = set.intersection(*(set(groups_of(conn, mid)) for mid in mids)) if mids else set()
                     target_allowed_groups = div_groups & common_g
                 elif target_space["kind"] == "private":
+                    target_min_ep = _room_file_min_epoch(conn, target_space)
                     mems = conn.execute(
                         "select sm.principal_id from space_member sm join principal p on p.principal_id = sm.principal_id "
                         "where sm.space_id = %s and p.active and not p.is_service",
                         (target_space["space_id"],),
                     ).fetchall()
                     mids = [m["principal_id"] for m in mems] or [viewer]
-                    target_allowed_divs = set.intersection(*(_viewer_divisions(conn, mid) for mid in mids)) if mids else set()
+                    target_allowed_divs = set.intersection(*(_member_divisions(conn, mid) for mid in mids)) if mids else set()
                     target_allowed_groups = set.intersection(*(set(groups_of(conn, mid)) for mid in mids)) if mids else set()
 
             rows = conn.execute(
@@ -775,6 +970,7 @@ def build_slide_packs_router(db: Database) -> APIRouter:
 
             v_permitted = viewer_permitted(conn, viewer)
             filtered: list[dict[str, Any]] = []
+            epoch_restricted_ids: set[str] = set()
             needle = (q or "").strip().casefold()
             for r in rows:
                 rd = dict(r)
@@ -785,6 +981,14 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                     sp_kind, joined_ep = info
                     if sp_kind == "private" and int(rd.get("created_epoch") or 0) < joined_ep:
                         continue
+                    if (
+                        target_space is not None
+                        and target_space["kind"] == "private"
+                        and target_min_ep is not None
+                        and rd["space_id"] == target_space["space_id"]
+                        and int(rd.get("created_epoch") or 0) < target_min_ep
+                    ):
+                        epoch_restricted_ids.add(rd["pack_id"])
                 if rd.get("label_ids") and not label_set_readable(rd["label_ids"], v_permitted):
                     continue
                 if scope and scope != "all" and rd["scope"] != scope:
@@ -803,53 +1007,50 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                 filtered.append(rd)
 
             maps = _batch_scope_labels(conn, filtered)
-            eff_def = _effective_default_pack_id(filtered) if target_space is not None else None
+            # M3: Exclude epoch-restricted private-room packs when computing effective default so UI matches task resolution!
+            eff_candidates = [p for p in filtered if p["pack_id"] not in epoch_restricted_ids]
+            eff_def = _effective_default_pack_id(eff_candidates) if target_space is not None else None
             items = [
-                _serialize_pack(conn, rd, maps=maps, viewer=viewer, include_catalog=False, effective_default_id=eff_def)
+                _serialize_pack(
+                    conn,
+                    rd,
+                    maps=maps,
+                    viewer=viewer,
+                    include_catalog=False,
+                    effective_default_id=eff_def,
+                    epoch_restricted=(rd["pack_id"] in epoch_restricted_ids),
+                )
                 for rd in filtered
             ]
 
-            # Manageable target metadata for the Admin / Space UI.
+            # Manageable target metadata for Admin UI (filtered to scopes whose labels the viewer holds!)
             if can_manage_global:
-                divisions = [
-                    dict(d)
-                    for d in conn.execute("select division_id, display_name as name from division order by display_name").fetchall()
-                ]
-                groups = [
-                    dict(g)
-                    for g in conn.execute("select group_id, display_name from acg_group order by display_name").fetchall()
-                ]
+                raw_divs = conn.execute("select division_id, display_name as name, group_ids from division order by display_name").fetchall()
+                raw_grps = conn.execute("select group_id, display_name from acg_group order by display_name").fetchall()
             else:
                 managed_divs = sorted(d for d in manage_scopes if d != "*")
-                divisions = (
-                    [
-                        dict(d)
-                        for d in conn.execute(
-                            "select division_id, display_name as name from division where division_id = any(%s::text[]) order by display_name",
-                            (managed_divs,),
-                        ).fetchall()
-                    ]
+                raw_divs = (
+                    conn.execute(
+                        "select division_id, display_name as name, group_ids from division where division_id = any(%s::text[]) order by display_name",
+                        (managed_divs,),
+                    ).fetchall()
                     if managed_divs
                     else []
                 )
-                groups = (
-                    [
-                        dict(g)
-                        for g in conn.execute(
-                            """
-                            select distinct ag.group_id, ag.display_name
-                            from division d
-                            cross join lateral unnest(d.group_ids) as gid
-                            join acg_group ag on ag.group_id = gid
-                            where d.division_id = any(%s::text[])
-                            order by ag.display_name
-                            """,
-                            (managed_divs,),
-                        ).fetchall()
-                    ]
-                    if managed_divs
-                    else []
-                )
+                # M1: Group scope requires firm-wide slide_packs.manage
+                raw_grps = []
+
+            divisions: list[dict[str, Any]] = []
+            for d in raw_divs:
+                gids = sorted({str(g) for g in (d.get("group_ids") or []) if g})
+                if not gids or (set(gids) & v_groups):
+                    divisions.append({"division_id": d["division_id"], "name": d["name"]})
+
+            groups = [
+                {"group_id": g["group_id"], "display_name": g["display_name"]}
+                for g in raw_grps
+                if g["group_id"] in v_groups
+            ]
 
             return {
                 "slide_packs": items,
@@ -862,31 +1063,7 @@ def build_slide_packs_router(db: Database) -> APIRouter:
     def get_slide_pack(pack_id: str, viewer: str, include_uris: bool = False, _=EdgeOrCoreCaller) -> dict[str, Any]:
         with db.tx() as conn:
             person = _require_active_human(conn, viewer)
-            row = conn.execute(
-                "select * from slide_pack where pack_id = %s and archived_at is null",
-                (pack_id,),
-            ).fetchone()
-            if not row:
-                raise HTTPException(404, "slide pack not found")
-            rd = dict(row)
-            # Visibility check
-            sc = rd["scope"]
-            if sc == "division":
-                if rd["division_id"] not in _viewer_divisions(conn, viewer, person):
-                    raise HTTPException(404, "slide pack not found")
-            elif sc == "group":
-                if rd["group_id"] not in set(groups_of(conn, viewer)) and not can(conn, viewer, "slide_packs.manage"):
-                    raise HTTPException(404, "slide pack not found")
-            elif sc == "space":
-                mems = _viewer_space_memberships(conn, viewer)
-                info = mems.get(rd["space_id"])
-                if not info:
-                    raise HTTPException(404, "slide pack not found")
-                sp_kind, joined_ep = info
-                if sp_kind == "private" and int(rd.get("created_epoch") or 0) < joined_ep:
-                    raise HTTPException(404, "slide pack not found")
-            if rd.get("label_ids") and not label_set_readable(rd["label_ids"], viewer_permitted(conn, viewer)):
-                raise HTTPException(404, "slide pack not found")
+            rd = _visible_pack_for_viewer(conn, pack_id, viewer, person)
             maps = _batch_scope_labels(conn, [rd])
             return _serialize_pack(
                 conn,
@@ -918,7 +1095,6 @@ def build_slide_packs_router(db: Database) -> APIRouter:
             fonts = _validate_fonts(body.fonts)
             catalog = _validate_catalog(body.catalog)
 
-            # Validate scope target existence & authorization
             target_space: dict[str, Any] | None = None
             div_id = body.division_id if body.scope == "division" else None
             grp_id = body.group_id if body.scope == "group" else None
@@ -938,8 +1114,7 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                     raise HTTPException(400, "group_id is required for group scope")
                 if not conn.execute("select 1 from acg_group where group_id = %s", (grp_id,)).fetchone():
                     raise HTTPException(404, "group not found")
-                if not _can_manage_scope(conn, body.actor, "group", group_id=grp_id):
-                    raise HTTPException(403, "you do not have permission to manage slide packs for this group")
+                require_permission(conn, body.actor, "slide_packs.manage")
             elif body.scope == "space":
                 if not sp_id:
                     raise HTTPException(400, "space_id is required for space scope")
@@ -1021,7 +1196,7 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                 ).fetchone()
             except Exception as exc:
                 if "unique" in str(exc).lower() or getattr(exc, "sqlstate", "") == "23505":
-                    raise HTTPException(409, f"a slide pack with slug {slug!r} already exists in this scope") from exc
+                    raise HTTPException(409, _unique_conflict_detail(exc, slug=slug)) from exc
                 raise
 
             rd = dict(row)
@@ -1031,14 +1206,9 @@ def build_slide_packs_router(db: Database) -> APIRouter:
     @router.patch("/v1/slide-packs/{pack_id}")
     def patch_slide_pack(pack_id: str, body: SlidePackPatchIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
         with db.tx() as conn:
-            _require_active_human(conn, body.actor)
-            row = conn.execute(
-                "select * from slide_pack where pack_id = %s and archived_at is null for update",
-                (pack_id,),
-            ).fetchone()
-            if not row:
-                raise HTTPException(404, "slide pack not found")
-            rd = dict(row)
+            person = _require_active_human(conn, body.actor)
+            # H2: Enforce visibility (scope, private-room joined_epoch, labels) BEFORE manage check (404 if invisible!)
+            rd = _visible_pack_for_viewer(conn, pack_id, body.actor, person, for_update=True)
             if not _can_manage_scope(
                 conn,
                 body.actor,
@@ -1048,9 +1218,8 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                 space_id=rd.get("space_id"),
             ):
                 raise HTTPException(403, "you do not have permission to edit this slide pack")
-            if rd.get("label_ids") and not label_set_readable(rd["label_ids"], viewer_permitted(conn, body.actor)):
-                raise HTTPException(403, "you do not hold label access for this slide pack")
 
+            old_uris = set(_pack_all_uris(rd))
             updates: dict[str, Any] = {"updated_by": body.actor}
             bump_version = False
 
@@ -1078,7 +1247,6 @@ def build_slide_packs_router(db: Database) -> APIRouter:
             if body.footer_text is not None:
                 updates["footer_text"] = _clean_line(body.footer_text, 140)
 
-            # Optional template replacement
             if body.template_uri is not None:
                 tpl_uri = _validate_storage_uri(body.template_uri, "template_uri", required=True)
                 tpl_sha = _validate_sha256(body.template_sha256, "template_sha256", required=True)
@@ -1134,6 +1302,16 @@ def build_slide_packs_router(db: Database) -> APIRouter:
             if bump_version:
                 updates["version"] = int(rd.get("version") or 1) + 1
 
+            # M3: When a manager replaces the template or explicitly re-confirms default on a private-room pack,
+            # advance created_epoch to the room's current_epoch so newly joined members & tasks inherit it cleanly.
+            if rd["scope"] == "space" and rd.get("space_id") and (body.template_uri is not None or body.is_default is True):
+                sp_row = conn.execute(
+                    "select kind, current_epoch from space where space_id = %s",
+                    (rd["space_id"],),
+                ).fetchone()
+                if sp_row and sp_row["kind"] == "private":
+                    updates["created_epoch"] = int(sp_row["current_epoch"] or 0)
+
             conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))
             if new_default:
                 _clear_scope_defaults(
@@ -1161,24 +1339,24 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                 ).fetchone()
             except Exception as exc:
                 if "unique" in str(exc).lower() or getattr(exc, "sqlstate", "") == "23505":
-                    raise HTTPException(409, "a slide pack with that slug already exists in this scope") from exc
+                    raise HTTPException(409, _unique_conflict_detail(exc, slug=updates.get("slug"))) from exc
                 raise
 
             urd = dict(updated)
+            new_uris = set(_pack_all_uris(urd))
+            replaced_uris = sorted(old_uris - new_uris)
             maps = _batch_scope_labels(conn, [urd])
-            return _serialize_pack(conn, urd, maps=maps, viewer=body.actor, include_catalog=True)
+            res = _serialize_pack(conn, urd, maps=maps, viewer=body.actor, include_catalog=True)
+            if replaced_uris:
+                res["replaced_uris"] = replaced_uris
+            return res
 
     @router.delete("/v1/slide-packs/{pack_id}")
     def archive_slide_pack(pack_id: str, actor: str, _=EdgeOrCoreCaller) -> dict[str, Any]:
         with db.tx() as conn:
-            _require_active_human(conn, actor)
-            row = conn.execute(
-                "select * from slide_pack where pack_id = %s and archived_at is null for update",
-                (pack_id,),
-            ).fetchone()
-            if not row:
-                raise HTTPException(404, "slide pack not found")
-            rd = dict(row)
+            person = _require_active_human(conn, actor)
+            # H2: Enforce visibility (scope, private-room joined_epoch, labels) BEFORE manage check (404 if invisible!)
+            rd = _visible_pack_for_viewer(conn, pack_id, actor, person, for_update=True)
             if not _can_manage_scope(
                 conn,
                 actor,
@@ -1188,6 +1366,7 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                 space_id=rd.get("space_id"),
             ):
                 raise HTTPException(403, "you do not have permission to archive this slide pack")
+            archived_uris = _pack_all_uris(rd)
             conn.execute("select set_config('conclave.actor', %s, true)", (actor,))
             conn.execute(
                 """
@@ -1197,22 +1376,42 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                 """,
                 (actor, pack_id),
             )
-            return {"archived": True, "pack_id": pack_id}
+            return {"archived": True, "pack_id": pack_id, "archived_uris": archived_uris}
 
     # ------------------------------------------------------------ Agent & Sandbox Discovery
 
     @router.get("/v1/tasks/{task_id}/slide-packs")
-    def list_task_slide_packs(task_id: str, _=SandboxOrAgentsOrCoreCaller) -> list[dict[str, Any]]:
-        """Compact catalog of visible, permitted corporate slide packs for an active task."""
+    def list_task_slide_packs(
+        task_id: str,
+        for_prompt: bool = False,
+        _=SandboxOrAgentsOrCoreCaller,
+    ) -> list[dict[str, Any]]:
+        """Compact catalog of visible, permitted corporate slide packs for an active task.
+
+        When `for_prompt=True` (harness system prompt injection), only packs with public/unrestricted labels
+        are returned (matching `skills.py`), so labelled metadata never enters the model context unlogged (H3).
+        """
         with db.tx() as conn:
             task, space, min_ep, permitted = active_task(conn, task_id)
-            if check_tool_policy_allowed(conn, task, space, "sandbox.office_create") is not None:
+            if all(
+                check_tool_policy_allowed(conn, task, space, tname) is not None
+                for tname in ("sandbox.office_create", "sandbox.office_slide_packs", "sandbox.office_slide_pack_inspect")
+            ):
                 return []
             packs = _visible_packs_for_task(conn, task, space, min_ep=min_ep, permitted=permitted)
             if not packs:
                 return []
+            if for_prompt:
+                anybody = {
+                    r["label_id"]
+                    for r in conn.execute(
+                        "select label_id from label where any_of = '{}' and all_of = '{}' and none_of = '{}'"
+                    ).fetchall()
+                }
+                packs = [p for p in packs if set(p.get("label_ids") or []) <= anybody]
+                if not packs:
+                    return []
             eff_def = _effective_default_pack_id(packs)
-            # Ensure effective default always appears first, then remaining packs by specificity & recency.
             packs.sort(
                 key=lambda p: (
                     0 if p["pack_id"] == eff_def else 1,
@@ -1235,13 +1434,15 @@ def build_slide_packs_router(db: Database) -> APIRouter:
         ref: str | None = None,
         _=SandboxOrAgentsOrCoreCaller,
     ) -> dict[str, Any]:
-        """Resolve a specific slide pack (by `pack_id` or `slug`) or the task's effective default (`ref=None`).
-
-        Returns full storage URIs + catalog + `label_ids` ONLY when the pack is enabled, visible to the task's
-        space/division/group, and readable under the task's permitted labels. Missing and forbidden both return 404.
-        """
+        """Resolve a specific slide pack (by `pack_id` or `slug`) or the task's effective default (`ref=None`)."""
         with db.tx() as conn:
             task, space, min_ep, permitted = active_task(conn, task_id)
+            # M8: Enforce office deliverables feature/tool policy on /resolve as well as list
+            if all(
+                check_tool_policy_allowed(conn, task, space, tname) is not None
+                for tname in ("sandbox.office_create", "sandbox.office_mutate", "sandbox.office_slide_pack_inspect")
+            ):
+                raise HTTPException(404, "no matching slide pack available")
             packs = _visible_packs_for_task(conn, task, space, min_ep=min_ep, permitted=permitted)
             if not packs:
                 raise HTTPException(404, "no matching slide pack available")
@@ -1252,13 +1453,10 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                 if eff_def:
                     chosen = next((p for p in packs if p["pack_id"] == eff_def), None)
             else:
-                # 1. Exact pack_id match
                 chosen = next((p for p in packs if p["pack_id"] == clean_ref), None)
-                # 2. Exact slug match (already ordered most-specific scope first: space > group > division > global)
                 if chosen is None:
                     ref_low = clean_ref.lower()
                     chosen = next((p for p in packs if p["slug"].lower() == ref_low), None)
-                # 3. Exact case-insensitive name match
                 if chosen is None:
                     ref_low = clean_ref.lower()
                     chosen = next((p for p in packs if p["name"].strip().lower() == ref_low), None)

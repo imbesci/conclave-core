@@ -124,6 +124,7 @@ ROLE_CHECK_ALLOWLIST: dict[tuple[str, str], str] = {
     ("POST", "/v1/skills/{skill_id}/render"): "skill render (global/division; personal is owner-only)",
     # Corporate Slide Pack Registry (global/division/group governed by slide_packs.manage; space gated by room_scope + membership)
     ("GET", "/v1/slide-packs"): "slide pack catalog filtered by barrier-valid division, group, space membership, and viewer_permitted",
+    ("GET", "/v1/slide-packs/authorize"): "pre-upload authorization check for slide pack management",
     ("GET", "/v1/slide-packs/{pack_id}"): "slide pack detail enforcing scope visibility and viewer_permitted",
     ("POST", "/v1/slide-packs"): "slide pack creation gated by slide_packs.manage or room_scope membership",
     ("PATCH", "/v1/slide-packs/{pack_id}"): "slide pack update gated by scoped slide_packs.manage or space membership",

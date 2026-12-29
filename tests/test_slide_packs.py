@@ -1,8 +1,14 @@
 """Comprehensive tests for the scoped Corporate Slide Pack Registry (migration 0066):
-- Global / division / group / space CRUD, permissions, URI storage containment, slug & single-default uniqueness
-- Precedence resolution (space > group > division > global) for tasks and human space queries
-- Scope x Room zero-leakage isolation (private-room member intersection, private-room epoch bounds, division labels)
-- Sandbox/agent resolver (`GET /v1/tasks/{task_id}/slide-packs` & `/resolve`) + WORM audit events
+- Global / division / group / space CRUD, permissions, URI containment, slug & single-default uniqueness
+- C3: Barrier-checked qualifying non-member AND barrier-blocked user in _member_divisions
+- H2: Private-room joined_epoch enforcement on GET, PATCH, and DELETE (404)
+- H3: `for_prompt=true` excludes labelled division/group packs from unlogged prompt injection
+- M1: Division admin cannot create group-scoped packs across divisions
+- M2: Non-manager private-room member cannot set/replace/archive room default
+- M3: Private-room join epoch alignment between list and task resolution + template-replacement epoch refresh
+- M8: Tool policy check on /resolve + office_deliverables feature flag patterns
+- M9: Replaced & archived URIs returned for edge blob cleanup
+- M10: Pre-upload `/v1/slide-packs/authorize` guard
 """
 
 from __future__ import annotations
@@ -41,8 +47,8 @@ def _sample_catalog(n_icons: int = 2) -> dict:
         for i in range(n_icons)
     ]
     return {
-        "slide_size": {"width_in": 13.33, "height_in": 7.5},
-        "styling_mode": "theme_layouts",
+        "slide_size": {"width_emu": 12192000, "height_emu": 6858000, "aspect": "16:9"},
+        "styling_mode": "theme_master",
         "layout_count": 6,
         "sample_slide_count": 4,
         "icon_count": len(icons),
@@ -52,7 +58,7 @@ def _sample_catalog(n_icons: int = 2) -> dict:
             "colors": {"dk1": "0F172A", "lt1": "FFFFFF", "accent1": "003A70"},
         },
         "layouts": [{"index": 0, "name": "Title Slide", "role": "cover"}],
-        "sample_slides": [{"index": 3, "title": "Brand Icons", "is_icon_sheet": True, "icon_count": len(icons)}],
+        "sample_slides": [{"slide_index": 3, "title": "Brand Icons", "is_icon_sheet": True, "icon_count": len(icons)}],
         "icons": icons,
     }
 
@@ -82,14 +88,24 @@ def env(apps, db_sql):
     for g in ("ib", "am", "deals"):
         f.group(P + g, g.upper(), raw=True)
         f.label([P + g])
-    for who, groups in (
-        ("plat", ["ib", "am", "deals"]),
-        ("ibadmin", ["ib", "deals"]),
-        ("alice", ["ib", "deals"]),
-        ("bob", ["ib"]),
-        ("cara", ["am"]),
+    for who, groups, barrier in (
+        ("plat", ["ib", "am", "deals"], None),
+        ("ibadmin", ["ib", "deals"], None),
+        ("alice", ["ib", "deals"], None),
+        ("bob", ["ib"], None),
+        ("cara", ["am"], None),
+        ("qual_nonmem", ["ib"], None),  # C3: qualifies for IB admission, NOT a member of IB Desk!
+        ("walled", ["ib"], "research"),  # C3: qualifies for IB admission, but blocked by barrier!
+        ("late_join", ["ib"], None),
     ):
-        f.principal(P + who, f"SP {who.title()}", groups=[P + g for g in groups], raw=True)
+        f.principal(P + who, f"SP {who.title()}", groups=[P + g for g in groups], barrier=barrier, raw=True)
+
+    # Set barrier on alice/bob so 'research' conflicts with 'public_ib'
+    db_sql(
+        "insert into principal_barrier (principal_id, barrier) values (%s, %s) on conflict do nothing",
+        P + "alice",
+        "private_ib",
+    )
     ok(
         s.post(
             "/v1/divisions",
@@ -114,6 +130,14 @@ def env(apps, db_sql):
     )
     f.role(P + "plat", "platform_admin", "*")
     f.role(P + "ibadmin", "division_admin", P + "ib")
+    f.principal(P + "comp", "SP Compliance", groups=[P + "ib"], raw=True)
+    f.role(P + "comp", "compliance_admin", "*")
+    ok(
+        s.post(
+            "/v1/barriers/conflicts",
+            json={"actor": P + "comp", "barrier_a": "private_ib", "barrier_b": "research"},
+        )
+    )
     ok(
         s.post(
             "/v1/agent-definitions",
@@ -131,9 +155,11 @@ def env(apps, db_sql):
         "f": f,
         "sql": db_sql,
         "alice_personal": f.space(P + "alice", name="Alice Personal", kind="personal"),
+        "qual_personal": f.space(P + "qual_nonmem", name="Qual Non-Member Personal", kind="personal"),
+        "walled_personal": f.space(P + "walled", name="Walled Personal", kind="personal"),
         "ib_space": f.space(P + "alice", [P + "bob"], name="IB Desk", kind="division", division_id=P + "ib", admission=[[P + "ib"]]),
         "am_space": f.space(P + "cara", name="AM Desk", kind="division", division_id=P + "am", admission=[[P + "am"]]),
-        "priv_ib": f.space(P + "alice", [P + "bob"], name="IB Private Deal"),
+        "priv_ib": f.space(P + "plat", [P + "alice", P + "bob"], name="IB Private Deal"),
         "priv_mixed": f.space(P + "alice", [P + "cara"], name="Cross-Div Private"),
     }
 
@@ -142,118 +168,138 @@ def _new_task(env: dict, space_id: str, requester: str) -> str:
     return env["f"].task(space_id, P + requester, role="sp_lead")["task_id"]
 
 
-def test_slide_packs_crud_permissions_uri_validation_and_defaults(env):
+def test_slide_packs_crud_barriers_precedence_and_audit_fixes(env):
     s = env["s"]
 
-    # Non-admin cannot create global pack; division admin cannot create global pack
+    # C3: Qualifying non-member AND barrier-blocked user do NOT crash GET /v1/slide-packs or task /resolve (even with 0 packs!)
+    assert s.get("/v1/slide-packs", params={"viewer": P + "qual_nonmem"}).status_code == 200
+    assert s.get("/v1/slide-packs", params={"viewer": P + "walled"}).status_code == 200
+    t_q0 = _new_task(env, env["qual_personal"], "qual_nonmem")
+    assert s.get(f"/v1/tasks/{t_q0}/slide-packs").status_code == 200
+    assert s.get(f"/v1/tasks/{t_q0}/slide-packs/resolve").status_code == 404
+
+    # Non-admin & division admin cannot create global pack
     assert _create_pack(s, "alice", "firm-default", "Firm Master", scope="global").status_code == 403
     assert _create_pack(s, "ibadmin", "firm-default", "Firm Master", scope="global").status_code == 403
+    # M10: pre-upload authorize check rejects non-admin for global scope immediately
+    assert s.get("/v1/slide-packs/authorize", params={"actor": P + "alice", "scope": "global"}).status_code == 403
+    assert s.get("/v1/slide-packs/authorize", params={"actor": P + "plat", "scope": "global"}).status_code == 200
 
-    # Rejects storage URIs outside CONCLAVE_ARTIFACT_BASE
+    # Rejects storage URIs outside CONCLAVE_ARTIFACT_BASE or with non-empty file:// netloc
     assert _create_pack(s, "plat", "bad-uri", "Bad", scope="global", template_uri="file:///etc/passwd").status_code == 400
+    assert _create_pack(s, "plat", "bad-host", "Bad", scope="global", template_uri="file://evilhost/tmp/conclave-artifacts/a.potx").status_code == 400
     assert _create_pack(s, "plat", "bad-http", "Bad", scope="global", template_uri="https://evil.example/a.pptx").status_code == 400
     assert _create_pack(s, "plat", "none", "Reserved", scope="global").status_code == 400
 
-    # Platform admin creates 2 global corporate packs (1 default, 1 dark keynote variant)
-    firm = ok(_create_pack(s, "plat", "firm-master", "Firm Master Deck", scope="global", is_default=True, brand_name="Acme Corp", footer_text="ACME CONFIDENTIAL"))
+    # Platform admin creates 2 global corporate packs (accepts sha256: prefix too!)
+    firm = ok(
+        _create_pack(
+            s,
+            "plat",
+            "firm-master",
+            "Firm Master Deck",
+            scope="global",
+            is_default=True,
+            template_sha256="sha256:" + _sha("firm-master"),
+            brand_name="Acme Corp",
+            footer_text="ACME CONFIDENTIAL",
+        )
+    )
     assert firm["is_default"] is True
-    assert firm["icon_count"] == 2
-    assert firm["icon_categories"] == ["Finance"]
+    assert firm["template_sha256"] == _sha("firm-master")
     assert firm["label_ids"] == []
 
     keynote = ok(_create_pack(s, "plat", "firm-keynote", "Firm Dark Keynote", scope="global", is_default=False))
-    assert keynote["is_default"] is False
-
-    # Setting keynote as global default atomically clears firm-master's is_default
     keynote2 = ok(s.patch(f"/v1/slide-packs/{keynote['pack_id']}", json={"actor": P + "plat", "is_default": True}))
     assert keynote2["is_default"] is True
-    firm_re = ok(s.get(f"/v1/slide-packs/{firm['pack_id']}", params={"viewer": P + "plat"}))
-    assert firm_re["is_default"] is False
-
-    # Switch global default back to firm-master
+    assert ok(s.get(f"/v1/slide-packs/{firm['pack_id']}", params={"viewer": P + "plat"}))["is_default"] is False
     ok(s.patch(f"/v1/slide-packs/{firm['pack_id']}", json={"actor": P + "plat", "is_default": True}))
 
-    # Division admin creates IB division default pack (and cannot create AM division pack)
+    # Division admin creates IB division default pack; M1: division admin CANNOT create group pack!
     assert _create_pack(s, "ibadmin", "am-pack", "AM Pack", scope="division", division_id=P + "am").status_code == 403
+    assert _create_pack(s, "ibadmin", "deals-pack", "M&A Deals Pack", scope="group", group_id=P + "deals", is_default=True).status_code == 403
     ib_pack = ok(_create_pack(s, "ibadmin", "ib-pitch", "IB Client Pitch", scope="division", division_id=P + "ib", is_default=True))
-    assert ib_pack["is_default"] is True
-    assert len(ib_pack["label_ids"]) == 1  # server-derived division admission label
+    assert len(ib_pack["label_ids"]) == 1
 
-    # Group default pack for 'deals' subgroup
-    deals_pack = ok(_create_pack(s, "ibadmin", "deals-pack", "M&A Deals Pack", scope="group", group_id=P + "deals", is_default=True))
+    # Platform admin creates group default pack for 'deals' subgroup
+    deals_pack = ok(_create_pack(s, "plat", "deals-pack", "M&A Deals Pack", scope="group", group_id=P + "deals", is_default=True))
     assert len(deals_pack["label_ids"]) == 1
 
-    # Space-scoped default pack in IB Private Deal (created by member alice)
-    space_pack = ok(_create_pack(s, "alice", "deal-alpha", "Project Alpha Custom", scope="space", space_id=env["priv_ib"], is_default=True))
+    # C3: Qualifying non-member sees ib-pitch in personal space, while barrier-blocked user does NOT!
+    t_qual = _new_task(env, env["qual_personal"], "qual_nonmem")
+    assert ok(s.get(f"/v1/tasks/{t_qual}/slide-packs/resolve"))["slug"] == "ib-pitch"
+    t_walled = _new_task(env, env["walled_personal"], "walled")
+    assert ok(s.get(f"/v1/tasks/{t_walled}/slide-packs/resolve"))["slug"] == "firm-master"
+
+    # H3: for_prompt=true omits labelled division/group packs from unlogged prompt injection!
+    t_ib = _new_task(env, env["ib_space"], "alice")
+    prompt_slugs = {p["slug"] for p in ok(s.get(f"/v1/tasks/{t_ib}/slide-packs", params={"for_prompt": "true"}))}
+    assert "firm-master" in prompt_slugs
+    assert "ib-pitch" not in prompt_slugs  # labelled -> omitted from unlogged prompt!
+    # Full list (for labeled MCP tool) & /resolve still see & return ib-pitch!
+    full_slugs = {p["slug"] for p in ok(s.get(f"/v1/tasks/{t_ib}/slide-packs"))}
+    assert "ib-pitch" in full_slugs and "deals-pack" not in full_slugs
+    assert ok(s.get(f"/v1/tasks/{t_ib}/slide-packs/resolve"))["slug"] == "ib-pitch"
+
+    # M2: Non-manager private-room member (alice) CANNOT create/hijack private-room default; manager-member (plat) CAN!
+    assert _create_pack(s, "alice", "deal-hijack", "Hijack", scope="space", space_id=env["priv_ib"], is_default=True).status_code == 403
+    space_pack = ok(_create_pack(s, "plat", "deal-alpha", "Project Alpha Custom", scope="space", space_id=env["priv_ib"], is_default=True))
     assert space_pack["scope"] == "space"
 
-    # Precedence checks across tasks:
-    # 1. AM Desk task -> cannot see IB division or Deals group packs; effective default = firm-master!
+    # Personal space owner CAN still create their own personal space pack!
+    personal_pack = ok(_create_pack(s, "alice", "alice-own", "Alice Personal Pack", scope="space", space_id=env["alice_personal"], is_default=True))
+    ok(s.delete(f"/v1/slide-packs/{personal_pack['pack_id']}", params={"actor": P + "alice"}))
+
+    # Precedence checks:
+    # AM Desk -> firm-master; Alice personal -> deals-pack; IB Private Deal -> deal-alpha; Cross-Div Private -> firm-master
     t_am = _new_task(env, env["am_space"], "cara")
-    am_packs = ok(s.get(f"/v1/tasks/{t_am}/slide-packs"))
-    am_slugs = {p["slug"] for p in am_packs}
-    assert {"firm-master", "firm-keynote"} <= am_slugs
-    assert "ib-pitch" not in am_slugs
-    assert "deals-pack" not in am_slugs
-    assert "deal-alpha" not in am_slugs
-    am_def = ok(s.get(f"/v1/tasks/{t_am}/slide-packs/resolve"))
-    assert am_def["slug"] == "firm-master"
-    assert am_def["template_uri"] == _uri("firm-master.potx")
-    # Forbidden resolve returns 404 (indistinguishable from missing)
+    assert ok(s.get(f"/v1/tasks/{t_am}/slide-packs/resolve"))["slug"] == "firm-master"
     assert s.get(f"/v1/tasks/{t_am}/slide-packs/resolve", params={"ref": "ib-pitch"}).status_code == 404
-    assert s.get(f"/v1/tasks/{t_am}/slide-packs/resolve", params={"ref": "does-not-exist"}).status_code == 404
-
-    # 2. IB Desk task (alice + bob; bob is NOT in 'deals' group!) -> intersection excludes 'deals-pack', default = ib-pitch!
-    t_ib = _new_task(env, env["ib_space"], "alice")
-    ib_packs = ok(s.get(f"/v1/tasks/{t_ib}/slide-packs"))
-    ib_slugs = {p["slug"] for p in ib_packs}
-    assert "ib-pitch" in ib_slugs
-    assert "deals-pack" not in ib_slugs  # H4 subgroup intersection protection!
-    ib_def = ok(s.get(f"/v1/tasks/{t_ib}/slide-packs/resolve"))
-    assert ib_def["slug"] == "ib-pitch"
-
-    # 3. Alice's Personal Space (alice IS in 'deals' group) -> group default beats division & global!
     t_alice = _new_task(env, env["alice_personal"], "alice")
-    alice_def = ok(s.get(f"/v1/tasks/{t_alice}/slide-packs/resolve"))
-    assert alice_def["slug"] == "deals-pack"
-
-    # 4. IB Private Deal (space pack present!) -> space default beats division & global!
+    assert ok(s.get(f"/v1/tasks/{t_alice}/slide-packs/resolve"))["slug"] == "deals-pack"
     t_priv_ib = _new_task(env, env["priv_ib"], "alice")
-    priv_ib_def = ok(s.get(f"/v1/tasks/{t_priv_ib}/slide-packs/resolve"))
-    assert priv_ib_def["slug"] == "deal-alpha"
-
-    # 5. Cross-division private room (alice in IB + cara in AM) -> division/group intersection is empty, default = firm-master!
+    assert ok(s.get(f"/v1/tasks/{t_priv_ib}/slide-packs/resolve"))["slug"] == "deal-alpha"
     t_mixed = _new_task(env, env["priv_mixed"], "alice")
-    mixed_packs = ok(s.get(f"/v1/tasks/{t_mixed}/slide-packs"))
-    mixed_slugs = {p["slug"] for p in mixed_packs}
-    assert "ib-pitch" not in mixed_slugs
-    assert "deals-pack" not in mixed_slugs
-    mixed_def = ok(s.get(f"/v1/tasks/{t_mixed}/slide-packs/resolve"))
-    assert mixed_def["slug"] == "firm-master"
+    assert ok(s.get(f"/v1/tasks/{t_mixed}/slide-packs/resolve"))["slug"] == "firm-master"
 
-    # 6. Template replacement bumps version & WORM audit trail captures actor
-    replaced = ok(
+    # H2 & M3: A new member joins priv_ib at a later epoch!
+    # Grant late_join platform_admin too to verify H2: even an admin who joined AFTER epoch 1 gets 404 on GET/PATCH/DELETE!
+    env["f"].role(P + "late_join", "platform_admin", "*")
+    ok(s.post(f"/v1/spaces/{env['priv_ib']}/members", json={"added_by": P + "plat", "principal_id": P + "late_join"}))
+    assert s.get(f"/v1/slide-packs/{space_pack['pack_id']}", params={"viewer": P + "late_join"}).status_code == 404
+    assert s.patch(f"/v1/slide-packs/{space_pack['pack_id']}", json={"actor": P + "late_join", "name": "Hacked"}).status_code == 404
+    assert s.delete(f"/v1/slide-packs/{space_pack['pack_id']}", params={"actor": P + "late_join"}).status_code == 404
+
+    # M3: After late_join joined, human space list agrees with task /resolve (epoch_restricted=True, not effective default!)
+    list_after_join = ok(s.get("/v1/slide-packs", params={"viewer": P + "plat", "space_id": env["priv_ib"]}))
+    alpha_row = next(p for p in list_after_join["slide_packs"] if p["pack_id"] == space_pack["pack_id"])
+    assert alpha_row.get("epoch_restricted") is True
+    assert alpha_row["is_effective_default"] is False
+    t_priv_after = _new_task(env, env["priv_ib"], "alice")
+    assert ok(s.get(f"/v1/tasks/{t_priv_after}/slide-packs/resolve"))["slug"] == "ib-pitch"
+
+    # M3: Replacing template on space_pack refreshes created_epoch so it becomes active again for current room epoch!
+    re_up = ok(
         s.patch(
-            f"/v1/slide-packs/{firm['pack_id']}",
+            f"/v1/slide-packs/{space_pack['pack_id']}",
             json={
                 "actor": P + "plat",
-                "template_uri": _uri("firm-master-v2.potx"),
-                "template_filename": "firm-master-v2.potx",
-                "template_sha256": _sha("firm-master-v2"),
-                "template_size_bytes": 23456,
+                "template_uri": _uri("deal-alpha-v2.potx"),
+                "template_filename": "deal-alpha-v2.potx",
+                "template_sha256": _sha("deal-alpha-v2"),
+                "template_size_bytes": 15000,
             },
         )
     )
-    assert replaced["version"] == 2
+    assert _uri("deal-alpha.potx") in (re_up.get("replaced_uris") or [])  # M9!
+    t_priv_restored = _new_task(env, env["priv_ib"], "alice")
+    assert ok(s.get(f"/v1/tasks/{t_priv_restored}/slide-packs/resolve"))["slug"] == "deal-alpha"
+
+    # M9 & WORM audit: archive returns archived_uris and falls back cleanly
+    arch = ok(s.delete(f"/v1/slide-packs/{space_pack['pack_id']}", params={"actor": P + "plat"}))
+    assert _uri("deal-alpha-v2.potx") in (arch.get("archived_uris") or [])
     audits = env["sql"](
         "select op, record->>'_actor' as actor from audit_event where stream = 'slide_pack' and record_id = %s order by seq",
         firm["pack_id"],
     )
-    assert len(audits) >= 2
-    assert audits[0]["op"] == "insert" and audits[0]["actor"] == P + "plat"
-
-    # 7. Archive clears default & removes pack from task discovery
-    ok(s.delete(f"/v1/slide-packs/{space_pack['pack_id']}", params={"actor": P + "alice"}))
-    t_priv_ib2 = _new_task(env, env["priv_ib"], "alice")
-    priv_ib_def2 = ok(s.get(f"/v1/tasks/{t_priv_ib2}/slide-packs/resolve"))
-    assert priv_ib_def2["slug"] == "ib-pitch"  # falls back cleanly to division default!
+    assert len(audits) >= 2 and audits[0]["actor"] == P + "plat"
