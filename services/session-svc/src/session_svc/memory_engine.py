@@ -25,7 +25,7 @@ import hashlib
 import json
 import math
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 from conclave_labels import Label, label_set_readable
@@ -42,11 +42,11 @@ from conclave_policy import (
 from conclave_service import new_id
 from fastapi import HTTPException
 
-from .compliance import expire_wall_crossings, has_active_wall_crossing
+from .compliance import expire_wall_crossings
 from .content_guard import classify_and_check_room_content, space_admission_labels
 from .epochs import epoch_info
 from .features import is_feature_enabled
-from .helpers import _context_label_set, _principal, _space, act_as, task_has_untrusted_reads
+from .helpers import _context_label_set, _space, act_as, task_has_untrusted_reads
 from .jobs import periodic
 from .live import hub
 from .memory_embedder import (
@@ -149,7 +149,7 @@ def clean_keywords(raw: list[str] | None) -> list[str]:
 
 
 def compute_memory_sha256(title: str, body: str) -> str:
-    return hashlib.sha256(f"{title}\n{body}".encode("utf-8")).hexdigest()
+    return hashlib.sha256(f"{title}\n{body}".encode()).hexdigest()
 
 
 def contains_secret_material(*texts: str) -> bool:
@@ -192,9 +192,11 @@ _NEGATION_CLAUSE_RE = re.compile(
 _FIRST_PERSON_SUBJ_RE = re.compile(
     r"(?i)(?:^|[\s,;(\"'—–-])(?:i|we)(?:\s+(?:just|already|also|still|really|have|had|always))*\s+$"
 )
-_ATTRIB_CLAUSE_RE = re.compile(
-    r"(?i)\b(?:claims?|claimed|alleged|said|says|thinks?|thought|suggested)"
-    r"(?:\s+(?!and\b|but\b|or\b|yet\b|so\b)[a-z']+){0,5}\s*$"
+_ATTRIB_VERB_RE = re.compile(
+    r"(?i)\b(?:claims?|claimed|alleged|said|says|thinks?|thought|suggested)\b"
+)
+_ATTRIB_TAIL_RE = re.compile(
+    r"(?i)(?:\s+(?!and\b|but\b|or\b|yet\b|so\b)[a-z']+){0,5}\s*$"
 )
 
 
@@ -203,11 +205,14 @@ def _normalize_apostrophes(text: str) -> str:
 
 
 def _has_third_party_attribution(clause_prefix: str) -> bool:
-    m = _ATTRIB_CLAUSE_RE.search(clause_prefix)
-    if not m:
-        return False
-    # Allow first-person phrasing ("I think you should always...", "I said always...", "We thought...")
-    return not bool(_FIRST_PERSON_SUBJ_RE.search(clause_prefix[: m.start()]))
+    # R6-L1: Inspect EVERY attribution verb in the clause so a first-person wrapper
+    # ("I think Bob said we should...", "I think the memo says...") cannot hide a third-party attribution!
+    for m in _ATTRIB_VERB_RE.finditer(clause_prefix):
+        if not _ATTRIB_TAIL_RE.fullmatch(clause_prefix[m.end() :]):
+            continue
+        if not _FIRST_PERSON_SUBJ_RE.search(clause_prefix[: m.start()]):
+            return True
+    return False
 
 
 def _extract_verbatim_quote(raw_text: str, quote: str) -> str | None:
@@ -951,10 +956,9 @@ def rank_memories_hybrid(
             mtoks = int(r["matched_toks"] or 0)
             if rnk <= 0:
                 continue
-            if strict_recall and len(q_toks) >= 2:
-                # Auto-push gate: require >= 2 distinct matched query tokens OR a strong title/keyword match.
-                if mtoks < 2 and rnk < 0.16:
-                    continue
+            # Auto-push gate: require >= 2 distinct matched query tokens OR a strong title/keyword match.
+            if strict_recall and len(q_toks) >= 2 and mtoks < 2 and rnk < 0.16:
+                continue
             f_idx += 1
             fts_ranks[r["memory_id"]] = f_idx
 
@@ -1567,9 +1571,7 @@ def create_or_reinforce_autonomous_memory(
     )
 
     # Determine initial lifecycle status (3-tier salience, Locked Decision #6).
-    if scope == "session":
-        status = "active"
-    elif core_explicit_permanent and body_is_verbatim:
+    if scope == "session" or core_explicit_permanent and body_is_verbatim:
         status = "active"
     else:
         status = "candidate"
@@ -2142,9 +2144,8 @@ def can_decide_memory_change_stage(conn, req_row: dict[str, Any], principal_id: 
             "select joined_epoch from space_member where space_id = %s and principal_id = %s",
             (t_space, principal_id),
         ).fetchone()
-        if sp and sp["kind"] == "private":
-            if not mem_row or int(snap_epoch) < int(mem_row["joined_epoch"]):
-                return False, "memory predates your room join epoch"
+        if sp and sp["kind"] == "private" and (not mem_row or int(snap_epoch) < int(mem_row["joined_epoch"])):
+            return False, "memory predates your room join epoch"
 
     src_mid = req_row.get("source_memory_id")
     if src_mid and req_row.get("request_kind") in ("upgrade_room_directive", "remove_active"):
@@ -2653,12 +2654,15 @@ def decide_memory_change_in_tx(
     if not ok_decide:
         raise HTTPException(403, err or "not authorized to decide this request")
 
-    if allow and req["request_kind"] in ("publish_division", "publish_space", "upgrade_room_directive"):
-        if not reviewed_sha256 or reviewed_sha256.strip() != req["snapshot_sha256"]:
-            raise HTTPException(
-                400,
-                "reviewed_sha256 attestation matching snapshot_sha256 is required to approve this memory publication.",
-            )
+    if (
+        allow
+        and req["request_kind"] in ("publish_division", "publish_space", "upgrade_room_directive")
+        and (not reviewed_sha256 or reviewed_sha256.strip() != req["snapshot_sha256"])
+    ):
+        raise HTTPException(
+            400,
+            "reviewed_sha256 attestation matching snapshot_sha256 is required to approve this memory publication.",
+        )
 
     stages, outcome, next_idx = advance_stage_decision(
         req.get("stages") or [],

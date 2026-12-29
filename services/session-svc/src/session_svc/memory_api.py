@@ -9,7 +9,14 @@ from typing import Any, Literal
 
 from conclave_db import Database
 from conclave_labels import Label, label_set_readable
-from conclave_policy import authorize_join, barrier_conflicts, barriers_of, intern_label, space_member_barriers, viewer_permitted
+from conclave_policy import (
+    authorize_join,
+    barrier_conflicts,
+    barriers_of,
+    intern_label,
+    space_member_barriers,
+    viewer_permitted,
+)
 from conclave_service import EdgeOrCoreCaller, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -19,7 +26,13 @@ from .config_common import check_tool_policy_allowed
 from .content_guard import classify_and_check_room_content
 from .epochs import epoch_info
 from .features import is_feature_enabled
-from .helpers import _AgentsOrCoreCaller, _context_label_set, _principal, _space, act_as, task_has_untrusted_reads
+from .helpers import (
+    _AgentsOrCoreCaller,
+    _context_label_set,
+    _space,
+    act_as,
+    task_has_untrusted_reads,
+)
 from .live import hub
 from .memory_embedder import (
     embed_pending_memories_with_db,
@@ -29,9 +42,6 @@ from .memory_embedder import (
 from .memory_engine import (
     MAX_STANDING_CORRECTIONS,
     REPETITION_GRADUATION_SESSIONS,
-    VALID_AUTHORITIES,
-    VALID_KINDS,
-    VALID_SCOPES,
     _is_bridged_space,
     _mem_recency_key,
     _norm_quote,
@@ -969,12 +979,15 @@ def build_memory_router(db: Database) -> APIRouter:
             body_changed = (body.body is not None) and (new_body != mem["body"])
 
             # H2: Division directives cannot be unilaterally edited or promoted in place (requires SoD + SHA attestation).
-            if mem["scope"] == "division":
-                if new_authority == "directive" and (mem["authority"] != "directive" or content_changed):
-                    raise HTTPException(
-                        409,
-                        "Division directives cannot be created or rewritten unilaterally. Submit an updated division publication request for peer approval.",
-                    )
+            if (
+                mem["scope"] == "division"
+                and new_authority == "directive"
+                and (mem["authority"] != "directive" or content_changed)
+            ):
+                raise HTTPException(
+                    409,
+                    "Division directives cannot be created or rewritten unilaterally. Submit an updated division publication request for peer approval.",
+                )
 
             # Locked Decision #8 & H2: Multi-member shared rooms require 4-eyes confirmation for team-wide directives!
             if mem["scope"] == "space" and mem.get("space_id"):
@@ -1068,14 +1081,15 @@ def build_memory_router(db: Database) -> APIRouter:
             )
 
             # Locked Decision #2: shared_room_opt_in allowed ONLY for unlabelled non-untrusted personal directives!
-            if new_opt_in:
-                if mem["scope"] != "personal" or new_authority != "directive" or new_labels or new_untrusted:
-                    if body.shared_room_opt_in is True:
-                        raise HTTPException(
-                            400,
-                            "Only unlabelled, trusted personal style directives may opt into shared rooms.",
-                        )
-                    new_opt_in = False
+            if new_opt_in and (
+                mem["scope"] != "personal" or new_authority != "directive" or new_labels or new_untrusted
+            ):
+                if body.shared_room_opt_in is True:
+                    raise HTTPException(
+                        400,
+                        "Only unlabelled, trusted personal style directives may opt into shared rooms.",
+                    )
+                new_opt_in = False
 
             act_as(conn, body.actor)
             updated = conn.execute(
@@ -1244,17 +1258,55 @@ def build_memory_router(db: Database) -> APIRouter:
             )
             conn.execute("delete from memory_embedding where memory_id = %s", (memory_id,))
             restored_id: str | None = None
+            restore_skipped_conflict = False
             if mem.get("supersedes_id"):
                 old = conn.execute(
-                    "select memory_id, status from memory where memory_id = %s for update",
+                    """select memory_id, status, scope, owner_id, space_id, thread_root_id, subject_key
+                       from memory where memory_id = %s for update""",
                     (mem["supersedes_id"],),
                 ).fetchone()
                 if old and old["status"] == "superseded":
-                    conn.execute(
-                        "update memory set status = 'active', updated_at = now(), updated_by = %s where memory_id = %s",
-                        (body.actor, old["memory_id"]),
-                    )
-                    restored_id = old["memory_id"]
+                    # R6-L4: Check whether another active row already holds old's subject_key slot
+                    # (e.g., undoing the middle of a supersede chain) instead of raising a 500 UniqueViolation.
+                    slot_taken = False
+                    if old.get("subject_key"):
+                        if old["scope"] == "personal":
+                            slot_taken = (
+                                conn.execute(
+                                    """select 1 from memory
+                                       where scope = 'personal' and owner_id = %s
+                                         and subject_key = %s and status = 'active' and memory_id <> %s
+                                       limit 1""",
+                                    (old["owner_id"], old["subject_key"], old["memory_id"]),
+                                ).fetchone()
+                                is not None
+                            )
+                        elif old["scope"] == "session":
+                            slot_taken = (
+                                conn.execute(
+                                    """select 1 from memory
+                                       where scope = 'session' and owner_id = %s and space_id = %s
+                                         and coalesce(thread_root_id, '') = coalesce(%s, '')
+                                         and subject_key = %s and status = 'active' and memory_id <> %s
+                                       limit 1""",
+                                    (
+                                        old["owner_id"],
+                                        old["space_id"],
+                                        old.get("thread_root_id"),
+                                        old["subject_key"],
+                                        old["memory_id"],
+                                    ),
+                                ).fetchone()
+                                is not None
+                            )
+                    if slot_taken:
+                        restore_skipped_conflict = True
+                    else:
+                        conn.execute(
+                            "update memory set status = 'active', updated_at = now(), updated_by = %s where memory_id = %s",
+                            (body.actor, old["memory_id"]),
+                        )
+                        restored_id = old["memory_id"]
             if mem["scope"] == "space" and mem.get("space_id"):
                 hub.publish_space_event(
                     mem["space_id"],
@@ -1264,7 +1316,12 @@ def build_memory_router(db: Database) -> APIRouter:
                     vis_labels=list(mem.get("label_ids") or []),
                     conn=conn,
                 )
-            return {"undone": True, "memory_id": memory_id, "restored_memory_id": restored_id}
+            return {
+                "undone": True,
+                "memory_id": memory_id,
+                "restored_memory_id": restored_id,
+                **({"restore_skipped_conflict": True} if restore_skipped_conflict else {}),
+            }
 
     @router.delete("/v1/memories/{memory_id}")
     def delete_user_memory(memory_id: str, actor: str, _=EdgeOrCoreCaller) -> dict[str, Any]:
@@ -2043,9 +2100,82 @@ def build_memory_router(db: Database) -> APIRouter:
             else:
                 _lock_root_task(conn, task["root_task_id"])
 
+            # R6-M1: When the finish-time extraction pass runs, NEVER re-ingest items whose prompt or steer
+            # was already extracted earlier in this task (`extract:prompt:<task>` or `extract:steer:<steer_id>`),
+            # so mid-run user Undos, Deletes, and steer supersedes are never reversed on delivery!
+            is_finish_pass = bool(body.extract_key and body.extract_key.startswith("finish:"))
+            prior_extract_calls: set[str] = set()
+            prompt_already_extracted = False
+            if is_finish_pass:
+                prior_extract_calls = {
+                    r["call_id"]
+                    for r in conn.execute(
+                        """
+                        select call_id from memory_tool_call
+                        where task_id in (%s, %s)
+                          and tool = 'memory.extract'
+                          and (
+                            call_id in (%s, %s)
+                            or call_id like 'extract:steer:%%'
+                          )
+                        """,
+                        (
+                            task_id,
+                            task["root_task_id"],
+                            f"extract:prompt:{task_id}",
+                            f"extract:prompt:{task['root_task_id']}",
+                        ),
+                    ).fetchall()
+                }
+                prompt_already_extracted = (
+                    f"extract:prompt:{task_id}" in prior_extract_calls
+                    or f"extract:prompt:{task['root_task_id']}" in prior_extract_calls
+                )
+
+            def _item_already_extracted(item: ExtractedMemoryItem) -> bool:
+                if not is_finish_pass or not prior_extract_calls:
+                    return False
+                if item.source_steer_id:
+                    return f"extract:steer:{item.source_steer_id}" in prior_extract_calls
+                if item.source_message_id:
+                    msg_row = conn.execute(
+                        "select kind, body->>'steer_id' as steer_id from message where message_id = %s and space_id = %s",
+                        (item.source_message_id, space["space_id"]),
+                    ).fetchone()
+                    if msg_row:
+                        if msg_row["kind"] == "steer" and msg_row.get("steer_id"):
+                            return f"extract:steer:{msg_row['steer_id']}" in prior_extract_calls
+                        if msg_row["kind"] == "task":
+                            return prompt_already_extracted
+                if item.quote.strip():
+                    q_min = (
+                        _personal_min_non_revoked_epoch(conn, space["space_id"], int(task["epoch"]))
+                        if space["kind"] == "personal"
+                        else _room_file_min_epoch(conn, space)
+                    )
+                    matched = verify_requester_quote(
+                        conn,
+                        space_id=space["space_id"],
+                        requester_id=task["requested_by"],
+                        quote=item.quote,
+                        root_task_id=task["root_task_id"],
+                        min_epoch=q_min,
+                        max_epoch=int(task["epoch"]),
+                    )
+                    if matched:
+                        m_body = matched.get("body") if isinstance(matched.get("body"), dict) else {}
+                        if matched["kind"] == "steer" and m_body.get("steer_id"):
+                            return f"extract:steer:{m_body['steer_id']}" in prior_extract_calls
+                        if matched["kind"] == "task":
+                            return prompt_already_extracted
+                return prompt_already_extracted
+
             saved: list[dict[str, Any]] = []
             skipped = 0
             for item in body.items:
+                if _item_already_extracted(item):
+                    skipped += 1
+                    continue
                 try:
                     res = create_or_reinforce_autonomous_memory(
                         conn,

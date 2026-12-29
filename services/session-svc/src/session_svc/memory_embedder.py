@@ -274,8 +274,8 @@ def _resolve_openrouter_api_key(conn) -> str:
                 key = _decrypt_provider_secret("openrouter", bytes(row["ciphertext"]), bytes(row["nonce"])).strip()
                 if key:
                     return key
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            log.debug("openrouter provider secret lookup skipped: %s", exc)
     return env_key
 
 
@@ -283,7 +283,7 @@ def _fastembed_available() -> bool:
     try:
         import fastembed  # noqa: F401
         return True
-    except Exception:
+    except Exception:  # noqa: BLE001
         return False
 
 
@@ -321,7 +321,7 @@ def resolve_memory_embedder(conn) -> MemoryEmbedder | None:
         try:
             pc = latest_platform_config(conn)
             provider = str(pc.get("model_provider") or "").strip().lower()
-        except Exception:
+        except Exception:  # noqa: BLE001
             provider = ""
     if provider == "openrouter":
         key = _resolve_openrouter_api_key(conn)
@@ -367,7 +367,7 @@ def embed_query_outside_tx(
         vecs = emb.embed([q], timeout_seconds=QUERY_EMBED_TIMEOUT_SECONDS)
         if vecs:
             return vecs[0], emb.model_id
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         log.debug("query embedding skipped (%s): %s", emb.model_id, exc)
     return None, None
 
@@ -484,7 +484,7 @@ def embed_pending_memories_with_db(db, *, batch_size: int = 24) -> int:
         ]
         try:
             vectors = emb.embed(texts, timeout_seconds=BATCH_EMBED_TIMEOUT_SECONDS)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             log.warning("memory embedding batch skipped (%s): %s", emb.model_id, exc)
             for r in pending:
                 _mark_backoff_failure(r["memory_id"], r["target_hash"])
@@ -532,7 +532,7 @@ def embed_pending_memories(conn, *, batch_size: int = 24) -> int:
     ]
     try:
         vectors = emb.embed(texts, timeout_seconds=BATCH_EMBED_TIMEOUT_SECONDS)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         log.warning("memory embedding batch skipped (%s): %s", emb.model_id, exc)
         for r in pending:
             _mark_backoff_failure(r["memory_id"], r["target_hash"])
