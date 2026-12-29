@@ -355,8 +355,10 @@ def launch_workflow_run(
     if not space_id:
         raise HTTPException(400, "workflow has no target space")
     space = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
-    if not space or space.get("archived_at") is not None:
-        raise HTTPException(409, "target space is unavailable or archived")
+    # A person's own workspace opens again for the run, as it does for a question from Slack or Teams.
+    home = wf["scope"] == "user" and space_id == f"personal_{wf.get('owner_principal_id')}"
+    if not space or (space.get("archived_at") is not None and not home):
+        raise HTTPException(409, "The room or session this workflow runs in is archived or closed. Open it again to run it.")
 
     if wf["run_as"] == "space_service":
         if space["kind"] != "division":
@@ -378,6 +380,8 @@ def launch_workflow_run(
         if not may_read_draft(conn, wf, owner):
             raise HTTPException(403, "this workflow was written from information that its owner may no longer see")
         requested_by = owner
+        if home:
+            conn.execute("update space set archived_at = null where space_id = %s and archived_at is not null", (space_id,))
 
     event_label_ids: list[int] = []
     if event_ids:
@@ -550,7 +554,8 @@ def _hydrate_workflows(conn, rows: list[dict], *, viewer: str) -> list[dict]:
             is_mem, sp_kind, min_ep = _viewer_space_floor(conn, r.get("space_id"), viewer)
             lr = _filter_run_for_viewer(lr, is_member=is_mem, space_kind=sp_kind, min_epoch=min_ep, mine=mine)
         out.append(
-            {**r, "triggers": trigs_by_wf.get(r["workflow_id"], []), "last_run": lr, "agent_made_for": by_agent.get(r["workflow_id"])}
+            {**r, "triggers": trigs_by_wf.get(r["workflow_id"], []), "last_run": lr, "agent_made_for": by_agent.get(r["workflow_id"]),
+             "can_manage": _can_manage_workflow(conn, r, viewer)}
         )
     return out
 
@@ -693,6 +698,13 @@ def build_workflows_router(db: Database) -> APIRouter:
             eff_approver = body.approver_mode if body.approver_mode is not None else wf["approver_mode"]
             if wf["run_as"] == "space_service" and eff_approver == "owner":
                 raise HTTPException(400, "division workflows must use approver_mode 'division_admin' or 'space_member'")
+            # What an agent wrote stays version 1, a draft to read first, until it is turned on.
+            still_draft = (
+                wf["version"] == 1
+                and not wf["enabled"]
+                and not body.enabled
+                and bool(made_for_whom(conn, "workflow", [workflow_id]))
+            )
             row = conn.execute(
                 """
                 update workflow_agent
@@ -707,7 +719,7 @@ def build_workflows_router(db: Database) -> APIRouter:
                     thinking_level = coalesce(%s, thinking_level),
                     token_budget = coalesce(%s, token_budget),
                     enabled = coalesce(%s, enabled),
-                    version = version + 1,
+                    version = version + %s,
                     updated_at = now()
                 where workflow_id = %s
                 returning *
@@ -724,6 +736,7 @@ def build_workflows_router(db: Database) -> APIRouter:
                     body.thinking_level,
                     body.token_budget,
                     body.enabled,
+                    0 if still_draft else 1,
                     workflow_id,
                 ),
             ).fetchone()

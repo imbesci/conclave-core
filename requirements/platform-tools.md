@@ -91,7 +91,7 @@ Various internal systems would call the same tools through MCP. Before that, it 
 - **A17** A draft never takes a slash command that a company-wide skill or another of the person's own already has.
 - **A18** At most 3 drafts per request. A drafted workflow runs in the person's private session and asks before it writes anything, like one made by hand.
 - **A20** Where an admin's rule asks for an approval of a draft, others in the room see only that one is awaited, and other members of the room can't give it.
-- **A19** Each time an agent is asked to change a draft it saves a new one. Only the person edits or deletes drafts.
+- **A19** Each time an agent is asked to change a draft it saves a new one. Only the person edits or deletes drafts. An edited workflow is still shown as a draft to read, until it is turned on.
 - **A6** In a division room, Find my work covers that room and division rooms with the same or easier entry, because people who join later can read back. A room with members on one side of an information barrier is left out unless this room is set to the same side.
 - **A7** In a room linked to a Slack or Teams channel, it covers only that room, because Conclave doesn't know everyone who reads the channel.
 
