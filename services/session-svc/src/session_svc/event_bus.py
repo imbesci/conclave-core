@@ -550,13 +550,38 @@ def _launch(conn, workflow_id: str, *, trigger_id: str, trigger_kind: str, event
             untrusted: bool, attempts: int = 0) -> bool:
     """Queue the run a trigger asks for. What cannot work (the room is archived, the owner left it) is shown as a failed
     run. After any other error the trigger's batch tries again later, so nothing that fired is lost."""
+    from contextlib import nullcontext
+
+    from conclave_db import set_tx_trace_context
+    from conclave_telemetry import current_trace_headers, current_trace_id, with_extracted_context
+
     from .workflows_api import launch_workflow_run
 
     wf = conn.execute("select * from workflow_agent where workflow_id = %s and enabled = true", (workflow_id,)).fetchone()
     if not wf:
         return False
+    parent_row = (
+        conn.execute(
+            """select trace_id, traceparent from domain_event
+               where bus_event_id = any(%s) and traceparent is not null
+               order by event_id desc limit 1""",
+            (event_ids,),
+        ).fetchone()
+        if event_ids
+        else None
+    )
+    parent_carrier = {"traceparent": parent_row["traceparent"]} if parent_row and parent_row.get("traceparent") else None
     try:
-        with conn.transaction():
+        with (
+            with_extracted_context(parent_carrier) if parent_carrier else nullcontext(),
+            conn.transaction(),
+        ):
+            if parent_row:
+                set_tx_trace_context(
+                    conn,
+                    trace_id=parent_row.get("trace_id"),
+                    traceparent=parent_row.get("traceparent"),
+                )
             launch_workflow_run(
                 conn,
                 wf,
@@ -570,13 +595,29 @@ def _launch(conn, workflow_id: str, *, trigger_id: str, trigger_kind: str, event
     except HTTPException as exc:
         if exc.status_code < 500 and exc.status_code != 429:
             log.warning("workflow %s can't run: %s", workflow_id, exc.detail)
-            _record_failed_run(
-                conn, wf, trigger_id=trigger_id, trigger_kind=trigger_kind, event_ids=event_ids, reason=str(exc.detail)
-            )
+            with with_extracted_context(parent_carrier) if parent_carrier else nullcontext():
+                if parent_row:
+                    set_tx_trace_context(
+                        conn,
+                        trace_id=parent_row.get("trace_id"),
+                        traceparent=parent_row.get("traceparent"),
+                    )
+                _record_failed_run(
+                    conn, wf, trigger_id=trigger_id, trigger_kind=trigger_kind, event_ids=event_ids, reason=str(exc.detail)
+                )
             return False
         error: Exception = exc
     except Exception as exc:  # noqa: BLE001  logged and tried again below
         error = exc
+    finally:
+        if parent_row:
+            outer_tid = current_trace_id()
+            outer_hdrs = current_trace_headers() if outer_tid else {}
+            set_tx_trace_context(
+                conn,
+                trace_id=outer_tid or "",
+                traceparent=outer_hdrs.get("traceparent", ""),
+            )
     if attempts + 1 >= MAX_LAUNCH_ATTEMPTS:
         log.error("giving up on launching workflow %s for trigger %s", workflow_id, trigger_id, exc_info=error)
         _record_failed_run(

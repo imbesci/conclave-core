@@ -69,8 +69,6 @@ from .uploads import build_uploads_router
 from .verification_api import build_verification_router
 from .workflows_api import build_workflows_router
 
-db = Database()
-
 
 @asynccontextmanager
 async def _lifespan(_app):
@@ -88,7 +86,9 @@ async def _lifespan(_app):
         hub.stop()
 
 
+# Initialize app & OTel instrumentation BEFORE opening the DB pool so connection #1 is also instrumented.
 app = create_app("session-svc", ready=lambda: db.check(), lifespan=_lifespan)
+db = Database()
 
 app.include_router(build_principals_router(db))
 app.include_router(build_preferences_router(db))

@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 from conclave_contracts import EpochInfo
+from conclave_telemetry import inject_trace_headers
 
 
 def service_headers(service: str) -> dict[str, str]:
@@ -15,7 +16,7 @@ def service_headers(service: str) -> dict[str, str]:
         token = Path(os.environ.get("CONCLAVE_PROJECTED_TOKEN", "/var/run/secrets/conclave/token")).read_text().strip()
     else:
         token = os.environ.get("CONCLAVE_SERVICE_TOKEN", "dev-service-token")
-    return {"Authorization": f"Bearer {token}", "X-Conclave-Service": service}
+    return inject_trace_headers({"Authorization": f"Bearer {token}", "X-Conclave-Service": service})
 
 
 class CoreClient:

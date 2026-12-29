@@ -702,7 +702,7 @@ def _sanitize_audit_record(
         out.pop("webhook_url", None)  # whoever has it can post in the channel
         return out
 
-    allowed = _SAFE_FIELDS.get(stream, _DEFAULT_SAFE_FIELDS)
+    allowed = _SAFE_FIELDS.get(stream, _DEFAULT_SAFE_FIELDS) | {"_trace_id", "trace_id"}
     out = {k: v for k, v in record.items() if k in allowed and k != "signing_secret"}
     if stream == "message" and isinstance(record.get("body"), dict):
         redacted_body = {k: v for k, v in record["body"].items() if k in _SAFE_MESSAGE_BODY_FIELDS}
@@ -988,19 +988,26 @@ def build_audit_router(db: Database) -> APIRouter:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Export tamper-evident WORM audit bundles and expire wall-crossings"
-    )
-    parser.add_argument(
-        "--expire-wall-crossings", action="store_true", help="also expire overdue wall-crossings"
-    )
-    args = parser.parse_args()
-    db = Database()
-    out: dict[str, Any] = {}
-    if args.expire_wall_crossings:
-        from .compliance import expire_wall_crossings
+    from conclave_telemetry import setup_telemetry, shutdown_telemetry, start_span
 
-        with db.tx() as conn:
-            out["expired_wall_crossings"] = expire_wall_crossings(conn)
-    out["audit"] = export_audit_batch(db)
-    print(json.dumps(out, default=str))
+    setup_telemetry("conclave-audit-exporter")
+    try:
+        parser = argparse.ArgumentParser(
+            description="Export tamper-evident WORM audit bundles and expire wall-crossings"
+        )
+        parser.add_argument(
+            "--expire-wall-crossings", action="store_true", help="also expire overdue wall-crossings"
+        )
+        args = parser.parse_args()
+        db = Database()
+        out: dict[str, Any] = {}
+        with start_span("audit.cron"):
+            if args.expire_wall_crossings:
+                from .compliance import expire_wall_crossings
+
+                with db.tx() as conn:
+                    out["expired_wall_crossings"] = expire_wall_crossings(conn)
+            out["audit"] = export_audit_batch(db)
+        print(json.dumps(out, default=str))
+    finally:
+        shutdown_telemetry()

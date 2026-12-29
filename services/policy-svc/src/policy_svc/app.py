@@ -5,13 +5,17 @@ Data servers intern labels at ingestion; the actions server asks whether content
 
 from __future__ import annotations
 
+import logging
+
 from conclave_db import Database
 from conclave_labels import Audience, Label, permitted_label_ids, plabels_hash
 from conclave_policy import effective_platform_label_mode, flow_allowed, groups_of, intern_label, load_catalog
 from conclave_service import ServiceCaller, create_app
+from conclave_telemetry import bind_log_context, log_event
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
+log = logging.getLogger("conclave.policy")
 app = create_app("policy-svc", ready=lambda: db.check())
 db = Database()
 
@@ -71,7 +75,18 @@ def get_label(label_id: int, _=ServiceCaller) -> dict:
 @app.post("/v1/flow-check")
 def flow_check(body: FlowCheckIn, _=ServiceCaller) -> dict:
     with db.tx() as conn:
-        return {"allowed": flow_allowed(conn, body.label_ids, body.readers)}
+        allowed = flow_allowed(conn, body.label_ids, body.readers)
+        bind_log_context(decision="allowed" if allowed else "denied")
+        if not allowed:
+            log_event(
+                log,
+                logging.WARNING,
+                "policy.flow_denied",
+                "flow check denied",
+                label_count=len(body.label_ids),
+                reader_count=len(body.readers),
+            )
+        return {"allowed": allowed}
 
 
 @app.post("/v1/permitted")

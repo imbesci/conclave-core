@@ -13,14 +13,16 @@ import logging
 import os
 import zlib
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import jsonschema
-from conclave_db import Database
+from conclave_db import Database, set_tx_trace_context
 from conclave_labels import Label, label_set_readable
 from conclave_policy import intern_label
 from conclave_service import new_id, require_caller_roles
+from conclave_telemetry import current_trace_headers, current_trace_id, log_event, with_extracted_context
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
@@ -477,8 +479,18 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                 again = False
                 for row in rows:
                     spec = row["spec"]
+                    parent_carrier = {"traceparent": row["traceparent"]} if row.get("traceparent") else {}
                     try:
-                        with conn.transaction():
+                        with (
+                            with_extracted_context(parent_carrier) if parent_carrier else nullcontext(),
+                            conn.transaction(),
+                        ):
+                            if parent_carrier:
+                                set_tx_trace_context(
+                                    conn,
+                                    trace_id=row.get("trace_id"),
+                                    traceparent=row.get("traceparent"),
+                                )
                             if row["purpose"] == "workflow":
                                 # Verify workflow_run & enabled workflow_agent still exist so deleted/paused
                                 # workflows can NEVER claim and run as plain lead tasks (M5).
@@ -543,19 +555,46 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                                     "update workflow_run set task_id = %s, epoch = %s, status = 'running' where run_id = %s",
                                     (task["task_id"], int(task["epoch"]), row["purpose_ref"]),
                                 )
+                            conn.execute(
+                                """update agent_launch set status = 'claimed', claimed_at = now(), attempts = attempts + 1, task_id = %s
+                                   where launch_id = %s""",
+                                (task["task_id"], row["launch_id"]),
+                            )
+                            log_event(
+                                log,
+                                logging.INFO,
+                                "launch.claimed",
+                                f"claimed launch {row['launch_id']} for task {task['task_id']}",
+                                launch_id=row["launch_id"],
+                                task_id=task["task_id"],
+                                space_id=row["space_id"],
+                            )
                     except _RoomBusy:
                         busy.add(row["space_id"])
                         again = True
                         continue
                     except HTTPException as exc:
-                        _fail_launch(conn, row, str(exc.detail))
+                        # Savepoint rollback cleared transaction-local GUCs; re-bind the launch's
+                        # originating trace so failure state & audit events keep their true trace_id.
+                        with with_extracted_context(parent_carrier) if parent_carrier else nullcontext():
+                            if parent_carrier:
+                                set_tx_trace_context(
+                                    conn,
+                                    trace_id=row.get("trace_id"),
+                                    traceparent=row.get("traceparent"),
+                                )
+                            _fail_launch(conn, row, str(exc.detail))
                         again = True
                         continue
-                    conn.execute(
-                        """update agent_launch set status = 'claimed', claimed_at = now(), attempts = attempts + 1, task_id = %s
-                           where launch_id = %s""",
-                        (task["task_id"], row["launch_id"]),
-                    )
+                    finally:
+                        if parent_carrier:
+                            outer_tid = current_trace_id()
+                            outer_hdrs = current_trace_headers() if outer_tid else {}
+                            set_tx_trace_context(
+                                conn,
+                                trace_id=outer_tid or "",
+                                traceparent=outer_hdrs.get("traceparent", ""),
+                            )
                     out.append(_run_spec(row, task["task_id"]))
                     room -= 1
                 if not again:
@@ -572,6 +611,8 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
         }
         if row["spec"].get("budget_ms") is not None:
             out["budget_ms"] = int(row["spec"]["budget_ms"])
+        if row.get("traceparent"):
+            out["traceparent"] = row["traceparent"]
         return out
 
     @router.post("/v1/launches/{launch_id}/started")

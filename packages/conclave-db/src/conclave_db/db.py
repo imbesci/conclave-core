@@ -9,10 +9,56 @@ from contextlib import contextmanager
 from typing import Any
 
 import psycopg
+from conclave_telemetry import (
+    current_trace_headers,
+    current_trace_id,
+    suppress_tracing,
+    trace_id_from_traceparent,
+)
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 log = logging.getLogger("conclave.db")
+
+_WRITE_KEYWORDS = (
+    "insert ",
+    "update ",
+    "delete ",
+    "returning ",
+    "set_config",
+    "pg_notify",
+    "nextval",
+    "create ",
+    "alter ",
+    "drop ",
+    "truncate ",
+    "for update",
+    "for no key update",
+)
+
+
+def _is_read_only_select(sql_text: str) -> bool:
+    s = sql_text.lstrip().lower()
+    if not s.startswith("select "):
+        return False
+    return not any(kw in s for kw in _WRITE_KEYWORDS)
+
+
+def set_tx_trace_context(
+    conn: psycopg.Connection,
+    *,
+    trace_id: str | None = None,
+    traceparent: str | None = None,
+) -> None:
+    """Bind (or clear with empty strings) transaction-local W3C trace GUCs for INSERT defaults & WORM triggers."""
+    tid = trace_id or trace_id_from_traceparent(traceparent) or ""
+    tp = traceparent or ""
+    with suppress_tracing():
+        conn.execute(
+            "select set_config('conclave.trace_id', %s, true), "
+            "set_config('conclave.traceparent', %s, true)",
+            (tid, tp),
+        )
 
 IDLE_IN_TRANSACTION_MS = 5 * 60 * 1000
 
@@ -91,7 +137,7 @@ class Database:
         atexit.register(self.close)
 
     @contextmanager
-    def tx(self) -> Iterator[psycopg.Connection]:
+    def tx(self, *, bind_trace: bool = True) -> Iterator[psycopg.Connection]:
         with self.pool.connection() as conn:
             key = id(conn)
             with _COMMIT_HOOKS_LOCK:
@@ -99,6 +145,15 @@ class Database:
             committed = False
             try:
                 with conn.transaction():
+                    if bind_trace:
+                        tid = current_trace_id()
+                        if tid:
+                            hdrs = current_trace_headers()
+                            set_tx_trace_context(
+                                conn,
+                                trace_id=tid,
+                                traceparent=hdrs.get("traceparent"),
+                            )
                     yield conn
                 committed = True
             finally:
@@ -112,11 +167,11 @@ class Database:
                         log.debug("after_commit hook error: %s", exc)
 
     def one(self, sql: str, *params: Any) -> dict | None:
-        with self.tx() as conn:
+        with self.tx(bind_trace=not _is_read_only_select(sql)) as conn:
             return conn.execute(sql, params).fetchone()
 
     def all(self, sql: str, *params: Any) -> list[dict]:
-        with self.tx() as conn:
+        with self.tx(bind_trace=not _is_read_only_select(sql)) as conn:
             return conn.execute(sql, params).fetchall()
 
     def execute(self, sql: str, *params: Any) -> None:

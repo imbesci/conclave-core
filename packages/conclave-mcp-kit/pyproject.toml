@@ -12,6 +12,7 @@ dependencies = [
   "uvicorn[standard]>=0.32",
   "conclave-contracts",
   "conclave-labels",
+  "conclave-telemetry",
 ]
 
 [project.scripts]
