@@ -84,6 +84,18 @@ def layout_of(spec: WidgetSpec, size: str, refresh_minutes: int) -> dict[str, An
     }  # fmt: skip
 
 
+def check_targets(conn, owner: str, targets: list[str], labels: list[int]) -> None:
+    allowed = set(viewer_targets(conn, owner))
+    for t in targets:
+        who, _sep, tid = t.partition(":")
+        if who == "user":
+            known = conn.execute("select 1 from principal where principal_id = %s and active and not is_service", (tid,)).fetchone()
+            if not known or tid == owner or not _opens(conn, {"requested_by": owner, "label_ids": labels}, tid):
+                raise HTTPException(422, "this can't be shared with everyone you picked")
+        elif t not in allowed:
+            raise HTTPException(422, "you can only share with teams you belong to, or with the whole firm")
+
+
 def _digest(title: str, content: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps([title, content], sort_keys=True).encode()).hexdigest()
 
@@ -97,7 +109,7 @@ def _opens(conn, share: dict[str, Any], viewer: str) -> bool:
 
 def _shared_with(conn, viewer: str, share_id: str | None = None) -> list[dict[str, Any]]:
     rows = conn.execute(
-        """select * from widget_share where status = 'approved' and requested_by <> %s and targets && %s::text[]
+        """select * from widget_share where status = 'approved' and kind <> 'board' and requested_by <> %s and targets && %s::text[]
              and (%s::text is null or share_id = %s) order by created_at desc limit 100""",
         (viewer, viewer_targets(conn, viewer), share_id, share_id),
     ).fetchall()
@@ -115,7 +127,12 @@ def can_decide_widget_share(conn, share: dict[str, Any], person: str) -> tuple[b
             break
     else:
         return False, why
-    return (True, None) if _opens(conn, share, person) else (False, "you can't read what this widget was made from")
+    return (True, None) if _opens(conn, share, person) else (False, "you can't read what this was made from")
+
+
+def _words(share: dict[str, Any]) -> tuple[str, str]:
+    """What it is called, and where it is."""
+    return ("board", f"/board/{share['board_id']}") if share["kind"] == "board" else ("widget", f"/board#{share['widget_id']}")
 
 
 def _ask_approvers(conn, share: dict[str, Any], *, reminder: bool = False) -> list[str]:
@@ -123,11 +140,11 @@ def _ask_approvers(conn, share: dict[str, Any], *, reminder: bool = False) -> li
     for division in [*member_divisions(conn, share["requested_by"]), None]:
         people.update(resolve_target_principals(conn, APPROVE_STAGE, division_id=division))
     able = [p for p in sorted(people) if can_decide_widget_share(conn, share, p)[0]]
-    when = datetime.now(UTC).strftime("%Y%m%d%H")
+    when, what = datetime.now(UTC).strftime("%Y%m%d%H"), _words(share)[0]
     notify(
         conn, able, kind="widget.approval_requested", severity="action",
-        title=f"{'Reminder: ' if reminder else ''}Check a widget before it is shared: {share['title']}",
-        safe_title="A widget is waiting for your check before it is shared",
+        title=f"{'Reminder: ' if reminder else ''}Check a {what} before it is shared: {share['title']}",
+        safe_title=f"A {what} is waiting for your check before it is shared",
         body=f"{principal_name(conn, share['requested_by'])} wants to share it with {_target_words(conn, share['targets'])}.",
         link="/inbox", label_ids=share["label_ids"],
         dedupe_key=f"widget_share:{share['share_id']}:{when if reminder else 'first'}",
@@ -137,18 +154,21 @@ def _ask_approvers(conn, share: dict[str, Any], *, reminder: bool = False) -> li
 
 
 def _tell_named(conn, share: dict[str, Any]) -> None:
-    """Only people who were named: a whole team finds it under "Add widget". No title, as a notification can't check it."""
+    """Only people who were named: a whole team finds it on Home. No title, as a notification can't check it."""
     named = [t.removeprefix("user:") for t in share["targets"] if t.startswith("user:")]
+    what, where = _words(share)
+    board = share["board_id"]
     notify(
-        conn, [p for p in named if _opens(conn, share, p)], kind="widget.shared",
-        title=f"{principal_name(conn, share['requested_by'])} shared a widget with you", link=f"/board#{share['share_id']}",
-        dedupe_key=f"widget_shared:{share['share_id']}", source={"share_id": share["share_id"]},
+        conn, [p for p in named if _opens(conn, share | ({"label_ids": []} if board else {}), p)], kind="widget.shared",
+        title=f"{principal_name(conn, share['requested_by'])} shared a {what} with you", link=where if board else f"/board#{share['share_id']}",
+        dedupe_key=f"widget_shared:{board or share['share_id']}",  # a later version of a board isn't news
+        source={"share_id": share["share_id"]},
     )  # fmt: skip
 
 
 def _out(conn, share: dict[str, Any], *, content: bool = False) -> dict[str, Any]:
     keep = (
-        "share_id", "widget_id", "kind", "title", "content_sha256", "reason", "requested_by", "status", "decision_reason",
+        "share_id", "widget_id", "board_id", "kind", "title", "content_sha256", "reason", "requested_by", "status", "decision_reason",
         "decided_by", "decided_at", "created_at",
     )  # fmt: skip
     out = {k: share[k] for k in keep}
@@ -173,19 +193,21 @@ def _end(conn, share: dict[str, Any], status: str, why: str, *, by: str | None =
            where share_id = %s returning *""",
         (status, why, by, share["share_id"]),
     ).fetchone()
+    conn.execute("delete from widget where share_id = %s", (share["share_id"],))  # what people had open of a team board
     settle_widget_share(conn, share["share_id"], why)
     return dict(row)
 
 
 def _expire(conn, share: dict[str, Any]) -> None:
     _end(conn, share, "expired", "Nobody decided in time")
-    _tell_owner(conn, share, "Nobody checked your widget in time", "It was not shared. You can ask again.")
+    _tell_owner(conn, share, f"Nobody checked your {_words(share)[0]} in time", "It was not shared. You can ask again.")
 
 
 def _tell_owner(conn, share: dict[str, Any], what: str, body: str) -> None:
+    kind, where = _words(share)
     notify(
         conn, [share["requested_by"]], kind="approval.decided", title=f"{what}: {share['title']}",
-        safe_title="Your request to share a widget is over", body=body, link=f"/board#{share['widget_id']}",
+        safe_title=f"Your request to share a {kind} is over", body=body, link=where,
         dedupe_key=f"widget_share_dec:{share['share_id']}", label_ids=share["label_ids"], source={"widget_share_id": share["share_id"]},
     )  # fmt: skip
 
@@ -208,7 +230,17 @@ def pending_for(conn, viewer: str) -> list[dict[str, Any]]:
            order by created_at desc limit 200""",
         (viewer, viewer),
     ).fetchall()
-    return [_out(conn, dict(r), content=True) for r in rows if can_decide_widget_share(conn, dict(r), viewer)[0]]
+    return [
+        _out(conn, dict(r), content=True) | ({"replaces": _live(conn, r["board_id"])} if r["board_id"] else {})
+        for r in rows
+        if can_decide_widget_share(conn, dict(r), viewer)[0]
+    ]
+
+
+def _live(conn, board_id: str) -> dict[str, Any] | None:
+    """What people see of a board now, to compare a new version with."""
+    row = conn.execute("select * from widget_share where board_id = %s and status = 'approved'", (board_id,)).fetchone()
+    return {"title": row["title"], "content": row["content"], "targets": _target_names(conn, row["targets"])} if row else None
 
 
 # ------------------------------------------------------------------ looked after by Temporal
@@ -287,15 +319,7 @@ def build_widget_shares_router(db: Database) -> APIRouter:
             else:
                 title, labels = BLOCK_NAMES[spec.block or "table"], []
                 content = layout_of(spec, was["size"], was["refresh_minutes"])
-            allowed = set(viewer_targets(conn, body.actor))
-            for t in body.targets:
-                who, _sep, tid = t.partition(":")
-                if who == "user":
-                    known = conn.execute("select 1 from principal where principal_id = %s and active and not is_service", (tid,)).fetchone()
-                    if not known or tid == body.actor or not _opens(conn, {"requested_by": body.actor, "label_ids": labels}, tid):
-                        raise HTTPException(422, "this widget can't be shared with everyone you picked")
-                elif t not in allowed:
-                    raise HTTPException(422, "you can only share with teams you belong to, or with the whole firm")
+            check_targets(conn, body.actor, body.targets, labels)
             texts = [body.reason.strip(), *([json.dumps(content, ensure_ascii=False)] if whole else [])]
             if hit := _scan_inline_dlp(conn, *texts):
                 raise HTTPException(400, f"sharing blocked by data loss prevention policy ({hit})")
@@ -348,16 +372,21 @@ def build_widget_shares_router(db: Database) -> APIRouter:
                 raise HTTPException(409 if share["status"] != "pending" else 403, why or "you can't decide this")
             if body.allow:
                 if body.reviewed_sha256 != share["content_sha256"]:
-                    raise HTTPException(409, "open the widget and check it first")
+                    raise HTTPException(409, "open it and check it first")
                 require_active_human(conn, share["requested_by"])
                 if not label_set_readable(share["label_ids"], viewer_permitted(conn, share["requested_by"])):
-                    raise HTTPException(409, "the widget's owner may no longer read what it was made from")
+                    raise HTTPException(409, "its owner may no longer read what it was made from")
             reason = body.reason.strip()
             check_text_dlp_global(conn, texts=[reason], actor=body.principal_id)
             act_as(conn, body.principal_id)
             stages, _outcome, idx = advance_stage_decision(
                 share["stages"], share["current_stage"], principal_id=body.principal_id, allow=body.allow, reason=reason or None
             )
+            if body.allow and share["board_id"]:
+                for old in conn.execute(
+                    "select * from widget_share where board_id = %s and status = 'approved' for update", (share["board_id"],)
+                ).fetchall():
+                    _end(conn, dict(old), "revoked", "Replaced by a newer version", by=share["requested_by"])
             done = dict(conn.execute(
                 """update widget_share set status = %s, stages = %s::jsonb, current_stage = %s, decision_reason = %s,
                      decided_by = %s, decided_at = now(), updated_at = now() where share_id = %s returning *""",
@@ -365,7 +394,7 @@ def build_widget_shares_router(db: Database) -> APIRouter:
             ).fetchone())  # fmt: skip
             said = f"{principal_name(conn, body.principal_id)} {'approved' if body.allow else 'declined'} it.{f' {reason}' if reason else ''}"
             settle_widget_share(conn, share_id, said, notify_users=(body.principal_id,))
-            _tell_owner(conn, done, "Your widget is shared" if body.allow else "Your widget was not shared", said)
+            _tell_owner(conn, done, f"Your {_words(done)[0]} {'is' if body.allow else 'was not'} shared", said)
             if body.allow:
                 _tell_named(conn, done)
             return _out(conn, done)
@@ -383,6 +412,11 @@ def build_widget_shares_router(db: Database) -> APIRouter:
             act_as(conn, body.actor)
             live = share["status"] == "approved"
             why = f"{'Taken back' if live else 'Withdrawn'} by {principal_name(conn, body.actor)}"
+            if live and share["board_id"]:  # a newer version that waits would bring the board back
+                for new in conn.execute(
+                    "select * from widget_share where board_id = %s and status = 'pending' for update", (share["board_id"],)
+                ).fetchall():
+                    _end(conn, dict(new), "cancelled", why, by=body.actor)
             return _out(conn, _end(conn, share, "revoked" if live else "cancelled", why, by=body.actor))
 
     return router

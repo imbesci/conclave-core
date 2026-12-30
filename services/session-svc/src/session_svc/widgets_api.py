@@ -329,13 +329,14 @@ def _one_at_a_time(conn, principal_id: str) -> None:
 
 
 def _insert(
-    conn, owner: str, *, title: str, spec: dict, size: str, position: int, refresh_minutes: int = 15, label_ids: list[int] | None = None
+    conn, owner: str, *, title: str, spec: dict, size: str, position: int, refresh_minutes: int = 15, label_ids: list[int] | None = None,
+    share_id: str | None = None,
 ) -> str:
     widget_id = new_id("wg")
     conn.execute(
-        """insert into widget (widget_id, owner_id, title, spec, size, position, refresh_minutes, label_ids)
-           values (%s, %s, %s, %s, %s, %s, %s, %s)""",
-        (widget_id, owner, title, json.dumps(spec), size, position, refresh_minutes, label_ids or []),
+        """insert into widget (widget_id, owner_id, title, spec, size, position, refresh_minutes, label_ids, share_id)
+           values (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+        (widget_id, owner, title, json.dumps(spec), size, position, refresh_minutes, label_ids or [], share_id),
     )
     return widget_id
 
@@ -349,7 +350,7 @@ def add_widget(
     _one_at_a_time(conn, owner)
     _seed(conn, owner)
     have = conn.execute(
-        "select count(*)::int as n, coalesce(max(position), -1) + 1 as next from widget where owner_id = %s", (owner,)
+        "select count(*)::int as n, coalesce(max(position), -1) + 1 as next from widget where owner_id = %s and share_id is null", (owner,)
     ).fetchone()
     if have["n"] >= MAX_WIDGETS:
         raise HTTPException(409, f"a board holds up to {MAX_WIDGETS} widgets; remove one first")
@@ -406,20 +407,20 @@ def _due(w: dict, epoch: int | None, now: datetime, *, force: bool = False) -> b
 _WIDGETS = """
 select w.*, r.rows, coalesce(r.label_ids, '{}') as answer_labels, r.epoch, r.fetched_at, r.tried_at, r.reading_at, r.error
 from widget w left join widget_result r using (widget_id)
-where w.owner_id = %s order by w.position, w.created_at, w.widget_id
+where w.owner_id = %s and w.share_id is not distinct from %s order by w.position, w.created_at, w.widget_id
 """
 
 
-def widgets_of(conn, owner: str, mine: set[int]) -> list[dict[str, Any]]:
-    """Their widgets, without those an agent wrote from something they may no longer read."""
-    return [w for w in conn.execute(_WIDGETS, (owner,)).fetchall() if label_set_readable(w["label_ids"], mine)]
+def widgets_of(conn, owner: str, mine: set[int], share_id: str | None = None) -> list[dict[str, Any]]:
+    """The widgets on their own Home, or their copies of those on a team board, without those an agent wrote from something they may no longer read."""
+    return [w for w in conn.execute(_WIDGETS, (owner, share_id)).fetchall() if label_set_readable(w["label_ids"], mine)]
 
 
-def _board(conn, viewer: str) -> dict[str, Any]:
+def _board(conn, viewer: str, share_id: str | None = None) -> dict[str, Any]:
     now, epoch = datetime.now(UTC), _current_epoch(conn, viewer)
     mine = viewer_permitted(conn, viewer)
     out = []
-    for w in widgets_of(conn, viewer, mine):
+    for w in widgets_of(conn, viewer, mine, share_id):
         readable = label_set_readable(w["answer_labels"], mine)
         out.append({
             **{k: w[k] for k in ("widget_id", "title", "spec", "size", "refresh_minutes", "created_at", "updated_at")},
@@ -432,7 +433,10 @@ def _board(conn, viewer: str) -> dict[str, Any]:
 
 
 def _own(conn, widget_id: str, actor: str) -> dict[str, Any]:
-    row = conn.execute("select * from widget where widget_id = %s and owner_id = %s for update", (widget_id, actor)).fetchone()
+    """One on their own Home. A copy from a team board is for reading only."""
+    row = conn.execute(
+        "select * from widget where widget_id = %s and owner_id = %s and share_id is null for update", (widget_id, actor)
+    ).fetchone()
     if not row:
         raise HTTPException(404, "widget not found")
     return row
@@ -504,7 +508,7 @@ def build_widgets_router(db: Database) -> APIRouter:
             _require(conn, body.actor)
             _one_at_a_time(conn, body.actor)
             have = [r["widget_id"] for r in conn.execute(
-                "select widget_id from widget where owner_id = %s order by position, created_at, widget_id", (body.actor,)
+                "select widget_id from widget where owner_id = %s and share_id is null order by position, created_at, widget_id", (body.actor,)
             ).fetchall()]  # fmt: skip
             named = [w for w in dict.fromkeys(body.widget_ids) if w in have]
             wanted = named + [w for w in have if w not in named]
@@ -534,10 +538,14 @@ def build_widgets_router(db: Database) -> APIRouter:
                     raise HTTPException(422, "only a data widget can be previewed")
                 reads = [(PREVIEW, body.preview)]
             else:
+                from .team_boards import boards_named
+
                 mine = viewer_permitted(conn, body.viewer)
+                on = [None, *boards_named(conn, body.viewer, body.widget_ids or [])]
                 reads = [
                     (w["widget_id"], WidgetSpec.model_validate(w["spec"]))
-                    for w in widgets_of(conn, body.viewer, mine)
+                    for share_id in on
+                    for w in widgets_of(conn, body.viewer, mine, share_id)
                     if (body.widget_ids is None or w["widget_id"] in body.widget_ids)
                     and _due(w, epoch, now, force=body.force or not label_set_readable(w["answer_labels"], mine))
                 ]

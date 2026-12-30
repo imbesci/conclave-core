@@ -77,7 +77,7 @@ def upgraded():
         before = conn.execute("select max(version) as v from platform_config").fetchone()["v"]
     _seed_bus(url)
     applied = apply_migrations(url)
-    assert [name[:4] for name in applied] == [f"{n:04d}" for n in range(51, 80)]
+    assert [name[:4] for name in applied] == [f"{n:04d}" for n in range(51, 81)]
     assert apply_migrations(url) == []
     with psycopg.connect(url, row_factory=dict_row) as conn:
         yield conn, before

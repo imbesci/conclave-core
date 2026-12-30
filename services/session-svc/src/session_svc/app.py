@@ -68,6 +68,7 @@ from .spaces_api import build_spaces_router
 from .spend import build_spend_router
 from .supervised import build_supervised_router
 from .tasks_api import _create_task_in_tx, _post_task_message_in_tx, build_tasks_router
+from .team_boards import build_team_boards_router
 from .tool_approvals import (
     CURRENT_APPROVAL_ID,
     CURRENT_CALL_ID,
@@ -234,6 +235,7 @@ app.include_router(build_pages_router(db))
 app.include_router(build_widgets_router(db))
 app.include_router(build_widget_making_router(db))
 app.include_router(build_widget_shares_router(db))
+app.include_router(build_team_boards_router(db))
 app.include_router(build_sandbox_router(db))
 app.include_router(build_room_closing_router(db))
 app.include_router(build_spend_router(db))
