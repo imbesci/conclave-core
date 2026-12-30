@@ -76,11 +76,12 @@ def core(apps):
 def test_defaults_on_and_catalog_rbac(core):
     eff = core.get("/v1/features/effective", params={"principal_id": P + "ana"}).json()["features"]
     expected_keys = {
-        "data_rooms", "calculators", "diagrams", "memory",
+        "data_rooms", "calculators", "diagrams", "memory", "pages", "board",
         "sandbox_python", "office_deliverables", "in_browser_editing",
         "document_review", "ocr_scans", "inline_visuals",
         "monitors", "workflows", "playbooks", "skills", "digest",
-        "parallel_subagents", "agent_questions", "platform_tools", "model_picker", "verification",
+        "parallel_subagents", "agent_questions", "platform_tools", "model_picker",
+        "verification", "verification.answers",
         "desk_signoff", "redacted_releases", "external_file_sources", "custom_connectors",
         "outbound_actions", "microsoft_teams", "external_notifications",
     }
