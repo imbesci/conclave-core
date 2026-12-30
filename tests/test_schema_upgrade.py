@@ -77,7 +77,7 @@ def upgraded():
         before = conn.execute("select max(version) as v from platform_config").fetchone()["v"]
     _seed_bus(url)
     applied = apply_migrations(url)
-    assert [name[:4] for name in applied] == [f"{n:04d}" for n in range(51, 72)]
+    assert [name[:4] for name in applied] == [f"{n:04d}" for n in range(51, 73)]
     assert apply_migrations(url) == []
     with psycopg.connect(url, row_factory=dict_row) as conn:
         yield conn, before
@@ -642,3 +642,15 @@ def test_a_fresh_database_gets_the_same_tables(apps):
         first = conn.execute("select * from platform_config order by version limit 1").fetchone()
         assert (first["room_keep_days"], first["feature_private_room_policy"], first["firm_monthly_spend_cap_usd"]) == (None, "acting_user", None)
         assert json.dumps(first["reason"]) == '"initial defaults"'
+
+
+def test_claim_checks_start_off_and_the_catalogue_agrees_with_the_migration(upgraded):
+    from session_svc.features import CATALOG_BY_KEY
+
+    conn, _ = upgraded
+    row = conn.execute("select * from feature_flag where feature_key = 'verification.answers'").fetchone()
+    spec = CATALOG_BY_KEY["verification.answers"]
+    assert row["default_enabled"] is spec.default_enabled is False
+    assert (row["parent_key"], row["category"], row["display_name"], row["description"]) == (
+        spec.parent_key, spec.category, spec.display_name, spec.description,
+    )

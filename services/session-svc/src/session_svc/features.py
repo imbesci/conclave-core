@@ -1,7 +1,8 @@
 """Canonical feature flag catalog, scoped evaluation, configurable ownership, and approval stage logic.
 
 Design invariants:
-- Every catalogued feature defaults to ON (``default_enabled = true``) on fresh or existing deployments.
+- A catalogued feature defaults to ON (``default_enabled = true``) on fresh or existing deployments, unless its spec says
+  otherwise. Only ``verification.answers`` does.
 - Emergency kill switches (``kill_switched = true``) override every allow rule immediately with no approval wait.
   Only an explicit ``lift_kill`` action clears ``kill_switched``, and never for a kill stamped after the request.
 - Specificity order is ``global < division < group < space < user``; within the same tier, explicit ``deny`` wins.
@@ -65,6 +66,7 @@ class FeatureSpec:
     parent_key: str | None = None
     tool_patterns: tuple[str, ...] = ()
     default_owners: tuple[dict[str, str], ...] = ({"kind": "role", "id": "platform_admin"},)
+    default_enabled: bool = True
 
 
 FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
@@ -194,6 +196,14 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         "room_tools",
         "Answer & workbook verification",
         "Automated claim checking, room verification policies, workbook formula checks, and model quality.",
+    ),
+    FeatureSpec(
+        "verification.answers",
+        "room_tools",
+        "Answer claim checks",
+        "Check agents' answers claim by claim, on request or automatically, and mark in the text what could not be confirmed.",
+        parent_key="verification",
+        default_enabled=False,
     ),
     FeatureSpec(
         "desk_signoff",
@@ -377,7 +387,7 @@ def ensure_feature_catalog(conn) -> None:
               feature_key, parent_key, category, display_name, description,
               default_enabled, owners, approval_policy
             )
-            values (%s, %s, %s, %s, %s, true, %s::jsonb, %s::jsonb)
+            values (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb)
             on conflict (feature_key) do nothing
             """,
             (
@@ -386,6 +396,7 @@ def ensure_feature_catalog(conn) -> None:
                 spec.category,
                 spec.display_name,
                 spec.description,
+                spec.default_enabled,
                 json.dumps(list(spec.default_owners)),
                 json.dumps(DEFAULT_APPROVAL_POLICY),
             ),
@@ -499,13 +510,13 @@ def evaluate_features(
 ) -> dict[str, bool]:
     """Resolve the effective boolean flag map for ``principal_id`` (optionally scoped to ``space_id``).
 
-    Pure read-only query path; fast-paths when all flags are default-ON with no active rules or kills.
+    Pure read-only query path; fast-paths when no rule is active, as the answer is then the same for everybody.
     """
     flags = conn.execute(
         "select feature_key, parent_key, default_enabled, kill_switched, private_room_policy from feature_flag"
     ).fetchall()
     if not flags:
-        return {spec.key: True for spec in FEATURE_CATALOG}
+        return {spec.key: spec.default_enabled for spec in FEATURE_CATALOG}
     flags_by_key = {f["feature_key"]: f for f in flags}
 
     active_rules = conn.execute(
@@ -516,10 +527,10 @@ def evaluate_features(
         """
     ).fetchall()
 
-    # Fast path: when every flag is default_enabled=True, none are kill_switched, and no overrides exist,
-    # skip principal_group / division / member intersection queries altogether.
-    if not active_rules and all(f["default_enabled"] and not f["kill_switched"] for f in flags):
-        return {f["feature_key"]: True for f in flags}
+    # Fast path: without overrides a flag depends on nobody's groups, divisions or rooms, so skip those queries.
+    if not active_rules:
+        firm = {f["feature_key"]: bool(f["default_enabled"] and not f["kill_switched"]) for f in flags}
+        return _apply_parent_cascade(flags_by_key, firm)
 
     settings = get_feature_settings(conn)
     rules_by_key: dict[str, list[dict[str, Any]]] = {}
@@ -603,7 +614,8 @@ def is_feature_enabled(
     space_id: str | None = None,
 ) -> bool:
     eff = evaluate_features(conn, principal_id, space_id=space_id)
-    return bool(eff.get(feature_key, True))
+    spec = CATALOG_BY_KEY.get(feature_key)
+    return bool(eff.get(feature_key, spec.default_enabled if spec else True))
 
 
 def is_firm_feature_enabled(conn, feature_key: str) -> bool:

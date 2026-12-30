@@ -40,6 +40,7 @@ from .claims import (
 from .config_common import latest_platform_config
 from .epochs import epoch_info, members
 from .evidence import Source, TableRowContext, match_quote, run_sources, source_words, table_context_for
+from .features import is_feature_enabled
 from .helpers import LEFT_BY_UNFINISHED_CHILD
 from .jobs import periodic
 from .launches import Outcome, cancel_runs, enqueue_run, on_result
@@ -50,6 +51,7 @@ log = logging.getLogger("conclave.verification")
 Mode = Literal["off", "on", "required"]
 MODES: tuple[Mode, ...] = ("off", "on", "required")
 PURPOSE = "verify.message"
+ANSWER_CHECKS = "verification.answers"
 MAX_FOR_AGENT = 60
 AGENT_BATCH_SIZE = 8
 AGENT_BATCH_BUDGET_MS = 90_000
@@ -272,7 +274,18 @@ def _check_new_answers(conn) -> int:
 
 
 def wants_check(conn, task: dict) -> bool:
-    return bool(task["check_answer"]) or room_modes(conn, task["space_id"])["effective"] != "off"
+    mode = room_modes(conn, task["space_id"])["effective"]
+    if mode == "off" and not task["check_answer"]:
+        return False
+    return answers_checked(conn, task["space_id"], task["requested_by"], mode=mode)
+
+
+def answers_checked(conn, space_id: str, viewer: str, *, mode: Mode | None = None) -> bool:
+    """Whether answers in this room are checked claim by claim, as this person sees it. The feature is off unless an admin
+    turns it on. A room that holds back what leaves it needs its answers checked all the same."""
+    if (mode or room_modes(conn, space_id)["effective"]) == "required":
+        return True
+    return is_feature_enabled(conn, ANSWER_CHECKS, viewer, space_id=space_id)
 
 
 # ---------------------------------------------------------------- running a check
