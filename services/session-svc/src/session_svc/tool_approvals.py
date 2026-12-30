@@ -47,6 +47,8 @@ TOOL_APPROVAL_DEFAULTS: dict[str, ApprovalMode] = {
     "conclave.save_draft": "none",
     "conclave.list_rooms": "none",
     "conclave.list_people": "none",
+    "conclave.list_groups": "none",
+    "conclave.list_channels": "none",
     "conclave.read_item": "none",
     "conclave.check_invite": "none",
     "conclave.morning_brief": "none",
@@ -98,12 +100,19 @@ TOOL_APPROVAL_DEFAULTS: dict[str, ApprovalMode] = {
     "scenarios.templates": "none",
     "calculators.save_personal": "none",
     "calculators.propose_promotion": "required",
-    # ---- Diagrams ----
+    # ---- Diagrams, Pages & Widgets ----
     "diagrams.list": "none",
     "diagrams.create": "none",
     "diagrams.read": "none",
     "diagrams.update": "none",
+    "pages.list": "none",
+    "pages.read": "none",
+    "pages.publish": "none",
+    "widgets.list": "none",
+    "widgets.add": "none",
+    "widgets.update": "none",
     # ---- Skills, Workflows & Playbooks ----
+    "skills.list": "none",
     "skills.load": "none",
     "skills.update_draft": "none",
     "workflows.list": "none",
@@ -148,6 +157,7 @@ TOOL_APPROVAL_DEFAULTS: dict[str, ApprovalMode] = {
     "digest.feedback": "none",
     "digest.list": "none",
     "digest.mark": "required",
+    "notifications.list": "none",
     "notifications.manage": "required",
     # ---- Outbound Actions & Firm Stores ----
     "store1.search": "none",

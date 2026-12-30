@@ -167,6 +167,11 @@ class ListPeopleIn(BaseModel):
     limit: int = Field(default=30, ge=1, le=100)
 
 
+class ListGroupsIn(BaseModel):
+    query: str = Field(default="", max_length=120)
+    limit: int = Field(default=50, ge=1, le=100)
+
+
 class ReadItemIn(BaseModel):
     kind: Literal["message", "answer", "file", "artifact", "note", "memory", "grid", "scenario", "calculator", "diagram"]
     item_id: str = Field(min_length=1, max_length=160)
@@ -463,6 +468,8 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 return {
                     "kind": "answer" if msg["kind"] == "agent" else "message",
                     "id": msg["message_id"],
+                    "item_id": msg["message_id"],
+                    "message_id": msg["message_id"],
                     "room": acting.reach.rooms[msg["space_id"]].name,
                     "space_id": msg["space_id"],
                     "author": msg["author_name"],
@@ -491,6 +498,8 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 return {
                     "kind": "note",
                     "id": mem["memory_id"],
+                    "item_id": mem["memory_id"],
+                    "memory_id": mem["memory_id"],
                     "room": acting.reach.rooms[mem["space_id"]].name,
                     "space_id": mem["space_id"],
                     "title": mem["title"] or "Pinned note",
@@ -519,6 +528,8 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                     return {
                         "kind": art["kind"],
                         "id": art["artifact_id"],
+                        "item_id": art["artifact_id"],
+                        "artifact_id": art["artifact_id"],
                         "room": acting.reach.rooms[art["space_id"]].name,
                         "space_id": art["space_id"],
                         "title": art.get("title") or art["name"],
@@ -546,6 +557,8 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 return {
                     "kind": art["kind"],
                     "id": art["artifact_id"],
+                    "item_id": art["artifact_id"],
+                    "artifact_id": art["artifact_id"],
                     "room": acting.reach.rooms[art["space_id"]].name,
                     "space_id": art["space_id"],
                     "title": art.get("title") or art["name"],
@@ -573,9 +586,11 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             labels = sorted(label_set)
             items = [
                 {
+                    "row_id": r["row_id"],
+                    "artifact_id": r["artifact_id"],
                     "file": r["name"],
                     "answers": [
-                        {"question": c["title"], "answer": (r["cells"].get(c["column_id"]) or {}).get("text", "")}
+                        {"column_id": c["column_id"], "question": c["title"], "answer": (r["cells"].get(c["column_id"]) or {}).get("text", "")}
                         for c in cols
                     ],
                 }
@@ -590,10 +605,13 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             return {
                 "kind": "grid",
                 "id": grid["grid_id"],
+                "item_id": grid["grid_id"],
+                "grid_id": grid["grid_id"],
                 "room": room.name,
                 "space_id": grid["space_id"],
                 "title": grid["title"],
                 "questions": [c["title"] for c in cols],
+                "columns": [{"column_id": c["column_id"], "title": c["title"]} for c in cols],
                 "items": items,
                 "link": f"/grids/{grid['grid_id']}",
                 "label_ids": labels,
@@ -675,6 +693,230 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 [("morning_brief", sorted(labels), {"kind": "passage", "title": "Morning brief", "text": text[:4000]})],
             )
             return {"sections": sections, "since": since, "incomplete": failed, "label_ids": sorted(labels)}
+
+    def _member_groups_clean(conn, principal_id: str) -> set[str]:
+        return {g for g in groups_of(conn, principal_id) if not g.startswith("user:")}
+
+    def _member_accessible_divisions(conn, principal_id: str) -> set[str]:
+        """Divisions this active principal belongs to (membership or barrier-valid division admission; no admin overrides)."""
+        person = conn.execute("select * from principal where principal_id = %s", (principal_id,)).fetchone()
+        if not person or not person.get("active", True):
+            return set()
+        divs: set[str] = {
+            r["division_id"]
+            for r in conn.execute(
+                """select distinct s.division_id
+                   from space_member sm join space s on s.space_id = sm.space_id
+                   where sm.principal_id = %s and s.division_id is not null""",
+                (principal_id,),
+            ).fetchall()
+        }
+        g = groups_of(conn, principal_id)
+        from conclave_policy import barriers_of, space_member_barriers
+
+        person_b = {**dict(person), "barriers": barriers_of(conn, principal_id)}
+        conflicts = barrier_conflicts(conn)
+        for sp in conn.execute("select * from space where kind = 'division' and division_id is not null").fetchall():
+            if sp["division_id"] in divs:
+                continue
+            if not meets_admission(g, sp["admission"] or []):
+                continue
+            barriers = space_member_barriers(conn, sp["space_id"])
+            crossed = has_active_wall_crossing(conn, principal_id, sp["space_id"])
+            if authorize_join(person_b, sp, barriers, True, has_wall_crossing=crossed, conflict_pairs=conflicts).allowed:
+                divs.add(sp["division_id"])
+        return divs
+
+    @router.post("/v1/tasks/{task_id}/conclave/list-groups")
+    def list_groups_for_task(task_id: str, body: ListGroupsIn, _=AgentsOrCoreCaller) -> dict:
+        """List ACG group_ids and division_ids safe to reference in this room (strictly intersected in shared rooms)."""
+        with db.tx() as conn:
+            task, acting = acting_for_task(conn, task_id, "conclave.list_groups")
+            space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
+            viewer = acting.reach.principal_id
+            if acting.alone:
+                allowed_groups = _member_groups_clean(conn, viewer)
+                allowed_divs = _member_accessible_divisions(conn, viewer)
+            elif space["kind"] == "division":
+                # In a division room, expose only groups declared for this division/room admission that the viewer holds,
+                # so private deal/barrier groups of any individual member can never leak.
+                declared: set[str] = {
+                    g for clause in (space.get("admission") or []) for g in (clause or []) if not g.startswith("user:")
+                }
+                div_id = space.get("division_id")
+                if div_id:
+                    drow = conn.execute("select group_ids from division where division_id = %s", (div_id,)).fetchone()
+                    if drow:
+                        declared.update(g for g in (drow["group_ids"] or []) if not g.startswith("user:"))
+                allowed_groups = _member_groups_clean(conn, viewer) & declared
+                allowed_divs = {div_id} if div_id else set()
+            else:
+                # Shared private room: strict intersection across ALL active human members so private deal groups never leak!
+                mems = [
+                    r["principal_id"]
+                    for r in conn.execute(
+                        """select m.principal_id from space_member m join principal p using (principal_id)
+                           where m.space_id = %s and p.active and not p.is_service""",
+                        (space["space_id"],),
+                    ).fetchall()
+                ]
+                if mems:
+                    allowed_groups = set.intersection(*(_member_groups_clean(conn, m) for m in mems))
+                    allowed_divs = set.intersection(*(_member_accessible_divisions(conn, m) for m in mems))
+                else:
+                    allowed_groups, allowed_divs = set(), set()
+
+            q = body.query.strip().casefold()
+            g_rows = (
+                conn.execute(
+                    "select group_id, display_name from acg_group where group_id = any(%s) order by display_name, group_id",
+                    (sorted(allowed_groups),),
+                ).fetchall()
+                if allowed_groups
+                else []
+            )
+            groups = [
+                {"group_id": r["group_id"], "display_name": r["display_name"]}
+                for r in g_rows
+                if not q or q in r["group_id"].casefold() or q in r["display_name"].casefold()
+            ][: body.limit]
+
+            d_rows = (
+                conn.execute(
+                    "select division_id, display_name, group_ids from division where division_id = any(%s) order by display_name, division_id",
+                    (sorted(allowed_divs),),
+                ).fetchall()
+                if allowed_divs
+                else []
+            )
+            divisions = [
+                {
+                    "division_id": r["division_id"],
+                    "display_name": r["display_name"],
+                    "group_ids": [g for g in (r["group_ids"] or []) if g in allowed_groups],
+                }
+                for r in d_rows
+                if not q or q in r["division_id"].casefold() or q in r["display_name"].casefold()
+            ][: body.limit]
+
+            return {
+                "groups": groups,
+                "divisions": divisions,
+                "count": len(groups),
+                "division_count": len(divisions),
+                "scope": PRIVATE_SCOPE if acting.alone else SHARED_SCOPE,
+            }
+
+    @router.get("/v1/tasks/{task_id}/conclave/list-channels")
+    def list_channels_for_task(
+        task_id: str,
+        provider: Literal["all", "teams", "slack"] = "all",
+        _=AgentsOrCoreCaller,
+    ) -> dict:
+        """List active external chat channel bindings (binding_id) linked to this room (no secrets/webhooks)."""
+        with db.tx() as conn:
+            task, space, _min_ep, _permitted = _require_task_tool(conn, task_id, "conclave.list_channels")
+            check_person(conn, task, space, "conclave.list_channels")
+            rows = conn.execute(
+                """select binding_id, provider, external_channel_name, space_id,
+                          post_agent_answers, post_approvals, enabled
+                   from channel_binding
+                   where space_id = %s and enabled = true and deleted_at is null
+                     and (%s = 'all' or provider = %s)
+                   order by external_channel_name, binding_id""",
+                (space["space_id"], provider, provider),
+            ).fetchall()
+            channels = [
+                {
+                    "binding_id": r["binding_id"],
+                    "provider": r["provider"],
+                    "external_channel_name": r["external_channel_name"],
+                    "space_id": r["space_id"],
+                    "post_agent_answers": bool(r["post_agent_answers"]),
+                    "post_approvals": bool(r["post_approvals"]),
+                    "enabled": bool(r["enabled"]),
+                }
+                for r in rows
+            ]
+            return {"channels": channels, "count": len(channels), "space_id": space["space_id"]}
+
+    @router.get("/v1/tasks/{task_id}/notifications")
+    def list_notifications_for_task(
+        task_id: str,
+        unread: bool = False,
+        category: str = "",
+        limit: int = 25,
+        _=AgentsOrCoreCaller,
+    ) -> dict:
+        """List the acting person's visible notifications (notification_id) for notifications.manage (private session only)."""
+        from .notify_delivery import approval_notification_visible
+        from .notify_prefs import category_of
+        from .read_state import VISIBLE_SQL
+
+        cap = max(1, min(limit, 50))
+        with db.tx() as conn:
+            task, acting = acting_for_task(conn, task_id, "notifications.list")
+            if not acting.alone:
+                raise HTTPException(403, NOT_PRIVATE)
+            viewer = acting.reach.principal_id
+            permitted = acting.reach.labels
+            rows = conn.execute(
+                f"""select n.*, s.name as space_name
+                    from notification n left join space s using (space_id)
+                    where n.principal_id = %(pid)s and n.cleared_at is null
+                      and (not %(unread)s or n.read_at is null)
+                      and {VISIBLE_SQL}
+                    order by n.updated_at desc, n.notification_id desc
+                    limit 200""",
+                {"pid": viewer, "unread": unread, "permitted": sorted(permitted)},
+            ).fetchall()
+            vis_cache: dict[tuple[Any, ...], bool] = {}
+            items: list[dict[str, Any]] = []
+            seen_labels: set[int] = set()
+            unread_count = 0
+            for r in rows:
+                cat = category_of(r["kind"], r["severity"])
+                if category and cat != category:
+                    continue
+                if not approval_notification_visible(conn, r, for_delivery=False, cache=vis_cache):
+                    continue
+                if r["read_at"] is None:
+                    unread_count += 1
+                if len(items) < cap:
+                    r_labels = [int(x) for x in (r["label_ids"] or [])]
+                    open_body = set(r_labels) <= permitted
+                    if open_body:
+                        seen_labels.update(r_labels)
+                    items.append(
+                        {
+                            "notification_id": r["notification_id"],
+                            "kind": r["kind"],
+                            "category": cat,
+                            "severity": r["severity"],
+                            "title": r["title"],
+                            "body": r["body"] if open_body else "",
+                            "link": r["link"],
+                            "count": r["group_count"],
+                            "settled": bool(r["settled"]),
+                            "space_id": r["space_id"],
+                            "space_name": r.get("space_name"),
+                            "read": r["read_at"] is not None,
+                            "updated_at": r["updated_at"],
+                        }
+                    )
+            if items:
+                log_reads(
+                    conn,
+                    task,
+                    "notifications",
+                    [("notifications_list", sorted(seen_labels), {"kind": "passage", "title": "Notifications", "untrusted": True})],
+                )
+            return {
+                "notifications": items,
+                "count": len(items),
+                "unread_count": unread_count,
+                "label_ids": sorted(seen_labels),
+            }
 
     # ================================================================ Artifacts & History
 

@@ -771,6 +771,54 @@ def build_pages_router(db: Database) -> APIRouter:
             return _share_out(conn, _end_share(conn, share, "revoked" if taken_back else "cancelled", why, by=body.actor))
 
     # -------------------------------------------------------------- agents
+    @router.get("/v1/tasks/{task_id}/pages")
+    def agent_list_pages(task_id: str, q: str = "", _=AgentsOrCoreCaller) -> dict[str, Any]:
+        """`pages.list`: list active pages published in this session that the task may read."""
+        with db.tx() as conn:
+            task, space, min_epoch, permitted = _require_active_task(conn, task_id, "pages.list")
+            _require_enabled(conn, task["requested_by"], space["space_id"])
+            rows = conn.execute(
+                """select p.page_id, p.owner_id, p.audience, p.current_version, p.updated_at,
+                          v.title, v.description, v.epoch, v.label_ids, v.note
+                   from shared_page p
+                   join shared_page_version v
+                     on v.page_id = p.page_id and v.version = p.current_version
+                   where p.space_id = %s and p.archived_at is null
+                   order by p.updated_at desc, p.page_id asc
+                   limit 100""",
+                (space["space_id"],),
+            ).fetchall()
+            needle = q.strip().casefold()
+            items: list[dict[str, Any]] = []
+            reads: list[tuple[str, list[int], dict[str, Any]]] = []
+            for r in rows:
+                if r["audience"] == "owner" and r["owner_id"] != task["requested_by"]:
+                    continue
+                if space["kind"] == "private" and not (min_epoch <= r["epoch"] <= task["epoch"]):
+                    continue
+                if not label_set_readable(r["label_ids"], permitted):
+                    continue
+                if needle and needle not in r["title"].casefold() and needle not in (r["description"] or "").casefold():
+                    continue
+                items.append(
+                    {
+                        "page_id": r["page_id"],
+                        "title": r["title"],
+                        "description": r["description"],
+                        "version": r["current_version"],
+                        "audience": r["audience"],
+                        "owner_id": r["owner_id"],
+                        "url": f"/a/{r['page_id']}",
+                        "updated_at": r["updated_at"],
+                    }
+                )
+                reads.append((r["page_id"], list(r["label_ids"] or []), {"kind": "page", "title": r["title"]}))
+                if len(items) >= 50:
+                    break
+            if reads:
+                log_reads(conn, task, "artifacts", reads)
+            return {"pages": items, "count": len(items)}
+
     @router.post("/v1/tasks/{task_id}/pages", status_code=201)
     def agent_publish(task_id: str, body: AgentPublishIn, _=AgentsOrCoreCaller) -> dict[str, Any]:
         """`pages.publish`: a page for the person who asked, or the next version of theirs. It can't share one."""

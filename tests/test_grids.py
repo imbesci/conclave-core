@@ -553,7 +553,12 @@ def test_agents_read_grids_with_citations_and_only_what_everyone_may_see(cf, wor
     assert (listed["id"], listed["files"], listed["questions"]) == (grid, 45, ["Leverage", "Law"])
     page = s.post(f"/v1/tasks/{t}/grids/read", json={"grid_id": grid, "questions": ["law"]}).json()
     assert len(page["items"]) == 40 and page["next_file"] == 40 and page["files_matching"] == 45
-    assert page["items"][0]["answers"] == [{"question": "Law", "answer": "New York", "where": "p. 1", "confidence": "high"}]
+    assert len(page["items"][0]["answers"]) == 1
+    ans0 = page["items"][0]["answers"][0]
+    assert ans0["column_id"].startswith("gcl_")
+    assert {k: v for k, v in ans0.items() if k != "column_id"} == {
+        "question": "Law", "answer": "New York", "where": "p. 1", "confidence": "high",
+    }
     rest = s.post(f"/v1/tasks/{t}/grids/read", json={"grid_id": grid, "from_file": 40}).json()
     assert len(rest["items"]) == 5 and "next_file" not in rest
     cite = {"server": "grids", "object_ref": page["id"], "task_id": t}

@@ -62,8 +62,13 @@ def build_grid_tools_router(db: Database) -> APIRouter:
                 items.append(
                     {
                         "id": g["grid_id"],
+                        "grid_id": g["grid_id"],
                         "title": g["title"],
                         "questions": [c["title"] for c in columns],
+                        "columns": [
+                            {"column_id": c["column_id"], "title": c["title"], "answer_type": c["answer_type"]}
+                            for c in columns
+                        ],
                         "files": done["files"],
                         "files_done": done["files_done"],
                         "flagged": done["flagged"],
@@ -122,7 +127,7 @@ def build_grid_tools_router(db: Database) -> APIRouter:
                     break
                 size += len(line)
                 lines.append(line)
-                items.append({"file": r["name"], "artifact_id": r["artifact_id"], "answers": answers})
+                items.append({"row_id": r["row_id"], "file": r["name"], "artifact_id": r["artifact_id"], "answers": answers})
             text = "\n".join(lines) or "No matching answers."
             # Taint with every visible row and column that entered files_matching / still_running, not just the page.
             labels = {*grid["label_ids"], *(lid for c in all_columns for lid in c["label_ids"])}
@@ -139,6 +144,15 @@ def build_grid_tools_router(db: Database) -> APIRouter:
                 "id": ref,
                 "grid_id": grid["grid_id"],
                 "title": grid["title"],
+                "columns": [
+                    {
+                        "column_id": c["column_id"],
+                        "title": c["title"],
+                        "question": c["question"],
+                        "answer_type": c["answer_type"],
+                    }
+                    for c in columns
+                ],
                 "files_matching": len(rows),
                 "items": items,
                 "still_running": progress(conn, grid["grid_id"], reader)["open"] > 0,
@@ -157,7 +171,11 @@ def _picked(cell: dict | None, only: str) -> bool:
 
 
 def _for_agent(column: dict, cell: dict) -> dict[str, Any]:
-    out: dict[str, Any] = {"question": column["title"], "answer": cell.get("text") or _PENDING.get(cell.get("state", ""), "No answer yet")}
+    out: dict[str, Any] = {
+        "column_id": column["column_id"],
+        "question": column["title"],
+        "answer": cell.get("text") or _PENDING.get(cell.get("state", ""), "No answer yet"),
+    }
     for key in ("where", "confidence"):
         if cell.get(key):
             out[key] = cell[key]

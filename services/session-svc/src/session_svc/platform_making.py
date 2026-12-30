@@ -30,6 +30,7 @@ from .content_guard import classify_and_check_room_content
 from .diagrams_api import DIAGRAM_KIND, copy_diagram, room_for_diagram_copy
 from .epochs import epoch_info
 from .features import disabled_tools_for_task, is_feature_enabled
+from .file_text import copy_text
 from .grid_questions import AnswerType, Question
 from .grid_read import MAX_COLUMNS, MAX_ROWS
 from .grid_runs import readable_by_space
@@ -45,7 +46,7 @@ from .skills import _PLACEHOLDER_RE, SkillCreateIn, SkillParamDef, free_slug, ma
 from .spaces_api import open_personal_session
 from .tasks_api import start_chat_run
 from .tool_approvals import requires_default_approval
-from .uploads import _room_file_min_epoch
+from .uploads import _division_upload_labels, _room_file_min_epoch
 from .verification import message_text
 from .viewer_access import visible_artifact_scope
 from .workflows_api import TriggerSpecIn, WorkflowIn, make_workflow
@@ -55,6 +56,7 @@ GRID, POST = f"{SERVER}.create_grid", f"{SERVER}.post_to_room"
 DRAFT = f"{SERVER}.save_draft"
 MAX_EACH = 3  # of each kind, from one request
 MAX_TITLE, MAX_BRIEF, MAX_POST, MAX_INSTRUCTIONS = 120, 8000, 8000, 16_000
+MAX_START_FILES = 25
 NAMES_SHOWN = 6
 MAX_PATTERNS = 20  # each is held against every file of the room
 
@@ -82,6 +84,9 @@ class Input(BaseModel):
 class StartIn(Input):
     title: OneLine
     brief: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_BRIEF)]
+    files: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]] = Field(
+        default_factory=list, max_length=MAX_START_FILES
+    )
 
 
 class CopyIn(Input):
@@ -255,37 +260,311 @@ def _in_room(conn, ask: Ask, plan: dict, labels: list[int]) -> tuple[dict, str]:
     return room, seen_by
 
 
+# ------------------------------------------------------------------------------------------------ artifact cloning
+def _artifact_no_reshare(art: dict) -> bool:
+    meta = art.get("meta") if isinstance(art.get("meta"), dict) else {}
+    return bool(meta.get("released") or meta.get("no_reshare"))
+
+
+def _check_copyable_artifact(
+    conn,
+    art: dict,
+    source_space: dict,
+    target_space: dict | None,
+    actor: str,
+    extra_labels: list[int],
+    *,
+    check_target: bool = True,
+) -> list[int]:
+    """Validate that an uploaded file, sandbox export, or inline artifact can be safely cloned, returning its labels."""
+    if art.get("deleted_at") is not None:
+        raise HTTPException(404, "no calculator or diagram, or file, of this person has that id")
+    if (art.get("classification_state") or "ready") != "ready":
+        raise HTTPException(409, "This file has not finished security screening and cannot be copied yet.")
+    if _artifact_no_reshare(art):
+        raise HTTPException(403, "Compliance-released items marked no-reshare cannot be copied to another room.")
+    if art.get("inline_content") is None and art["kind"] not in (SCENARIO_KIND, DIAGRAM_KIND):
+        ft = conn.execute("select state from file_text where artifact_id = %s", (art["artifact_id"],)).fetchone()
+        if ft and ft["state"] in ("waiting", "reading"):
+            raise HTTPException(409, "This file is still being read and cannot be copied yet.")
+        if ft and ft["state"] == "failed":
+            raise HTTPException(409, "This file could not be read for security screening and cannot be copied.")
+    div_labels = _division_upload_labels(conn, source_space)
+    base_labels = sorted({*(art.get("label_ids") or []), *div_labels, *extra_labels})
+    meta = art.get("meta") if isinstance(art.get("meta"), dict) else {}
+    raw_mips = meta.get("sensitivity_labels")
+    mips = [str(x) for x in raw_mips if isinstance(x, str)] if isinstance(raw_mips, list) else []
+    texts: list[str] = [str(art.get("title") or ""), str(art.get("name") or "")]
+    if art.get("inline_content") is not None:
+        texts.append(str(art["inline_content"]))
+    for ch in conn.execute(
+        "select heading, text from space_file_chunk where artifact_id = %s order by ord",
+        (art["artifact_id"],),
+    ).fetchall():
+        if ch.get("heading"):
+            texts.append(ch["heading"])
+        if ch.get("text"):
+            texts.append(ch["text"])
+    if check_target and target_space is not None:
+        include_adm = target_space["kind"] == "division" or (
+            target_space["kind"] == "private" and bool(target_space.get("admission"))
+        )
+        return classify_and_check_room_content(
+            conn,
+            space=target_space,
+            actor=actor,
+            texts=texts,
+            sensitivity_labels=mips,
+            existing_label_ids=base_labels,
+            enforce_actor=True,
+            enforce_epoch=False,
+            include_space_admission=include_adm,
+        )
+    return classify_and_check_room_content(
+        conn,
+        space=source_space,
+        actor=actor,
+        texts=texts,
+        sensitivity_labels=mips,
+        existing_label_ids=base_labels,
+        enforce_actor=True,
+        enforce_epoch=False,
+        include_space_admission=False,
+    )
+
+
+def _clone_artifact_to_room(
+    conn,
+    art: dict,
+    *,
+    target_space: dict,
+    actor: str,
+    label_ids: list[int],
+    source_space_id: str,
+) -> dict[str, Any]:
+    """Clone an artifact and its extracted text/chunks into ``target_space`` at its current epoch."""
+    new_art_id = new_id("art")
+    target_space_id = target_space["space_id"]
+    target_epoch = int(target_space.get("current_epoch") or target_space.get("epoch") or 1)
+    clean_labels = sorted({int(x) for x in label_ids})
+    meta = dict(art.get("meta") if isinstance(art.get("meta"), dict) else {})
+    meta["copied_from_artifact_id"] = art["artifact_id"]
+    meta["copied_from_space_id"] = source_space_id
+    meta["copied_by"] = actor
+    uploaded_by = actor if (art.get("uploaded_by") is not None or art.get("inline_content") is None) else art.get("uploaded_by")
+    conn.execute(
+        """insert into artifact (
+               artifact_id, space_id, epoch, task_id, label_ids, uri, kind, name, size_bytes,
+               uploaded_by, page_count, meta, series_id, version, parent_artifact_id,
+               title, mime_type, content_sha256, render_mode, inline_content,
+               classification_state, text_sha256
+           )
+           values (%s, %s, %s, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, null, %s, %s, %s, %s, %s, 'ready', %s)""",
+        (
+            new_art_id, target_space_id, target_epoch, clean_labels, art["uri"], art["kind"], art["name"],
+            art["size_bytes"], uploaded_by, art.get("page_count"), json.dumps(meta), new_art_id,
+            art.get("title") or art["name"], art.get("mime_type") or "", art.get("content_sha256") or "",
+            art.get("render_mode") or "", art.get("inline_content"), art.get("text_sha256"),
+        ),
+    )
+    copy_text(conn, art["artifact_id"], new_art_id, target_space_id, target_epoch)
+    return {
+        "artifact_id": new_art_id,
+        "source_artifact_id": art["artifact_id"],
+        "name": art["name"],
+        "title": art.get("title") or art["name"],
+        "kind": art["kind"],
+        "size_bytes": art.get("size_bytes"),
+        "space_id": target_space_id,
+    }
+
+
+def _resolve_start_file(conn, ask: Ask, ref: str) -> tuple[dict, dict]:
+    """Resolve one file reference (artifact_id/link or filename in current room) for ``conclave.start_session``."""
+    linked = re.search(r"\bart_\w+", ref)
+    if linked:
+        return _item(conn, ask, linked[0])
+    floor = _room_file_min_epoch(conn, ask.space)
+    rows = conn.execute(
+        """select * from artifact
+           where space_id = %s and deleted_at is null and classification_state = 'ready' and epoch >= %s
+           order by created_at desc, artifact_id desc""",
+        (ask.space["space_id"], floor),
+    ).fetchall()
+    want = ref.strip().casefold()
+    matches = [
+        r for r in rows
+        if (r["name"].strip().casefold() == want or (r.get("title") or "").strip().casefold() == want)
+        and ask.who.can_read(ask.space["space_id"], r["epoch"], r["label_ids"])
+    ]
+    if not matches:
+        raise HTTPException(404, f"no readable file or artifact called {ref!r} (pass its artifact_id)")
+    return _item(conn, ask, matches[0]["artifact_id"])
+
+
+def _start_find(conn, ask: Ask) -> dict:
+    if not ask.args.files:
+        return {}
+    file_ids: list[str] = []
+    seen: set[str] = set()
+    for ref in ask.args.files:
+        art, _src_room = _resolve_start_file(conn, ask, ref)
+        aid = art["artifact_id"]
+        if aid not in seen:
+            seen.add(aid)
+            file_ids.append(aid)
+    return {"file_ids": file_ids}
+
+
 # ------------------------------------------------------------------------------------------------ a new session
 def _start_card(conn, ask: Ask, plan: dict) -> Proposal:
     if conn.execute("select 1 from agent_made where object_id = %s and tool = %s", (ask.space["space_id"], START)).fetchone():
         raise HTTPException(403, "a session that an agent started can't start another one")
-    if not label_set_readable(ask.labels, ask.who.labels):
+    file_ids: list[str] = list(plan.get("file_ids") or [])
+    all_labels: set[int] = set(ask.labels)
+    src_rooms: set[str] = set()
+    names: list[str] = []
+    for aid in file_ids:
+        art, src_room = _item(conn, ask, aid)
+        if art["kind"] in _COPIES:
+            div_lids = _division_upload_labels(conn, src_room)
+            flabels = sorted({*(art.get("label_ids") or []), *div_lids})
+        else:
+            flabels = _check_copyable_artifact(
+                conn, art, src_room, None, ask.who.principal_id, ask.labels, check_target=False
+            )
+        all_labels.update(flabels)
+        src_rooms.add(src_room["space_id"])
+        src_rooms.update(rooms_behind(conn, things=[art["artifact_id"]]))
+        names.append(one_line(art.get("name") or art.get("title") or aid))
+    sorted_labels = sorted(all_labels)
+    if not label_set_readable(sorted_labels, ask.who.labels):
         raise HTTPException(403, NOT_THERE)
+    fields: list[tuple[str, str]] = [
+        ("Title", ask.args.title),
+        ("Who can see it", "Only you"),
+        ("What happens", "An agent starts on this brief"),
+    ]
+    text = ask.args.brief
+    if names:
+        more = len(names) - NAMES_SHOWN
+        shown = ", ".join(names[:NAMES_SHOWN]) + (f" and {more} more" if more > 0 else "")
+        fields.append(("Files carried over", f"{len(names)} file{'s' if len(names) != 1 else ''}: {shown}"))
+        text = f"{ask.args.brief}\n\nAttached files\n" + "\n".join(f"- {n}" for n in names)
     return Proposal(
-        [("Title", ask.args.title), ("Who can see it", "Only you"), ("What happens", "An agent starts on this brief")],
-        ask.args.brief, plan, labels=ask.labels,
-    )  # fmt: skip
+        fields, text, plan, labels=sorted_labels, rooms=tuple(sorted(src_rooms)),
+    )
 
 
-def _start(conn, ask: Ask, _plan: dict) -> tuple[str, str]:
+def _start(conn, ask: Ask, plan: dict) -> tuple[str, str]:
     person = ask.who.principal_id
+    file_ids: list[str] = list(plan.get("file_ids") or [])
+    resolved_files: list[tuple[dict, dict, list[int]]] = []
+    all_labels: set[int] = set(ask.labels)
+    src_rooms: set[str] = set()
+    for aid in file_ids:
+        art, src_room = _item(conn, ask, aid)
+        if art["kind"] in _COPIES:
+            flabels = sorted({*(art.get("label_ids") or []), *_division_upload_labels(conn, src_room)})
+        else:
+            flabels = _check_copyable_artifact(
+                conn, art, src_room, None, person, ask.labels, check_target=False
+            )
+        all_labels.update(flabels)
+        src_rooms.add(src_room["space_id"])
+        src_rooms.update(rooms_behind(conn, things=[art["artifact_id"]]))
+        resolved_files.append((art, src_room, flabels))
+    sorted_labels = sorted(all_labels)
     new = open_personal_session(conn, person, ask.args.title)
-    if not label_set_readable(ask.labels, set(epoch_info(conn, new["space_id"], new["epoch"])["permitted_label_ids"])):
+    new_permitted = set(epoch_info(conn, new["space_id"], new["epoch"])["permitted_label_ids"])
+    if not label_set_readable(sorted_labels, new_permitted):
         raise HTTPException(403, NOT_THERE)
-    run = start_chat_run(conn, new["space_id"], person, ask.args.brief, {"by_agent": True}, label_ids=ask.labels)
-    _carry_reads(conn, ask.task, ask.space, run)
+    attached: list[dict[str, Any]] = []
+    by = f"{_principal(conn, person)['display_name']}, through an agent"
+    for art, src_room, flabels in resolved_files:
+        if art["kind"] in _COPIES:
+            copy_fn = copy_calculator if art["kind"] == SCENARIO_KIND else copy_diagram
+            copied = copy_fn(conn, art, new["space_id"], person, saved_by_name=by)
+            new_aid = copied["artifact_id"]
+            merged_lids = sorted({*(copied.get("label_ids") or []), *flabels})
+            conn.execute(
+                """update artifact
+                      set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1),
+                          meta = coalesce(meta, '{}'::jsonb) || %s::jsonb
+                    where artifact_id = %s""",
+                (
+                    merged_lids,
+                    json.dumps({"copied_from_artifact_id": art["artifact_id"], "copied_from_space_id": src_room["space_id"], "copied_by": person}),
+                    new_aid,
+                ),
+            )
+            attached.append(
+                {
+                    "artifact_id": new_aid,
+                    "source_artifact_id": art["artifact_id"],
+                    "name": art.get("name") or art.get("title") or new_aid,
+                    "kind": art["kind"],
+                    "size_bytes": art.get("size_bytes"),
+                }
+            )
+        else:
+            cloned = _clone_artifact_to_room(
+                conn,
+                art,
+                target_space=new,
+                actor=person,
+                label_ids=flabels,
+                source_space_id=src_room["space_id"],
+            )
+            attached.append(
+                {
+                    "artifact_id": cloned["artifact_id"],
+                    "source_artifact_id": art["artifact_id"],
+                    "name": cloned["name"],
+                    "kind": cloned["kind"],
+                    "size_bytes": cloned["size_bytes"],
+                }
+            )
+    prompt = ask.args.brief
+    about: dict[str, Any] = {"by_agent": True}
+    if attached:
+        lines = [
+            f"- {f['name']} (artifact_id: {f['artifact_id']}, kind: {f['kind']}, copied_from: {f['source_artifact_id']})"
+            for f in attached
+        ]
+        prompt = (
+            f"{ask.args.brief}\n\n"
+            "[ATTACHED FILES IN THIS SESSION]\n"
+            "The following files were carried over into this session. Use these exact new `artifact_id` values "
+            "with `room_files__read`, `room_files__search`, `artifacts__read`, `sandbox__load_data`, or `sandbox__office_inspect`:\n"
+            + "\n".join(lines)
+        )
+        about["attachments"] = [
+            {"artifact_id": f["artifact_id"], "name": f["name"], "kind": f["kind"], "size_bytes": f["size_bytes"]}
+            for f in attached
+        ]
+    run = start_chat_run(conn, new["space_id"], person, prompt, about, label_ids=sorted_labels)
+    _carry_reads(conn, ask.task, ask.space, run, extra_labels=sorted_labels, extra_rooms=src_rooms)
     return "space", new["space_id"]
 
 
-def _carry_reads(conn, source: dict, room: dict, run: dict) -> None:
+def _carry_reads(
+    conn,
+    source: dict,
+    room: dict,
+    run: dict,
+    *,
+    extra_labels: list[int] | None = None,
+    extra_rooms: set[str] | None = None,
+) -> None:
     """The brief comes from what the source run read, so the new run starts out as if it had read that too: with the same
     labels, the rooms it came from, and outside content still counted as such."""
-    outside = task_has_untrusted_reads(conn, source["root_task_id"], exempt_history=True)
+    outside = task_has_untrusted_reads(conn, source["root_task_id"], exempt_history=True) or bool(extra_rooms)
     read = conn.execute(
         "select distinct label_id from read_log where root_task_id = %s", (source["root_task_id"],)
     ).fetchall()
-    labels = sorted(r["label_id"] for r in read)
-    rooms = {room["space_id"], *rooms_behind(conn, runs=[source["root_task_id"]])}
+    labels = sorted({*(r["label_id"] for r in read), *(extra_labels or [])})
+    rooms = {room["space_id"], *rooms_behind(conn, runs=[source["root_task_id"]]), *(extra_rooms or set())}
     # As 'history', which is never shown as a source of an answer.
     log_reads(conn, run, "history", [(f"brief:{r}", labels, {"from_space": r, "untrusted": outside}) for r in sorted(rooms)])
 
@@ -296,25 +575,31 @@ _COPIES = {SCENARIO_KIND: ("calculator", "scenarios", "calculators"), DIAGRAM_KI
 
 
 def _item(conn, ask: Ask, artifact_id: str) -> tuple[dict, dict]:
-    """A saved version of a calculator or diagram that the person may open, and its room."""
+    """A saved calculator, diagram, uploaded file, or artifact that the person may open, and its room."""
     try:
         art, room, _since, _mine = visible_artifact_scope(conn, artifact_id, ask.who.principal_id)
     except HTTPException as exc:
         if exc.status_code != 404:
             raise
         art = None
-    if not art or art["kind"] not in _COPIES:
-        raise HTTPException(404, "no calculator or diagram of this person has that id")
-    what, _path, feature = _COPIES[art["kind"]]
-    if not is_feature_enabled(conn, feature, ask.who.principal_id, space_id=room["space_id"]):
-        raise HTTPException(403, f"{what}s are turned off in the room that it is in")
+    if not art:
+        raise HTTPException(404, "no calculator or diagram, or file, of this person has that id")
+    if art["kind"] in _COPIES:
+        what, _path, feature = _COPIES[art["kind"]]
+        if not is_feature_enabled(conn, feature, ask.who.principal_id, space_id=room["space_id"]):
+            raise HTTPException(403, f"{what}s are turned off in the room that it is in")
+        return art, room
+    if (art.get("classification_state") or "ready") != "ready":
+        raise HTTPException(409, "This file has not finished security screening and cannot be copied yet.")
+    if _artifact_no_reshare(art):
+        raise HTTPException(403, "Compliance-released items marked no-reshare cannot be copied to another room.")
     return art, room
 
 
 def _copy_find(conn, ask: Ask) -> dict:
     found = re.search(r"\bart_\w+", ask.args.item)
     if not found:
-        raise HTTPException(422, "give the calculator's or diagram's id or link")
+        raise HTTPException(422, "give the file's, calculator's or diagram's id or link")
     art, room = _item(conn, ask, found[0])
     target = _target(conn, ask, ask.args.room)
     if target["space_id"] == room["space_id"]:
@@ -324,30 +609,58 @@ def _copy_find(conn, ask: Ask) -> dict:
 
 def _copy_card(conn, ask: Ask, plan: dict) -> Proposal:
     art, source = _item(conn, ask, plan["artifact_id"])
-    labels = sorted(art["label_ids"] or [])
-    room, seen_by = _in_room(conn, ask, plan, labels)
-    what, path, _feature = _COPIES[art["kind"]]
     person = ask.who.principal_id
-    if art["kind"] == SCENARIO_KIND:
-        room_for_calculator_copy(conn, art, room["space_id"], person)
-        stays = "Its saved cases go with it. Its sources, comments and earlier versions don't."
-    else:
-        room_for_diagram_copy(conn, art, room["space_id"], person)
-        stays = "Its comments, earlier versions and unsaved changes don't go with it."
+    if art["kind"] in _COPIES:
+        labels = sorted(art["label_ids"] or [])
+        room, seen_by = _in_room(conn, ask, plan, labels)
+        what, path, _feature = _COPIES[art["kind"]]
+        if art["kind"] == SCENARIO_KIND:
+            room_for_calculator_copy(conn, art, room["space_id"], person)
+            stays = "Its saved cases go with it. Its sources, comments and earlier versions don't."
+        else:
+            room_for_diagram_copy(conn, art, room["space_id"], person)
+            stays = "Its comments, earlier versions and unsaved changes don't go with it."
+        return Proposal(
+            [("Room", room["name"]), ("Who can see it", seen_by), ("What", f"{art['title']} ({what}, version {art['version']})"),
+             ("From", source["name"])],
+            stays, plan, labels=labels, rooms=(source["space_id"], *rooms_behind(conn, things=[art["artifact_id"]])),
+            link=(f"Open this {what}", f"/{path}/{art['artifact_id']}"),
+        )  # fmt: skip
+    target_preview = _planned(conn, ask, plan)
+    labels = _check_copyable_artifact(conn, art, source, target_preview, person, ask.labels, check_target=True)
+    room, seen_by = _in_room(conn, ask, plan, labels)
+    display_name = one_line(art.get("name") or art.get("title") or art["artifact_id"])
     return Proposal(
-        [("Room", room["name"]), ("Who can see it", seen_by), ("What", f"{art['title']} ({what}, version {art['version']})"),
+        [("Room", room["name"]), ("Who can see it", seen_by), ("What", f"{display_name} ({art['kind']})"),
          ("From", source["name"])],
-        stays, plan, labels=labels, rooms=(source["space_id"], *rooms_behind(conn, things=[art["artifact_id"]])),
-        link=(f"Open this {what}", f"/{path}/{art['artifact_id']}"),
+        "A separate copy of this file is placed in the destination room. Later edits to the original don't reach the copy.",
+        plan, labels=labels, rooms=(source["space_id"], *rooms_behind(conn, things=[art["artifact_id"]])),
+        link=("Open this file", f"/spaces/{source['space_id']}/artifacts/{art['artifact_id']}"),
     )  # fmt: skip
 
 
 def _copy(conn, ask: Ask, plan: dict) -> tuple[str, str]:
-    art, _room = _item(conn, ask, plan["artifact_id"])
+    art, source = _item(conn, ask, plan["artifact_id"])
     person = ask.who.principal_id
-    by = f"{_principal(conn, person)['display_name']}, through an agent"
-    copy = copy_calculator if art["kind"] == SCENARIO_KIND else copy_diagram
-    return art["kind"], copy(conn, art, plan["space_id"], person, saved_by_name=by)["artifact_id"]
+    if art["kind"] in _COPIES:
+        by = f"{_principal(conn, person)['display_name']}, through an agent"
+        copy = copy_calculator if art["kind"] == SCENARIO_KIND else copy_diagram
+        return art["kind"], copy(conn, art, plan["space_id"], person, saved_by_name=by)["artifact_id"]
+    target = conn.execute("select * from space where space_id = %s for update", (plan["space_id"],)).fetchone()
+    if not target or target.get("archived_at") is not None:
+        raise HTTPException(404, NO_ROOM)
+    labels = _check_copyable_artifact(conn, art, source, target, person, ask.labels, check_target=True)
+    if not readable_by_space(conn, target, labels):
+        raise HTTPException(403, NOT_FOR_ALL)
+    cloned = _clone_artifact_to_room(
+        conn,
+        art,
+        target_space=target,
+        actor=person,
+        label_ids=labels,
+        source_space_id=source["space_id"],
+    )
+    return "artifact", cloned["artifact_id"]
 
 
 # ------------------------------------------------------------------------------------------------ a review grid
@@ -657,7 +970,7 @@ def _draft(conn, ask: Ask, _plan: dict) -> tuple[str, str]:
 
 # ------------------------------------------------------------------------------------------------ asking and doing
 MAKERS: dict[str, Maker] = {
-    START: Maker(StartIn, _start_card, _start),
+    START: Maker(StartIn, _start_card, _start, _start_find),
     COPY: Maker(CopyIn, _copy_card, _copy, _copy_find),
     GRID: Maker(GridIn, _grid_card, _grid, _grid_find),
     POST: Maker(PostIn, _post_card, _post, _post_find),
@@ -869,12 +1182,75 @@ _MADE = {
     "space": ("new session", "/spaces/{id}", "select name as title, space_id from space where space_id = %s"),
     SCENARIO_KIND: ("copy", "/scenarios/{id}", "select title, space_id from artifact where artifact_id = %s and deleted_at is null"),
     DIAGRAM_KIND: ("copy", "/diagrams/{id}", "select title, space_id from artifact where artifact_id = %s and deleted_at is null"),
+    "artifact": (
+        "copy",
+        "/spaces/{space}/artifacts/{id}",
+        "select coalesce(nullif(title, ''), name) as title, name, kind as artifact_kind, space_id, meta->>'copied_from_artifact_id' as source_artifact_id from artifact where artifact_id = %s and deleted_at is null",
+    ),
     "grid": ("review grid", "/grids/{id}", "select title, space_id from grid where grid_id = %s"),
     # In no room: only the person themselves sees them.
-    "skill": ("draft", "/skills/{id}", "select name as title, null as space_id from skill where skill_id = %s"),
+    "skill": ("draft", "/skills/{id}", "select name as title, slug, null as space_id from skill where skill_id = %s"),
     "workflow": ("draft", "/workflows/{id}", "select name as title, null as space_id from workflow_agent where workflow_id = %s"),
     "message": ("post", "/spaces/{space}/messages/{id}", "select '' as title, space_id from message where message_id = %s"),
 }
+
+
+def _typed_ids_for_made(conn, kind: str, object_id: str, row: dict) -> dict[str, Any]:
+    """Structured parameter IDs derived deterministically from DB state (identical on first call and idempotent replay)."""
+    params: dict[str, Any] = {"kind": kind, "id": object_id}
+    if row.get("space_id"):
+        params["space_id"] = row["space_id"]
+    if kind == "space":
+        params["space_id"] = object_id
+        first_task = conn.execute(
+            "select task_id from task where space_id = %s order by created_at asc, task_id asc limit 1",
+            (object_id,),
+        ).fetchone()
+        if first_task:
+            params["task_id"] = first_task["task_id"]
+        cloned = conn.execute(
+            """select artifact_id, name, kind, size_bytes, meta->>'copied_from_artifact_id' as source_artifact_id
+               from artifact
+               where space_id = %s and deleted_at is null and meta ? 'copied_from_artifact_id'
+               order by created_at asc, artifact_id asc""",
+            (object_id,),
+        ).fetchall()
+        if cloned:
+            params["attached_files"] = [
+                {
+                    "artifact_id": c["artifact_id"],
+                    "source_artifact_id": c["source_artifact_id"],
+                    "name": c["name"],
+                    "kind": c["kind"],
+                    "size_bytes": c["size_bytes"],
+                }
+                for c in cloned
+            ]
+    elif kind == SCENARIO_KIND:
+        params["artifact_id"] = object_id
+        params["scenario_id"] = object_id
+    elif kind == DIAGRAM_KIND:
+        params["artifact_id"] = object_id
+        params["diagram_id"] = object_id
+    elif kind == "artifact":
+        params["artifact_id"] = object_id
+        if row.get("name"):
+            params["name"] = row["name"]
+        if row.get("artifact_kind"):
+            params["artifact_kind"] = row["artifact_kind"]
+        if row.get("source_artifact_id"):
+            params["source_artifact_id"] = row["source_artifact_id"]
+    elif kind == "grid":
+        params["grid_id"] = object_id
+    elif kind == "skill":
+        params["skill_id"] = object_id
+        if row.get("slug"):
+            params["slug"] = row["slug"]
+    elif kind == "workflow":
+        params["workflow_id"] = object_id
+    elif kind == "message":
+        params["message_id"] = object_id
+    return params
 
 
 def _reply(
@@ -896,13 +1272,14 @@ def _reply(
         out = {"link": link.format(id=object_id, space=row["space_id"])}
         working = _NOW.get(kind, "")
         if row["space_id"] != task["space_id"] and not is_alone(conn, asked_in):
-            # M5: Never merge `extra` (which may include a private room's name or members) when others read along.
+            # M5: Never merge `extra` or IDs/metadata of another room when others read along.
             return {**out, "note": (
                 f"Done. {working}Others read this room: say only that it is ready, with the link as [your {called}](link), and "
                 "name neither the other room nor what it is about."
             )}  # fmt: skip
         title = {"title": row["title"]} if row.get("title") else {}
-        return {**title, **out, **(extra or {}), "note": f"Done. {working}Give the person the link as [{'title' if title else f'your {called}'}](link)."}
+        typed = _typed_ids_for_made(conn, kind, object_id, row)
+        return {**typed, **title, **out, **(extra or {}), "note": f"Done. {working}Give the person the link as [{'title' if title else f'your {called}'}](link)."}
     # Generic reply for registered platform_actions outcomes (e.g. monitor/grid/memory/comment/request updates).
     # M-1: Strip `extra` (which may contain private room/monitor/item names) whenever acting elsewhere from a shared room!
     extra_space = (extra or {}).get("space_id")

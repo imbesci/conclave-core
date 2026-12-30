@@ -40,13 +40,13 @@ _BUILT_IN: dict[str, tuple[str, str, dict[str, str]]] = {
     "grids": ("Review grids", "The same questions asked of many files", {}),
     "question_sets": ("Question sets", "Reusable review-grid question templates", {}),
     "diagrams": ("Diagrams", "Shared drawings in a room", {}),
-    "pages": ("Pages", "Web pages people open at a link", {"publish": "Publish a page", "read": "Read a page"}),
+    "pages": ("Pages", "Web pages people open at a link", {"list": "List pages in this session", "publish": "Publish a page", "read": "Read a page"}),
     "widgets": ("Home widgets", "Live figures on a person's own Home page", {
         "list": "List a person's widgets", "add": "Add a widget to Home", "update": "Change a widget",
     }),
     "monitors": ("Monitors", "Checks that run on a timer", {}),
     "skills": ("Skills", "The firm's written instructions for a task", {
-        "load": "Use a skill", "update_draft": "Edit a personal draft skill",
+        "list": "List available skills", "load": "Use a skill", "update_draft": "Edit a personal draft skill",
     }),
     "workflows": ("Workflows", "Autonomous recurring and event-driven workflows", {}),
     "playbooks": ("Playbooks", "Scheduled recurring room and division playbooks", {}),
@@ -66,13 +66,16 @@ _BUILT_IN: dict[str, tuple[str, str, dict[str, str]]] = {
     "verification": ("Verification", "Claim-level answer and workbook auditing", {}),
     "signoff": ("Desk sign-off", "Approval and sign-off readiness checks", {}),
     "file_sources": ("External file sources", "Browse and import from SharePoint, OneDrive, and network folders", {}),
-    "notifications": ("Notifications", "Inbox read state, room muting, and brief preferences", {}),
+    "notifications": ("Notifications", "Inbox read state, room muting, and brief preferences", {
+        "list": "List notifications", "manage": "Manage notification state and preferences",
+    }),
     "history": ("Earlier messages", "What was said before in the same chat. Only the firm-wide setting turns this off", {
         "read": "Read earlier messages",
     }),
     "conclave": ("Across rooms", "Search and manage a person's rooms, people, and cross-room work", {
         "find_work": "Search your rooms", "needs_me": "Check what needs you", "morning_brief": "Read morning brief",
-        "list_rooms": "List accessible rooms", "list_people": "List colleagues", "read_item": "Read an item across rooms",
+        "list_rooms": "List accessible rooms", "list_people": "List colleagues", "list_groups": "List ACG groups and divisions",
+        "list_channels": "List linked chat channels", "read_item": "Read an item across rooms",
         "check_invite": "Check invite eligibility",
         "start_session": "Start a session", "copy_to_room": "Copy to another room",
         "create_grid": "Set up a review grid", "post_to_room": "Post to another room", "save_draft": "Save a draft",

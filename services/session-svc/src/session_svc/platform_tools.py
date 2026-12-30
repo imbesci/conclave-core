@@ -221,18 +221,28 @@ def find_work(conn, acting: Acting, body: FindIn) -> tuple[dict, list[Read]]:
         for h in hits[: body.limit]:
             excerpt = out.ask.query.snippet(h.text, EXCERPT_CHARS)[0] if h.text else ""
             title = h.title or f"{KINDS[source.kind][0].capitalize()} from {'an agent' if h.author_id == AGENT else h.author_name}"
-            items.append(
-                {
-                    "id": h.id,
-                    "kind": KINDS[source.kind][0],
-                    "title": title,
-                    "excerpt": excerpt,
-                    "room": acting.reach.rooms[h.space_id].name,
-                    "by": "an agent" if h.author_id == AGENT else h.author_name,
-                    "at": h.created_at,
-                    "link": h.link,
-                }
-            )
+            item_out: dict[str, Any] = {
+                "id": h.id,
+                "item_id": h.id,
+                "kind": KINDS[source.kind][0],
+                "read_kind": source.kind,
+                "title": title,
+                "excerpt": excerpt,
+                "room": acting.reach.rooms[h.space_id].name,
+                "space_id": h.space_id,
+                "by": "an agent" if h.author_id == AGENT else h.author_name,
+                "at": h.created_at,
+                "link": h.link,
+            }
+            if source.kind in ("file", "scenario", "diagram"):
+                item_out["artifact_id"] = h.id
+            elif source.kind == "grid":
+                item_out["grid_id"] = h.id
+            elif source.kind in ("message", "answer"):
+                item_out["message_id"] = h.id
+            elif source.kind == "note":
+                item_out["memory_id"] = h.id
+            items.append(item_out)
             reads.append((h.id, sorted(h.labels), {"kind": "passage", "title": title, "text": excerpt or title, "from_space": h.space_id}))
     problems = out.problems if acting.alone else [SHARED_PROBLEM] * bool(out.problems)
     return {
