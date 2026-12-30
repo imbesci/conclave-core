@@ -1,5 +1,5 @@
 -- migrate: no-transaction
--- 0070_performance_indexes.sql:
+-- 0071_performance_indexes.sql:
 -- Add missing online indexes for hot core lookup paths and drop exact duplicate indexes.
 create index concurrently if not exists space_member_principal_idx on space_member (principal_id, space_id);
 create index concurrently if not exists token_mint_log_task_created_idx on token_mint_log (task_id, created_at);

@@ -152,7 +152,9 @@ def test_db_readonly_autocommit_and_cte_classification(apps: dict[str, Any]) -> 
         db.close()
 
 
-def test_mcp_kit_labeled_tx_pooling_and_guc_isolation(apps: dict[str, Any]) -> None:
+def test_mcp_kit_labeled_tx_pooling_and_guc_isolation(apps: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    # Pin max_size=1 so calls 2 & 3 wait for async _reset_connection and deterministically reuse the same backend PID.
+    monkeypatch.setenv("CONCLAVE_STORE_POOL_MAX", "1")
     url = os.environ["CONCLAVE_APP_DB_URL"]
 
     async def _run() -> None:
