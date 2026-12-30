@@ -163,9 +163,8 @@ def build_spaces_router(db: Database) -> APIRouter:
 
         if body.kind == "division" and (not body.admission or any(not alt for alt in body.admission)):
             raise HTTPException(400, "division space admission alternatives cannot be empty")
-        if body.kind == "private" and body.admission:
-            if any(not alt or any(not str(g).strip() for g in alt) for alt in body.admission):
-                raise HTTPException(400, "private room admission alternatives cannot be empty")
+        if body.kind == "private" and any(not alt or any(not str(g).strip() for g in alt) for alt in body.admission or []):
+            raise HTTPException(400, "private room admission alternatives cannot be empty")
         if any(not is_valid_barrier(b) for b in body.barriers):
             raise HTTPException(400, "invalid barrier compartment identifier")
         clean_admission = [sorted({str(g).strip() for g in alt if str(g).strip()}) for alt in body.admission]

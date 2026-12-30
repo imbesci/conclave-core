@@ -246,7 +246,7 @@ def _scan_text_variants(text: str, extra_regex: str) -> str | None:
 
                 if compile_safe_regex(extra_regex, case_sensitive=False, dot_nl=True).search(v):
                     return "artifact refused: output matched platform export_deny_regex policy"
-            except Exception:
+            except Exception:  # noqa: BLE001 - fail closed on a malformed stored regex
                 return "artifact refused: malformed platform export_deny_regex"
     return None
 

@@ -111,9 +111,7 @@ def _is_invisible_dlp_char(ch: str) -> bool:
         return True
     if 0x180B <= cp <= 0x180F or cp == 0x034F:
         return True
-    if cp in (0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800):
-        return True
-    return False
+    return cp in (0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800)
 
 
 def normalize_dlp_base(raw: str, *, sep_as_space: bool = False) -> str:

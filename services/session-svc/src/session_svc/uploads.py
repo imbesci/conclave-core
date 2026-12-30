@@ -23,7 +23,6 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .content_guard import (
-    _intern_label,
     chunk_texts_for_hash,
     classify_and_check_room_content,
     normalized_text_sha256,

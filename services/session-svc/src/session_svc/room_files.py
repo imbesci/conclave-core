@@ -17,9 +17,10 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .config_api import check_tool_policy_allowed
+from .content_guard import _intern_label
 from .epochs import epoch_info
 from .file_text import MAX_PAGES, MAX_SECTIONS, text_status
-from .uploads import _escape_ilike, _intern_label, _room_file_min_epoch
+from .uploads import _escape_ilike, _room_file_min_epoch
 
 AgentsOrCoreCaller = require_caller_roles(
     "agents:conclave-agents-worker", "agents:conclave-agents-api", "core:conclave-core"

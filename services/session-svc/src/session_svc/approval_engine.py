@@ -391,8 +391,8 @@ def _arg_rules_match(arg_rules: dict[str, Any], args: dict[str, Any]) -> bool:
 
             if not compile_safe_regex(str(arg_rules["subject_regex"]), case_sensitive=False).search(subj):
                 return False
-        except Exception:
-            return True  # fail-closed on malformed stored regex
+        except Exception:  # noqa: BLE001 - fail closed on a malformed stored regex
+            return True
     return True
 
 

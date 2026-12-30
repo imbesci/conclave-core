@@ -606,12 +606,16 @@ def build_platform_config_router(db: Database) -> APIRouter:
                 raise HTTPException(400, "connector cannot set both label_groups and is_public_data=true")
             # P2-C4 / P2-N11: Every non-OAuth custom connector (bearer_secret, broker_jwt, none) MUST declare
             # either label_groups OR is_public_data=true — never silently treated as public!
-            if sid not in _BUILTIN_MCP_SERVERS and eff_auth_type != "user_oauth":
-                if not clean_label_groups and not eff_is_public:
-                    raise HTTPException(
-                        400,
-                        "custom non-OAuth connectors must set either label_groups or is_public_data=true",
-                    )
+            if (
+                sid not in _BUILTIN_MCP_SERVERS
+                and eff_auth_type != "user_oauth"
+                and not clean_label_groups
+                and not eff_is_public
+            ):
+                raise HTTPException(
+                    400,
+                    "custom non-OAuth connectors must set either label_groups or is_public_data=true",
+                )
             # P2-C1: Shared-room user_oauth connectors must be read_only with an explicit admin read_only_tools allowlist!
             if eff_auth_type == "user_oauth" and body.allow_shared_room_reads:
                 if body.access_mode != "read_only":

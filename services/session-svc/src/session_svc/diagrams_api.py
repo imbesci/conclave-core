@@ -1636,7 +1636,7 @@ def build_diagrams_router(db: Database) -> APIRouter:
         raw_body = body.model_dump()
         dm.validate_diagram_payload(task_id, raw_body)
         with db.tx() as conn:
-            task, space, _min_ep, permitted = _require_active_task(conn, task_id, "diagrams.create")
+            task, space, _min_ep, _permitted = _require_active_task(conn, task_id, "diagrams.create")
             try:
                 doc = dm.compile_semantic_spec(
                     title=body.title,

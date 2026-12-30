@@ -306,7 +306,6 @@ EXEMPT_ROUTES: dict[tuple[str, str], str] = {
     ("GET", "/v1/principals/{principal_id}"): "service-authenticated principal profile lookup",
     ("GET", "/v1/roles/{principal_id}"): "service-authenticated role lookup",
     # Space/wall-crossing lifecycle mutations (use _admit/authorize_join or explicit dual-principal active checks)
-    ("POST", "/v1/spaces"): "room creation validates creator via _admit/authorize_join",
     ("POST", "/v1/spaces/{space_id}/members"): "member join validates candidate via expire_wall_crossings + _admit",
     ("DELETE", "/v1/spaces/{space_id}/members/{principal_id}"): "member removal mutation",
     ("POST", "/v1/wall-crossings"): "checks active and non-service on both principal_id and requested_by",
