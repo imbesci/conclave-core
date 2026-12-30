@@ -25,6 +25,7 @@ from .signoff_api import (
     why_not_approve,
 )
 from .verification import (
+    answers_checked,
     check_message,
     check_summary,
     claims_of,
@@ -89,6 +90,7 @@ def answer_states(conn, space_id: str, message_ids: list[str], viewer: str) -> d
     """Check, sign-off and reports for each of these answers that ``viewer`` may see. Others are left out."""
     space, min_epoch, mine = room_scope(conn, space_id, viewer)
     out: dict[str, dict] = {}
+    shown = answers_checked(conn, space_id, viewer)
     rows = conn.execute(
         """select * from message where message_id = any(%s) and space_id = %s and kind = 'agent' and epoch >= %s""",
         (message_ids, space_id, min_epoch),
@@ -99,15 +101,21 @@ def answer_states(conn, space_id: str, message_ids: list[str], viewer: str) -> d
             label_set_readable(msg["label_ids"], mine)
             and (not msg.get("thread_root_id") or msg["thread_root_id"] not in hidden)
         ):
-            out[msg["message_id"]] = answer_state(conn, space, msg, viewer, mine)
+            out[msg["message_id"]] = answer_state(conn, space, msg, viewer, mine, shown=shown)
     return out
 
 
-def answer_state(conn, space: dict, msg: dict, viewer: str, mine: set[int], *, full: bool = False) -> dict:
+def answer_state(
+    conn, space: dict, msg: dict, viewer: str, mine: set[int], *, full: bool = False, shown: bool | None = None
+) -> dict:
+    """``shown`` is whether claim checks are on here for the viewer. Off, an answer looks like one nobody has checked, and
+    only its approvals and reports are left."""
     from .features import is_feature_enabled
 
     verif_on = is_feature_enabled(conn, "verification", viewer, space_id=space["space_id"])
     signoff_on = is_feature_enabled(conn, "desk_signoff", viewer, space_id=space["space_id"])
+    if shown is None:
+        shown = answers_checked(conn, space["space_id"], viewer) if verif_on else False
     text = message_text(msg)
     sha = text_digest(text)
     if not verif_on:
@@ -133,7 +141,9 @@ def answer_state(conn, space: dict, msg: dict, viewer: str, mine: set[int], *, f
             state["claims"] = []
         return state
     check = current_check(conn, "message", msg["message_id"])
-    if check and (
+    if not shown:
+        check, hidden = None, True
+    elif check and (
         not label_set_readable(check["label_ids"], mine)
         or not check_calculators_readable(conn, check["check_id"], viewer)
     ):
@@ -230,6 +240,8 @@ def build_verification_router(db: Database) -> APIRouter:
                 raise HTTPException(403, "Answer verification is disabled by feature flag policy.")
             if space["archived_at"] is not None:
                 raise HTTPException(409, "this session is archived")
+            if not answers_checked(conn, space["space_id"], body.principal_id):
+                raise HTTPException(409, "checking answers is turned off")
             task = message_run(conn, msg)
             if not task:
                 raise HTTPException(409, "this answer's sources aren't in this room, so it can't be checked here")

@@ -225,6 +225,24 @@ class ReleaseDecision(BaseModel):
     allow: bool
 
 
+def never_released_groups(conn, label_ids: list[int]) -> list[str]:
+    """Groups behind these labels whose content may never be released wider (`allow_release` is off)."""
+    if not label_ids:
+        return []
+    rows = conn.execute(
+        """
+        select distinct g.group_id
+        from label l
+        cross join lateral unnest(l.all_of || l.any_of || l.none_of) as gid
+        join acg_group g on g.group_id = gid
+        where l.label_id = any(%s) and g.allow_release = false
+        order by g.group_id
+        """,
+        (label_ids,),
+    ).fetchall()
+    return [r["group_id"] for r in rows]
+
+
 def build_compliance_router(db: Database) -> APIRouter:
     router = APIRouter()
 
@@ -429,22 +447,6 @@ def build_compliance_router(db: Database) -> APIRouter:
 
     # ------------------------------------------------------------ controlled releases / redaction
 
-    def _forbidden_release_groups(conn, label_ids: list[int]) -> list[str]:
-        if not label_ids:
-            return []
-        rows = conn.execute(
-            """
-            select distinct g.group_id
-            from label l
-            cross join lateral unnest(l.all_of || l.any_of || l.none_of) as gid
-            join acg_group g on g.group_id = gid
-            where l.label_id = any(%s) and g.allow_release = false
-            order by g.group_id
-            """,
-            (label_ids,),
-        ).fetchall()
-        return [r["group_id"] for r in rows]
-
     @router.post("/v1/releases")
     def request_release(body: ReleaseIn, _=EdgeOrCoreCaller) -> dict:
         """Request compliance-approved release of a redacted/aggregated draft into a wider space.
@@ -469,7 +471,7 @@ def build_compliance_router(db: Database) -> APIRouter:
                 label_ids=src["label_ids"] or [],
                 source_message=src,
             )
-            if _forbidden_release_groups(conn, src_labels):
+            if never_released_groups(conn, src_labels):
                 raise HTTPException(
                     403,
                     {
@@ -598,7 +600,7 @@ def build_compliance_router(db: Database) -> APIRouter:
                     (body.approver, release_id),
                 ).fetchone()
             # Re-verify requester still has access to source labels & target membership, and groups remain releasable.
-            if _forbidden_release_groups(conn, rr["original_label_ids"]):
+            if never_released_groups(conn, rr["original_label_ids"]):
                 raise HTTPException(
                     403,
                     {

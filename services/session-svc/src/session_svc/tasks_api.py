@@ -301,10 +301,9 @@ def _create_task_in_tx(
                     p == f"{sid}.*" or p == "*" or p.startswith(f"{sid}.") for p in div_ceiling
                 ):
                     continue
-                if cc.get("auth_type") != "user_oauth":
-                    # P2-C4 / P2-N11: Unclassified non-OAuth custom connectors (including broker_jwt) fail closed!
-                    if not cc.get("label_groups") and not cc.get("is_public_data"):
-                        continue
+                # P2-C4 / P2-N11: Unclassified non-OAuth custom connectors (including broker_jwt) fail closed!
+                if cc.get("auth_type") != "user_oauth" and not cc.get("label_groups") and not cc.get("is_public_data"):
+                    continue
                 if cc.get("label_groups"):
                     conn_lid = intern_label(conn, Label.of(all_of=sorted(cc["label_groups"])))
                     ep_now = epoch_info(conn, space_id, epoch)
@@ -1222,9 +1221,8 @@ def build_tasks_router(db: Database) -> APIRouter:
                 # P2-M12 & P2-C4: Fail closed if connector was deleted/disabled mid-run OR lacks explicit classification!
                 if not cc or not cc.get("enabled"):
                     raise HTTPException(403, "connector is no longer available")
-                if cc.get("auth_type") != "user_oauth":
-                    if not cc.get("label_groups") and not cc.get("is_public_data"):
-                        raise HTTPException(403, "connector data classification is required")
+                if cc.get("auth_type") != "user_oauth" and not cc.get("label_groups") and not cc.get("is_public_data"):
+                    raise HTTPException(403, "connector data classification is required")
             connector_lids: list[int] = []
             if cc and cc.get("label_groups"):
                 connector_lids.append(int(intern_label(conn, Label.of(all_of=sorted(cc["label_groups"])))))
@@ -1333,7 +1331,11 @@ def build_tasks_router(db: Database) -> APIRouter:
             label_ids = _context_label_set(conn, task)
             # P1-C3: Union prompt message labels, deal-room admission labels, and any DLP-matched labels on the answer
             # itself into read_log and label_ids BEFORE delivery flow checks!
-            from .content_guard import classify_and_check_room_content, extract_text_values, space_admission_labels
+            from .content_guard import (
+                classify_and_check_room_content,
+                extract_text_values,
+                space_admission_labels,
+            )
 
             include_priv_adm = space["kind"] == "private" and bool(space.get("admission"))
             delivery_extra: set[int] = set(space_admission_labels(conn, space)) if include_priv_adm else set()

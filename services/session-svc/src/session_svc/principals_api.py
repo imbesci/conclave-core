@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import secrets
 from typing import Literal
 
@@ -586,14 +585,12 @@ def build_principals_router(db: Database) -> APIRouter:
                     assert_no_self_conflicting_barriers(conn, set(new_barriers), prior_barriers=prior_barriers)
                 else:
                     new_barriers = sorted(prior_barriers)
-                new_barrier = new_barriers[0] if new_barriers else None
             else:
                 prior_barriers = set()
                 prior_groups = set()
                 new_barriers = synced_barriers if body.sync_barrier else []
                 if body.sync_barrier:
                     assert_no_self_conflicting_barriers(conn, set(new_barriers))
-                new_barrier = new_barriers[0] if new_barriers else None
             act_as(conn, "entra")
 
             requested_groups = {g.strip() for g in body.acg_groups if g and g.strip()}

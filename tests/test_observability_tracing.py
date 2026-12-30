@@ -171,17 +171,19 @@ def test_real_postgres_check_violation_never_leaks_row_detail_to_spans_or_logs(a
 
     fmt = ConclaveJsonFormatter("session-svc")
     formatted_log = ""
+    # Kept out of the statements below: a traceback quotes the lines of code it passes through.
+    secret = "PROMPT: acquire Falcon Corp at $42/share"
     with pytest.raises(psycopg.errors.CheckViolation):
         try:
             with db.tx() as conn:
                 conn.execute(
                     "create temp table _obs_check_probe "
-                    "(id text, body text check (body <> 'PROMPT: acquire Falcon Corp at $42/share')) on commit drop"
+                    f"(id text, body text check (body <> '{secret}')) on commit drop"
                 )
                 with start_span("pg.check_probe"):
                     conn.execute(
                         "insert into _obs_check_probe values (%s, %s)",
-                        ("m2", "PROMPT: acquire Falcon Corp at $42/share"),
+                        ("m2", secret),
                     )
         except psycopg.errors.CheckViolation as exc:
             rec = logging.getLogger("probe").makeRecord(

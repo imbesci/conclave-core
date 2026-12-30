@@ -745,7 +745,7 @@ def check_tool_policy_allowed(
             serialized = json.dumps(args, sort_keys=True, default=str, ensure_ascii=False)
             if compile_safe_regex(pc["export_deny_regex"], case_sensitive=False, dot_nl=True).search(serialized):
                 return "arguments matched platform export DLP deny policy"
-        except Exception:
+        except Exception:  # noqa: BLE001 - fail closed on a malformed stored regex
             return "arguments blocked: malformed platform export DLP deny policy"
     # H-6: Enforce server-side promoted tool approval across ALL core task tool routes (artifacts, room_files,
     # monitors, diagrams, grids, scenarios, skills, memory, platform tools) — never solely by harness convention.

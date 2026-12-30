@@ -56,6 +56,7 @@ CENTRAL_ROLE_HELPERS = frozenset(
         ("features", "can_decide_feature_stage"),
         ("calculator_library", "can_decide_promotion_stage"),
         ("memory_engine", "can_decide_memory_change_stage"),
+        ("pages_api", "can_decide_page_share"),
         ("notify_events", "deciders"),
     }
 )
@@ -327,7 +328,6 @@ EXEMPT_ROUTES: dict[tuple[str, str], str] = {
     ("GET", "/v1/principals/{principal_id}"): "service-authenticated principal profile lookup",
     ("GET", "/v1/roles/{principal_id}"): "service-authenticated role lookup",
     # Space/wall-crossing lifecycle mutations (use _admit/authorize_join or explicit dual-principal active checks)
-    ("POST", "/v1/spaces"): "room creation validates creator via _admit/authorize_join",
     ("POST", "/v1/spaces/{space_id}/members"): "member join validates candidate via expire_wall_crossings + _admit",
     ("DELETE", "/v1/spaces/{space_id}/members/{principal_id}"): "member removal mutation",
     ("POST", "/v1/wall-crossings"): "checks active and non-service on both principal_id and requested_by",
@@ -697,7 +697,7 @@ def test_agent_tools_manifest_pinned_hash_and_routes():
 
     manifest_path = SESSION_SVC_DIR / "agent_tools_manifest.json"
     raw = manifest_path.read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == "addd284bcb847395f6fe75190f39690f19a1fbd2e53a7d250a00a26aa790e8aa"
+    assert hashlib.sha256(raw).hexdigest() == "a281be126e3351b012cdb96e86eb6b120918571298ac8a56ee9252ff96fef4f5"
     tools = json.loads(raw.decode("utf-8"))
-    assert len(tools) == 95
+    assert len(tools) == 97
     assert any(t["name"] == "events.emit" and t["path"] == "/v1/bus-events/emit" for t in tools)

@@ -224,13 +224,9 @@ def _load_citation_evidence(
                 referenced_art_ids.add(base_ref)
             elif srv in _IN_ROOM_SERVERS and base_ref.startswith("chk_"):
                 referenced_chunk_ids.add(base_ref)
-            if srv == "memory" and base_ref:
+            if (srv == "memory" and base_ref) or (srv in _IN_ROOM_SERVERS and base_ref.startswith("mem_")):
                 referenced_mem_ids.add(base_ref)
-            elif srv in _IN_ROOM_SERVERS and base_ref.startswith("mem_"):
-                referenced_mem_ids.add(base_ref)
-            if srv == "grids" and base_ref:
-                referenced_grid_ids.add(base_ref)
-            elif srv in _IN_ROOM_SERVERS and base_ref.startswith("grd_"):
+            if (srv == "grids" and base_ref) or (srv in _IN_ROOM_SERVERS and base_ref.startswith("grd_")):
                 referenced_grid_ids.add(base_ref)
             if srv in _IN_ROOM_SERVERS and base_ref.startswith("msg_"):
                 referenced_msg_ids.add(base_ref)
@@ -400,11 +396,11 @@ def _load_citation_evidence(
             # Fail closed for any room-local server whose object_ref could not be resolved to a visible live object
             # when the citation came from an earlier (pre-join) task epoch!
             _IN_ROOM_SERVERS = frozenset({"room_files", "memory", "grids", "conclave", "history", "artifacts", "diagrams", "scenarios", "monitors"})
-            if srv in _IN_ROOM_SERVERS and not (
+            resolved = (
                 referenced_art_ids or referenced_mem_ids or referenced_grid_ids or referenced_msg_ids or referenced_mon_ids
-            ):
-                if src_task_ep < min_epoch:
-                    raise HTTPException(404, "citation not found")
+            )
+            if srv in _IN_ROOM_SERVERS and not resolved and src_task_ep < min_epoch:
+                raise HTTPException(404, "citation not found")
 
         related_artifacts: list[dict[str, Any]] = []
         seen_art_ids: set[str] = set()

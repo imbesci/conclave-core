@@ -676,6 +676,9 @@ def build_approvals_router(db: Database) -> APIRouter:
                                 "can_decide": True,
                             }
                         )
+            from .pages_api import pending_for as page_shares_for
+
+            page_shares = page_shares_for(conn, principal_id)
             # Pending memory change requests (agent removals, room directive upgrades, division publications)
             # and incoming memory share offers / re-acceptances / N>=2 candidate graduations.
             from .memory_engine import (
@@ -768,6 +771,7 @@ def build_approvals_router(db: Database) -> APIRouter:
             "questions": questions,
             "feature_requests": feature_requests[:20],
             "calculator_promotions": calculator_promotions[:20],
+            "page_shares": page_shares[:20],
             "memory_change_requests": memory_change_requests[:20],
             "memory_shares_pending": memory_shares_pending[:20],
             "memory_graduation_ready": memory_graduation_ready[:15],

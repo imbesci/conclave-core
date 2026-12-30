@@ -163,9 +163,8 @@ def build_spaces_router(db: Database) -> APIRouter:
 
         if body.kind == "division" and (not body.admission or any(not alt for alt in body.admission)):
             raise HTTPException(400, "division space admission alternatives cannot be empty")
-        if body.kind == "private" and body.admission:
-            if any(not alt or any(not str(g).strip() for g in alt) for alt in body.admission):
-                raise HTTPException(400, "private room admission alternatives cannot be empty")
+        if body.kind == "private" and any(not alt or any(not str(g).strip() for g in alt) for alt in body.admission or []):
+            raise HTTPException(400, "private room admission alternatives cannot be empty")
         if any(not is_valid_barrier(b) for b in body.barriers):
             raise HTTPException(400, "invalid barrier compartment identifier")
         clean_admission = [sorted({str(g).strip() for g in alt if str(g).strip()}) for alt in body.admission]
@@ -678,7 +677,7 @@ def build_spaces_router(db: Database) -> APIRouter:
                          s.created_at,
                          coalesce(msg_stats.last_msg_at, s.created_at),
                          coalesce((select max(t.created_at) from task t
-                                   where t.space_id = s.space_id
+                                   where t.space_id = s.space_id and t.purpose <> 'widget'
                                      and (s.kind <> 'private' or t.epoch >= m.joined_epoch)
                                      and (t.thread_root_id is null or exists (
                                        select 1 from message r

@@ -518,7 +518,7 @@ def test_migration_0073_preserves_denies_pilots_kills_and_timed_requests():
                 "create table if not exists schema_migration (name text primary key, applied_at timestamptz default now())"
             )
             for f in files:
-                if f.name[:4] > "0072":
+                if f.name[:4] > "0075":
                     break
                 sql_text = f.read_text()
                 if "-- migrate: no-transaction" in sql_text:
@@ -607,8 +607,8 @@ def test_migration_0073_preserves_denies_pilots_kills_and_timed_requests():
             )
             conn.commit()
 
-        # Run 0073 migration
-        mig_0073 = next(f for f in files if f.name.startswith("0073_"))
+        # Run 0076 migration
+        mig_0073 = next(f for f in files if f.name.startswith("0076_"))
         with psycopg.connect(url, autocommit=True) as conn:
             with conn.transaction():
                 conn.execute(mig_0073.read_text())
@@ -829,7 +829,7 @@ def test_migration_0073_differential_zero_leaks_and_subfeature_escalations():
         (f for f in resources.files("conclave_db").joinpath("migrations").iterdir() if f.name.endswith(".sql")),
         key=lambda f: f.name,
     )
-    mig_0073 = next(f for f in files if f.name.startswith("0073_")).read_text()
+    mig_0073 = next(f for f in files if f.name.startswith("0076_")).read_text()
 
     with psycopg.connect(f"{base}/postgres", autocommit=True) as adm:
         adm.execute(f"drop database if exists {work_db} with (force)")
@@ -839,7 +839,7 @@ def test_migration_0073_differential_zero_leaks_and_subfeature_escalations():
     try:
         with psycopg.connect(f"{base}/{tpl_db}", autocommit=True) as c:
             for f in files:
-                if f.name[:4] > "0072":
+                if f.name[:4] > "0075":
                     break
                 sql_text = f.read_text()
                 if "-- migrate: no-transaction" in sql_text:

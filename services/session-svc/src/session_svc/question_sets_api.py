@@ -52,7 +52,11 @@ def set_labels(conn, set_ids: list[str], reader: Reader) -> list[int]:
 
 def _where_kept(conn, body: SetIn) -> tuple[int | None, list[int]]:
     """The epoch and labels a set gets from the space it is shared with (plus DLP labels for personal sets)."""
-    from .content_guard import classify_and_check_room_content, classify_text_to_label_ids, extract_text_values
+    from .content_guard import (
+        classify_and_check_room_content,
+        classify_text_to_label_ids,
+        extract_text_values,
+    )
 
     if "\x00" in body.name + body.description:
         raise HTTPException(400, "Text can't contain NUL characters.")

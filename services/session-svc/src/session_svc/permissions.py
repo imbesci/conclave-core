@@ -29,6 +29,7 @@ CATALOG: tuple[Permission, ...] = (
     Permission("channels.manage", "Divisions", "Connect Microsoft Teams", "Link division spaces to chat channels", True),
     Permission("policies.division", "Approvals", "Set division approval rules", "And how strictly its answers are checked", True),
     Permission("approvals.division", "Approvals", "Approve for a division", "Decide requests that need a division admin", True),
+    Permission("pages.approve", "Approvals", "Check pages before they are shared", "Decide who beyond its session may open a page. Only pages they can read themselves", True),
     Permission("calculators.approve", "Approvals", "Approve shared calculators", "Approve calculators promoted to a space, group, division, or firm library", True),
     Permission("calculators.manage", "Divisions", "Manage calculator library", "Manage shared calculators and calculator promotion approval policies", True),
     Permission("slide_packs.manage", "Divisions", "Manage corporate slide packs", "Upload, organize, and set default corporate PowerPoint slide packs", True),

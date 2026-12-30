@@ -193,6 +193,8 @@ def apps():
     with psycopg.connect(url, autocommit=True) as conn:
         for (tbl,) in conn.execute("select tablename from pg_tables where schemaname = 'public'").fetchall():
             conn.execute(f'alter table "{tbl}" set (autovacuum_enabled = false)')
+        # Claim checks ship turned off. Most of what they do is tested here, so they are on unless a test turns them off.
+        conn.execute("update feature_flag set default_enabled = true where feature_key = 'verification.answers'")
 
     # Each service opens its pool when it is imported, and that is the only time it reads the address.
     if APP_ROLE:

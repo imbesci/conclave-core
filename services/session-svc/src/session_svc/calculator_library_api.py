@@ -11,7 +11,7 @@ from typing import Any, Literal
 import psycopg
 from conclave_db import Database
 from conclave_labels import label_set_readable
-from conclave_policy import groups_of
+from conclave_policy import groups_of, viewer_permitted
 from conclave_service import EdgeOrCoreCaller, new_id, require_caller_roles
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
