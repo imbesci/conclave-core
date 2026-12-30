@@ -650,6 +650,7 @@ def check_tool_policy_allowed(
     check_scope: bool = True,
     args: dict[str, Any] | None = None,
     for_approval_gate: bool = False,
+    enforce_promoted_approval: bool = True,
 ) -> str | None:
     """Enforce live platform/division/connector kill-switches, requester active status, epoch, scope, and Cedar.
 
@@ -746,6 +747,17 @@ def check_tool_policy_allowed(
                 return "arguments matched platform export DLP deny policy"
         except Exception:
             return "arguments blocked: malformed platform export DLP deny policy"
+    # H-6: Enforce server-side promoted tool approval across ALL core task tool routes (artifacts, room_files,
+    # monitors, diagrams, grids, scenarios, skills, memory, platform tools) — never solely by harness convention.
+    if enforce_promoted_approval and not for_approval_gate:
+        from .platform_making import MAKERS, ensure_actions_registered
+        from .tool_approvals import promoted_tool_approval_denial
+
+        ensure_actions_registered()
+        if tool not in MAKERS and server not in ("actions", "sandbox", "store1", "docs", "crm"):
+            promo_denial = promoted_tool_approval_denial(conn, task, tool)
+            if promo_denial:
+                return promo_denial
     return None
 
 
@@ -797,11 +809,13 @@ def canonical_tool_args(tool: str, args: dict[str, Any]) -> dict[str, Any]:
     if tool == "docs.publish":
         raw_groups = args.get("label_groups")
         groups = sorted({str(g).strip() for g in raw_groups if isinstance(g, str) and g.strip()}) if isinstance(raw_groups, list) else []
+        aud = str(args.get("audience") or "").strip().lower()
         return {
             "title": str(args.get("title") or "").strip()[:240],
             "body": str(args.get("body") or "").strip(),
             "source": str(args.get("source") or "conclave").strip()[:120] or "conclave",
             **({"label_groups": groups} if groups else {}),
+            **({"audience": aud} if aud else {}),
         }
     from .platform_making import MAKERS, canonical
 

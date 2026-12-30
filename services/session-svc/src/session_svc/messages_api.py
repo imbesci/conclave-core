@@ -922,7 +922,7 @@ def build_messages_router(db: Database) -> APIRouter:
                 # Pass2-#13: Enforce room_files kill-switch on sandbox load_data artifact reads too!
                 if (
                     row.get("uploaded_by") is not None
-                    and check_tool_policy_allowed(conn, task, space, "room_files.read", check_scope=False)
+                    and check_tool_policy_allowed(conn, task, space, "room_files.read", check_scope=False, enforce_promoted_approval=False)
                     is not None
                 ):
                     raise HTTPException(403, "room_files is disabled by policy")

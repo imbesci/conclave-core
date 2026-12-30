@@ -207,14 +207,29 @@ class CoreClient:
         res = await self._post(f"{self.policy_url}/v1/permitted", {"declared": declared})
         return {int(x) for x in (res.get("label_ids") or [])}
 
-    async def verify_channel_binding(self, space_id: str, binding_id: str, provider: str = "teams") -> dict[str, Any] | None:
+    async def verify_channel_binding(
+        self,
+        space_id: str,
+        binding_id: str,
+        provider: str = "teams",
+        label_ids: list[int] | None = None,
+    ) -> dict[str, Any] | None:
+        params: dict[str, str] = {"provider": provider}
+        if label_ids:
+            params["label_ids"] = ",".join(str(int(x)) for x in sorted(set(label_ids)))
         r = await self._pooled().get(
             f"{self.session_url}/v1/spaces/{space_id}/channel-bindings/{binding_id}",
-            params={"provider": provider},
+            params=params,
             headers=service_headers(self.service),
         )
         if r.status_code == 404:
             return None
+        if r.status_code == 403:
+            try:
+                detail = r.json().get("detail") or "channel bridge egress denied"
+            except Exception:
+                detail = "channel bridge egress denied"
+            return {"blocked": detail}
         r.raise_for_status()
         return r.json()
 

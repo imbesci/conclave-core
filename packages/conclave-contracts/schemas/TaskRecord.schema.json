@@ -33,6 +33,14 @@
       "default": null,
       "title": "Created At"
     },
+    "disabled_feature_tools": {
+      "description": "Tool patterns disabled for this task by firm-wide or scoped feature flag policy",
+      "items": {
+        "type": "string"
+      },
+      "title": "Disabled Feature Tools",
+      "type": "array"
+    },
     "ended_at": {
       "anyOf": [
         {

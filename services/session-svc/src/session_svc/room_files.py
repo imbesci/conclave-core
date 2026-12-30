@@ -307,8 +307,8 @@ def build_room_files_router(db) -> APIRouter:
         with db.tx() as conn:
             task, space, min_epoch, permitted = active_task(conn, task_id)
             if (
-                check_tool_policy_allowed(conn, task, space, "room_files.search") is not None
-                and check_tool_policy_allowed(conn, task, space, "room_files.read") is not None
+                check_tool_policy_allowed(conn, task, space, "room_files.search", enforce_promoted_approval=False) is not None
+                and check_tool_policy_allowed(conn, task, space, "room_files.read", enforce_promoted_approval=False) is not None
             ):
                 return []
             rows = conn.execute(

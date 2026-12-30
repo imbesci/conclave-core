@@ -12,6 +12,8 @@ Revocation is a refusal to mint: an ended epoch or a cancelled task gets nothing
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import time
@@ -377,22 +379,43 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
                         if connected_n < len(active_m):
                             denial = "all private-room members must connect this OAuth connector before shared reads"
         if not denial and ov_mode == "required" and server != "actions" and req.tool not in _SERVER_GATED_MCP:
-            # H1: Admin explicitly promoted this MCP tool to "required" via tool_approval_override; require a
-            # human-approved approval row bound to this task and tool before minting a token.
+            # H1 + H-7: Admin explicitly promoted this MCP tool to "required" via tool_approval_override; require a
+            # human-approved approval row bound to this exact (task_id, tool, call_id, args_digest) before minting.
             if not req.approval_id:
                 denial = f"{req.tool} requires approval before running"
             else:
                 apr = conn.execute(
-                    """select approval_id, status, stages, summary from approval
+                    """select approval_id, status, args_digest, stages, summary from approval
                        where approval_id = %s and task_id = %s and tool = %s and status = 'approved'""",
                     (req.approval_id, task["task_id"], req.tool),
                 ).fetchone()
-                if not apr or (apr.get("summary") or {}).get("auto_approved_unpromoted"):
+                apr_summary = (apr.get("summary") or {}) if apr else {}
+                if not apr or apr_summary.get("auto_approved_unpromoted"):
                     denial = f"{req.tool} requires human approval before running"
                 else:
                     stages = apr.get("stages") or []
                     if stages and any(s.get("status") != "approved" or not s.get("decided_by") for s in stages):
                         denial = f"{req.tool} has unapproved approval stages"
+                    else:
+                        # H-7: Bind approval strictly to call_id and args_digest so one approval cannot mint arbitrary calls.
+                        approved_call_id = str(apr_summary.get("call_id") or "").strip()
+                        given_call_id = str(req.call_id or "").strip()
+                        if approved_call_id != given_call_id:
+                            denial = f"{req.tool} approval call_id does not match this invocation"
+                        elif req.args is None:
+                            denial = f"{req.tool} requires exact approved arguments when promoted"
+                        else:
+                            def _bdigest(obj: dict) -> str:
+                                return "sha256:" + hashlib.sha256(
+                                    json.dumps(obj, sort_keys=True, default=str, separators=(",", ":")).encode()
+                                ).hexdigest()
+                            expected_digest = (
+                                _bdigest({"call_id": given_call_id, "args": req.args})
+                                if given_call_id
+                                else _bdigest(req.args)
+                            )
+                            if expected_digest != apr.get("args_digest"):
+                                denial = f"{req.tool} arguments do not match the approved call"
         if denial:
             _deny(conn, jti, req, audience, denial)
         else:

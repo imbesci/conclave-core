@@ -30,6 +30,8 @@ ApprovalMode = Literal["required", "none"]
 # enforce promoted ("required") tool approval overrides even on direct calls (H1).
 CURRENT_APPROVAL_ID: contextvars.ContextVar[str] = contextvars.ContextVar("conclave_approval_id", default="")
 CURRENT_CALL_ID: contextvars.ContextVar[str] = contextvars.ContextVar("conclave_call_id", default="")
+CURRENT_REQUEST_SCOPE: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("conclave_req_scope", default=None)
+CURRENT_REQUEST_BODY: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("conclave_req_body", default=None)
 
 # Canonical default approval mode for every built-in MCP and core platform tool.
 TOOL_APPROVAL_DEFAULTS: dict[str, ApprovalMode] = {
@@ -241,39 +243,132 @@ def get_tool_approval_override(conn, tool: str) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
-def require_promoted_tool_approval(conn, task: dict, tool: str) -> None:
-    """Enforce approval server-side when a read/draft tool has been promoted to ``required`` (H1).
+def _coerce_query_value(val: str, expected: Any) -> Any:
+    if isinstance(expected, bool):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    if isinstance(expected, int) and not isinstance(expected, bool):
+        try:
+            return int(val)
+        except ValueError:
+            return val
+    if isinstance(expected, float):
+        try:
+            return float(val)
+        except ValueError:
+            return val
+    return val
 
-    For normal default-``none`` tools with no override this returns immediately. When promoted,
-    the caller must present an approved approval row for ``(task_id, tool)`` via
-    ``X-Conclave-Approval-Id`` (or matching ``X-Conclave-Call-Id``) decided by a human.
+
+def _extract_actual_request_args() -> dict[str, Any]:
+    """Assemble the actual arguments carried by the current HTTP request (path params + query params + JSON body)."""
+    from urllib.parse import parse_qsl
+
+    actual: dict[str, Any] = {}
+    scope = CURRENT_REQUEST_SCOPE.get()
+    if isinstance(scope, dict):
+        for k, v in (scope.get("path_params") or {}).items():
+            if k != "task_id":
+                actual[str(k)] = v
+        raw_qs = scope.get("query_string") or b""
+        if raw_qs:
+            qs_str = raw_qs.decode("latin-1") if isinstance(raw_qs, (bytes, bytearray)) else str(raw_qs)
+            for k, v in parse_qsl(qs_str, keep_blank_values=True):
+                if k != "call_id":
+                    actual[k] = v
+    body = CURRENT_REQUEST_BODY.get()
+    if isinstance(body, dict):
+        for k, v in body.items():
+            if k != "call_id":
+                actual[str(k)] = v
+    return actual
+
+
+def _args_match_approved(tool: str, actual_args: dict[str, Any], approved_args: dict[str, Any]) -> bool:
+    """Strictly check that the executing HTTP request's arguments match the approved tool arguments (H-7)."""
+    from .config_common import canonical_tool_args
+
+    approved_canon = canonical_tool_args(tool, approved_args)
+    coerced_actual: dict[str, Any] = {}
+    for k, v in actual_args.items():
+        if isinstance(v, str) and k in approved_canon:
+            coerced_actual[k] = _coerce_query_value(v, approved_canon[k])
+        else:
+            coerced_actual[k] = v
+    actual_canon = canonical_tool_args(tool, coerced_actual)
+
+    def _is_empty(val: Any) -> bool:
+        return val is None or val == "" or val == [] or val == {}
+
+    all_keys = set(approved_canon.keys()) | set(actual_canon.keys())
+    for k in all_keys:
+        if k == "call_id":
+            continue
+        av = approved_canon.get(k)
+        rv = actual_canon.get(k)
+        if av == rv:
+            continue
+        if _is_empty(av) and _is_empty(rv):
+            continue
+        return False
+    return True
+
+
+def promoted_tool_approval_denial(conn, task: dict, tool: str) -> str | None:
+    """Return a denial message when a non-maker tool has been promoted to ``required`` without a valid matching approval (H1/H-6/H-7).
+
+    Strictly binds to ``X-Conclave-Approval-Id``, ``X-Conclave-Call-Id``, the row's ``args_digest``,
+    and the actual HTTP request arguments — with NO "latest approved row" fallback.
     """
     if not requires_default_approval(conn, tool):
-        return
+        return None
     approval_id = CURRENT_APPROVAL_ID.get().strip()
     call_id = CURRENT_CALL_ID.get().strip()
-    if approval_id:
-        row = conn.execute(
-            """select approval_id, status, approver, stages, summary from approval
-               where approval_id = %s and task_id = %s and tool = %s and status = 'approved'""",
-            (approval_id, task["task_id"], tool),
-        ).fetchone()
-    elif call_id:
-        row = conn.execute(
-            """select approval_id, status, approver, stages, summary from approval
-               where task_id = %s and tool = %s and status = 'approved'
-               order by decided_at desc limit 1""",
-            (task["task_id"], tool),
-        ).fetchone()
-    else:
-        row = None
+    if not approval_id:
+        return f"{tool} requires approval before running"
+    row = conn.execute(
+        """select approval_id, status, approver, args_digest, stages, summary from approval
+           where approval_id = %s and task_id = %s and tool = %s and status = 'approved'""",
+        (approval_id, task["task_id"], tool),
+    ).fetchone()
     if not row:
-        raise HTTPException(403, f"{tool} requires approval before running")
-    if (row.get("summary") or {}).get("auto_approved_unpromoted"):
-        raise HTTPException(403, f"{tool} requires human approval before running")
+        return f"{tool} requires approval before running"
+    summary = row.get("summary") if isinstance(row.get("summary"), dict) else {}
+    if summary.get("auto_approved_unpromoted"):
+        return f"{tool} requires human approval before running"
     stages = row.get("stages") or []
     if stages and any(s.get("status") != "approved" or not s.get("decided_by") for s in stages):
-        raise HTTPException(403, f"{tool} has unapproved approval stages")
+        return f"{tool} has unapproved approval stages"
+
+    # H-7: Strictly verify call_id, args_digest, and actual executing request arguments against the approval row.
+    from .approval_engine import _args_digest, call_digest
+    from .config_common import canonical_tool_args
+
+    approved_args = summary.get("args")
+    if not isinstance(approved_args, dict):
+        return f"{tool} approval is missing bound arguments"
+    approved_call_id = str(summary.get("call_id") or "").strip()
+    if approved_call_id != call_id:
+        return f"{tool} approval call_id does not match this invocation"
+    canon_approved = canonical_tool_args(tool, approved_args)
+    expected_digest = call_digest(canon_approved, approved_call_id) if approved_call_id else _args_digest(canon_approved)
+    if row.get("args_digest") != expected_digest:
+        return f"{tool} approval digest does not match bound arguments"
+    if CURRENT_REQUEST_SCOPE.get() is not None:
+        actual_args = _extract_actual_request_args()
+        if not _args_match_approved(tool, actual_args, approved_args):
+            return f"{tool} request arguments do not match the approved call"
+    return None
+
+
+def require_promoted_tool_approval(conn, task: dict, tool: str) -> None:
+    """Enforce approval server-side when a read/draft tool has been promoted to ``required`` (H1/H-6/H-7)."""
+    denial = promoted_tool_approval_denial(conn, task, tool)
+    if denial is not None:
+        raise HTTPException(403, denial)
 
 
 def effective_tool_approval_mode(conn, tool: str) -> ApprovalMode:
@@ -450,6 +545,34 @@ def list_tool_approval_modes(conn, viewer: str) -> list[dict[str, Any]]:
                     "required_permissions": list(TOOL_REQUIRED_PERMISSIONS.get(name, ())),
                 }
             )
+    # L-5: Include any default-registered tools omitted from division tool_catalog (e.g. digest.list, digest.mark).
+    _EXTRA_SERVER_LABELS = {"digest": "Daily Digest"}
+    for name, default_mode in TOOL_APPROVAL_DEFAULTS.items():
+        if name in seen:
+            continue
+        seen.add(name)
+        srv_id, leaf = name.split(".", 1)
+        ov = overrides.get(name)
+        eff_mode = ov["mode"] if ov else default_mode
+        items.append(
+            {
+                "tool": name,
+                "server_id": srv_id,
+                "server_label": _EXTRA_SERVER_LABELS.get(srv_id, srv_id.replace("_", " ").capitalize()),
+                "label": leaf.replace("_", " ").capitalize(),
+                "description": manifest_desc.get(name, ""),
+                "default_mode": default_mode,
+                "override_mode": ov["mode"] if ov else None,
+                "effective_mode": eff_mode,
+                "overridden": ov is not None,
+                "uses_temporal": eff_mode == "required",
+                "reason": ov["reason"] if ov else "",
+                "updated_by": ov["updated_by"] if ov else None,
+                "updated_at": ov["updated_at"] if ov else None,
+                "can_toggle": can_manage,
+                "required_permissions": list(TOOL_REQUIRED_PERMISSIONS.get(name, ())),
+            }
+        )
     return items
 
 

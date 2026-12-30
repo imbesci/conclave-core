@@ -8,14 +8,14 @@ from pathlib import Path
 from conftest import CoreFactory, ok
 
 
-def _register_full_lead(s) -> None:
-    """Register the expanded lead agent definition carrying all 71 new internal platform tools."""
+def _register_full_lead(s, role: str) -> str:
+    """Register an isolated expanded lead agent definition carrying all internal platform tools."""
     ok(
         s.post(
             "/v1/agent-definitions",
             json={
-                "role": "lead",
-                "version": 99,
+                "role": role,
+                "version": 1,
                 "description": "Full platform lead",
                 "tools": [
                     "store1.*",
@@ -55,12 +55,13 @@ def _register_full_lead(s) -> None:
             },
         )
     )
+    return role
 
 
 def test_tool_approval_promote_unpromote_and_monotonic_compliance(apps):
     f = CoreFactory(apps, prefix="tap")
     s = apps["session"]
-    _register_full_lead(s)
+    role = _register_full_lead(s, f.uid("tap_lead"))
 
     admin = f.principal("admin", "Platform Admin")
     comp = f.principal("comp", "Compliance Officer", is_compliance=True)
@@ -70,7 +71,7 @@ def test_tool_approval_promote_unpromote_and_monotonic_compliance(apps):
     f.role(comp, "compliance_admin")
 
     ps = f.space(user, kind="personal", name="User Private")
-    task = f.task(ps, user)
+    task = f.task(ps, user, role=role)
     tid = task["task_id"]
 
     # Non-admin cannot view or toggle tool approvals
@@ -182,7 +183,7 @@ def test_tool_approval_promote_unpromote_and_monotonic_compliance(apps):
 def test_read_and_action_platform_tools_end_to_end(apps, monkeypatch):
     f = CoreFactory(apps, prefix="ptl")
     s = apps["session"]
-    _register_full_lead(s)
+    role = _register_full_lead(s, f.uid("ptl_lead"))
 
     grp = f.group("deal_files", "Deal Files")
     admin = f.principal("admin", "Admin User")
@@ -199,11 +200,11 @@ def test_read_and_action_platform_tools_end_to_end(apps, monkeypatch):
 
     # Verify RBAC dynamic task scoping: regular user gets NO admin.*/compliance.* tools;
     # platform admin in personal space gets admin.* tools; shared room strips admin.*!
-    t_alice = f.task(alice_ps, alice)
-    t_admin_personal = f.task(admin_ps, admin)
+    t_alice = f.task(alice_ps, alice, role=role)
+    t_admin_personal = f.task(admin_ps, admin, role=role)
     admin_shared = f.space(admin, [bob], kind="private", name="Admin Shared")
-    t_admin_shared = f.task(admin_shared, admin)
-    t_comp_personal = f.task(comp_ps, comp)
+    t_admin_shared = f.task(admin_shared, admin, role=role)
+    t_comp_personal = f.task(comp_ps, comp, role=role)
 
     assert not any(t.startswith(("admin.", "compliance.")) for t in t_alice["scope"])
     assert "admin.spend_summary" in t_admin_personal["scope"]
@@ -250,7 +251,7 @@ def test_read_and_action_platform_tools_end_to_end(apps, monkeypatch):
     assert calc["calc_id"].startswith("clc_")
 
     # Create two inline artifacts in shared room & test artifacts.list, diffs.compare_artifacts, comments.add/list/resolve
-    t_shared = f.task(shared, alice)
+    t_shared = f.task(shared, alice, role=role)
     stid = t_shared["task_id"]
     a1 = ok(
         s.post(
@@ -343,7 +344,7 @@ def test_read_and_action_platform_tools_end_to_end(apps, monkeypatch):
         at = t_admin_personal["task_id"]
         ct = t_comp_personal["task_id"]
         div_room = f.space(alice, name="Markets Division", kind="division", admission=[[grp]])
-        t_div = f.task(div_room, alice)
+        t_div = f.task(div_room, alice, role=role)
         # Anti-oracle: platform_admin cannot inspect private rooms via simulate-approval (refused 404)
         assert s.post(f"/v1/tasks/{at}/admin/simulate-approval", json={"space_id": shared, "tool": "actions.email_send"}).status_code == 404
         sim = ok(s.post(f"/v1/tasks/{at}/admin/simulate-approval", json={"space_id": div_room, "tool": "actions.email_send"}))
@@ -395,23 +396,52 @@ def test_read_and_action_platform_tools_end_to_end(apps, monkeypatch):
         ta_rows = ok(s.get("/v1/tool-approvals", params={"viewer": admin}))
         assert all("server_id" in r and "can_toggle" in r for r in ta_rows)
 
-        # H1: Direct call to a promoted read tool is refused 403 without approval, then succeeds with X-Conclave-Approval-Id
+        # H1 + H-7: Direct call to a promoted read tool is refused 403 without approval, refused on mismatched
+        # args or mismatched/missing call_id, and succeeds ONLY with matching approval_id + call_id + args!
         ok(s.put("/v1/tool-approvals/conclave.list_rooms", json={"actor": admin, "mode": "required", "reason": "H1 probe"}))
         try:
             assert s.post(f"/v1/tasks/{tid}/conclave/list-rooms", json={"query": ""}).status_code == 403
             lr_chk = ok(
                 s.post(
                     "/v1/tasks/check-tool-approval",
-                    json={"task_id": tid, "tool": "conclave.list_rooms", "args": {"query": ""}, "call_id": "c_lr1"},
+                    json={"task_id": tid, "tool": "conclave.list_rooms", "args": {"query": "Alpha"}, "call_id": "c_lr1"},
                 )
             )
             assert lr_chk["status"] == "approval_required"
             ok(s.post(f"/v1/approvals/{lr_chk['approval_id']}/decide", json={"allow": True, "principal_id": alice}))
+            # Mismatched query args -> 403
+            assert (
+                s.post(
+                    f"/v1/tasks/{tid}/conclave/list-rooms",
+                    json={"query": "Other"},
+                    headers={"X-Conclave-Approval-Id": lr_chk["approval_id"], "X-Conclave-Call-Id": "c_lr1"},
+                ).status_code
+                == 403
+            )
+            # Mismatched call_id -> 403
+            assert (
+                s.post(
+                    f"/v1/tasks/{tid}/conclave/list-rooms",
+                    json={"query": "Alpha"},
+                    headers={"X-Conclave-Approval-Id": lr_chk["approval_id"], "X-Conclave-Call-Id": "c_other"},
+                ).status_code
+                == 403
+            )
+            # Missing approval_id (only call_id) -> 403 (no latest-row fallback!)
+            assert (
+                s.post(
+                    f"/v1/tasks/{tid}/conclave/list-rooms",
+                    json={"query": "Alpha"},
+                    headers={"X-Conclave-Call-Id": "c_lr1"},
+                ).status_code
+                == 403
+            )
+            # Exact matching approval_id + call_id + args -> 200
             lr_ok = ok(
                 s.post(
                     f"/v1/tasks/{tid}/conclave/list-rooms",
-                    json={"query": ""},
-                    headers={"X-Conclave-Approval-Id": lr_chk["approval_id"]},
+                    json={"query": "Alpha"},
+                    headers={"X-Conclave-Approval-Id": lr_chk["approval_id"], "X-Conclave-Call-Id": "c_lr1"},
                 )
             )
             assert "rooms" in lr_ok
@@ -524,7 +554,7 @@ def test_read_and_action_platform_tools_end_to_end(apps, monkeypatch):
                 "/v1/playbooks",
                 json={
                     "actor": admin,
-                    "slug": "c3-daily-check",
+                    "slug": f.uid("c3-daily"),
                     "name": "C3 Firm Playbook",
                     "description": "Firm wide",
                     "prompt_template": "Check metrics",
@@ -533,29 +563,30 @@ def test_read_and_action_platform_tools_end_to_end(apps, monkeypatch):
         )
         pb_id = pb["playbook_id"]
         alice_priv = f.space(alice, kind="private", name="Alice Private Vault")
-        for idx, txt in enumerate(("Revenue: $100m", "Revenue: $125m"), 1):
-            pt = f.task(alice_priv, alice)
+        r1_id, r2_id = f.uid("pbr1"), f.uid("pbr2")
+        for rid_p, idx, txt in ((r1_id, 1, "Revenue: $100m"), (r2_id, 2, "Revenue: $125m")):
+            pt = f.task(alice_priv, alice, role=role)
             pmsg = f.message(alice_priv, alice, txt, kind="agent", task_id=pt["task_id"])
             f.sql(
                 """insert into playbook_run (run_id, playbook_id, playbook_slug, space_id, epoch, task_id,
                      trigger_kind, triggered_by, status, delivered_message_id, started_at, completed_at)
                    values (%s, %s, %s, %s, 1, %s, 'manual', %s, 'done', %s, now() + make_interval(secs => %s), now())""",
-                f"pbr_c3_{idx}", pb_id, pb["slug"], alice_priv, pt["task_id"], alice, pmsg["message_id"], idx,
+                rid_p, pb_id, pb["slug"], alice_priv, pt["task_id"], alice, pmsg["message_id"], idx,
             )
         bob_ps = f.space(bob, kind="personal", name="Bob Personal")
-        t_bob = f.task(bob_ps, bob)
+        t_bob = f.task(bob_ps, bob, role=role)
         bob_pbs = ok(s.get(f"/v1/tasks/{t_bob['task_id']}/playbooks"))
         bob_pb = next(x for x in bob_pbs["playbooks"] if x["playbook_id"] == pb_id)
         assert bob_pb["recent_runs"] == []
         assert (
             s.post(
                 f"/v1/tasks/{t_bob['task_id']}/playbooks/{pb_id}/diff",
-                json={"left_run_id": "pbr_c3_1", "right_run_id": "pbr_c3_2"},
+                json={"left_run_id": r1_id, "right_run_id": r2_id},
             ).status_code
             == 404
         )
         alice_diff = ok(s.post(f"/v1/tasks/{tid}/playbooks/{pb_id}/diff", json={}))
-        assert alice_diff["left_run_id"] == "pbr_c3_1" and alice_diff["right_run_id"] == "pbr_c3_2"
+        assert alice_diff["left_run_id"] == r1_id and alice_diff["right_run_id"] == r2_id
 
         # H4: signoff.status and uncached verification.check_workbook both record read_log rows
         before_reads = f.sql("select count(*)::int as n from read_log where task_id = %s", stid)[0]["n"]
@@ -590,3 +621,329 @@ def test_read_and_action_platform_tools_end_to_end(apps, monkeypatch):
                 },
             )
         )
+
+
+def test_pass2_audit_regressions(apps):
+    """Regression suite for Pass 2 findings: H-1, H-5, H-6, H-7, H-8, M-1, M-2, M-3, L-5."""
+    f = CoreFactory(apps, prefix="p2a")
+    s, b = apps["session"], apps["broker"]
+    role = _register_full_lead(s, f.uid("p2_lead"))
+
+    grp_secret = f.group("secret_deal", "Secret Deal")
+    admin = f.principal("admin", "Admin")
+    comp = f.principal("comp", "Compliance", is_compliance=True)
+    alice = f.principal("alice", "Alice", groups=[grp_secret])
+    bob = f.principal("bob", "Bob")
+    f.role(admin, "platform_admin")
+    f.role(comp, "compliance_admin")
+
+    secret_lid = f.label([grp_secret])
+    alice_ps = f.space(alice, kind="personal", name="Alice Solo")
+    alice_secret_room = f.space(alice, kind="private", name="Project Orion Secret")
+    shared = f.space(alice, [bob], kind="private", name="Alice Bob Room")
+    comp_ps = f.space(comp, kind="personal", name="Comp Solo")
+
+    t_alice = f.task(alice_ps, alice, role=role)
+    tid = t_alice["task_id"]
+    t_shared = f.task(shared, alice, role=role)
+    stid = t_shared["task_id"]
+    t_comp = f.task(comp_ps, comp, role=role)
+    ctid = t_comp["task_id"]
+
+    # L-5: digest.mark appears in /v1/tool-approvals with default_mode='required'
+    ta = {r["tool"]: r for r in ok(s.get("/v1/tool-approvals", params={"viewer": admin}))}
+    assert "digest.mark" in ta and ta["digest.mark"]["default_mode"] == "required"
+
+    # H-6: Promoting core routes (artifacts.create, room_files.search, monitors.list) enforces approval server-side
+    ok(
+        s.post(
+            "/v1/tool-approvals/batch",
+            json={
+                "actor": admin,
+                "changes": [
+                    {"tool": "artifacts.create", "mode": "required"},
+                    {"tool": "room_files.search", "mode": "required"},
+                    {"tool": "monitors.list", "mode": "required"},
+                    {"tool": "store1.search", "mode": "required"},
+                ],
+            },
+        )
+    )
+    try:
+        assert s.post(f"/v1/tasks/{tid}/artifacts", json={"render_mode": "markdown", "title": "A", "content": "hi"}).status_code == 403
+        assert s.post(f"/v1/tasks/{tid}/room-files/search", json={"query": "x"}).status_code == 403
+        assert s.get(f"/v1/tasks/{tid}/monitors").status_code == 403
+
+        # H-7: Broker enforces call_id and exact args_digest on promoted MCP tools (no unlimited reuse)
+        s_chk = ok(
+            s.post(
+                "/v1/tasks/check-tool-approval",
+                json={"task_id": tid, "tool": "store1.search", "args": {"query": "Acme"}, "call_id": "mc_1"},
+            )
+        )
+        assert s_chk["status"] == "approval_required"
+        ok(s.post(f"/v1/approvals/{s_chk['approval_id']}/decide", json={"allow": True, "principal_id": alice}))
+        # Missing args -> 403
+        assert b.post("/v1/task-tokens", json={"task_id": tid, "tool": "store1.search", "approval_id": s_chk["approval_id"], "call_id": "mc_1"}).status_code == 403
+        # Mismatched args -> 403
+        assert b.post("/v1/task-tokens", json={"task_id": tid, "tool": "store1.search", "approval_id": s_chk["approval_id"], "call_id": "mc_1", "args": {"query": "Other"}}).status_code == 403
+        # Mismatched call_id -> 403
+        assert b.post("/v1/task-tokens", json={"task_id": tid, "tool": "store1.search", "approval_id": s_chk["approval_id"], "call_id": "mc_2", "args": {"query": "Acme"}}).status_code == 403
+        # Exact match -> 200
+        ok(b.post("/v1/task-tokens", json={"task_id": tid, "tool": "store1.search", "approval_id": s_chk["approval_id"], "call_id": "mc_1", "args": {"query": "Acme"}}))
+    finally:
+        ok(
+            s.post(
+                "/v1/tool-approvals/batch",
+                json={
+                    "actor": admin,
+                    "changes": [
+                        {"tool": t, "mode": "default"}
+                        for t in ("artifacts.create", "room_files.search", "monitors.list", "store1.search")
+                    ],
+                },
+            )
+        )
+
+    # H-1 + H-5: Grid actions execute cleanly without shadowing `plan()` and stamp ask.labels onto new columns
+    art_g = ok(
+        s.post(
+            f"/v1/spaces/{alice_ps}/uploads",
+            json={
+                "uploaded_by": alice,
+                "uri": f"file:///tmp/{f.uid('gdoc')}.pdf",
+                "name": "g_doc.pdf",
+                "kind": "pdf",
+                "size_bytes": 12,
+                "post_message": False,
+                "chunks": [{"page": 1, "text": "Issuer is Acme Corp."}],
+                "page_count": 1,
+                "meta": {"raw_sha256": f.uid("sha")},
+            },
+        )
+    )
+    grid = ok(
+        s.post(
+            f"/v1/spaces/{alice_ps}/grids",
+            json={
+                "created_by": alice,
+                "title": "Test Grid",
+                "questions": [{"title": "Issuer", "question": "Who is the issuer?"}],
+                "artifact_ids": [art_g["artifact_id"]],
+            },
+        ),
+    )
+    gid = grid["grid_id"]
+    ok(
+        s.post(
+            "/v1/tool-approvals/batch",
+            json={
+                "actor": admin,
+                "changes": [
+                    {"tool": t, "mode": "none"}
+                    for t in ("grids.add_columns", "grids.add_files", "grids.rerun", "monitors.update", "conclave.create_room")
+                ],
+            },
+        )
+    )
+    try:
+        # Taint Alice's personal task with secret_lid -> grids.add_columns works (no TypeError) AND stamps secret_lid!
+        ok(
+            s.post(
+                f"/v1/tasks/{tid}/reads",
+                json={"server": "docs", "items": [{"object_ref": "sec_1", "label_id": secret_lid}]},
+            )
+        )
+        col_res = ok(
+            s.post(
+                f"/v1/tasks/{tid}/grids/{gid}/add-columns",
+                json={"questions": [{"title": "Secret Q", "question": "What is the deal price?"}], "call_id": "gc_1"},
+            )
+        )
+        assert col_res["column_ids"]
+        col_row = f.sql("select label_ids from grid_column where column_id = %s", col_res["column_ids"][0])[0]
+        assert secret_lid in (col_row["label_ids"] or [])
+
+        # grids.rerun also executes without TypeError
+        rr = ok(s.post(f"/v1/tasks/{tid}/grids/{gid}/rerun", json={"only": "all", "call_id": "gr_1"}))
+        assert rr["grid_id"] == gid
+
+        # H-5: Tainted Alice cannot create a private room with Bob (who cannot read secret_lid)
+        assert (
+            s.post(
+                f"/v1/tasks/{tid}/conclave/create-room",
+                json={"name": "Secret Deal Room", "members": [bob], "call_id": "cr_sec1"},
+            ).status_code
+            == 403
+        )
+
+        # H-5: Tainted Alice cannot update a monitor in the shared room with Bob
+        mon_shared = ok(
+            s.post(
+                f"/v1/spaces/{shared}/monitors",
+                json={
+                    "created_by": alice,
+                    "name": "Shared Mon",
+                    "subjects": ["Acme"],
+                    "figures": [{"name": "EBITDA"}],
+                    "conditions": [{"type": "above", "limit": "10"}],
+                    "schedule": {"every": "weekday", "time": "08:00"},
+                    "daily_limit": 12,
+                },
+            ),
+            201,
+        )
+        assert (
+            s.post(
+                f"/v1/tasks/{tid}/monitors/{mon_shared['monitor_id']}/update",
+                json={"name": "Leaked Secret Name", "call_id": "mu_sec1"},
+            ).status_code
+            == 403
+        )
+
+        # M-1: Updating Alice's private monitor from the shared room strips the private monitor name from _reply
+        mon_priv = ok(
+            s.post(
+                f"/v1/spaces/{alice_secret_room}/monitors",
+                json={
+                    "created_by": alice,
+                    "name": "Orion Secret Watch",
+                    "subjects": ["Orion"],
+                    "figures": [{"name": "EV"}],
+                    "conditions": [{"type": "above", "limit": "5"}],
+                    "schedule": {"every": "weekday", "time": "08:00"},
+                    "daily_limit": 12,
+                },
+            ),
+            201,
+        )
+        upd_from_shared = ok(
+            s.post(
+                f"/v1/tasks/{stid}/monitors/{mon_priv['monitor_id']}/update",
+                json={"daily_limit": 20, "call_id": "mu_sh1"},
+            )
+        )
+        assert "Orion Secret Watch" not in str(upd_from_shared)
+    finally:
+        ok(
+            s.post(
+                "/v1/tool-approvals/batch",
+                json={
+                    "actor": admin,
+                    "changes": [
+                        {"tool": t, "mode": "default"}
+                        for t in ("grids.add_columns", "grids.add_files", "grids.rerun", "monitors.update", "conclave.create_room")
+                    ],
+                },
+            )
+        )
+
+    # M-1: conclave.check_invite and workflows.runs block probing another private room from a shared room
+    assert (
+        s.post(
+            f"/v1/tasks/{stid}/conclave/check-invite",
+            json={"candidate": bob, "room": alice_secret_room},
+        ).status_code
+        == 403
+    )
+
+    # M-2: Compliance wall_crossing card & GET /v1/wall-crossings never leak a private room's name to non-member Compliance
+    wc_chk = ok(
+        s.post(
+            "/v1/tasks/check-tool-approval",
+            json={
+                "task_id": ctid,
+                "tool": "compliance.propose_request",
+                "args": {
+                    "kind": "wall_crossing",
+                    "principal_id": bob,
+                    "space_id": alice_secret_room,
+                    "purpose": "Conflict review",
+                    "duration_hours": 12,
+                },
+                "call_id": "wc_m2",
+            },
+        )
+    )
+    assert wc_chk["status"] == "approval_required"
+    apr_wc = ok(s.get(f"/v1/approvals/{wc_chk['approval_id']}"))
+    assert "Project Orion Secret" not in str(apr_wc["summary"])
+    ok(s.post(f"/v1/approvals/{wc_chk['approval_id']}/decide", json={"allow": True, "principal_id": comp}))
+    ok(
+        s.post(
+            f"/v1/tasks/{ctid}/compliance/propose-request",
+            json={
+                "kind": "wall_crossing",
+                "principal_id": bob,
+                "space_id": alice_secret_room,
+                "purpose": "Conflict review",
+                "duration_hours": 12,
+                "call_id": "wc_m2",
+            },
+        )
+    )
+    wc_list = ok(s.get("/v1/wall-crossings", params={"viewer": comp}))
+    assert all("Project Orion Secret" not in str(w.get("space_name") or "") for w in wc_list)
+
+    # M-3: Resetting an unpromoted tool back to 'required' downgrades an auto_approved_unpromoted row back to 'pending'
+    ok(s.put("/v1/tool-approvals/actions.email_send", json={"actor": admin, "mode": "none"}))
+    t_m3 = f.task(alice_ps, alice, role=role)
+    m3_args = {"to": [bob], "subject": "M3 Check", "body": "Testing M3"}
+    from session_svc.approval_engine import _args_digest
+    from session_svc.config_common import canonical_tool_args
+
+    m3_digest = _args_digest(canonical_tool_args("actions.email_send", m3_args))
+    try:
+        auto_apr = ok(
+            s.post(
+                "/v1/approvals",
+                json={
+                    "task_id": t_m3["task_id"],
+                    "tool": "actions.email_send",
+                    "args_digest": m3_digest,
+                    "summary": {"action": "Send email", "args": m3_args},
+                },
+            )
+        )
+        assert auto_apr["status"] == "approved"
+    finally:
+        ok(s.delete("/v1/tool-approvals/actions.email_send", params={"actor": admin}))
+    # Now tool is back to default 'required' (requester is the only stage): re-requesting MUST downgrade to pending!
+    re_apr = ok(
+        s.post(
+            "/v1/approvals",
+            json={
+                "task_id": t_m3["task_id"],
+                "tool": "actions.email_send",
+                "args_digest": m3_digest,
+                "summary": {"action": "Send email", "args": m3_args},
+            },
+        )
+    )
+    assert re_apr["status"] == "pending"
+    assert re_apr["stages"] and re_apr["stages"][0]["status"] == "pending"
+
+    # H-8: Every tool in AGENT_TOOLS_MANIFEST maps to a FEATURE_CATALOG pattern or explicit core always-on set
+    from conclave_contracts import tool_matches
+    from session_svc.agent_tools_api import AGENT_TOOLS_MANIFEST
+    from session_svc.features import FEATURE_CATALOG
+
+    mapped_patterns = [p for spec in FEATURE_CATALOG for p in spec.tool_patterns]
+    always_on_prefixes = (
+        "conclave.",
+        "admin.",
+        "compliance.",
+        "artifacts.",
+        "room_files.",
+        "history.",
+        "store1.",
+        "docs.",
+        "crm.",
+    )
+    unmapped = [
+        t["name"]
+        for t in AGENT_TOOLS_MANIFEST
+        if not any(tool_matches(p, t["name"]) for p in mapped_patterns)
+        and not t["name"].startswith(always_on_prefixes)
+    ]
+    assert not unmapped, f"Unmapped agent tools missing from FEATURE_CATALOG: {unmapped}"

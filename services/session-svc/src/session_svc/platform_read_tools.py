@@ -604,6 +604,9 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
 
                 ask = Ask("conclave.check_invite", task, space, who, body, [], is_alone(conn, space))
                 target_space = _target(conn, ask, body.room.strip())
+                # M-1: Never probe or expose another private room's name/barriers from a shared room.
+                if target_space["space_id"] != space["space_id"] and not is_alone(conn, space):
+                    raise HTTPException(403, NOT_PRIVATE)
             expire_wall_crossings(conn, space_id=target_space["space_id"], principal_id=cand_row["principal_id"])
             current_mems = [
                 r["principal_id"]
@@ -810,7 +813,18 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "no such grid in this space")
             columns = columns_of(conn, grid_id, reader)
             rows = read_rows(conn, grid_id, reader, limit=MAX_ROWS)
-            labels = sorted({*grid["label_ids"], *(lid for c in columns for lid in c["label_ids"])})
+            # M-10: Union grid, column, AND every visible row + source-artifact label before exporting and logging taint!
+            row_label_rows = conn.execute(
+                f"select r.label_ids as r_lids, a.label_ids as a_lids from grid_row r left join artifact a on a.artifact_id = r.artifact_id where {VISIBLE_ROWS}",
+                reader.args(grid_id),
+            ).fetchall()
+            labels = sorted(
+                {
+                    *(int(x) for x in (grid["label_ids"] or [])),
+                    *(int(lid) for c in columns for lid in (c["label_ids"] or [])),
+                    *(int(lid) for rr in row_label_rows for lid in (*(rr.get("r_lids") or []), *(rr.get("a_lids") or []))),
+                }
+            )
             export_id = new_id("gex")
             conn.execute(
                 """insert into grid_export (export_id, grid_id, space_id, epoch, label_ids, exported_by)
@@ -1161,22 +1175,29 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
     def workflow_runs_for_task(task_id: str, workflow_id: str, limit: int = 20, _=AgentsOrCoreCaller) -> dict:
         cap = max(1, min(limit, 50))
         with db.tx() as conn:
-            task, space, _min_ep, _permitted = _require_task_tool(conn, task_id, "workflows.runs")
+            task, space, _min_ep, permitted = _require_task_tool(conn, task_id, "workflows.runs")
             who = check_person(conn, task, space, "workflows.runs")
+            alone = is_alone(conn, space)
             wf = conn.execute("select * from workflow_agent where workflow_id = %s", (workflow_id,)).fetchone()
             if not wf or not _can_view_workflow(conn, wf, who.principal_id):
                 raise HTTPException(404, "unknown workflow")
-            if wf["scope"] == "user" and not is_alone(conn, space):
+            if wf["scope"] == "user" and not alone:
                 raise HTTPException(403, NOT_PRIVATE)
+            # M-1: Never expose another room's workflow name or runs inside a shared room!
+            if wf["scope"] == "space" and not alone and wf.get("space_id") != space["space_id"]:
+                raise HTTPException(403, NOT_PRIVATE)
+            readable_labels = who.labels if alone else permitted
+            if wf.get("label_ids") and not label_set_readable(wf["label_ids"], readable_labels):
+                raise HTTPException(404, "unknown workflow")
             runs = conn.execute(
                 """select run_id, trigger_kind, status, error, started_at, completed_at, task_id, label_ids
                    from workflow_run where workflow_id = %s order by started_at desc limit %s""",
                 (workflow_id, cap),
             ).fetchall()
             out = []
-            seen_labels: set[int] = set()
+            seen_labels: set[int] = set(int(x) for x in (wf.get("label_ids") or []))
             for r in runs:
-                if r.get("label_ids") and not label_set_readable(r["label_ids"], who.labels):
+                if r.get("label_ids") and not label_set_readable(r["label_ids"], readable_labels):
                     continue
                 seen_labels.update(int(x) for x in (r.get("label_ids") or []))
                 out.append({k: v for k, v in r.items() if k != "label_ids"})
@@ -1628,7 +1649,13 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             if not msg:
                 raise HTTPException(404, "agent answer not found in this room")
             state = answer_state(conn, space, msg, task["requested_by"], permitted, full=True)
-            labels = sorted(set(msg["label_ids"] or []))
+            chk = current_check(conn, "message", msg["message_id"])
+            chk_lids = (
+                [int(x) for x in (chk.get("label_ids") or [])]
+                if chk and label_set_readable(chk.get("label_ids") or [], permitted)
+                else []
+            )
+            labels = sorted({*(int(x) for x in (msg["label_ids"] or [])), *chk_lids})
             log_reads(conn, task, "verification", [(body.message_id, labels, {"kind": "passage", "title": "Verification status"})])
             return {"message_id": body.message_id, **state, "label_ids": labels}
 
@@ -1649,8 +1676,14 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 raise HTTPException(409, "this answer's sources aren't in this room, so it can't be checked here")
             check_message(conn, msg, src_task, requested_by=task["requested_by"], again=True)
             state = answer_state(conn, space, msg, task["requested_by"], permitted, full=True)
-            labels = sorted(set(msg["label_ids"] or []))
-            # H4: Always record read taint before returning answer verification state.
+            chk = current_check(conn, "message", msg["message_id"])
+            chk_lids = (
+                [int(x) for x in (chk.get("label_ids") or [])]
+                if chk and label_set_readable(chk.get("label_ids") or [], permitted)
+                else []
+            )
+            labels = sorted({*(int(x) for x in (msg["label_ids"] or [])), *chk_lids})
+            # H4 + M-10: Always record full read taint (message + check labels) before returning verification state.
             log_reads(conn, task, "verification", [(body.message_id, labels, {"kind": "passage", "title": "Verification check"})])
         from .jobs import wake_job
 

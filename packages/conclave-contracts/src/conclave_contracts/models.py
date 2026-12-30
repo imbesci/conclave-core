@@ -140,7 +140,15 @@ class TaskTokenRequest(BaseModel):
     tool: str = Field(description="Namespaced tool, e.g. store1.search")
     approval_id: str | None = Field(
         default=None,
-        description="Optional approved approval_id binding a service-workflow write mint to one exact approved call",
+        description="Optional approved approval_id binding a service-workflow write or promoted tool mint to one exact approved call",
+    )
+    call_id: str | None = Field(
+        default=None,
+        description="Optional tool invocation call_id binding a promoted MCP tool mint to one exact call_digest",
+    )
+    args: dict[str, Any] | None = Field(
+        default=None,
+        description="Optional tool arguments verified against the approval row's args_digest when a tool is promoted",
     )
 
 

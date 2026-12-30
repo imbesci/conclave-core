@@ -841,7 +841,13 @@ def carry_out(conn, task_id: str, tool: str, args: dict, call_id: str) -> dict:
            values (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
         (new_id("mad"), tool, person, task_id, ask.task["root_task_id"], call_id, ok["approval_id"] if ok else "", kind, object_id),
     )
-    return _reply(conn, ask.task, kind, object_id, extra=extra)
+    is_elsewhere = bool(plan.get("space_id") and plan["space_id"] != ask.space["space_id"]) or kind in (
+        "space",
+        "wall_crossing",
+        "release_request",
+        "feature_request",
+    )
+    return _reply(conn, ask.task, kind, object_id, extra=extra, elsewhere=is_elsewhere)
 
 
 # What the agent should know about it.
@@ -863,15 +869,23 @@ _MADE = {
 }
 
 
-def _reply(conn, task: dict, kind: str, object_id: str, *, extra: dict[str, Any] | None = None) -> dict:
+def _reply(
+    conn,
+    task: dict,
+    kind: str,
+    object_id: str,
+    *,
+    extra: dict[str, Any] | None = None,
+    elsewhere: bool = False,
+) -> dict:
     """What the agent hears. Where others read along it isn't given the name of something in another room to repeat."""
+    asked_in = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
     if kind in _MADE:
         called, link, look_up = _MADE[kind]
         row = conn.execute(look_up, (object_id,)).fetchone()
         if not row:
             raise HTTPException(404, "this was made, and has been deleted since")
         out = {"link": link.format(id=object_id, space=row["space_id"])}
-        asked_in = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
         working = _NOW.get(kind, "")
         if row["space_id"] != task["space_id"] and not is_alone(conn, asked_in):
             # M5: Never merge `extra` (which may include a private room's name or members) when others read along.
@@ -882,6 +896,15 @@ def _reply(conn, task: dict, kind: str, object_id: str, *, extra: dict[str, Any]
         title = {"title": row["title"]} if row.get("title") else {}
         return {**title, **out, **(extra or {}), "note": f"Done. {working}Give the person the link as [{'title' if title else f'your {called}'}](link)."}
     # Generic reply for registered platform_actions outcomes (e.g. monitor/grid/memory/comment/request updates).
+    # M-1: Strip `extra` (which may contain private room/monitor/item names) whenever acting elsewhere from a shared room!
+    extra_space = (extra or {}).get("space_id")
+    if not is_alone(conn, asked_in) and (elsewhere or (extra_space and extra_space != task["space_id"])):
+        return {
+            "ok": True,
+            "kind": kind,
+            "id": object_id,
+            "note": "Done. Others read this room: say only that it is ready, and name neither the other room nor its details.",
+        }
     return {"ok": True, "kind": kind, "id": object_id, **(extra or {})}
 
 

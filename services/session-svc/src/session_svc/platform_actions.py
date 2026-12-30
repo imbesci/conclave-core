@@ -25,7 +25,7 @@ import psycopg
 from conclave_db import Database
 from conclave_db.service_auth import outbound_headers
 from conclave_labels import Label, label_set_readable
-from conclave_policy import authorize_join, groups_of, intern_label, meets_admission, viewer_permitted
+from conclave_policy import authorize_join, flow_allowed, groups_of, intern_label, meets_admission, viewer_permitted
 from conclave_service import new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BeforeValidator, Field, StringConstraints
@@ -63,7 +63,8 @@ from .file_sources_api import _usable as usable_file_source
 from .file_text import copy_text
 from .grid_questions import Question
 from .grid_read import MAX_COLUMNS, MAX_ROWS, columns_of, open_grid, reader_in
-from .grid_runs import feed, plan, require_agents
+from .grid_runs import feed, require_agents
+from .grid_runs import plan as plan_grid_runs
 from .grid_runs import stop as stop_grid_runs
 from .grids_api import NEWEST_FIRST, _changed, _visible_ids, add_columns, add_rows, add_cells
 from .helpers import (
@@ -226,6 +227,10 @@ def _create_room_card(conn, ask: Ask, plan: dict) -> Proposal:
             raise HTTPException(403, dec.reason or "ethical barrier conflict prevents creating this room")
         all_barriers.extend(p.get("barriers") or ([] if not p.get("barrier") else [p["barrier"]]))
     check_text_dlp_global(conn, actor=person, texts=[ask.args.name])
+    # H-5: Restricted task taint (ask.labels) and any DLP-classified room name MUST be readable by every initial member.
+    name_labels = sorted({*ask.labels, *classify_text_to_label_ids(conn, [ask.args.name])})
+    if name_labels and not flow_allowed(conn, name_labels, initial):
+        raise HTTPException(403, "This room name or context carries restricted information that not all initial members may see.")
     names = ", ".join(by_id[m]["display_name"] for m in initial[:8])
     if len(initial) > 8:
         names += f" and {len(initial) - 8} more"
@@ -245,6 +250,10 @@ def _create_room_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, A
     cross_ok, cross_reason = check_cross_division_room_allowed(conn, initial)
     if not cross_ok:
         raise HTTPException(403, cross_reason or "cross-division room denied")
+    # H-5: Re-check IFC flow on room name and task taint against all initial members right before creating the room.
+    name_labels = sorted({*ask.labels, *classify_text_to_label_ids(conn, [ask.args.name])})
+    if name_labels and not flow_allowed(conn, name_labels, initial):
+        raise HTTPException(403, "This room name or context carries restricted information that not all initial members may see.")
     space_id = new_id("sp")
     conn.execute(
         """insert into space (space_id, kind, name, created_by, admission, barriers, title_customized, title_source)
@@ -636,6 +645,7 @@ def _promote_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]
         conn,
         plan["space_id"],
         PromoteIn(actor=ask.who.principal_id, kind=plan["kind"], item_id=plan["item_id"]),
+        db=_DB,
     )
     return plan["kind"], plan["item_id"], res
 
@@ -673,11 +683,13 @@ def _grid_add_cols_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str,
     person = ask.who.principal_id
     grid, space, reader = open_grid(conn, plan["grid_id"], person, lock=True)
     require_agents(conn, grid, space)
+    # H-5: Re-verify ask.labels against the grid's room and stamp ask.labels onto the new columns!
+    _in_room(conn, ask, plan, ask.labels)
     qs = [Question(**q.model_dump()) for q in ask.args.questions]
-    col_ids = add_columns(conn, grid, space, reader, qs, [])
+    col_ids = add_columns(conn, grid, space, reader, qs, [], extra_label_ids=list(ask.labels))
     rows = _visible_ids(conn, grid["grid_id"], reader, None)
     plan_cells = add_cells(conn, grid, rows, col_ids)
-    plan(conn, grid["grid_id"], person, plan_cells)
+    plan_grid_runs(conn, grid["grid_id"], person, plan_cells)
     feed(conn, grid["grid_id"])
     _changed(conn, grid)
     return "grid", grid["grid_id"], {"grid_id": grid["grid_id"], "column_ids": col_ids, "queued_cells": len(plan_cells)}
@@ -710,10 +722,11 @@ def _grid_add_files_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str
     person = ask.who.principal_id
     grid, space, reader = open_grid(conn, plan["grid_id"], person, lock=True)
     require_agents(conn, grid, space)
-    rows, too_old, already = add_rows(conn, grid, space, reader, plan["artifact_ids"])
+    _in_room(conn, ask, plan, ask.labels)
+    rows, too_old, already = add_rows(conn, grid, space, reader, plan["artifact_ids"], extra_label_ids=list(ask.labels))
     cols = columns_of(conn, grid["grid_id"], reader)
     cells = add_cells(conn, grid, rows, [c["column_id"] for c in cols])
-    plan(conn, grid["grid_id"], person, cells)
+    plan_grid_runs(conn, grid["grid_id"], person, cells)
     feed(conn, grid["grid_id"])
     _changed(conn, grid)
     return "grid", grid["grid_id"], {"grid_id": grid["grid_id"], "added": len(rows), "already_there": already, "files_too_old": too_old}
@@ -783,7 +796,7 @@ def _grid_rerun_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, An
         args,
     ).fetchall()
     few = len({c["row_id"] for c in cells}) <= NEWEST_FIRST
-    plan(conn, grid["grid_id"], person, cells, priority=1 if few else 0)
+    plan_grid_runs(conn, grid["grid_id"], person, cells, priority=1 if few else 0)
     feed(conn, grid["grid_id"])
     _changed(conn, grid)
     return "grid", grid["grid_id"], {"grid_id": grid["grid_id"], "asked": len(cells), "corrected_kept": kept}
@@ -907,24 +920,27 @@ def _mon_update_card(conn, ask: Ask, plan: dict) -> Proposal:
     m, _scope, space = visible_monitor(conn, plan["monitor_id"], ask.who.principal_id)
     if not may_edit(m, space, ask.who.principal_id):
         raise HTTPException(403, "only the person who set this up, or the space's owner, can change it")
+    # H-5: Verify ask.labels are readable in the monitor's room and inherit them onto the monitor's labels!
+    _in_room(conn, ask, plan, ask.labels)
     defn = clean_definition(_merge_monitor_in(m, ask.args), old=m)
+    combined_lids = sorted({*(m["label_ids"] or []), *ask.labels})
     classify_and_check_room_content(
         conn,
         space=space,
         actor=ask.who.principal_id,
         texts=extract_text_values(defn),
-        existing_label_ids=m["label_ids"],
-        epoch=int(m["epoch"]),
+        existing_label_ids=combined_lids,
+        epoch=int(space["current_epoch"]),
         enforce_actor=True,
         enforce_epoch=True,
-        enforce_epoch_on_existing=False,
+        enforce_epoch_on_existing=True,
     )
     return Proposal(
         [("Monitor", defn["name"]), ("Room", space["name"]), ("Action", "Update monitor definition")],
         f"Update monitor '{m['name']}' in '{space['name']}'.",
         plan,
         elsewhere=(space["space_id"] != ask.space["space_id"]),
-        labels=sorted({*ask.labels, *(m["label_ids"] or [])}),
+        labels=combined_lids,
     )
 
 
@@ -935,18 +951,20 @@ def _mon_update_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, An
         raise HTTPException(403, "only the person who set this up, or the space's owner, can change it")
     stop_check(conn, plan["monitor_id"])
     m, _scope, space = visible_monitor(conn, plan["monitor_id"], person, lock=True)
+    _in_room(conn, ask, plan, ask.labels)
     mon_in = _merge_monitor_in(m, ask.args)
     defn = clean_definition(mon_in, old=m)
+    combined_lids = sorted({*(m["label_ids"] or []), *ask.labels})
     next_labels = classify_and_check_room_content(
         conn,
         space=space,
         actor=person,
         texts=extract_text_values(defn),
-        existing_label_ids=m["label_ids"],
-        epoch=int(m["epoch"]),
+        existing_label_ids=combined_lids,
+        epoch=int(space["current_epoch"]),
         enforce_actor=True,
         enforce_epoch=True,
-        enforce_epoch_on_existing=False,
+        enforce_epoch_on_existing=True,
     )
     people = clean_people(
         conn,
@@ -2217,14 +2235,22 @@ def _comp_propose_card(conn, ask: Ask, plan: dict) -> Proposal:
     if a.kind == "wall_crossing":
         if not a.principal_id or not a.space_id or len(a.purpose) < 3:
             raise HTTPException(422, "wall_crossing requires principal_id, space_id, and purpose (min 3 chars)")
-        sp = conn.execute("select * from space where space_id = %s", (a.space_id,)).fetchone()
-        if not sp or sp["kind"] == "personal":
-            raise HTTPException(404, "unknown non-personal space")
         p_row = conn.execute("select principal_id, display_name, active, is_service from principal where principal_id = %s", (a.principal_id,)).fetchone()
         if not p_row or not p_row["active"] or p_row["is_service"]:
             raise HTTPException(404, f"unknown or inactive principal {a.principal_id}")
+        # M-2: Never expose private room names or act as an existence oracle for private rooms the officer isn't in!
+        # Only display the room's name when it is a division room or a private room the officer already belongs to.
+        sp = conn.execute("select space_id, kind, name from space where space_id = %s", (a.space_id,)).fetchone()
+        is_member = bool(
+            sp
+            and conn.execute(
+                "select 1 from space_member where space_id = %s and principal_id = %s",
+                (sp["space_id"], person),
+            ).fetchone()
+        )
+        space_display = sp["name"] if (sp and (sp["kind"] == "division" or (sp["kind"] == "private" and is_member))) else a.space_id
         return Proposal(
-            [("Request", "Wall-crossing exception"), ("Principal", p_row["display_name"]), ("Space", sp["name"]), ("Duration", f"{a.duration_hours}h")],
+            [("Request", "Wall-crossing exception"), ("Principal", p_row["display_name"]), ("Space", space_display), ("Duration", f"{a.duration_hours}h")],
             a.purpose,
             plan,
             elsewhere=True,
@@ -2237,12 +2263,32 @@ def _comp_propose_card(conn, ask: Ask, plan: dict) -> Proposal:
     if src["kind"] != "agent" or src["body"].get("released"):
         raise HTTPException(404, "unknown source agent message")
     tgt, _ep, _m = room_scope(conn, a.target_space_id, person)
+    # M-6: Check BOTH source message labels AND task read taint (ask.labels) + redacted_text DLP labels against allow_release!
+    _eff_ep, src_labels, _rid = effective_thread_visibility(
+        conn, src_space, epoch=int(src["epoch"]), label_ids=src["label_ids"] or [], source_message=src
+    )
+    combined_rel_labels = sorted({*src_labels, *ask.labels, *classify_text_to_label_ids(conn, [a.redacted_text, a.justification])})
+    if combined_rel_labels:
+        forbidden = conn.execute(
+            """select distinct g.group_id from label l
+               join acg_group g on g.group_id = any(l.all_of || l.any_of)
+               where l.label_id = any(%s) and not g.allow_release""",
+            (combined_rel_labels,),
+        ).fetchall()
+        if forbidden:
+            raise HTTPException(403, "Content carrying restricted barrier or deal-wall labels cannot be released.")
+    preview_text = a.redacted_text if len(a.redacted_text) <= 400 else f"{a.redacted_text[:400]}…"
     return Proposal(
-        [("Request", "Compliance declassification release"), ("Source room", src_space["name"]), ("Target room", tgt["name"])],
+        [
+            ("Request", "Compliance declassification release"),
+            ("Source room", src_space["name"]),
+            ("Target room", tgt["name"]),
+            ("Redacted text", preview_text),
+        ],
         a.justification,
         plan,
         elsewhere=True,
-        labels=sorted({*ask.labels, *(src.get("label_ids") or [])}),
+        labels=combined_rel_labels,
     )
 
 
@@ -2269,12 +2315,14 @@ def _comp_propose_make(conn, ask: Ask, _plan: dict) -> tuple[str, str, dict[str,
     _eff_ep, src_labels, _rid = effective_thread_visibility(
         conn, src_space, epoch=int(src["epoch"]), label_ids=src["label_ids"] or [], source_message=src
     )
-    if src_labels:
+    # M-6: Union task read taint (ask.labels) and redacted_text DLP labels with source message labels!
+    combined_rel_labels = sorted({*src_labels, *ask.labels, *classify_text_to_label_ids(conn, [a.redacted_text, a.justification])})
+    if combined_rel_labels:
         forbidden = conn.execute(
             """select distinct g.group_id from label l
                join acg_group g on g.group_id = any(l.all_of || l.any_of)
                where l.label_id = any(%s) and not g.allow_release""",
-            (src_labels,),
+            (combined_rel_labels,),
         ).fetchall()
         if forbidden:
             raise HTTPException(403, "Content carrying restricted barrier or deal-wall labels cannot be released.")
@@ -2286,7 +2334,7 @@ def _comp_propose_make(conn, ask: Ask, _plan: dict) -> tuple[str, str, dict[str,
            )
            values (%s, %s, %s, %s, %s, %s, %s, %s)
            returning *""",
-        (rid, a.source_message_id, src["space_id"], a.target_space_id, person, src_labels, a.redacted_text, a.justification),
+        (rid, a.source_message_id, src["space_id"], a.target_space_id, person, combined_rel_labels, a.redacted_text, a.justification),
     ).fetchone()
     release_requested(conn, row)
     return "release_request", rid, {"release_id": rid, "kind": "release", "status": "pending"}
@@ -2461,7 +2509,12 @@ def build_platform_actions_router(db: Database) -> APIRouter:
                 person = ask.who.principal_id
                 root_task_id = ask.task["root_task_id"]
                 approval_id = ok_row["approval_id"] if ok_row else ""
-                edge_payload = {"viewer": person, "at": plan["at"], "space_id": space["space_id"]}
+                edge_payload = {
+                    "viewer": person,
+                    "at": plan["at"],
+                    "space_id": space["space_id"],
+                    "idempotency_key": f"{task_id}:{call_id}",
+                }
                 edge_path = f"/internal/agent-ops/file-sources/{plan['source_id']}/import"
                 task_snap = dict(ask.task)
             except HTTPException as exc:
@@ -2478,7 +2531,14 @@ def build_platform_actions_router(db: Database) -> APIRouter:
                    on conflict do nothing""",
                 (new_id("mad"), "file_sources.import", person, task_id, root_task_id, call_id, approval_id, artifact_id),
             )
-            return _reply(conn, task_snap, "artifact", artifact_id, extra=edge_out)
+            return _reply(
+                conn,
+                task_snap,
+                "artifact",
+                artifact_id,
+                extra=edge_out,
+                elsewhere=(space["space_id"] != task_snap["space_id"]),
+            )
 
     # Digest & notifications
     @router.post("/v1/tasks/{task_id}/digest/{item_id}/mark")

@@ -683,7 +683,7 @@ def test_allowed_tools_only_ever_narrow_a_subagent(cf, world):
     assert tools(["sandbox.python", "crm.search"]) == {"sandbox.python"}, "nothing the lead doesn't have"
     assert tools(["sandbox.python", "sandbox.reset", "sandbox.release"]) == {"sandbox.python"}
     assert tools([]) == set(), "an empty list means no tools"
-    assert tools(None) == {"store1.search", "docs.read", "sandbox.*", "actions.email_send"}
+    assert tools(None) == {"store1.search", "docs.read", "sandbox.*"}
 
 
 def test_a_subagent_may_never_reset_or_release_a_sandbox(cf, world):

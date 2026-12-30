@@ -175,6 +175,7 @@ ROLE_CHECK_ALLOWLIST: dict[tuple[str, str], str] = {
     ("GET", "/v1/channel-bindings/{binding_id}/deliveries"): "bridge delivery log (member-only on private, False on personal)",
     ("POST", "/v1/channel-bindings/{binding_id}/rotate-secret"): "bridge secret rotation (member-only on private, False on personal)",
     ("POST", "/v1/bridges/{provider}/callback"): "bridge signed callback (stricter SoD check for platform creator)",
+    ("GET", "/v1/spaces/{space_id}/channel-bindings/{binding_id}"): "internal service-auth Teams bridge egress verification via _check_bridge_egress",
     # Internal task/delivery/chat routes calling bridge._check_bridge_egress or service-principal invariant guard
     ("POST", "/v1/approvals"): "agent approval creation calling bridge egress check",
     ("POST", "/v1/approvals/{approval_id}/decide"): "approval decision calling bridge egress check",
@@ -695,7 +696,7 @@ def test_agent_tools_manifest_pinned_hash_and_routes():
 
     manifest_path = SESSION_SVC_DIR / "agent_tools_manifest.json"
     raw = manifest_path.read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == "90a369d6801da1f44960d8a629b4ac4efcc4cfb785dc10f97c4ba8bb9e449be9"
+    assert hashlib.sha256(raw).hexdigest() == "addd284bcb847395f6fe75190f39690f19a1fbd2e53a7d250a00a26aa790e8aa"
     tools = json.loads(raw.decode("utf-8"))
     assert len(tools) == 95
     assert any(t["name"] == "events.emit" and t["path"] == "/v1/bus-events/emit" for t in tools)

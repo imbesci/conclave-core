@@ -416,7 +416,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
             is_chat = (task.get("purpose") or "chat") == "chat"
             # Chat tasks read pinned room context unless disabled by policy; background runs (purpose != "chat")
             # only receive memories when `memory.read` is explicitly in their scope (H4).
-            if check_tool_policy_allowed(conn, task, space, "memory.read", check_scope=not is_chat) is not None:
+            if check_tool_policy_allowed(conn, task, space, "memory.read", check_scope=not is_chat, enforce_promoted_approval=False) is not None:
                 return {"memories": [], "total_count": 0, "truncated": False}
             permitted = set(info["permitted_label_ids"]) if info else set()
             min_epoch = _room_file_min_epoch(conn, space)
@@ -529,7 +529,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
             ).fetchone():
                 return {"turns": [], "truncated": False}
             # LOW: Respect platform/connector kill-switches on history reads (`history.read` / `history.*`).
-            if check_tool_policy_allowed(conn, task, space, "history.read", check_scope=False) is not None:
+            if check_tool_policy_allowed(conn, task, space, "history.read", check_scope=False, enforce_promoted_approval=False) is not None:
                 return {"turns": [], "truncated": False}
 
             permitted = set(info["permitted_label_ids"]) if info else set()

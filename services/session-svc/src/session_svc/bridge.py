@@ -39,7 +39,7 @@ import httpx
 from conclave_db import Database
 from conclave_labels import label_set_readable
 from conclave_policy import flow_allowed
-from conclave_service import EdgeOrCoreCaller, new_id
+from conclave_service import EdgeOrCoreCaller, ServiceCaller, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
@@ -1396,19 +1396,55 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
 
     @router.get("/v1/spaces/{space_id}/channel-bindings/{binding_id}")
     def verify_space_channel_binding(
-        space_id: str, binding_id: str, provider: str = "teams", _=ServiceCaller
+        space_id: str,
+        binding_id: str,
+        provider: str = "teams",
+        label_ids: str = "",
+        _=ServiceCaller,
     ) -> dict:
-        """Internal service-authenticated lookup confirming a channel binding exists, is enabled, and belongs to ``space_id``."""
-        row = db.one(
-            """select binding_id, space_id, provider, external_channel_id, display_name, enabled
-               from channel_binding
-               where binding_id = %s and space_id = %s and provider = %s and enabled = true and deleted_at is null""",
-            binding_id,
-            space_id,
-            provider,
-        )
-        if not row:
-            raise HTTPException(404, "unknown or disabled channel binding for this room")
-        return row
+        """Internal service-authenticated lookup confirming a channel binding exists, is enabled, belongs to ``space_id``,
+        and satisfies all live bridge egress rules (feature switch, mapped users, creator membership, flow_allowed — H8/M-8)."""
+        parsed_lids: list[int] = []
+        if label_ids.strip():
+            try:
+                parsed_lids = sorted({int(x.strip()) for x in label_ids.split(",") if x.strip()})
+            except ValueError as exc:
+                raise HTTPException(400, "invalid label_ids") from exc
+        with db.tx() as conn:
+            row = conn.execute(
+                """select * from channel_binding
+                   where binding_id = %s and space_id = %s and provider = %s and enabled = true and deleted_at is null""",
+                (binding_id, space_id, provider),
+            ).fetchone()
+            if not row:
+                raise HTTPException(404, "unknown or disabled channel binding for this room")
+            space = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
+            if not space:
+                raise HTTPException(404, "unknown space")
+            from .epochs import epoch_info
+            from .features import is_firm_feature_enabled
+
+            if not is_firm_feature_enabled(conn, "chat_bridges"):
+                raise HTTPException(403, "Teams channel bridges are disabled by feature flag policy")
+            ep = epoch_info(conn, space_id, int(space["current_epoch"]))
+            permitted = list(ep["permitted_label_ids"]) if ep else []
+            egress_err = _check_bridge_egress(
+                conn,
+                binding=dict(row),
+                space=dict(space),
+                label_ids=parsed_lids,
+                permitted_label_ids=permitted,
+                is_approval=False,
+            )
+            if egress_err:
+                raise HTTPException(403, egress_err)
+            return {
+                "binding_id": row["binding_id"],
+                "space_id": row["space_id"],
+                "provider": row["provider"],
+                "external_channel_id": row["external_channel_id"],
+                "display_name": row["display_name"],
+                "enabled": row["enabled"],
+            }
 
     return router

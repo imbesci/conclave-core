@@ -321,7 +321,7 @@ def _strip_removed_attachments(body: Any, removed_ids: set[str]) -> dict[str, An
     return next_body
 
 
-def promote_item_in_tx(conn, space_id: str, body: PromoteIn) -> dict[str, Any]:
+def promote_item_in_tx(conn, space_id: str, body: PromoteIn, *, db: Database | None = None) -> dict[str, Any]:
     # P1-C5: Lock space FOR NO KEY UPDATE (never FOR UPDATE) so concurrent grid/diagram edits never deadlock!
     space = conn.execute(
         "select * from space where space_id = %s for no key update", (space_id,)
@@ -653,6 +653,10 @@ def promote_item_in_tx(conn, space_id: str, body: PromoteIn) -> dict[str, Any]:
         )
         # P1-M (grid_runs.py:420): Cancel any in-flight grid runs started in an earlier epoch so they cannot
         # commit unchecked answers into the promoted grid's new epoch.
+        if db is None:
+            from .app import db as _app_db
+
+            db = _app_db
         stop_grid_runs(conn, db, grid)
         for art in row_arts:
             if int(art["epoch"]) < cur_ep:
@@ -903,7 +907,7 @@ def build_promote_router(db: Database) -> APIRouter:
         for attempt in range(3):
             try:
                 with db.tx() as conn:
-                    return promote_item_in_tx(conn, space_id, body)
+                    return promote_item_in_tx(conn, space_id, body, db=db)
             except psycopg.errors.DeadlockDetected:
                 if attempt == 2:
                     raise

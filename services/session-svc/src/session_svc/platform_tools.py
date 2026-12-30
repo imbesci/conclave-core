@@ -197,7 +197,7 @@ def acting_for_task(conn, task_id: str, tool: str) -> tuple[dict, Acting]:
         kinds=frozenset(
             k for k, (_, reads) in KINDS.items()
             # A conversation gets the room's notes whatever its agent's tools are, as in ``memory_history_api``.
-            if not reads or check_tool_policy_allowed(conn, task, space, reads, check_scope=k != "note") is None
+            if not reads or check_tool_policy_allowed(conn, task, space, reads, check_scope=k != "note", enforce_promoted_approval=False) is None
         ),
         skip=frozenset(r["message_id"] for r in asked),
     )
