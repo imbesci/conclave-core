@@ -81,6 +81,7 @@ class SpaceUploadIn(BaseModel):
     label_groups: list[str] = Field(default_factory=list, max_length=50)
     source_any_of_groups: list[str] = Field(default_factory=list, max_length=100)
     sensitivity_labels: list[str] = Field(default_factory=list, max_length=50)
+    idempotency_key: str = Field(default="", max_length=240)
 
 
 class KnownFilesIn(BaseModel):
@@ -129,6 +130,26 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
                 conn, space_id, body.uploaded_by, not_member_status=403, not_member_detail="not a member"
             )
             from .artifacts_api import infer_mime_type, infer_render_mode
+
+            # Pass 3 #12: Durable Postgres idempotency key for file_sources.import (survives restarts, multi-replica, labelled files, and concurrent calls).
+            idem_key = (body.idempotency_key or str(body.meta.get("import_idempotency_key") or "")).strip()
+            if idem_key:
+                body.meta["import_idempotency_key"] = idem_key
+                conn.execute("select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"upload_idem:{space_id}:{idem_key}",))
+                existing_idem = conn.execute(
+                    """select artifact_id, name from artifact
+                       where space_id = %s and deleted_at is null
+                         and meta->>'import_idempotency_key' = %s
+                       order by created_at limit 1""",
+                    (space_id, idem_key),
+                ).fetchone()
+                if existing_idem:
+                    return {
+                        "artifact_id": existing_idem["artifact_id"],
+                        "name": existing_idem["name"],
+                        "space_id": space_id,
+                        "already_here": True,
+                    }
 
             sha = str(body.meta.get("raw_sha256") or "")
             # R3-3: Use canonical interleaved chunk text helper matching file_text & stored_files.

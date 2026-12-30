@@ -1200,6 +1200,14 @@ def build_event_bus_router(db: Database) -> APIRouter:
             task = _task(conn, body.task_id)
             if task["status"] != "running":
                 raise HTTPException(409, f"task is {task['status']}")
+            space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
+            if not space:
+                raise HTTPException(404, "unknown space")
+            from .config_common import check_tool_policy_allowed
+
+            blocked = check_tool_policy_allowed(conn, task, space, "events.emit", check_scope=False)
+            if blocked:
+                raise HTTPException(403, blocked)
             causation_id = task["task_id"]
             label_ids = _context_label_set(conn, task)
             tainted = task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=False)

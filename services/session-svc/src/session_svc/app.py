@@ -71,7 +71,9 @@ from .tasks_api import _create_task_in_tx, _post_task_message_in_tx, build_tasks
 from .tool_approvals import (
     CURRENT_APPROVAL_ID,
     CURRENT_CALL_ID,
+    CURRENT_CONSUMED_APPROVALS,
     CURRENT_REQUEST_BODY,
+    CURRENT_REQUEST_BODY_ERROR,
     CURRENT_REQUEST_SCOPE,
     build_tool_approvals_router,
 )
@@ -104,7 +106,7 @@ db = Database()
 
 
 class _ApprovalContextMiddleware:
-    """Pure-ASGI middleware capturing approval headers, scope, and JSON body for server-side promoted-tool verification (H1/H-7)."""
+    """Pure-ASGI middleware capturing approval headers, scope, and JSON body for server-side promoted-tool verification (H1/H-7/Pass3-#7)."""
 
     def __init__(self, asgi_app) -> None:
         self.app = asgi_app
@@ -116,12 +118,16 @@ class _ApprovalContextMiddleware:
         approval_id = raw_headers.get(b"x-conclave-approval-id", "").strip()
         call_id = raw_headers.get(b"x-conclave-call-id", "").strip()
         body_dict: dict | None = None
+        body_error = ""
         inner_receive = receive
         method = str(scope.get("method") or "").upper()
         path = str(scope.get("path") or "")
-        ctype = raw_headers.get(b"content-type", "").lower()
-        # Buffer JSON body only when approval verification headers are supplied on task tool calls.
-        if approval_id and method in ("POST", "PUT", "PATCH") and path.startswith("/v1/tasks/") and "json" in ctype:
+        # Buffer request body whenever approval verification headers are supplied on task tool calls (including /v1/bus-events/emit).
+        # Pass 3 #7: Always inspect regardless of Content-Type, decode via json.loads(bytes) (supporting UTF-8/16/32),
+        # and fail closed if the body exceeds 2 MB or is non-empty and unparseable / not a JSON object!
+        if approval_id and method in ("POST", "PUT", "PATCH", "DELETE") and (
+            path.startswith("/v1/tasks/") or path == "/v1/bus-events/emit"
+        ):
             chunks: list[bytes] = []
             total = 0
             more = True
@@ -134,15 +140,19 @@ class _ApprovalContextMiddleware:
                 total += len(data)
                 more = bool(msg.get("more_body"))
             full_body = b"".join(chunks)
-            if full_body and total <= 2_000_000:
+            if total > 2_000_000 or more:
+                body_error = "request body exceeds maximum verifiable size (2 MB)"
+            elif full_body.strip():
                 try:
                     import json as _json
 
-                    parsed = _json.loads(full_body.decode("utf-8"))
+                    parsed = _json.loads(full_body)
                     if isinstance(parsed, dict):
                         body_dict = parsed
+                    else:
+                        body_error = "request body must be a JSON object"
                 except Exception:
-                    body_dict = None
+                    body_error = "request body could not be parsed as JSON"
             sent_replay = False
 
             async def _replay_receive():
@@ -158,6 +168,8 @@ class _ApprovalContextMiddleware:
         tok_c = CURRENT_CALL_ID.set(call_id)
         tok_s = CURRENT_REQUEST_SCOPE.set(scope)
         tok_b = CURRENT_REQUEST_BODY.set(body_dict)
+        tok_e = CURRENT_REQUEST_BODY_ERROR.set(body_error)
+        tok_u = CURRENT_CONSUMED_APPROVALS.set(set())
         try:
             return await self.app(scope, inner_receive, send)
         finally:
@@ -165,6 +177,8 @@ class _ApprovalContextMiddleware:
             CURRENT_CALL_ID.reset(tok_c)
             CURRENT_REQUEST_SCOPE.reset(tok_s)
             CURRENT_REQUEST_BODY.reset(tok_b)
+            CURRENT_REQUEST_BODY_ERROR.reset(tok_e)
+            CURRENT_CONSUMED_APPROVALS.reset(tok_u)
 
 
 app.add_middleware(_ApprovalContextMiddleware)

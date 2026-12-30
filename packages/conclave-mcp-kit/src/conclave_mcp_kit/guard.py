@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import threading
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -10,6 +14,12 @@ from conclave_telemetry import bind_log_context
 
 from .auth import current_claims
 from .core_client import CoreClient
+
+
+def _mcp_args_digest(obj: dict[str, Any]) -> str:
+    return "sha256:" + hashlib.sha256(
+        json.dumps(obj, sort_keys=True, default=str, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -34,6 +44,8 @@ class Guard:
     def __init__(self, server: str, core: CoreClient) -> None:
         self.server = server
         self.core = core
+        self._jti_lock = threading.Lock()
+        self._used_promoted_jtis: dict[str, float] = {}
 
     async def _running(self, task_id: str) -> bool:
         try:
@@ -43,7 +55,7 @@ class Guard:
                 return False
             raise
 
-    async def check(self, tool: str) -> Call:
+    async def check(self, tool: str, *, args: dict[str, Any] | None = None) -> Call:
         claims = current_claims()
         full = f"{self.server}.{tool}"
         bind_log_context(
@@ -58,6 +70,28 @@ class Guard:
         )
         if not claims.allows(full):
             raise PermissionError(f"this token does not allow {full}")
+
+        # Pass 3 #5/#6: Enforce exact args_digest binding and single-use jti on tokens minted for promoted MCP tools.
+        if claims.args_digest:
+            from .server import CURRENT_MCP_TOOL_ARGS
+
+            raw_args = args if args is not None else CURRENT_MCP_TOOL_ARGS.get()
+            if not isinstance(raw_args, dict):
+                raise PermissionError(f"{full} token is bound to approved arguments")
+            expected = (
+                _mcp_args_digest({"call_id": claims.call_id, "args": raw_args})
+                if claims.call_id
+                else _mcp_args_digest(raw_args)
+            )
+            if expected != claims.args_digest:
+                raise PermissionError(f"{full} arguments do not match the approved call")
+            now_ts = time.time()
+            with self._jti_lock:
+                if len(self._used_promoted_jtis) > 4096:
+                    self._used_promoted_jtis = {k: exp for k, exp in self._used_promoted_jtis.items() if exp > now_ts}
+                if claims.jti in self._used_promoted_jtis:
+                    raise PermissionError(f"{full} promoted approval token has already been used")
+                self._used_promoted_jtis[claims.jti] = float(claims.exp) + 60.0
 
         has_cfg = hasattr(self.core, "runtime_config")
         prefetch_root = bool(claims.root_task and claims.root_task != claims.task_id)

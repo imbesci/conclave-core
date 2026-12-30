@@ -813,9 +813,9 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "no such grid in this space")
             columns = columns_of(conn, grid_id, reader)
             rows = read_rows(conn, grid_id, reader, limit=MAX_ROWS)
-            # M-10: Union grid, column, AND every visible row + source-artifact label before exporting and logging taint!
+            # M-10 + Pass 3 #1: Union grid, column, AND every visible row + source-artifact label before exporting and logging taint!
             row_label_rows = conn.execute(
-                f"select r.label_ids as r_lids, a.label_ids as a_lids from grid_row r left join artifact a on a.artifact_id = r.artifact_id where {VISIBLE_ROWS}",
+                f"select r.label_ids as r_lids, a.label_ids as a_lids {VISIBLE_ROWS}",
                 reader.args(grid_id),
             ).fetchall()
             labels = sorted(
@@ -1026,7 +1026,7 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "no such calculator in this room")
             doc = json.loads(art["inline_content"])
             model = sm.load(doc)
-            plan = sx.build_workbook(model, doc)
+            plan = sx.workbook(model)
             labels = sorted(set(art["label_ids"] or []))
             log_reads(
                 conn,
@@ -1132,7 +1132,7 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
     @router.get("/v1/tasks/{task_id}/workflows")
     def list_workflows_for_task(task_id: str, scope: str = "all", _=AgentsOrCoreCaller) -> dict:
         with db.tx() as conn:
-            task, space, _min_ep, _permitted = _require_task_tool(conn, task_id, "workflows.list")
+            task, space, _min_ep, permitted = _require_task_tool(conn, task_id, "workflows.list")
             who = check_person(conn, task, space, "workflows.list")
             viewer = who.principal_id
             alone = is_alone(conn, space)
@@ -1147,6 +1147,9 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 if r["scope"] == "space" and not alone and r.get("space_id") != space["space_id"]:
                     continue
                 if not _can_view_workflow(conn, r, viewer):
+                    continue
+                # Pass 3 #9: Never list workflows carrying labels outside the current room's permitted epoch scope!
+                if not label_set_readable(r.get("label_ids") or [], permitted):
                     continue
                 trigs = conn.execute(
                     "select trigger_id, kind, cron_expr, timezone, event_pattern, enabled from workflow_trigger where workflow_id = %s",

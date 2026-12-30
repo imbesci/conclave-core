@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import contextvars
 import json
+import os
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 import psycopg
@@ -32,6 +34,10 @@ CURRENT_APPROVAL_ID: contextvars.ContextVar[str] = contextvars.ContextVar("concl
 CURRENT_CALL_ID: contextvars.ContextVar[str] = contextvars.ContextVar("conclave_call_id", default="")
 CURRENT_REQUEST_SCOPE: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("conclave_req_scope", default=None)
 CURRENT_REQUEST_BODY: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("conclave_req_body", default=None)
+CURRENT_REQUEST_BODY_ERROR: contextvars.ContextVar[str] = contextvars.ContextVar("conclave_req_body_error", default="")
+CURRENT_CONSUMED_APPROVALS: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar(
+    "conclave_consumed_approvals", default=None
+)
 
 # Canonical default approval mode for every built-in MCP and core platform tool.
 TOOL_APPROVAL_DEFAULTS: dict[str, ApprovalMode] = {
@@ -263,32 +269,69 @@ def _coerce_query_value(val: str, expected: Any) -> Any:
     return val
 
 
-def _extract_actual_request_args() -> dict[str, Any]:
-    """Assemble the actual arguments carried by the current HTTP request (path params + query params + JSON body)."""
+def _extract_actual_request_args_strict() -> tuple[dict[str, Any], str | None]:
+    """Assemble actual arguments from path, query, and JSON body WITHOUT allowing later sources to overwrite path params (Pass 3 #4).
+
+    Returns ``(args, error)`` — failing closed if any key appears across sources (or repeatedly in query) with conflicting values.
+    """
     from urllib.parse import parse_qsl
 
-    actual: dict[str, Any] = {}
+    path_args: dict[str, Any] = {}
+    query_args: dict[str, Any] = {}
+    body_args: dict[str, Any] = {}
+
     scope = CURRENT_REQUEST_SCOPE.get()
     if isinstance(scope, dict):
         for k, v in (scope.get("path_params") or {}).items():
-            if k != "task_id":
-                actual[str(k)] = v
+            ks = str(k)
+            if ks != "task_id":
+                path_args[ks] = v
         raw_qs = scope.get("query_string") or b""
         if raw_qs:
             qs_str = raw_qs.decode("latin-1") if isinstance(raw_qs, (bytes, bytearray)) else str(raw_qs)
             for k, v in parse_qsl(qs_str, keep_blank_values=True):
-                if k != "call_id":
-                    actual[k] = v
+                if k == "call_id":
+                    continue
+                if k in query_args and query_args[k] != v:
+                    return {}, f"conflicting repeated query parameter {k!r}"
+                query_args[k] = v
+
     body = CURRENT_REQUEST_BODY.get()
     if isinstance(body, dict):
         for k, v in body.items():
-            if k != "call_id":
-                actual[str(k)] = v
-    return actual
+            ks = str(k)
+            if ks != "call_id":
+                body_args[ks] = v
+
+    def _same_param(a: Any, b: Any) -> bool:
+        if a == b:
+            return True
+        if isinstance(a, str) and not isinstance(b, str):
+            return _coerce_query_value(a, b) == b
+        if isinstance(b, str) and not isinstance(a, str):
+            return _coerce_query_value(b, a) == a
+        return str(a) == str(b)
+
+    # Check conflicts: path params can NEVER be shadowed/overridden by query or body, and query cannot conflict with body.
+    for k, pv in path_args.items():
+        if k in query_args and not _same_param(pv, query_args[k]):
+            return {}, f"conflicting parameter {k!r} between path and query"
+        if k in body_args and not _same_param(pv, body_args[k]):
+            return {}, f"conflicting parameter {k!r} between path and body"
+    for k, qv in query_args.items():
+        if k in body_args and not _same_param(qv, body_args[k]):
+            return {}, f"conflicting parameter {k!r} between query and body"
+
+    merged: dict[str, Any] = {}
+    merged.update(body_args)
+    merged.update(query_args)
+    # Path params always take strict precedence (and conflicts above were already rejected).
+    merged.update(path_args)
+    return merged, None
 
 
 def _args_match_approved(tool: str, actual_args: dict[str, Any], approved_args: dict[str, Any]) -> bool:
-    """Strictly check that the executing HTTP request's arguments match the approved tool arguments (H-7)."""
+    """Strictly check that the executing HTTP request's arguments match the approved tool arguments (H-7/Pass3-#8)."""
     from .config_common import canonical_tool_args
 
     approved_canon = canonical_tool_args(tool, approved_args)
@@ -317,11 +360,16 @@ def _args_match_approved(tool: str, actual_args: dict[str, Any], approved_args: 
     return True
 
 
+def approval_max_age_seconds() -> int:
+    return max(60, int(os.environ.get("CONCLAVE_APPROVAL_MAX_AGE_SECONDS", "86400")))
+
+
 def promoted_tool_approval_denial(conn, task: dict, tool: str) -> str | None:
-    """Return a denial message when a non-maker tool has been promoted to ``required`` without a valid matching approval (H1/H-6/H-7).
+    """Return a denial message when a non-maker tool has been promoted to ``required`` without a valid matching approval (H1/H-6/H-7/Pass3-#4,#6,#7).
 
     Strictly binds to ``X-Conclave-Approval-Id``, ``X-Conclave-Call-Id``, the row's ``args_digest``,
-    and the actual HTTP request arguments — with NO "latest approved row" fallback.
+    the actual HTTP request arguments (rejecting cross-source key smuggling & unparseable/oversized bodies),
+    enforces approval expiry, and atomically consumes each approval on first execution so it cannot be replayed.
     """
     if not requires_default_approval(conn, tool):
         return None
@@ -329,9 +377,17 @@ def promoted_tool_approval_denial(conn, task: dict, tool: str) -> str | None:
     call_id = CURRENT_CALL_ID.get().strip()
     if not approval_id:
         return f"{tool} requires approval before running"
+    consumed_in_req = CURRENT_CONSUMED_APPROVALS.get()
+    if consumed_in_req is not None and approval_id in consumed_in_req:
+        return None
+    body_err = CURRENT_REQUEST_BODY_ERROR.get()
+    if body_err:
+        return f"{tool} request body could not be verified against approval ({body_err})"
+
     row = conn.execute(
-        """select approval_id, status, approver, args_digest, stages, summary from approval
-           where approval_id = %s and task_id = %s and tool = %s and status = 'approved'""",
+        """select approval_id, status, approver, args_digest, stages, summary, decided_at, created_at from approval
+           where approval_id = %s and task_id = %s and tool = %s and status = 'approved'
+           for update""",
         (approval_id, task["task_id"], tool),
     ).fetchone()
     if not row:
@@ -339,6 +395,12 @@ def promoted_tool_approval_denial(conn, task: dict, tool: str) -> str | None:
     summary = row.get("summary") if isinstance(row.get("summary"), dict) else {}
     if summary.get("auto_approved_unpromoted"):
         return f"{tool} requires human approval before running"
+    # Pass 3 #6: Enforce approval expiry age limit (default 24h) and single-use consumption!
+    ref_ts = row.get("decided_at") or row.get("created_at")
+    if ref_ts is not None and (datetime.now(UTC) - ref_ts).total_seconds() > approval_max_age_seconds():
+        return f"{tool} approval has expired"
+    if summary.get("consumed_at"):
+        return f"{tool} approval has already been used"
     stages = row.get("stages") or []
     if stages and any(s.get("status") != "approved" or not s.get("decided_by") for s in stages):
         return f"{tool} has unapproved approval stages"
@@ -358,9 +420,21 @@ def promoted_tool_approval_denial(conn, task: dict, tool: str) -> str | None:
     if row.get("args_digest") != expected_digest:
         return f"{tool} approval digest does not match bound arguments"
     if CURRENT_REQUEST_SCOPE.get() is not None:
-        actual_args = _extract_actual_request_args()
+        actual_args, conflict_err = _extract_actual_request_args_strict()
+        if conflict_err:
+            return f"{tool} request rejected ({conflict_err})"
         if not _args_match_approved(tool, actual_args, approved_args):
             return f"{tool} request arguments do not match the approved call"
+
+    # Atomically mark consumed inside the endpoint's DB transaction (rolls back cleanly if endpoint fails).
+    conn.execute(
+        """update approval
+              set summary = coalesce(summary, '{}'::jsonb) || %s::jsonb
+            where approval_id = %s""",
+        (json.dumps({"consumed_at": datetime.now(UTC).isoformat()}), approval_id),
+    )
+    if consumed_in_req is not None:
+        consumed_in_req.add(approval_id)
     return None
 
 

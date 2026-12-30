@@ -62,6 +62,11 @@ def build_digest_router(db: Database) -> APIRouter:
             space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
             if not space:
                 raise HTTPException(404, "unknown space")
+            from .config_common import check_tool_policy_allowed
+
+            blocked = check_tool_policy_allowed(conn, task, space, "digest.publish")
+            if blocked:
+                raise HTTPException(403, blocked)
             ep = epoch_info(conn, task["space_id"], task["epoch"])
             if not ep or ep.get("end_reason") == "revocation":
                 raise HTTPException(409, "epoch ended by an entitlement change")
@@ -166,6 +171,11 @@ def build_digest_router(db: Database) -> APIRouter:
             space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
             if not space:
                 raise HTTPException(404, "unknown space")
+            from .config_common import check_tool_policy_allowed
+
+            blocked = check_tool_policy_allowed(conn, task, space, "digest.feedback")
+            if blocked:
+                raise HTTPException(403, blocked)
             ep = epoch_info(conn, task["space_id"], task["epoch"])
             if not ep or ep.get("end_reason") == "revocation":
                 raise HTTPException(409, "epoch ended by an entitlement change")

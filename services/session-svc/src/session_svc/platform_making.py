@@ -766,12 +766,19 @@ def preflight_carry_out(conn, task_id: str, tool: str, args: dict, call_id: str)
         return _reply(conn, task, made["object_kind"], made["object_id"]), None, None, None
     needs_confirm = requires_default_approval(conn, tool)
     asked = conn.execute(
-        "select approval_id, approver, summary, status, stages from approval where task_id = %s and tool = %s and args_digest = %s",
+        "select approval_id, approver, summary, status, stages, decided_at, created_at from approval where task_id = %s and tool = %s and args_digest = %s",
         (task_id, tool, call_digest(args, call_id)),
     ).fetchone()
     ok = asked if asked and asked["status"] == "approved" else None
     if ok and needs_confirm and ok["stages"] and ok["stages"][0].get("decided_by") != ok["approver"]:
         ok = None
+    if ok:
+        from datetime import UTC, datetime
+        from .tool_approvals import approval_max_age_seconds
+
+        ref_ts = ok.get("decided_at") or ok.get("created_at")
+        if ref_ts is not None and (datetime.now(UTC) - ref_ts).total_seconds() > approval_max_age_seconds():
+            raise HTTPException(403, "this confirmation has expired")
     # When a tool was unpromoted to mode='none' and no approval policy asked for approval, compute its plan directly
     # while still enforcing every IFC, DLP, membership, and wall-crossing check via Maker.find + Maker.card!
     if ok:

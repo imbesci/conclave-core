@@ -2298,14 +2298,15 @@ def _comp_propose_make(conn, ask: Ask, _plan: dict) -> tuple[str, str, dict[str,
     a = ask.args
     if a.kind == "wall_crossing":
         sp = conn.execute("select * from space where space_id = %s", (a.space_id,)).fetchone()
-        if not sp or sp["kind"] == "personal":
-            raise HTTPException(404, "unknown non-personal space")
         cid = new_id("wc")
-        conn.execute(
-            """insert into wall_crossing (crossing_id, principal_id, space_id, requested_by, purpose, duration_hours)
-               values (%s, %s, %s, %s, %s, %s)""",
-            (cid, a.principal_id, a.space_id, person, a.purpose, a.duration_hours),
-        )
+        # Pass 3 #13: Eliminate existence oracle for non-member Compliance — return the identical 200 payload
+        # regardless of whether space_id exists or is personal; only persist a real wall_crossing for valid rooms.
+        if sp and sp["kind"] != "personal":
+            conn.execute(
+                """insert into wall_crossing (crossing_id, principal_id, space_id, requested_by, purpose, duration_hours)
+                   values (%s, %s, %s, %s, %s, %s)""",
+                (cid, a.principal_id, a.space_id, person, a.purpose, a.duration_hours),
+            )
         return "wall_crossing", cid, {"crossing_id": cid, "kind": "wall_crossing", "status": "pending"}
 
     src, src_space, _mine = visible_message(conn, a.source_message_id, person)
@@ -2509,11 +2510,35 @@ def build_platform_actions_router(db: Database) -> APIRouter:
                 person = ask.who.principal_id
                 root_task_id = ask.task["root_task_id"]
                 approval_id = ok_row["approval_id"] if ok_row else ""
+                idem_key = f"{task_id}:{call_id}"
+                # Pass 3 #12: Check durable Postgres artifact idempotency key before invoking edge (covers crashes between edge import and agent_made).
+                existing_art = conn.execute(
+                    """select artifact_id, name from artifact
+                       where space_id = %s and deleted_at is null
+                         and meta->>'import_idempotency_key' = %s
+                       order by created_at limit 1""",
+                    (space["space_id"], idem_key),
+                ).fetchone()
+                if existing_art:
+                    conn.execute(
+                        """insert into agent_made (made_id, tool, made_for, task_id, root_task_id, call_id, approval_id, object_kind, object_id)
+                           values (%s, %s, %s, %s, %s, %s, %s, 'artifact', %s)
+                           on conflict do nothing""",
+                        (new_id("mad"), "file_sources.import", person, task_id, root_task_id, call_id, approval_id, existing_art["artifact_id"]),
+                    )
+                    return _reply(
+                        conn,
+                        dict(ask.task),
+                        "artifact",
+                        existing_art["artifact_id"],
+                        extra={"artifact_id": existing_art["artifact_id"], "name": existing_art["name"], "space_id": space["space_id"]},
+                        elsewhere=(space["space_id"] != ask.task["space_id"]),
+                    )
                 edge_payload = {
                     "viewer": person,
                     "at": plan["at"],
                     "space_id": space["space_id"],
-                    "idempotency_key": f"{task_id}:{call_id}",
+                    "idempotency_key": idem_key,
                 }
                 edge_path = f"/internal/agent-ops/file-sources/{plan['source_id']}/import"
                 task_snap = dict(ask.task)
