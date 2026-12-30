@@ -935,6 +935,8 @@ def test_pass2_audit_regressions(apps):
         "compliance.",
         "artifacts.",
         "room_files.",
+        "diffs.",
+        "notifications.",
         "history.",
         "store1.",
         "docs.",
@@ -1383,16 +1385,16 @@ def test_pass3_hotfix_regressions(apps, tmp_path):
             )
         )
 
-    # #3 kill switches on digest and automations.workflows
+    # #3 kill switches on digest and workflows
     ok(s.post("/v1/features/digest/kill", json={"actor": admin, "reason": "test kill"}))
-    ok(s.post("/v1/features/automations.workflows/kill", json={"actor": admin, "reason": "test kill"}))
+    ok(s.post("/v1/features/workflows/kill", json={"actor": admin, "reason": "test kill"}))
     try:
         assert s.post(f"/v1/tasks/{tid}/digest", json={"title": "Test Digest", "summary": "Summary", "relevance_score": 50}).status_code == 403
         assert s.get(f"/v1/tasks/{tid}/digest/feedback").status_code == 403
         assert s.post("/v1/bus-events/emit", json={"task_id": tid, "event_type": "deal.updated"}).status_code == 403
     finally:
         ok(s.post("/v1/features/digest/kill", json={"actor": admin, "killed": False, "reason": "restore"}))
-        ok(s.post("/v1/features/automations.workflows/kill", json={"actor": admin, "killed": False, "reason": "restore"}))
+        ok(s.post("/v1/features/workflows/kill", json={"actor": admin, "killed": False, "reason": "restore"}))
 
     # #9: workflows.list filters out workflows carrying restricted labels not readable by shared room!
     wf_id = f.uid("wfsec")
