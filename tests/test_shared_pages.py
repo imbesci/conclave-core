@@ -248,3 +248,31 @@ def test_the_feature_can_be_turned_off(w, db_sql):
         assert w.s.get("/v1/page-shares", params={"viewer": w.cat}).json() == []
     finally:
         db_sql("update feature_flag set kill_switched = false where feature_key = 'pages'")
+
+
+def test_an_agent_is_told_when_a_script_will_not_load(w, db_sql):
+    ok(w.s.post("/v1/agent-definitions", json={"role": "pager", "version": 1, "tools": ["pages.*"], "description": "t"}))
+    task = w.cf.task(w.room, w.ana, role="pager")["task_id"]
+    put = lambda src: w.s.post(f"/v1/tasks/{task}/pages", json={"title": "T", "html": f"<p>x</p><script defer src='{src}'></script>"})
+    ok(put("conclave:three@0.188.0"), 201)
+    for src in ("https://cdn.example/three.js", "conclave:three", "conclave:three@0.1.0", "three@0.188.0", "/assets/index.js"):
+        res = put(src)
+        assert res.status_code == 422 and src in res.text and "conclave:d3@" in res.text
+    db_sql("update feature_flag set kill_switched = true where feature_key = 'pages.libraries'")
+    try:
+        res = put("conclave:three@0.188.0")
+        assert res.status_code == 422 and "The libraries are" not in res.text
+    finally:
+        db_sql("update feature_flag set kill_switched = false where feature_key = 'pages.libraries'")
+
+
+def test_agents_are_told_the_libraries_there_are():
+    import re
+
+    from session_svc.agent_tools_api import AGENT_TOOLS_MANIFEST
+    from session_svc.page_libraries import LIBRARIES
+
+    tool = next(t for t in AGENT_TOOLS_MANIFEST if t["name"] == "pages.publish")
+    text = next(d["text"] for d in tool["description_if"] if d["tool"] == "pages.libraries")
+    assert set(re.findall(r"\b[a-z0-9]+@[0-9.]+[0-9]", text)) == set(LIBRARIES)
+    assert "conclave:" not in tool["description"] and "three" not in tool["description"]

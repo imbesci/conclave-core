@@ -34,7 +34,8 @@ MAX_VALUE_BYTES = 50_000
 # What everybody shares, and as much again for what each person keeps to themselves.
 MAX_PAGE_BYTES = 5_000_000
 MAX_ITEMS = 2_000
-CLOSED = "the session this page is from is closed, so nothing can be saved on it"
+# Its session is on legal hold. That is for Compliance to know, so it isn't said. One that is only closed changes nothing here.
+FROZEN = "this page is kept as it is, so nothing can be saved on it"
 
 
 class SaveIn(BaseModel):
@@ -99,7 +100,7 @@ def build_page_items_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             require_active_human(conn, body.actor)
             _require_enabled(conn, body.actor)
-            # The room, then the page: neither can be closed, taken down or shared while this is being saved.
+            # The room, then the page: neither can be put on hold, taken down or shared while this is being saved.
             space = dict(conn.execute(
                 "select s.* from space s join shared_page p using (space_id) where p.page_id = %s for share of s", (page_id,)
             ).fetchone() or {})  # fmt: skip
@@ -109,8 +110,8 @@ def build_page_items_router(db: Database) -> APIRouter:
             _require_store(conn, page, body.actor)
             if page["archived_at"]:
                 raise HTTPException(409, "this page is taken down")
-            if space["archived_at"]:
-                raise HTTPException(409, CLOSED)
+            if space["held_at"]:
+                raise HTTPException(409, FROZEN)
             text = None if body.value is None else json.dumps(body.value, ensure_ascii=False)
             if text is not None:
                 if len(text.encode()) > MAX_VALUE_BYTES:

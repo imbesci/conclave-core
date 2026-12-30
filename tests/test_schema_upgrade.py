@@ -77,7 +77,7 @@ def upgraded():
         before = conn.execute("select max(version) as v from platform_config").fetchone()["v"]
     _seed_bus(url)
     applied = apply_migrations(url)
-    assert [name[:4] for name in applied] == [f"{n:04d}" for n in range(51, 83)]
+    assert [name[:4] for name in applied] == [f"{n:04d}" for n in range(51, 84)]
     assert apply_migrations(url) == []
     with psycopg.connect(url, row_factory=dict_row) as conn:
         yield conn, before
@@ -644,7 +644,7 @@ def test_a_fresh_database_gets_the_same_tables(apps):
         assert json.dumps(first["reason"]) == '"initial defaults"'
 
 
-@pytest.mark.parametrize(("key", "on"), [("verification.answers", False), ("pages.store", True)])
+@pytest.mark.parametrize(("key", "on"), [("verification.answers", False), ("pages.store", True), ("pages.libraries", True)])
 def test_how_a_part_of_a_feature_starts_and_the_catalogue_agrees_with_the_migration(upgraded, key, on):
     from session_svc.features import CATALOG_BY_KEY
 

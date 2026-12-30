@@ -116,6 +116,14 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         tool_patterns=("pages.store",),
     ),
     FeatureSpec(
+        "pages.libraries",
+        "workspaces",
+        "Libraries on pages",
+        "Let agents build pages with a fixed set of common libraries, such as three.js, PDF.js and D3, that Conclave comes with.",
+        parent_key="pages",
+        tool_patterns=("pages.libraries",),
+    ),
+    FeatureSpec(
         "board",
         "workspaces",
         "Board",

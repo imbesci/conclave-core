@@ -41,6 +41,7 @@ from .helpers import act_as
 from .memory_engine import member_divisions, share_barriers_compatible
 from .notify import notify
 from .notify_events import principal_name, settle_page_share
+from .page_libraries import check_scripts
 from .room_files import log_reads
 from .stage_approval import (
     WINDOW_OVER,
@@ -64,6 +65,7 @@ AgentsOrCoreCaller = require_caller_roles(
 
 FEATURE = "pages"
 STORE_FEATURE = "pages.store"
+LIBRARIES_FEATURE = "pages.libraries"
 SAVED_STAYS = "something people saved on this page may not leave its session; remove it from the page first"
 MAX_HTML_BYTES = 2_000_000
 MAX_VERSIONS = 200
@@ -601,9 +603,9 @@ def build_pages_router(db: Database) -> APIRouter:
                         "store": store_enabled(conn, page, viewer)}  # fmt: skip
             found, via = resolve_access(conn, page, viewer)
             store = store_enabled(conn, page, viewer)
-            closed = conn.execute("select archived_at is not null as yes from space where space_id = %s", (page["space_id"],)).fetchone()["yes"]
+            frozen = conn.execute("select held_at is not null as yes from space where space_id = %s", (page["space_id"],)).fetchone()["yes"]
             out = _page_out(conn, page, viewer, found, via)
-            return {**out, "store": store, "closed": closed, "saves": (closed or not store) and _saves(conn, page_id, out["version"])}
+            return {**out, "store": store, "frozen": frozen, "saves": (frozen or not store) and _saves(conn, page_id, out["version"])}
 
     @router.post("/v1/pages/{page_id}/open")
     def open_page(page_id: str, body: OpenIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
@@ -871,6 +873,7 @@ def build_pages_router(db: Database) -> APIRouter:
             task, space, _min, _permitted = _require_active_task(conn, task_id, "pages.publish")
             require_active_human(conn, task["requested_by"])
             _require_enabled(conn, task["requested_by"], space["space_id"])
+            check_scripts(body.html, libraries=is_feature_enabled(conn, LIBRARIES_FEATURE, task["requested_by"], space_id=space["space_id"]))
             labels = _labels_for(
                 conn, space=space, epoch=int(task["epoch"]), actor=None,
                 texts=[body.html, body.title, body.description, body.note], existing=_task_taint_labels(conn, task, space),

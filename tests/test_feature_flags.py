@@ -76,7 +76,7 @@ def core(apps):
 def test_defaults_on_and_catalog_rbac(core):
     eff = core.get("/v1/features/effective", params={"principal_id": P + "ana"}).json()["features"]
     expected_keys = {
-        "data_rooms", "calculators", "diagrams", "memory", "pages", "pages.store", "board",
+        "data_rooms", "calculators", "diagrams", "memory", "pages", "pages.store", "pages.libraries", "board",
         "sandbox_python", "office_deliverables", "in_browser_editing",
         "document_review", "ocr_scans", "inline_visuals",
         "monitors", "workflows", "playbooks", "skills", "digest",

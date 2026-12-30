@@ -172,15 +172,20 @@ def test_what_may_not_leave_the_session_is_not_shared_with_the_page(w):
         ok(w.s.post("/v1/groups", json={**group, "dlp_patterns": []}))
 
 
-def test_a_closed_session_keeps_what_was_saved_as_it_is(w):
+def test_a_page_goes_on_after_its_session_closes_and_stops_on_legal_hold(w):
     ok(w.save(w.ana, "a", 1))
     ok(w.s.post(f"/v1/spaces/{w.room}/close", json={"actor": w.ana}))
-    assert ok(w.get(w.page, w.ben))["closed"] is True
-    for res in (w.save(w.ben, "a"), w.save(w.ben, "b", 2)):
-        assert res.status_code == 409 and "closed" in res.text
-    assert w.seen(w.ben) == {"a": (1, w.ana)}
-    ok(w.s.post(f"/v1/spaces/{w.room}/reopen", json={"actor": w.ana}))
     ok(w.save(w.ben, "a", 2))
+    assert ok(w.get(w.page, w.ben))["frozen"] is False
+    hold = lambda on: ok(w.s.put(f"/v1/closed-rooms/{w.room}/hold", json={"actor": w.cat, "held": on, "reason": "Inquiry" if on else ""}))
+    w.cf.role(w.cat, "compliance_admin")
+    hold(True)
+    assert ok(w.get(w.page, w.ben))["frozen"] is True
+    for res in (w.save(w.ben, "a"), w.save(w.ben, "b", 2), w.save(w.ben, "c", 1, mine=True)):
+        assert res.status_code == 409 and "hold" not in res.text, "why is for Compliance to know"
+    assert w.seen(w.ana) == {"a": (2, w.ben)}
+    hold(False)
+    ok(w.save(w.ana, "a", 3))
 
 
 def test_removing_makes_room_and_nobody_fills_the_page_for_others(w, monkeypatch):
