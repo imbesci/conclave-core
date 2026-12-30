@@ -200,6 +200,24 @@ class CoreClient:
         body = {"all_of": all_of or [], "any_of": any_of or [], "none_of": none_of or []}
         return (await self._post(f"{self.policy_url}/v1/labels:intern", body))["label_id"]
 
+    async def get_label(self, label_id: int) -> dict[str, Any]:
+        return await self._get(f"{self.policy_url}/v1/labels/{int(label_id)}")
+
+    async def permitted_for_declared(self, declared: list[list[str]]) -> set[int]:
+        res = await self._post(f"{self.policy_url}/v1/permitted", {"declared": declared})
+        return {int(x) for x in (res.get("label_ids") or [])}
+
+    async def verify_channel_binding(self, space_id: str, binding_id: str, provider: str = "teams") -> dict[str, Any] | None:
+        r = await self._pooled().get(
+            f"{self.session_url}/v1/spaces/{space_id}/channel-bindings/{binding_id}",
+            params={"provider": provider},
+            headers=service_headers(self.service),
+        )
+        if r.status_code == 404:
+            return None
+        r.raise_for_status()
+        return r.json()
+
     async def flow_allowed(self, label_ids: list[int], readers: list[str]) -> bool:
         return (await self._post(f"{self.policy_url}/v1/flow-check", {"label_ids": label_ids, "readers": readers}))["allowed"]
 

@@ -157,6 +157,12 @@ def check_person(conn, task: dict, space: dict, tool: str) -> Viewer:
     blocked = check_tool_policy_allowed(conn, task, space, tool)
     if blocked is not None:
         raise HTTPException(403, blocked)
+    from .platform_making import MAKERS, ensure_actions_registered
+    from .tool_approvals import require_promoted_tool_approval
+
+    ensure_actions_registered()
+    if tool not in MAKERS:
+        require_promoted_tool_approval(conn, task, tool)
     root = conn.execute("select purpose from task where task_id = %s", (task["root_task_id"],)).fetchone()
     person = conn.execute("select is_service from principal where principal_id = %s", (task["requested_by"],)).fetchone()
     asked = bool(root) and (root["purpose"] == "chat" or (tool == FIND_WORK and _own_workflow(conn, task, space)))

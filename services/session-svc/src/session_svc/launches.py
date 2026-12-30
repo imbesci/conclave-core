@@ -555,6 +555,25 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                                     "update workflow_run set task_id = %s, epoch = %s, status = 'running' where run_id = %s",
                                     (task["task_id"], int(task["epoch"]), row["purpose_ref"]),
                                 )
+                            elif spec.get("source_taint_label_ids"):
+                                src_lids = sorted({int(x) for x in (spec.get("source_taint_label_ids") or [])})
+                                ep_row = epoch_info(conn, task["space_id"], int(task["epoch"]))
+                                if src_lids and (
+                                    not ep_row or not label_set_readable(src_lids, set(ep_row["permitted_label_ids"]))
+                                ):
+                                    raise HTTPException(403, "source labels exceed target space epoch")
+                                for lid in src_lids:
+                                    conn.execute(
+                                        """insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
+                                           values (%s, %s, %s, 'conclave', %s, %s)""",
+                                        (
+                                            task["task_id"],
+                                            task["root_task_id"],
+                                            lid,
+                                            row["purpose_ref"] or row["launch_id"],
+                                            json.dumps({"kind": "source_taint"}),
+                                        ),
+                                    )
                             conn.execute(
                                 """update agent_launch set status = 'claimed', claimed_at = now(), attempts = attempts + 1, task_id = %s
                                    where launch_id = %s""",

@@ -10,9 +10,11 @@ Platform and Compliance admins can promote any tool from ``"none"`` to ``"requir
 
 from __future__ import annotations
 
+import contextvars
 import json
 from typing import Any, Literal
 
+import psycopg
 from conclave_contracts import server_of_tool
 from conclave_db import Database
 from conclave_service import EdgeOrCoreCaller
@@ -23,6 +25,11 @@ from .permissions import can_any, permission_scopes, require_permission
 from .viewer_access import require_active_principal
 
 ApprovalMode = Literal["required", "none"]
+
+# Request-scoped approval/call-id headers forwarded by the agent harness so read/draft endpoints
+# enforce promoted ("required") tool approval overrides even on direct calls (H1).
+CURRENT_APPROVAL_ID: contextvars.ContextVar[str] = contextvars.ContextVar("conclave_approval_id", default="")
+CURRENT_CALL_ID: contextvars.ContextVar[str] = contextvars.ContextVar("conclave_call_id", default="")
 
 # Canonical default approval mode for every built-in MCP and core platform tool.
 TOOL_APPROVAL_DEFAULTS: dict[str, ApprovalMode] = {
@@ -219,10 +226,54 @@ def get_tool_approval_override(conn, tool: str) -> dict[str, Any] | None:
             "select tool, mode, updated_by, reason, updated_at from tool_approval_override where tool = %s",
             (tool,),
         ).fetchone()
-    except Exception:
-        # Handle pre-migration read gracefully in narrow unit fixtures.
+    except psycopg.errors.UndefinedTable:
+        # Handle narrow pre-migration unit fixtures only.
         return None
+    except Exception:
+        # Fail closed (M8): never silently fall back to "none" if the override lookup errors.
+        return {
+            "tool": tool,
+            "mode": "required",
+            "updated_by": None,
+            "reason": "fail-closed on override lookup error",
+            "updated_at": None,
+        }
     return dict(row) if row else None
+
+
+def require_promoted_tool_approval(conn, task: dict, tool: str) -> None:
+    """Enforce approval server-side when a read/draft tool has been promoted to ``required`` (H1).
+
+    For normal default-``none`` tools with no override this returns immediately. When promoted,
+    the caller must present an approved approval row for ``(task_id, tool)`` via
+    ``X-Conclave-Approval-Id`` (or matching ``X-Conclave-Call-Id``) decided by a human.
+    """
+    if not requires_default_approval(conn, tool):
+        return
+    approval_id = CURRENT_APPROVAL_ID.get().strip()
+    call_id = CURRENT_CALL_ID.get().strip()
+    if approval_id:
+        row = conn.execute(
+            """select approval_id, status, approver, stages, summary from approval
+               where approval_id = %s and task_id = %s and tool = %s and status = 'approved'""",
+            (approval_id, task["task_id"], tool),
+        ).fetchone()
+    elif call_id:
+        row = conn.execute(
+            """select approval_id, status, approver, stages, summary from approval
+               where task_id = %s and tool = %s and status = 'approved'
+               order by decided_at desc limit 1""",
+            (task["task_id"], tool),
+        ).fetchone()
+    else:
+        row = None
+    if not row:
+        raise HTTPException(403, f"{tool} requires approval before running")
+    if (row.get("summary") or {}).get("auto_approved_unpromoted"):
+        raise HTTPException(403, f"{tool} requires human approval before running")
+    stages = row.get("stages") or []
+    if stages and any(s.get("status") != "approved" or not s.get("decided_by") for s in stages):
+        raise HTTPException(403, f"{tool} has unapproved approval stages")
 
 
 def effective_tool_approval_mode(conn, tool: str) -> ApprovalMode:
@@ -383,7 +434,7 @@ def list_tool_approval_modes(conn, viewer: str) -> list[dict[str, Any]]:
             items.append(
                 {
                     "tool": name,
-                    "server": srv["server_id"],
+                    "server_id": srv["server_id"],
                     "server_label": srv["label"],
                     "label": t["label"],
                     "description": manifest_desc.get(name, srv.get("about", "")),
@@ -395,7 +446,7 @@ def list_tool_approval_modes(conn, viewer: str) -> list[dict[str, Any]]:
                     "reason": ov["reason"] if ov else "",
                     "updated_by": ov["updated_by"] if ov else None,
                     "updated_at": ov["updated_at"] if ov else None,
-                    "can_override": can_manage,
+                    "can_toggle": can_manage,
                     "required_permissions": list(TOOL_REQUIRED_PERMISSIONS.get(name, ())),
                 }
             )
@@ -440,6 +491,6 @@ def build_tool_approvals_router(db: Database) -> APIRouter:
                 results.append(
                     _apply_override_in_tx(conn, tool=valid, mode=ch.mode, actor=body.actor, reason=ch.reason)
                 )
-            return {"updated": results}
+            return {"updated": results, "count": len(results)}
 
     return router

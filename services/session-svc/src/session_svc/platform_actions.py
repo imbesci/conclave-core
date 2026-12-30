@@ -14,6 +14,7 @@ import hashlib
 import json
 import mimetypes
 import os
+import tempfile
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -22,8 +23,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import httpx
 import psycopg
 from conclave_db import Database
-from conclave_labels import label_set_readable
-from conclave_policy import authorize_join, groups_of, meets_admission, viewer_permitted
+from conclave_db.service_auth import outbound_headers
+from conclave_labels import Label, label_set_readable
+from conclave_policy import authorize_join, groups_of, intern_label, meets_admission, viewer_permitted
 from conclave_service import new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BeforeValidator, Field, StringConstraints
@@ -80,7 +82,7 @@ from .live import hub
 from .mentions import CHAT_ROLES, parse_mentions, room_people, who_can_see
 from .model_pool import require_enabled_model
 from .monitor_checks import checks_today, checking, start_check, stop_check
-from .monitor_define import clean_definition, clean_people, update_definition
+from .monitor_define import ConditionIn, FigureIn, MonitorIn, clean_definition, clean_people, parse_definition, update_definition
 from .monitor_schedule import next_check
 from .monitor_store import may_edit, owner_gone, visible_monitor
 from .notify import notify, user_channel
@@ -99,10 +101,13 @@ from .platform_making import (
     _audience,
     _in_room,
     _members,
+    _reply,
     _target,
     canonical,
     carry_out,
+    one_at_a_time,
     one_line,
+    preflight_carry_out,
     reason_of,
 )
 from .platform_tools import is_alone
@@ -159,10 +164,7 @@ def _edge_internal_post(path: str, payload: dict[str, Any]) -> dict[str, Any] | 
     edge_url = os.environ.get("CONCLAVE_EDGE_URL", "").strip().rstrip("/")
     if not edge_url:
         return None
-    headers = {"X-Conclave-Service": "conclave-core"}
-    token = os.environ.get("CONCLAVE_SERVICE_TOKEN", "").strip()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    headers = outbound_headers("conclave-core")
     try:
         resp = httpx.post(f"{edge_url}{path}", json=payload, headers=headers, timeout=45.0)
     except httpx.HTTPError as exc:
@@ -498,7 +500,7 @@ def _fork_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
 
 class UpdateRoomIn(Input):
     room: Named = ""
-    name: Annotated[str | None, BeforeValidator(one_line), StringConstraints(max_length=120)] = None
+    name: Annotated[str, BeforeValidator(one_line), StringConstraints(max_length=120)] | None = None
     archived: bool | None = None
 
 
@@ -839,24 +841,61 @@ def _grid_stop_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any
 
 class MonitorUpdateIn(Input):
     monitor_id: ShortStr
-    title: Annotated[str | None, BeforeValidator(one_line), StringConstraints(max_length=120)] = None
-    subjects: list[Any] | None = Field(default=None, max_length=20)
-    figures: list[Any] | None = Field(default=None, max_length=20)
-    rules: list[dict[str, Any]] | None = Field(default=None, max_length=40)
+    name: Annotated[str, BeforeValidator(one_line), StringConstraints(min_length=1, max_length=120)] | None = None
+    title: Annotated[str, BeforeValidator(one_line), StringConstraints(min_length=1, max_length=120)] | None = None
+    subjects: list[str] | None = Field(default=None, max_length=20)
+    figures: list[FigureIn] | None = Field(default=None, max_length=8)
+    conditions: list[ConditionIn] | None = Field(default=None, max_length=20)
+    rules: list[dict[str, Any]] | None = Field(default=None, max_length=20)
     schedule: dict[str, Any] | None = None
-    on_changes: list[str] | None = None
-    tell_people: list[str] | None = None
-    notes: str | None = Field(default=None, max_length=2000)
-    daily_limit: int | None = Field(default=None, ge=1, le=50)
+    on_changes: list[Literal["files", "documents", "data"]] | None = None
+    tell: Literal["people", "everyone"] | None = None
+    tell_people: list[str] | None = Field(default=None, max_length=50)
+    post_in_room: bool | None = None
+    daily_limit: int | None = Field(default=None, ge=1, le=48)
     restart: bool = False
 
 
-class _MonitorDefProxy:
-    """Adapter presenting a merged definition object compatible with ``monitor_define.clean_definition``."""
+def _merge_monitor_in(m: dict[str, Any], args: MonitorUpdateIn) -> MonitorIn:
+    """Merge partial monitor update inputs with existing ``monitor`` DB columns into a validated ``MonitorIn``."""
+    sub_names = {s["id"]: s["name"] for s in (m.get("subjects") or [])}
+    fig_names = {f["id"]: f["name"] for f in (m.get("figures") or [])}
+    existing_conditions: list[dict[str, Any]] = []
+    for cond in m.get("conditions") or []:
+        c = {k: v for k, v in cond.items() if k != "id"}
+        if c.get("subject") in sub_names:
+            c["subject"] = sub_names[c["subject"]]
+        if c.get("figure") in fig_names:
+            c["figure"] = fig_names[c["figure"]]
+        existing_conditions.append(c)
 
-    def __init__(self, data: dict[str, Any]):
-        for k, v in data.items():
-            setattr(self, k, v)
+    if args.conditions is not None:
+        raw_conditions = [c.model_dump() for c in args.conditions]
+    elif args.rules is not None:
+        raw_conditions = list(args.rules)
+    else:
+        raw_conditions = existing_conditions
+
+    raw_figures = (
+        [f.model_dump() for f in args.figures]
+        if args.figures is not None
+        else [{"name": f["name"], "note": f.get("note", "")} for f in (m.get("figures") or [])]
+    )
+    raw_name = args.name if args.name is not None else (args.title if args.title is not None else m["name"])
+    return parse_definition(
+        {
+            "name": raw_name,
+            "subjects": args.subjects if args.subjects is not None else [s["name"] for s in (m.get("subjects") or [])],
+            "figures": raw_figures,
+            "conditions": raw_conditions,
+            "schedule": args.schedule if args.schedule is not None else m["schedule"],
+            "on_changes": args.on_changes if args.on_changes is not None else list(m.get("on_changes") or []),
+            "tell": args.tell if args.tell is not None else m.get("tell", "people"),
+            "tell_people": args.tell_people if args.tell_people is not None else list(m.get("tell_people") or []),
+            "post_in_room": args.post_in_room if args.post_in_room is not None else bool(m.get("post_in_room", False)),
+            "daily_limit": args.daily_limit if args.daily_limit is not None else min(48, int(m.get("daily_limit") or 12)),
+        }
+    )
 
 
 def _mon_find(conn, ask: Ask) -> dict:
@@ -868,17 +907,7 @@ def _mon_update_card(conn, ask: Ask, plan: dict) -> Proposal:
     m, _scope, space = visible_monitor(conn, plan["monitor_id"], ask.who.principal_id)
     if not may_edit(m, space, ask.who.principal_id):
         raise HTTPException(403, "only the person who set this up, or the space's owner, can change it")
-    merged = _MonitorDefProxy({
-        "title": ask.args.title if ask.args.title is not None else m["title"],
-        "subjects": ask.args.subjects if ask.args.subjects is not None else m["subjects"],
-        "figures": ask.args.figures if ask.args.figures is not None else m["figures"],
-        "rules": ask.args.rules if ask.args.rules is not None else m["rules"],
-        "schedule": ask.args.schedule if ask.args.schedule is not None else m["schedule"],
-        "on_changes": ask.args.on_changes if ask.args.on_changes is not None else m["on_changes"],
-        "notes": ask.args.notes if ask.args.notes is not None else m["notes"],
-        "daily_limit": ask.args.daily_limit if ask.args.daily_limit is not None else m["daily_limit"],
-    })
-    defn = clean_definition(merged, old=m)
+    defn = clean_definition(_merge_monitor_in(m, ask.args), old=m)
     classify_and_check_room_content(
         conn,
         space=space,
@@ -891,8 +920,8 @@ def _mon_update_card(conn, ask: Ask, plan: dict) -> Proposal:
         enforce_epoch_on_existing=False,
     )
     return Proposal(
-        [("Monitor", defn["title"]), ("Room", space["name"]), ("Action", "Update monitor definition")],
-        f"Update monitor '{m['title']}' in '{space['name']}'.",
+        [("Monitor", defn["name"]), ("Room", space["name"]), ("Action", "Update monitor definition")],
+        f"Update monitor '{m['name']}' in '{space['name']}'.",
         plan,
         elsewhere=(space["space_id"] != ask.space["space_id"]),
         labels=sorted({*ask.labels, *(m["label_ids"] or [])}),
@@ -906,17 +935,8 @@ def _mon_update_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, An
         raise HTTPException(403, "only the person who set this up, or the space's owner, can change it")
     stop_check(conn, plan["monitor_id"])
     m, _scope, space = visible_monitor(conn, plan["monitor_id"], person, lock=True)
-    merged = _MonitorDefProxy({
-        "title": ask.args.title if ask.args.title is not None else m["title"],
-        "subjects": ask.args.subjects if ask.args.subjects is not None else m["subjects"],
-        "figures": ask.args.figures if ask.args.figures is not None else m["figures"],
-        "rules": ask.args.rules if ask.args.rules is not None else m["rules"],
-        "schedule": ask.args.schedule if ask.args.schedule is not None else m["schedule"],
-        "on_changes": ask.args.on_changes if ask.args.on_changes is not None else m["on_changes"],
-        "notes": ask.args.notes if ask.args.notes is not None else m["notes"],
-        "daily_limit": ask.args.daily_limit if ask.args.daily_limit is not None else m["daily_limit"],
-    })
-    defn = clean_definition(merged, old=m)
+    mon_in = _merge_monitor_in(m, ask.args)
+    defn = clean_definition(mon_in, old=m)
     next_labels = classify_and_check_room_content(
         conn,
         space=space,
@@ -931,7 +951,7 @@ def _mon_update_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, An
     people = clean_people(
         conn,
         m["space_id"],
-        ask.args.tell_people if ask.args.tell_people is not None else m["tell_people"],
+        mon_in.tell_people,
         m["created_by"],
     )
     new_cells = {(s["id"], f["id"]) for s in defn["subjects"] for f in defn["figures"]} - {
@@ -957,7 +977,7 @@ def _mon_update_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, An
     )
     if (new_cells or ask.args.restart) and m["state"] in ("watching", "attention"):
         start_check(conn, m, "first")
-    return "monitor", m["monitor_id"], {"monitor_id": m["monitor_id"], "title": m["title"], "state": m["state"]}
+    return "monitor", m["monitor_id"], {"monitor_id": m["monitor_id"], "name": m["name"], "title": m["name"], "state": m["state"]}
 
 
 class MonitorIdIn(Input):
@@ -974,8 +994,8 @@ def _mon_resume_card(conn, ask: Ask, plan: dict) -> Proposal:
     if space.get("archived_at") is not None:
         raise HTTPException(409, "this conversation is archived")
     return Proposal(
-        [("Monitor", m["title"]), ("Room", space["name"]), ("Action", "Resume watching")],
-        f"Resume paused monitor '{m['title']}'.",
+        [("Monitor", m["name"]), ("Room", space["name"]), ("Action", "Resume watching")],
+        f"Resume paused monitor '{m['name']}'.",
         plan,
         elsewhere=(space["space_id"] != ask.space["space_id"]),
         labels=sorted({*ask.labels, *(m["label_ids"] or [])}),
@@ -1020,8 +1040,8 @@ def _mon_check_now_card(conn, ask: Ask, plan: dict) -> Proposal:
     if checks_today(conn, m["monitor_id"]) >= m["daily_limit"]:
         raise HTTPException(429, f"it has used its {m['daily_limit']} checks for today")
     return Proposal(
-        [("Monitor", m["title"]), ("Room", space["name"]), ("Action", "Run check immediately")],
-        f"Trigger an immediate check for monitor '{m['title']}'.",
+        [("Monitor", m["name"]), ("Room", space["name"]), ("Action", "Run check immediately")],
+        f"Trigger an immediate check for monitor '{m['name']}'.",
         plan,
         elsewhere=(space["space_id"] != ask.space["space_id"]),
         labels=sorted({*ask.labels, *(m["label_ids"] or [])}),
@@ -1054,8 +1074,8 @@ def _mon_follow_card(conn, ask: Ask, plan: dict) -> Proposal:
     m, _scope, space = visible_monitor(conn, plan["monitor_id"], ask.who.principal_id)
     verb = "Subscribe to" if ask.args.follow else "Unsubscribe from"
     return Proposal(
-        [("Monitor", m["title"]), ("Room", space["name"]), ("Action", f"{verb} alerts")],
-        f"{verb} alerts for monitor '{m['title']}'.",
+        [("Monitor", m["name"]), ("Room", space["name"]), ("Action", f"{verb} alerts")],
+        f"{verb} alerts for monitor '{m['name']}'.",
         plan,
         elsewhere=(space["space_id"] != ask.space["space_id"]),
         labels=sorted({*ask.labels, *(m["label_ids"] or [])}),
@@ -1076,8 +1096,8 @@ def _mon_delete_card(conn, ask: Ask, plan: dict) -> Proposal:
     if not may_edit(m, space, ask.who.principal_id):
         raise HTTPException(403, "only the person who set this up, or the space's owner, can delete it")
     return Proposal(
-        [("Monitor", m["title"]), ("Room", space["name"]), ("Action", "Permanently delete monitor")],
-        f"Permanently delete monitor '{m['title']}' and cancel any active check.",
+        [("Monitor", m["name"]), ("Room", space["name"]), ("Action", "Permanently delete monitor")],
+        f"Permanently delete monitor '{m['name']}' and cancel any active check.",
         plan,
         elsewhere=(space["space_id"] != ask.space["space_id"]),
         labels=sorted({*ask.labels, *(m["label_ids"] or [])}),
@@ -1327,6 +1347,9 @@ def _wf_run_card(conn, ask: Ask, plan: dict) -> Proposal:
         raise HTTPException(400, "cannot run a template directly; instantiate it first")
     if not wf["enabled"]:
         raise HTTPException(409, "workflow is disabled; turn it on first before running it")
+    # H3: Check that everyone in the workflow's target room may read what this task has read.
+    if plan.get("space_id"):
+        _in_room(conn, ask, plan, ask.labels)
     return Proposal(
         [("Workflow", wf["name"]), ("Scope", wf["scope"]), ("Output", wf["output_mode"])],
         ask.args.input or f"Run workflow '{wf['name']}' now.",
@@ -1343,6 +1366,9 @@ def _wf_run_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
         raise HTTPException(403, "not authorized to run this workflow")
     if not wf["enabled"]:
         raise HTTPException(409, "workflow is disabled")
+    # H3: Re-verify target-room readability and seed the launched workflow run with this task's labels!
+    if plan.get("space_id"):
+        _in_room(conn, ask, plan, ask.labels)
     untrusted = task_has_untrusted_reads(conn, ask.task["root_task_id"], exempt_history=True)
     run = launch_workflow_run(
         conn,
@@ -1354,6 +1380,7 @@ def _wf_run_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
         untrusted=untrusted,
         manual_input=ask.args.input,
         manual_actor=person,
+        extra_label_ids=ask.labels,
     )
     return "workflow_run", run["run_id"], {"run_id": run["run_id"], "workflow_id": wf["workflow_id"], "status": run["status"]}
 
@@ -1739,6 +1766,8 @@ def _review_apply_find(conn, ask: Ask) -> dict:
 
 def _review_apply_card(conn, ask: Ask, plan: dict) -> Proposal:
     person = ask.who.principal_id
+    # H3: Ensure everyone in the target room can read everything this task has read before writing review instructions.
+    _in_room(conn, ask, plan, ask.labels)
     space, _mem, art, mine = viewer_artifact(conn, plan["space_id"], plan["artifact_id"], person)
     if space.get("archived_at") is not None:
         raise HTTPException(409, "this session is archived")
@@ -1769,6 +1798,8 @@ def _review_apply_card(conn, ask: Ask, plan: dict) -> Proposal:
 def _review_apply_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
     person = ask.who.principal_id
     wanted = list(dict.fromkeys(ask.args.comment_ids))
+    # H3: Re-verify target room readability and carry task read labels into the review & launched run.
+    _in_room(conn, ask, plan, ask.labels)
     space, _mem, art, mine = viewer_artifact(conn, plan["space_id"], plan["artifact_id"], person)
     if space.get("archived_at") is not None:
         raise HTTPException(409, "this session is archived")
@@ -1803,7 +1834,7 @@ def _review_apply_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, 
         space=space,
         actor=person,
         texts=[ask.args.instruction],
-        existing_label_ids=sorted({*(art["label_ids"] or []), *comment_labels(comments)}),
+        existing_label_ids=sorted({*ask.labels, *(art["label_ids"] or []), *comment_labels(comments)}),
         epoch=epoch,
         enforce_actor=True,
         enforce_epoch=True,
@@ -1833,6 +1864,7 @@ def _review_apply_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, 
         group_limit=3,
         allowed_tools=REVIEW_READ_TOOLS,
         source_artifact_ids=[art["artifact_id"]],
+        extra_spec={"source_taint_label_ids": labels},
     )
     review_signal(conn, review)
     return "review", review_id, {"review_id": review_id, "artifact_id": art["artifact_id"], "status": review["status"], "comment_count": len(wanted)}
@@ -1857,36 +1889,32 @@ def _fs_import_find(conn, ask: Ask) -> dict:
 
 def _fs_import_card(conn, ask: Ask, plan: dict) -> Proposal:
     src = usable_file_source(conn, plan["source_id"], ask.who.principal_id)
-    room, seen_by = _in_room(conn, ask, plan, ask.labels)
+    src_lids = [intern_label(conn, Label.of(any_of=list(src["allowed_groups"])))] if src.get("allowed_groups") else []
+    needed_labels = sorted({*ask.labels, *src_lids})
+    room, seen_by = _in_room(conn, ask, plan, needed_labels)
     return Proposal(
         [("Source", src["name"]), ("File", plan["at"]), ("Target room", room["name"]), ("Who can see it", seen_by)],
         f"Import '{plan['at']}' from {src['name']} into '{room['name']}'.",
         plan,
         elsewhere=(room["space_id"] != ask.space["space_id"]),
-        labels=ask.labels,
+        labels=needed_labels,
     )
 
 
 def _fs_import_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
+    """Standalone local-folder fallback when ``CONCLAVE_EDGE_URL`` is unset (edge path runs outside DB tx in router)."""
+    from .platform_read_tools import _safe_folder_path
+
     person = ask.who.principal_id
     src = usable_file_source(conn, plan["source_id"], person)
     space = _space(conn, plan["space_id"], for_update=False)
     if space.get("archived_at") is not None:
         raise HTTPException(409, "target room is archived")
-    edge_out = _edge_internal_post(
-        f"/internal/agent-ops/file-sources/{src['source_id']}/import",
-        {"viewer": person, "at": plan["at"], "space_id": space["space_id"]},
-    )
-    if edge_out is not None and edge_out.get("artifact_id"):
-        return "artifact", str(edge_out["artifact_id"]), edge_out
     if src["kind"] != "folder":
         raise HTTPException(502, "Microsoft 365 import requires CONCLAVE_EDGE_URL to be configured")
-    root = Path((src.get("settings") or {}).get("path") or "").resolve()
-    rel = plan["at"].lstrip("/")
-    if not rel or ".." in rel.split("/") or "\0" in rel:
-        raise HTTPException(400, "invalid relative file path")
-    target = (root / rel).resolve()
-    if root not in target.parents or not target.is_file():
+    # H9: Enforce CONCLAVE_FILE_SHARE_ROOTS, attach allowed_groups label, and copy bytes (never link live source path).
+    target = _safe_folder_path(str((src.get("settings") or {}).get("path") or ""), plan["at"])
+    if not target.is_file():
         raise HTTPException(404, "file not found in folder source")
     data = target.read_bytes()
     if len(data) > _MAX_FOLDER_IMPORT_BYTES:
@@ -1896,21 +1924,30 @@ def _fs_import_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any
     text_sample = ""
     if mime.startswith("text/") or target.suffix.lower() in (".md", ".txt", ".csv", ".json"):
         text_sample = data.decode("utf-8", errors="replace")[:200_000]
+    src_lids = [intern_label(conn, Label.of(any_of=list(src["allowed_groups"])))] if src.get("allowed_groups") else []
     labels = classify_and_check_room_content(
         conn,
         space=space,
         actor=person,
         texts=[target.name, text_sample] if text_sample else [target.name],
-        existing_label_ids=[],
+        existing_label_ids=sorted({*ask.labels, *src_lids}),
         epoch=int(space["current_epoch"]),
         enforce_actor=True,
         enforce_epoch=True,
-        enforce_epoch_on_existing=False,
+        enforce_epoch_on_existing=True,
         include_space_admission=True,
     )
-    uri = f"file://{target}"
+    # Persist an immutable copy under CONCLAVE_ARTIFACT_BASE (or private temp store) rather than linking the live file.
+    base = os.environ.get("CONCLAVE_ARTIFACT_BASE", "").strip()
+    if base.startswith("file://"):
+        copy_dir = Path(base.removeprefix("file://")) / space["space_id"] / f"epoch-{space['current_epoch']}"
+    else:
+        copy_dir = Path(tempfile.gettempdir()) / "conclave-folder-imports" / space["space_id"]
+    copy_dir.mkdir(parents=True, exist_ok=True)
+    copy_path = copy_dir / f"{new_id('imp')}_{target.name}"
+    copy_path.write_bytes(data)
     stored = StoredFile(
-        uri=uri,
+        uri=f"file://{copy_path}",
         name=target.name,
         kind="file",
         size_bytes=len(data),
@@ -1918,7 +1955,7 @@ def _fs_import_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any
             "mime_type": mime,
             "content_sha256": sha,
             "imported_from_source_id": src["source_id"],
-            "imported_path": rel,
+            "imported_path": plan["at"].lstrip("/"),
         },
     )
     saved = save_artifact(
@@ -2403,10 +2440,45 @@ def build_platform_actions_router(db: Database) -> APIRouter:
     def act_review_apply_comments(task_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
         return answer(task_id, "reviews.apply_comments", body)
 
-    # External file sources
+    # External file sources (H9: execute edge HTTP import OUTSIDE DB tx so edge's callback to core never deadlocks on space lock)
     @router.post("/v1/tasks/{task_id}/file-sources/{source_id}/import")
     def act_file_source_import(task_id: str, source_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
-        return answer(task_id, "file_sources.import", {**body, "source_id": source_id})
+        if not os.environ.get("CONCLAVE_EDGE_URL", "").strip():
+            return answer(task_id, "file_sources.import", {**body, "source_id": source_id})
+        call_id = str(body.get("call_id") or "")
+        if not 1 <= len(call_id) <= 200:
+            raise HTTPException(422, "this tool needs a call_id")
+        args = canonical("file_sources.import", {**body, "source_id": source_id})
+        with db.tx() as conn:
+            try:
+                cached, ask, plan, ok_row = preflight_carry_out(conn, task_id, "file_sources.import", args, call_id)
+                if cached is not None:
+                    return cached
+                assert ask is not None and plan is not None
+                space = _space(conn, plan["space_id"], for_update=False)
+                if space.get("archived_at") is not None:
+                    raise HTTPException(409, "target room is archived")
+                person = ask.who.principal_id
+                root_task_id = ask.task["root_task_id"]
+                approval_id = ok_row["approval_id"] if ok_row else ""
+                edge_payload = {"viewer": person, "at": plan["at"], "space_id": space["space_id"]}
+                edge_path = f"/internal/agent-ops/file-sources/{plan['source_id']}/import"
+                task_snap = dict(ask.task)
+            except HTTPException as exc:
+                raise HTTPException(exc.status_code, reason_of(exc)) from exc
+        edge_out = _edge_internal_post(edge_path, edge_payload)
+        if not edge_out or not edge_out.get("artifact_id"):
+            raise HTTPException(502, "edge file-source import did not return an artifact_id")
+        artifact_id = str(edge_out["artifact_id"])
+        with db.tx() as conn:
+            one_at_a_time(conn, root_task_id)
+            conn.execute(
+                """insert into agent_made (made_id, tool, made_for, task_id, root_task_id, call_id, approval_id, object_kind, object_id)
+                   values (%s, %s, %s, %s, %s, %s, %s, 'artifact', %s)
+                   on conflict do nothing""",
+                (new_id("mad"), "file_sources.import", person, task_id, root_task_id, call_id, approval_id, artifact_id),
+            )
+            return _reply(conn, task_snap, "artifact", artifact_id, extra=edge_out)
 
     # Digest & notifications
     @router.post("/v1/tasks/{task_id}/digest/{item_id}/mark")

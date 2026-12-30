@@ -31,6 +31,7 @@ def tool_matches(pattern: str, tool: str) -> bool:
 CHILD_DENIED_TOOLS = frozenset({
     "sandbox.reset",
     "sandbox.release",
+    "sandbox.copy_from_subagent",
     "conclave.start_session",
     "conclave.copy_to_room",
     "conclave.create_grid",
@@ -63,6 +64,10 @@ CHILD_DENIED_TOOLS = frozenset({
     "file_sources.import",
     "digest.mark",
     "notifications.manage",
+    "actions.email_send",
+    "actions.teams_send",
+    "crm.create_note",
+    "docs.publish",
     "admin.propose_feature_request",
     "compliance.propose_request",
 })
@@ -115,6 +120,10 @@ class TaskRecord(BaseModel):
     unattended: bool = Field(default=False, description="Started by a schedule, with nobody in the conversation")
     can_ask: bool = Field(
         default=False, description="Whether this run may put questions to the people in its room and wait for their answer"
+    )
+    disabled_feature_tools: list[str] = Field(
+        default_factory=list,
+        description="Tool patterns disabled for this task by firm-wide or scoped feature flag policy",
     )
     workflow_id: str | None = None
     workflow_instructions: str | None = None

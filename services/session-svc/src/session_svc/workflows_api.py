@@ -372,6 +372,7 @@ def launch_workflow_run(
     untrusted: bool,
     manual_input: str = "",
     manual_actor: str | None = None,
+    extra_label_ids: list[int] | None = None,
 ) -> dict:
     """Create a ``workflow_run`` and queue it on ``agent_launch`` so the Temporal launcher executes it."""
     if wf["scope"] == "template":
@@ -418,7 +419,7 @@ def launch_workflow_run(
     if event_ids:
         event_label_ids = [int(lid) for ev in bus_events_by_id(conn, event_ids) for lid in ev["label_ids"]]
     # An agent that wrote it from labelled information counts for the run as if it had read that itself.
-    event_label_ids = sorted({*event_label_ids, *wf["label_ids"]})
+    event_label_ids = sorted({*event_label_ids, *wf["label_ids"], *(extra_label_ids or [])})
     # N2: Screen manual workflow input against group DLP rules and attach resulting labels before queuing!
     if manual_input and manual_input.strip():
         from .content_guard import classify_and_check_room_content

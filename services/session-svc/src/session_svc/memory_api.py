@@ -346,6 +346,9 @@ def _check_memory_task_policy(conn, task: dict, space: dict, tool: str) -> None:
     blocked = check_tool_policy_allowed(conn, task, space, tool, check_scope=not is_chat)
     if blocked is not None:
         raise HTTPException(403, blocked)
+    from .tool_approvals import require_promoted_tool_approval
+
+    require_promoted_tool_approval(conn, task, tool)
 
 
 def _maybe_redact_inaccessible_requester_view(conn, rd: dict[str, Any], viewer: str, can_dec: bool) -> dict[str, Any]:

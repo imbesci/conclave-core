@@ -1394,4 +1394,21 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
 
         return res
 
+    @router.get("/v1/spaces/{space_id}/channel-bindings/{binding_id}")
+    def verify_space_channel_binding(
+        space_id: str, binding_id: str, provider: str = "teams", _=ServiceCaller
+    ) -> dict:
+        """Internal service-authenticated lookup confirming a channel binding exists, is enabled, and belongs to ``space_id``."""
+        row = db.one(
+            """select binding_id, space_id, provider, external_channel_id, display_name, enabled
+               from channel_binding
+               where binding_id = %s and space_id = %s and provider = %s and enabled = true and deleted_at is null""",
+            binding_id,
+            space_id,
+            provider,
+        )
+        if not row:
+            raise HTTPException(404, "unknown or disabled channel binding for this room")
+        return row
+
     return router

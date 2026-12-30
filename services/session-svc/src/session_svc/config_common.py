@@ -780,6 +780,29 @@ def canonical_tool_args(tool: str, args: dict[str, Any]) -> dict[str, Any]:
         if args.get("binding_id"):
             out_t["binding_id"] = str(args["binding_id"]).strip()
         return out_t
+    if tool == "crm.create_note":
+        raw_groups = args.get("groups")
+        groups = sorted({str(g).strip() for g in raw_groups if isinstance(g, str) and g.strip()}) if isinstance(raw_groups, list) else []
+        raw_acl = args.get("acl")
+        acl = sorted({str(u).strip() for u in raw_acl if isinstance(u, str) and u.strip()}) if isinstance(raw_acl, list) else []
+        date_val = str(args.get("date") or "").strip()
+        return {
+            "client": str(args.get("client") or "").strip(),
+            "title": str(args.get("title") or "").strip(),
+            "body": str(args.get("body") or "").strip(),
+            **({"groups": groups} if groups else {}),
+            **({"acl": acl} if acl else {}),
+            **({"date": date_val} if date_val else {}),
+        }
+    if tool == "docs.publish":
+        raw_groups = args.get("label_groups")
+        groups = sorted({str(g).strip() for g in raw_groups if isinstance(g, str) and g.strip()}) if isinstance(raw_groups, list) else []
+        return {
+            "title": str(args.get("title") or "").strip()[:240],
+            "body": str(args.get("body") or "").strip(),
+            "source": str(args.get("source") or "conclave").strip()[:120] or "conclave",
+            **({"label_groups": groups} if groups else {}),
+        }
     from .platform_making import MAKERS, canonical
 
     if tool in MAKERS:

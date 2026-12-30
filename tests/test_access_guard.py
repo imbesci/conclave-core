@@ -51,6 +51,8 @@ CENTRAL_ROLE_HELPERS = frozenset(
         ("viewer_access", "viewer_may_read_approval"),
         ("viewer_access", "approval_still_authorized_to_send"),
         ("approval_engine", "can_decide_approval_stage"),
+        ("approval_engine", "stage_key"),
+        ("approval_engine", "stage_spec"),
         ("features", "can_decide_feature_stage"),
         ("calculator_library", "can_decide_promotion_stage"),
         ("memory_engine", "can_decide_memory_change_stage"),
@@ -348,6 +350,7 @@ EXEMPT_ROUTES: dict[tuple[str, str], str] = {
     ("POST", "/v1/sandbox-scopes/check"): "sandbox runtime scope verification",
     ("GET", "/v1/scenarios/templates"): "static built-in scenario templates (gated in edge by _require_active_user)",
     ("GET", "/v1/spaces/{space_id}/epochs/{epoch}"): "internal epoch metadata lookup (expires wall-crossings)",
+    ("GET", "/v1/spaces/{space_id}/channel-bindings/{binding_id}"): "internal service-auth channel binding verification for outbound Teams relay",
     ("POST", "/v1/tasks/check-tool-approval"): "agent runtime tool-approval gate",
     ("POST", "/v1/tasks/{task_id}/artifacts"): "agent task artifact creation",
     ("POST", "/v1/tasks/{task_id}/reopen"): "agents-worker-only: a lead gives a subagent that is done more to do",
@@ -692,7 +695,7 @@ def test_agent_tools_manifest_pinned_hash_and_routes():
 
     manifest_path = SESSION_SVC_DIR / "agent_tools_manifest.json"
     raw = manifest_path.read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == "40ed40d0a30acc618986a3776a24b816bf71ff4d148fa91b27d210f485033ccd"
+    assert hashlib.sha256(raw).hexdigest() == "90a369d6801da1f44960d8a629b4ac4efcc4cfb785dc10f97c4ba8bb9e449be9"
     tools = json.loads(raw.decode("utf-8"))
     assert len(tools) == 95
     assert any(t["name"] == "events.emit" and t["path"] == "/v1/bus-events/emit" for t in tools)

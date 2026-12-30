@@ -16,8 +16,9 @@ from typing import Any, Literal
 
 import httpx
 from conclave_db import Database
-from conclave_labels import label_set_readable
-from conclave_policy import authorize_join, barrier_conflicts, groups_of, meets_admission, viewer_permitted
+from conclave_db.service_auth import outbound_headers
+from conclave_labels import Label, label_set_readable
+from conclave_policy import authorize_join, barrier_conflicts, groups_of, intern_label, meets_admission, viewer_permitted
 from conclave_service import new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -27,6 +28,7 @@ from . import scenario_model as sm
 from . import scenario_xlsx as sx
 from .approval_engine import evaluate_approval_policies, person_first
 from .artifacts_api import _scan_inline_dlp
+from .audit import _sanitize_audit_record
 from .brief import MAX_LINES, brief_lines
 from .comments_api import comment_labels, for_agent as comment_for_agent, load_comments
 from .compliance import expire_wall_crossings, has_active_wall_crossing
@@ -37,10 +39,11 @@ from .config_common import (
     latest_platform_config,
 )
 from .content_guard import classify_text_to_label_ids, extract_text_values
-from .diffs import _build_hunks, _chunk_lines, _text_lines
+from .diffs import _build_hunks, _chunk_lines, _load_visible_run, _text_lines
+from .epochs import epoch_info
 from .features import FEATURE_CATALOG, ensure_feature_catalog, get_feature_settings
 from .grid_questions import STARTER_SETS, Question
-from .grid_read import MAX_COLUMNS, MAX_ROWS, Reader, can_read, columns_of, progress, read_rows
+from .grid_read import MAX_COLUMNS, MAX_ROWS, VISIBLE_ROWS, Reader, can_read, columns_of, progress, read_rows
 from .helpers import (
     _context_label_set,
     _principal,
@@ -87,8 +90,7 @@ def _edge_url() -> str:
 
 
 def _edge_headers() -> dict[str, str]:
-    tok = os.environ.get("CONCLAVE_SERVICE_TOKEN", "dev-service-token")
-    return {"Authorization": f"Bearer {tok}", "X-Conclave-Service": "conclave-core"}
+    return outbound_headers("conclave-core")
 
 
 def _call_edge(method: str, path: str, *, payload: dict[str, Any] | None = None, timeout: float = 30.0) -> dict | None:
@@ -117,6 +119,9 @@ def _require_task_tool(conn, task_id: str, tool: str) -> tuple[dict, dict, int, 
     blocked = check_tool_policy_allowed(conn, task, space, tool)
     if blocked is not None:
         raise HTTPException(403, blocked)
+    from .tool_approvals import require_promoted_tool_approval
+
+    require_promoted_tool_approval(conn, task, tool)
     return task, space, min_epoch, permitted
 
 
@@ -283,7 +288,7 @@ def _allowed_share_roots() -> list[Path]:
 def _safe_folder_path(base_path: str, rel: str) -> Path:
     root = Path(base_path).resolve()
     roots = _allowed_share_roots()
-    if roots and not any(root == r or r in root.parents for r in roots):
+    if not roots or not any(root == r or r in root.parents for r in roots):
         raise HTTPException(403, "network folder is outside configured CONCLAVE_FILE_SHARE_ROOTS")
     if "\x00" in rel or ".." in Path(rel).parts:
         raise HTTPException(400, "invalid folder path")
@@ -403,6 +408,21 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             task, acting = acting_for_task(conn, task_id, "conclave.read_item")
             kind = body.kind
+            # L1: Enforce the same kind kill-switches as find_work (`acting.kinds`).
+            _kind_to_gate = {
+                "message": "message",
+                "answer": "answer",
+                "note": "note",
+                "memory": "note",
+                "file": "file",
+                "artifact": "file",
+                "scenario": "scenario",
+                "calculator": "scenario",
+                "diagram": "diagram",
+                "grid": "grid",
+            }
+            if _kind_to_gate.get(kind) not in acting.kinds:
+                raise HTTPException(403, f"reading {kind} items is disabled for this run")
             item_id = body.item_id.strip()
             if kind in ("message", "answer"):
                 msg = conn.execute(
@@ -534,7 +554,14 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             reader = Reader(room.since, sorted(acting.reach.labels), ceiling=1_000_000_000)
             cols = columns_of(conn, grid["grid_id"], reader)
             rows = read_rows(conn, grid["grid_id"], reader, limit=40)
-            labels = sorted({*grid["label_ids"], *(lid for c in cols for lid in c["label_ids"])})
+            # H4: Include every visible row's and source artifact's labels (matching grid_tools.py:127-137).
+            label_set: set[int] = {*grid["label_ids"], *(lid for c in cols for lid in c["label_ids"])}
+            for r_lbl in conn.execute(
+                f"select r.label_ids || a.label_ids as label_ids {VISIBLE_ROWS}",
+                reader.args(grid["grid_id"]),
+            ).fetchall():
+                label_set |= set(r_lbl["label_ids"] or [])
+            labels = sorted(label_set)
             items = [
                 {
                     "file": r["name"],
@@ -1299,9 +1326,10 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
     @router.get("/v1/tasks/{task_id}/playbooks")
     def list_playbooks_for_task(task_id: str, _=AgentsOrCoreCaller) -> dict:
         with db.tx() as conn:
-            task, space, _min_ep, _permitted = _require_task_tool(conn, task_id, "playbooks.list")
-            who = check_person(conn, task, space, "playbooks.list")
-            alone = is_alone(conn, space)
+            task, acting = acting_for_task(conn, task_id, "playbooks.list")
+            space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
+            who = acting.reach
+            alone = acting.alone
             rows = conn.execute("select * from playbook order by name limit 100").fetchall()
             items = []
             for pb in rows:
@@ -1309,11 +1337,23 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                     continue
                 if not can_view_playbook(conn, pb, who.principal_id):
                     continue
-                runs = conn.execute(
+                cand_runs = conn.execute(
                     """select run_id, trigger_kind, status, started_at, completed_at
-                       from playbook_run where playbook_id = %s order by started_at desc limit 5""",
+                       from playbook_run where playbook_id = %s order by started_at desc limit 20""",
                     (pb["playbook_id"],),
                 ).fetchall()
+                # C3: Filter recent_runs through _load_visible_run + acting.reach so non-members never see private run IDs.
+                runs = []
+                for cr in cand_runs:
+                    try:
+                        vis = _load_visible_run(conn, cr["run_id"], who.principal_id, who.labels)
+                    except HTTPException:
+                        continue
+                    if vis["space_id"] not in acting.reach.rooms:
+                        continue
+                    runs.append(cr)
+                    if len(runs) >= 5:
+                        break
                 items.append(
                     {
                         "playbook_id": pb["playbook_id"],
@@ -1332,47 +1372,52 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
     @router.post("/v1/tasks/{task_id}/playbooks/{playbook_id}/diff")
     def diff_playbook_for_task(task_id: str, playbook_id: str, body: PlaybookDiffIn, _=AgentsOrCoreCaller) -> dict:
         with db.tx() as conn:
-            task, space, _min_ep, permitted = _require_task_tool(conn, task_id, "playbooks.diff")
-            who = check_person(conn, task, space, "playbooks.diff")
+            task, acting = acting_for_task(conn, task_id, "playbooks.diff")
+            space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
+            who = acting.reach
             pb = conn.execute("select * from playbook where playbook_id = %s", (playbook_id,)).fetchone()
             if not pb or not can_view_playbook(conn, pb, who.principal_id):
                 raise HTTPException(404, "unknown playbook")
-            if not is_alone(conn, space) and pb.get("space_id") and pb["space_id"] != space["space_id"]:
+            if not acting.alone and pb.get("space_id") and pb["space_id"] != space["space_id"]:
                 raise HTTPException(403, NOT_PRIVATE)
             if body.left_run_id and body.right_run_id:
-                runs = conn.execute(
-                    "select * from playbook_run where playbook_id = %s and run_id = any(%s)",
-                    (playbook_id, [body.left_run_id, body.right_run_id]),
-                ).fetchall()
-                by_id = {r["run_id"]: r for r in runs}
-                left, right = by_id.get(body.left_run_id), by_id.get(body.right_run_id)
+                # C3: Authorize both runs with _load_visible_run (membership, joined_epoch, message labels) + acting.reach.
+                left = _load_visible_run(conn, body.left_run_id, who.principal_id, who.labels)
+                right = _load_visible_run(conn, body.right_run_id, who.principal_id, who.labels)
+                if left["playbook_id"] != playbook_id or right["playbook_id"] != playbook_id:
+                    raise HTTPException(404, "playbook run not found")
+                if left["space_id"] not in acting.reach.rooms or right["space_id"] not in acting.reach.rooms:
+                    raise HTTPException(404, "playbook run not found")
             else:
-                recent = conn.execute(
-                    """select * from playbook_run
-                       where playbook_id = %s and status = 'completed'
-                       order by started_at desc limit 2""",
+                # C3: Status column allows running/done/failed/cancelled (not 'completed'), and every candidate must pass _load_visible_run.
+                cand = conn.execute(
+                    """select run_id from playbook_run
+                       where playbook_id = %s and status = 'done'
+                       order by started_at desc limit 20""",
                     (playbook_id,),
                 ).fetchall()
-                if len(recent) < 2:
-                    raise HTTPException(404, "playbook needs at least two completed runs to diff")
-                right, left = recent[0], recent[1]
-            if not left or not right:
-                raise HTTPException(404, "playbook run not found")
-            msg_rows = conn.execute(
-                """select task_id, body, label_ids from message
-                   where task_id = any(%s) and kind = 'agent' order by created_at desc""",
-                ([left["task_id"], right["task_id"]],),
-            ).fetchall()
-            by_task = {}
-            for m in msg_rows:
-                by_task.setdefault(m["task_id"], m)
-            lm, rm = by_task.get(left["task_id"]), by_task.get(right["task_id"])
-            if not lm or not rm:
+                visible: list[dict] = []
+                for row in cand:
+                    try:
+                        vis = _load_visible_run(conn, row["run_id"], who.principal_id, who.labels)
+                    except HTTPException:
+                        continue
+                    if vis["space_id"] not in acting.reach.rooms:
+                        continue
+                    visible.append(vis)
+                    if len(visible) >= 2:
+                        break
+                if len(visible) < 2:
+                    raise HTTPException(404, "playbook needs at least two visible completed runs to diff")
+                right, left = visible[0], visible[1]
+            l_body = left.get("message_body")
+            r_body = right.get("message_body")
+            if not isinstance(l_body, dict) or not isinstance(r_body, dict):
                 raise HTTPException(404, "playbook run outputs unavailable")
-            eff_labels = sorted(set(lm["label_ids"] or []) | set(rm["label_ids"] or []))
-            if not label_set_readable(eff_labels, permitted & who.labels):
+            eff_labels = sorted(set(left.get("message_label_ids") or []) | set(right.get("message_label_ids") or []))
+            if not label_set_readable(eff_labels, acting.reach.labels):
                 raise HTTPException(404, "playbook runs outside permitted scope")
-            l_text, r_text = text_with_notes(lm["body"]), text_with_notes(rm["body"])
+            l_text, r_text = text_with_notes(l_body), text_with_notes(r_body)
             metric_diff = compute_run_diff(extract_metrics(l_text), extract_metrics(r_text))
             ll, lt = _text_lines(l_text)
             rl, rt = _text_lines(r_text)
@@ -1381,7 +1426,7 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 conn,
                 task,
                 "playbooks",
-                [(f"{playbook_id}:{left['run_id']}:{right['run_id']}", eff_labels, {"kind": "passage", "title": pb["name"]})],
+                [(f"{playbook_id}:{left['run_id']}:{right['run_id']}", eff_labels, {"kind": "passage", "title": pb["name"], "untrusted": True})],
             )
             return {
                 "playbook_id": playbook_id,
@@ -1604,10 +1649,13 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 raise HTTPException(409, "this answer's sources aren't in this room, so it can't be checked here")
             check_message(conn, msg, src_task, requested_by=task["requested_by"], again=True)
             state = answer_state(conn, space, msg, task["requested_by"], permitted, full=True)
+            labels = sorted(set(msg["label_ids"] or []))
+            # H4: Always record read taint before returning answer verification state.
+            log_reads(conn, task, "verification", [(body.message_id, labels, {"kind": "passage", "title": "Verification check"})])
         from .jobs import wake_job
 
         wake_job("verify-run")
-        return {"message_id": body.message_id, **state}
+        return {"message_id": body.message_id, **state, "label_ids": labels}
 
     @router.post("/v1/tasks/{task_id}/verification/check-workbook")
     def check_workbook_for_task(task_id: str, body: WorkbookCheckToolIn, _=AgentsOrCoreCaller) -> dict:
@@ -1622,9 +1670,10 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             if not art:
                 raise HTTPException(404, "workbook artifact not found in this room")
             chk = current_check(conn, "workbook", body.artifact_id)
-            labels = sorted(set(art["label_ids"] or []))
+            labels = sorted({*(art["label_ids"] or []), *((chk["label_ids"] or []) if (chk and label_set_readable(chk["label_ids"], permitted)) else [])})
+            # H4: Always record the workbook artifact read (cached AND uncached paths).
+            log_reads(conn, task, "verification", [(body.artifact_id, labels, {"kind": "artifact", "title": art["name"]})])
             if chk and label_set_readable(chk["label_ids"], permitted):
-                log_reads(conn, task, "verification", [(body.artifact_id, labels, {"kind": "artifact", "title": art["name"]})])
                 findings = chk["findings"] if isinstance(chk["findings"], dict) else {}
                 return {"artifact_id": body.artifact_id, "name": art["name"], "status": "done", **findings, "label_ids": labels}
         edge_res = _call_edge(
@@ -1668,6 +1717,9 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 sha = str(row.get("content_sha256") or "")
             approvals = approvals_of(conn, body.subject_kind, body.subject_id, sha, task["requested_by"], permitted, space=space)
             why = why_not_approve(conn, body.subject_kind, row, task["requested_by"], space=space, mine=permitted)
+            labels = sorted(set(row.get("label_ids") or []))
+            # H4: Always record read taint before returning signoff status.
+            log_reads(conn, task, "signoff", [(f"{body.subject_kind}:{body.subject_id}", labels, {"kind": "passage", "title": "Signoff status"})])
             return {
                 "subject_kind": body.subject_kind,
                 "subject_id": body.subject_id,
@@ -1675,6 +1727,7 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 "approval_count": len(approvals),
                 "requester_can_approve": why is None,
                 "why_not": why,
+                "label_ids": labels,
             }
 
     # ================================================================ External File Sources (Read-Only)
@@ -1700,7 +1753,7 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
     @router.post("/v1/tasks/{task_id}/file-sources/{source_id}/browse")
     def browse_file_source_for_task(task_id: str, source_id: str, body: FileSourceBrowseIn, _=AgentsOrCoreCaller) -> dict:
         with db.tx() as conn:
-            task, space, _min_ep, _permitted = _require_task_tool(conn, task_id, "file_sources.browse")
+            task, space, _min_ep, permitted = _require_task_tool(conn, task_id, "file_sources.browse")
             who = check_person(conn, task, space, "file_sources.browse")
             src = conn.execute("select * from file_source where source_id = %s and enabled", (source_id,)).fetchone()
             if not src or (src["allowed_groups"] and not set(src["allowed_groups"]) & set(groups_of(conn, who.principal_id))):
@@ -1710,18 +1763,35 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                     403,
                     "Browsing a personal Microsoft 365 file source is restricted to private personal sessions.",
                 )
+            # M7: Label restricted folder sources with their allowed_groups and refuse if this room cannot read them.
+            src_labels: list[int] = []
+            if src["allowed_groups"]:
+                src_lid = intern_label(conn, Label.of(any_of=list(src["allowed_groups"])))
+                ep_now = epoch_info(conn, space["space_id"], int(space["current_epoch"]))
+                live_permitted = set(ep_now["permitted_label_ids"]) if ep_now else permitted
+                if not label_set_readable([src_lid], live_permitted):
+                    raise HTTPException(
+                        403,
+                        "This file source carries group restrictions that not everyone in this room may see.",
+                    )
+                src_labels = [src_lid]
             src_kind = src["kind"]
             src_settings = src["settings"] or {}
-            log_reads(conn, task, "file_sources", [(f"{source_id}:{body.at}", [], {"kind": "passage", "title": src["name"], "untrusted": True})])
+            log_reads(
+                conn,
+                task,
+                "file_sources",
+                [(f"{source_id}:{body.at}", src_labels, {"kind": "passage", "title": src["name"], "untrusted": True})],
+            )
         edge_res = _call_edge(
             "POST",
             f"/internal/agent-ops/file-sources/{source_id}/browse",
             payload={"viewer": who.principal_id, "at": body.at, "q": body.query, "more": body.more},
         )
         if edge_res:
-            return {"source_id": source_id, "name": src["name"], **edge_res}
+            return {"source_id": source_id, "name": src["name"], **edge_res, "label_ids": src_labels}
         if src_kind == "folder":
-            return {"source_id": source_id, "name": src["name"], **_browse_local_folder(str(src_settings.get("path") or ""), body.at, body.query)}
+            return {"source_id": source_id, "name": src["name"], **_browse_local_folder(str(src_settings.get("path") or ""), body.at, body.query), "label_ids": src_labels}
         raise HTTPException(502, "Microsoft 365 file browsing requires edge-api (CONCLAVE_EDGE_URL) to be configured.")
 
     # ================================================================ Daily Digest (Read-Only in Chat)
@@ -1932,24 +2002,73 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                     (body.task_id, body.task_id, body.decision, body.decision, body.limit),
                 ).fetchall()
                 return {"kind": "token_mints", "items": rows, "count": len(rows)}
+            division_spaces = {
+                r["space_id"]
+                for r in conn.execute("select space_id from space where kind = 'division'").fetchall()
+            }
+            released_msgs = {
+                r["mid"]
+                for r in conn.execute(
+                    """select source_message_id as mid from release_request where source_message_id is not null
+                       union select released_message_id as mid from release_request where released_message_id is not null"""
+                ).fetchall()
+            }
             if body.kind == "entitlements":
                 rows = conn.execute(
-                    """select seq, record_id, op, record, recorded_at
+                    """select seq, stream, record_id, op, record, recorded_at
                        from audit_event where stream in ('principal', 'principal_group', 'principal_role', 'wall_crossing')
                          and (%s::text is null or record_id = %s)
                        order by seq desc limit %s""",
                     (body.record_id, body.record_id, body.limit),
                 ).fetchall()
-                return {"kind": "entitlements", "items": rows, "count": len(rows)}
-            rows = conn.execute(
-                """select seq, stream, record_id, op, record, recorded_at
-                   from audit_event
-                   where (%s::text is null or stream = %s)
-                     and (%s::text is null or record_id = %s)
-                   order by seq desc limit %s""",
-                (body.stream, body.stream, body.record_id, body.record_id, body.limit),
-            ).fetchall()
-            # Redact private-room content fields from audit records just like audit.py does.
+            else:
+                rows = conn.execute(
+                    """select seq, stream, record_id, op, record, recorded_at
+                       from audit_event
+                       where (%s::text is null or stream = %s)
+                         and (%s::text is null or record_id = %s)
+                       order by seq desc limit %s""",
+                    (body.stream, body.stream, body.record_id, body.record_id, body.limit),
+                ).fetchall()
+            # C4: Use the exact fail-closed allow-list sanitizer from audit.py (zero private-room god-mode).
+            check_ids = sorted({
+                str(r["record"].get("check_id"))
+                for r in rows
+                if r["stream"] in ("content_claim", "claim_acceptance")
+                and isinstance(r["record"], dict)
+                and r["record"].get("check_id")
+            })
+            division_check_ids = (
+                {
+                    r["check_id"]
+                    for r in conn.execute(
+                        """select cc.check_id from content_check cc join space s using (space_id)
+                           where cc.check_id = any(%s) and s.kind = 'division'""",
+                        (check_ids,),
+                    ).fetchall()
+                }
+                if check_ids
+                else set()
+            )
+            task_ids = sorted({
+                str(r["record"].get("task_id"))
+                for r in rows
+                if r["stream"] in ("approval", "read_log")
+                and isinstance(r["record"], dict)
+                and r["record"].get("task_id")
+            })
+            division_task_ids = (
+                {
+                    r["task_id"]
+                    for r in conn.execute(
+                        """select t.task_id from task t join space s using (space_id)
+                           where t.task_id = any(%s) and s.kind = 'division'""",
+                        (task_ids,),
+                    ).fetchall()
+                }
+                if task_ids
+                else set()
+            )
             items = [
                 {
                     "seq": r["seq"],
@@ -1957,21 +2076,70 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                     "record_id": r["record_id"],
                     "op": r["op"],
                     "recorded_at": r["recorded_at"],
-                    "record": {k: v for k, v in (r["record"] or {}).items() if k not in ("body", "prompt", "text", "inline_content")},
+                    "record": _sanitize_audit_record(
+                        r["stream"],
+                        r["record"],
+                        division_spaces=division_spaces,
+                        division_check_ids=division_check_ids,
+                        division_task_ids=division_task_ids,
+                        released_msg_ids=released_msgs,
+                    ),
                 }
                 for r in rows
             ]
-            return {"kind": "events", "items": items, "count": len(items)}
+            return {"kind": body.kind, "items": items, "count": len(items)}
 
     @router.post("/v1/tasks/{task_id}/compliance/lineage")
     def compliance_lineage_for_task(task_id: str, body: ComplianceLineageIn, _=AgentsOrCoreCaller) -> dict:
         with db.tx() as conn:
-            _task, _space, _actor = _require_operator_task(conn, task_id, "compliance.lineage", "audit.view")
+            from .viewer_access import compliance_may_see_space_item, require_active_principal, thread_root_visible
+
+            _task, _space, actor = _require_operator_task(conn, task_id, "compliance.lineage", "audit.view")
+            person = require_active_principal(conn, actor)
+            expire_wall_crossings(conn, principal_id=actor)
+            mine = set(viewer_permitted(conn, actor))
             if body.task_id:
+                t = conn.execute("select * from task where task_id = %s", (body.task_id,)).fetchone()
+                if not t:
+                    raise HTTPException(404, "not found")
+                sp = conn.execute("select * from space where space_id = %s", (t["space_id"],)).fetchone()
+                if not sp:
+                    raise HTTPException(404, "not found")
+                # C4: Enforce identical zero-god-mode authorization as /v1/lineage!
+                allow_comp = compliance_may_see_space_item(
+                    conn, sp, actor, person=person, task_id=t["root_task_id"]
+                )
+                if not allow_comp:
+                    mem = conn.execute(
+                        "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+                        (sp["space_id"], actor),
+                    ).fetchone()
+                    min_ep = int(mem["joined_epoch"]) if (mem and sp["kind"] == "private") else 0
+                    t_labels = [
+                        r["label_id"]
+                        for r in conn.execute(
+                            "select distinct label_id from read_log where root_task_id = %s", (t["root_task_id"],)
+                        ).fetchall()
+                    ]
+                    if (
+                        not mem
+                        or int(t["epoch"]) < min_ep
+                        or not label_set_readable(t_labels, mine)
+                        or not thread_root_visible(conn, sp, min_ep, mine, t.get("thread_root_id"))
+                    ):
+                        raise HTTPException(404, "not found")
+                else:
+                    conn.execute(
+                        "insert into audit_event (stream, record_id, op, record) values ('lineage_access', %s, 'read', %s)",
+                        (
+                            body.task_id,
+                            json.dumps({"viewer": actor, "task_id": body.task_id, "via": "compliance.lineage"}),
+                        ),
+                    )
                 reads = conn.execute(
                     """select distinct server, object_ref, label_id
                        from read_log where root_task_id = %s or task_id = %s limit %s""",
-                    (body.task_id, body.task_id, body.limit),
+                    (t["root_task_id"], body.task_id, body.limit),
                 ).fetchall()
                 artifacts = conn.execute(
                     """select artifact_id, space_id, kind, name, created_at
@@ -1985,15 +2153,40 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 ).fetchall()
                 return {"task_id": body.task_id, "reads": reads, "artifacts": artifacts, "approvals": approvals}
             if body.source_ref:
-                rows = conn.execute(
+                clean_ref = body.source_ref.strip()
+                if len(clean_ref) < 2:
+                    raise HTTPException(422, "source_ref must be at least 2 characters")
+                # C4: Escape ILIKE wildcards and filter strictly to spaces compliance is authorized to inspect.
+                escaped = clean_ref.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                conn.execute(
+                    "insert into audit_event (stream, record_id, op, record) values ('lineage_access', %s, 'read', %s)",
+                    (
+                        clean_ref[:160],
+                        json.dumps({"viewer": actor, "source_ref": clean_ref, "via": "compliance.lineage"}),
+                    ),
+                )
+                cand_rows = conn.execute(
                     """select distinct rl.root_task_id, rl.server, rl.object_ref, t.space_id, t.requested_by,
                               t.agent_role, t.status, t.created_at
                        from read_log rl join task t on t.task_id = rl.root_task_id
-                       where rl.object_ref = %s or rl.object_ref ilike %s
+                       where rl.object_ref = %s or rl.object_ref ilike %s escape '\\'
                        order by t.created_at desc limit %s""",
-                    (body.source_ref, f"%{body.source_ref}%", body.limit),
+                    (clean_ref, f"%{escaped}%", body.limit * 4),
                 ).fetchall()
-                return {"source_ref": body.source_ref, "downstream_tasks": rows, "count": len(rows)}
+                space_cache: dict[str, dict | None] = {}
+                visible_rows = []
+                for r in cand_rows:
+                    sid = r["space_id"]
+                    if sid not in space_cache:
+                        space_cache[sid] = conn.execute("select * from space where space_id = %s", (sid,)).fetchone()
+                    sp = space_cache[sid]
+                    if not sp:
+                        continue
+                    if compliance_may_see_space_item(conn, sp, actor, person=person, task_id=r["root_task_id"]):
+                        visible_rows.append(r)
+                        if len(visible_rows) >= body.limit:
+                            break
+                return {"source_ref": clean_ref, "downstream_tasks": visible_rows, "count": len(visible_rows)}
             raise HTTPException(422, "provide either source_ref or task_id")
 
     return router

@@ -67,7 +67,7 @@ from .spaces_api import build_spaces_router
 from .spend import build_spend_router
 from .supervised import build_supervised_router
 from .tasks_api import _create_task_in_tx, _post_task_message_in_tx, build_tasks_router
-from .tool_approvals import build_tool_approvals_router
+from .tool_approvals import CURRENT_APPROVAL_ID, CURRENT_CALL_ID, build_tool_approvals_router
 from .tool_catalog import build_tool_catalog_router
 from .uploads import build_uploads_router
 from .verification_api import build_verification_router
@@ -93,6 +93,17 @@ async def _lifespan(_app):
 # Initialize app & OTel instrumentation BEFORE opening the DB pool so connection #1 is also instrumented.
 app = create_app("session-svc", ready=lambda: db.check(), lifespan=_lifespan)
 db = Database()
+
+
+@app.middleware("http")
+async def _capture_approval_context(request, call_next):
+    tok_a = CURRENT_APPROVAL_ID.set((request.headers.get("x-conclave-approval-id") or "").strip())
+    tok_c = CURRENT_CALL_ID.set((request.headers.get("x-conclave-call-id") or "").strip())
+    try:
+        return await call_next(request)
+    finally:
+        CURRENT_APPROVAL_ID.reset(tok_a)
+        CURRENT_CALL_ID.reset(tok_c)
 
 app.include_router(build_principals_router(db))
 app.include_router(build_preferences_router(db))

@@ -742,10 +742,18 @@ def propose(conn, task: dict, tool: str, args: dict, call_id: str) -> dict:
         (task["task_id"], tool, call_digest(args, call_id)),
     ).fetchone()
     plan = before["summary"].get("plan") if before else None
-    return maker.card(conn, ask, maker.find(conn, ask) if plan is None else plan).summary()
+    summary = maker.card(conn, ask, maker.find(conn, ask) if plan is None else plan).summary()
+    # M6: Every maker automatically inherits source rooms read by this task so source-room approval rules apply.
+    summary["content_rooms"] = sorted({*(summary.get("content_rooms") or []), *rooms_behind(conn, runs=[ask.task["root_task_id"]])})
+    return summary
 
 
-def carry_out(conn, task_id: str, tool: str, args: dict, call_id: str) -> dict:
+def preflight_carry_out(conn, task_id: str, tool: str, args: dict, call_id: str) -> tuple[dict | None, Ask | None, dict | None, dict | None]:
+    """Validate authorization, approvals, policies, and plan inside a transaction without mutating state yet.
+
+    Returns ``(cached_reply, None, None, None)`` if this ``(task_id, call_id, tool)`` already executed,
+    or ``(None, ask, plan, approved_row)`` when ready to execute.
+    """
     ensure_actions_registered()
     task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
     if not task:
@@ -755,7 +763,7 @@ def carry_out(conn, task_id: str, tool: str, args: dict, call_id: str) -> dict:
         "select object_kind, object_id from agent_made where task_id = %s and call_id = %s and tool = %s", (task_id, call_id, tool)
     ).fetchone()
     if made:
-        return _reply(conn, task, made["object_kind"], made["object_id"])
+        return _reply(conn, task, made["object_kind"], made["object_id"]), None, None, None
     needs_confirm = requires_default_approval(conn, tool)
     asked = conn.execute(
         "select approval_id, approver, summary, status, stages from approval where task_id = %s and tool = %s and args_digest = %s",
@@ -779,7 +787,48 @@ def carry_out(conn, task_id: str, tool: str, args: dict, call_id: str) -> dict:
     person = ask.who.principal_id
     if (needs_confirm or asked) and (not ok or ok["approver"] != person):
         raise HTTPException(403, "this hasn't been confirmed")
-    MAKERS[tool].card(conn, ask, plan)
+    proposal = MAKERS[tool].card(conn, ask, plan)
+    # H2 + M6: Re-evaluate declarative approval policies (Compliance/Division/Platform) across the current, target,
+    # and source rooms right before execution so direct calls or mid-flight policy activations can never bypass
+    # monotonic rules even when a tool is unpromoted to mode='none'.
+    from .approval_engine import _both_rules, evaluate_approval_policies, stage_key
+
+    summary = proposal.summary()
+    content_rooms = sorted({*(summary.get("content_rooms") or []), *rooms_behind(conn, runs=[ask.task["root_task_id"]])})
+    about = sorted({*ask.labels, *proposal.labels})
+    untrusted = task_has_untrusted_reads(conn, ask.task["root_task_id"])
+    ev = evaluate_approval_policies(
+        conn, space=ask.space, tool=tool, label_ids=about, untrusted_data_read=untrusted, args=args
+    )
+    for room_id in content_rooms:
+        if room_id == ask.space["space_id"]:
+            continue
+        room_row = conn.execute("select * from space where space_id = %s", (room_id,)).fetchone()
+        if room_row:
+            there = evaluate_approval_policies(
+                conn, space=room_row, tool=tool, label_ids=about, untrusted_data_read=untrusted, args=args
+            )
+            ev = _both_rules(ev, there)
+    if ev["required"]:
+        if not ok:
+            raise HTTPException(403, "this action requires policy approval before running")
+        approved_keys = {
+            stage_key(s)
+            for s in (ok.get("stages") or [])
+            if s.get("status") == "approved" and s.get("decided_by")
+        }
+        for req_stage in ev["stages"]:
+            if stage_key(req_stage) not in approved_keys:
+                raise HTTPException(403, "this action requires additional policy approval stages")
+    return None, ask, plan, ok
+
+
+def carry_out(conn, task_id: str, tool: str, args: dict, call_id: str) -> dict:
+    cached, ask, plan, ok = preflight_carry_out(conn, task_id, tool, args, call_id)
+    if cached is not None:
+        return cached
+    assert ask is not None and plan is not None
+    person = ask.who.principal_id
     conn.execute("select set_config('conclave.actor', %s, true)", (f"{person} (through an agent)",))
     made_out = MAKERS[tool].make(conn, ask, plan)
     if len(made_out) == 3:
@@ -790,9 +839,9 @@ def carry_out(conn, task_id: str, tool: str, args: dict, call_id: str) -> dict:
     conn.execute(
         """insert into agent_made (made_id, tool, made_for, task_id, root_task_id, call_id, approval_id, object_kind, object_id)
            values (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-        (new_id("mad"), tool, person, task_id, task["root_task_id"], call_id, ok["approval_id"] if ok else "", kind, object_id),
+        (new_id("mad"), tool, person, task_id, ask.task["root_task_id"], call_id, ok["approval_id"] if ok else "", kind, object_id),
     )
-    return _reply(conn, task, kind, object_id, extra=extra)
+    return _reply(conn, ask.task, kind, object_id, extra=extra)
 
 
 # What the agent should know about it.
@@ -825,7 +874,8 @@ def _reply(conn, task: dict, kind: str, object_id: str, *, extra: dict[str, Any]
         asked_in = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
         working = _NOW.get(kind, "")
         if row["space_id"] != task["space_id"] and not is_alone(conn, asked_in):
-            return {**out, **(extra or {}), "note": (
+            # M5: Never merge `extra` (which may include a private room's name or members) when others read along.
+            return {**out, "note": (
                 f"Done. {working}Others read this room: say only that it is ready, with the link as [your {called}](link), and "
                 "name neither the other room nor what it is about."
             )}  # fmt: skip

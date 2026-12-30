@@ -631,13 +631,16 @@ def ensure_approval_satisfies_stages(
         return row
     cur_stages: list[dict[str, Any]] = list(row.get("stages") or [])
     if not cur_stages:
+        # M4: Never fabricate a human requester approval from an auto_approved_unpromoted row when rules tighten.
+        was_auto = bool((row.get("summary") or {}).get("auto_approved_unpromoted"))
+        human_approved = row["status"] == "approved" and not was_auto
         cur_stages = [
             {
                 "stage": 1,
                 "role": "requester",
-                "status": "approved" if row["status"] == "approved" else "pending",
-                "decided_by": row["approver"] if row["status"] == "approved" else None,
-                "decided_at": row["decided_at"].isoformat() if row.get("decided_at") else None,
+                "status": "approved" if human_approved else "pending",
+                "decided_by": row["approver"] if human_approved else None,
+                "decided_at": row["decided_at"].isoformat() if (human_approved and row.get("decided_at")) else None,
             }
         ]
 
@@ -1246,8 +1249,9 @@ def build_approval_policy_router(db: Database) -> APIRouter:
             if proposal and proposal["elsewhere"] and any(s["role"] in IN_ROOM for s in ev["stages"]):
                 return {"status": "declined", "reason": RULE_ASKS_HERE}
             if requester.get("is_service"):
+                tool_needs = requires_default_approval(conn, body.tool)
                 if not wf:
-                    if not ev["required"]:
+                    if not ev["required"] and not tool_needs:
                         return {"status": "ok", "matched_policies": []}
                     return {
                         "status": "blocked",
@@ -1255,7 +1259,9 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                     }
                 # Division/service workflow: Tier 1 (auto_internal) is permitted ONLY when the workflow is
                 # explicitly auto_internal, the task has NOT read untrusted data, the target is a clean internal
-                # broker_jwt connector (never actions.*), and no explicit approval_policy or compliance egress rule matched.
+                # broker_jwt connector (never actions.*), the tool does not require default/promoted approval
+                # (e.g. crm.create_note, docs.publish, or a promoted read tool), and no explicit approval_policy
+                # or compliance egress rule matched.
                 explicit_policy_matched = any(
                     p.get("policy_id") is not None or p.get("owner_tier") == "compliance"
                     for p in ev["matched_policies"]
@@ -1267,8 +1273,9 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                     and cc is not None
                     and cc.get("auth_type") == "broker_jwt"
                     and not explicit_policy_matched
+                    and not tool_needs
                 )
-                if not is_write_connector and not ev["required"]:
+                if not is_write_connector and not ev["required"] and not tool_needs:
                     return {"status": "ok", "matched_policies": []}
                 if is_write_connector and auto_internal_ok:
                     return {"status": "ok", "matched_policies": []}
