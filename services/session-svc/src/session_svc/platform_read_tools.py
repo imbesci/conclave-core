@@ -1921,7 +1921,7 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             firm = "*" in scopes
             start, end = _month(body.month)
             args = {"start": start, "end": end, "firm": firm, "divs": sorted(scopes)}
-            where = """t.parent_task_id is null
+            where = """t.parent_task_id is null and t.purpose <> 'widget'
                        and t.created_at >= %(start)s::timestamp at time zone 'utc'
                        and t.created_at < %(end)s::timestamp at time zone 'utc'
                        and (%(firm)s or s.division_id = any(%(divs)s))"""

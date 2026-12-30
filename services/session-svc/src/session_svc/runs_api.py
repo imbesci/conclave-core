@@ -41,7 +41,7 @@ left join division d on d.division_id = s.division_id
 left join space_member sm on sm.space_id = t.space_id and sm.principal_id = %s
 left join lateral (select m.body, m.label_ids from message m
                    where m.task_id = t.task_id and m.space_id = t.space_id and m.kind = 'task' order by m.created_at limit 1) q on true
-where t.status = 'running' and t.parent_task_id is null
+where t.status = 'running' and t.parent_task_id is null and t.purpose <> 'widget'
 order by t.created_at
 limit %s
 """

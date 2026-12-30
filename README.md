@@ -89,6 +89,13 @@ print(base64.urlsafe_b64encode(k).rstrip(b'=').decode())"
 
 Changing it later silently ends every browser's subscription; people have to switch push on again.
 
+## Widgets
+
+Each person has a board of widgets, their start page. `widgets_api.py` keeps the recipes and the last answers. A refresh is
+one task in the person's own workspace (`purpose = 'widget'`, scope `store1.query`, no model), so the broker, the read log
+and the audit trail see it like any other read, but it isn't listed as a run and starts no workflow. An answer is stored with
+its labels and shown only while its owner may read all of them. At most 40 widgets a person and 30 refreshes a minute.
+
 ## Required calculators
 
 An approved shared calculator can be the firm's required way to work out named figures, such as "Net IRR"

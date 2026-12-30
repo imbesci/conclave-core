@@ -120,7 +120,7 @@ def build_spend_router(db: Database) -> APIRouter:
                   select t.task_id, t.requested_by, t.usage, t.purpose, s.division_id, {_COST} as usd,
                          (t.created_at at time zone 'utc')::date as day
                   from task t join space s using (space_id)
-                  where t.parent_task_id is null and t.created_at >= %(start)s::timestamp at time zone 'utc'
+                  where t.parent_task_id is null and t.purpose <> 'widget' and t.created_at >= %(start)s::timestamp at time zone 'utc'
                     and t.created_at < %(end)s::timestamp at time zone 'utc'
                     and (%(firm)s or s.division_id = any(%(divs)s))
                 )"""

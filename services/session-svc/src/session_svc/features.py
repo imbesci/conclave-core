@@ -115,6 +115,12 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         tool_patterns=("pages.*",),
     ),
     FeatureSpec(
+        "board",
+        "workspaces",
+        "Board",
+        "A home page for each person, made of widgets that read the firm's data with that person's own access.",
+    ),
+    FeatureSpec(
         "digest",
         "workspaces",
         "Daily digest & morning brief",

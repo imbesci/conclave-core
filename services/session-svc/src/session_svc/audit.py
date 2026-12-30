@@ -519,6 +519,9 @@ _SAFE_FIELDS: dict[str, frozenset[str]] = {
     "shared_page": frozenset({
         "page_id", "space_id", "owner_id", "audience", "current_version", "archived_at", "created_at", "updated_at",
     }),
+    "widget": frozenset({
+        "widget_id", "owner_id", "size", "position", "refresh_minutes", "created_at", "updated_at",
+    }),
     "shared_page_share": frozenset({
         "share_id", "page_id", "version", "content_sha256", "targets", "requested_by", "current_stage", "reminder_hours",
         "ttl_hours", "reminded_at", "status", "decided_by", "decided_at", "ended_by", "created_at", "updated_at",

@@ -677,7 +677,7 @@ def build_spaces_router(db: Database) -> APIRouter:
                          s.created_at,
                          coalesce(msg_stats.last_msg_at, s.created_at),
                          coalesce((select max(t.created_at) from task t
-                                   where t.space_id = s.space_id
+                                   where t.space_id = s.space_id and t.purpose <> 'widget'
                                      and (s.kind <> 'private' or t.epoch >= m.joined_epoch)
                                      and (t.thread_root_id is null or exists (
                                        select 1 from message r

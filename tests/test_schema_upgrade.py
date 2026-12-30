@@ -77,7 +77,7 @@ def upgraded():
         before = conn.execute("select max(version) as v from platform_config").fetchone()["v"]
     _seed_bus(url)
     applied = apply_migrations(url)
-    assert [name[:4] for name in applied] == [f"{n:04d}" for n in range(51, 75)]
+    assert [name[:4] for name in applied] == [f"{n:04d}" for n in range(51, 76)]
     assert apply_migrations(url) == []
     with psycopg.connect(url, row_factory=dict_row) as conn:
         yield conn, before
@@ -320,7 +320,7 @@ def test_the_tables_are_gone_and_98_remain(upgraded):
                where table_schema = 'public' and table_type = 'BASE TABLE' and table_name <> 'schema_migration'"""
         ).fetchall()
     }
-    assert not tables & set(GONE) and set(NEW) <= tables and len(tables) == 111
+    assert not tables & set(GONE) and set(NEW) <= tables and len(tables) == 114
     barriers = conn.execute("select principal_id, barrier from principal_barrier order by principal_id, barrier").fetchall()
     assert barriers == [{"principal_id": "up_ann", "barrier": "private"}]
     views = [r["table_name"] for r in conn.execute("select table_name from information_schema.views where table_schema = 'public'").fetchall()]
@@ -633,7 +633,7 @@ def test_a_fresh_database_gets_the_same_tables(apps):
                    where table_schema = 'public' and table_type = 'BASE TABLE' and table_name <> 'schema_migration'"""
             ).fetchall()
         }
-        assert not tables & set(GONE) and set(NEW) <= tables and len(tables) == 111
+        assert not tables & set(GONE) and set(NEW) <= tables and len(tables) == 114
         views = [r["table_name"] for r in conn.execute("select table_name from information_schema.views where table_schema = 'public'").fetchall()]
         assert sorted(views) == ["principal_permission", "role_holder"]
         # No workflow has run yet: its dispatcher starts at the present, and the job that copied events has left no trace.
