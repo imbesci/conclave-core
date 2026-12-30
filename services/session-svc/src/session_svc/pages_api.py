@@ -461,6 +461,14 @@ def _page_out(conn, page: dict[str, Any], viewer: str, found: dict[int, dict[str
     return out
 
 
+def _saves(conn, page_id: str, version: int) -> bool:
+    """Whether people can save things on it (`page_items`), which whoever checks it is told."""
+    row = conn.execute(
+        "select html like %s as yes from shared_page_version where page_id = %s and version = %s", ("%conclave.store%", page_id, version)
+    ).fetchone()
+    return bool(row and row["yes"])
+
+
 def _lock_share(conn, share_id: str) -> dict[str, Any]:
     row = conn.execute("select * from shared_page_share where share_id = %s for update", (share_id,)).fetchone()
     if not row:
@@ -568,7 +576,7 @@ def build_pages_router(db: Database) -> APIRouter:
                     raise HTTPException(404, NOT_FOUND)
                 ver = _version(conn, page_id, share["version"])
                 return {**_page_out(conn, page, viewer, {ver["version"]: ver}, "shared"), "via": "review",
-                        "review": _share_out(conn, share, viewer=viewer)}  # fmt: skip
+                        "review": _share_out(conn, share, viewer=viewer), "saves": _saves(conn, page_id, ver["version"])}  # fmt: skip
             found, via = resolve_access(conn, page, viewer)
             return _page_out(conn, page, viewer, found, via)
 
