@@ -51,6 +51,8 @@ CENTRAL_ROLE_HELPERS = frozenset(
         ("viewer_access", "viewer_may_read_approval"),
         ("viewer_access", "approval_still_authorized_to_send"),
         ("approval_engine", "can_decide_approval_stage"),
+        ("approval_engine", "stage_key"),
+        ("approval_engine", "stage_spec"),
         ("features", "can_decide_feature_stage"),
         ("calculator_library", "can_decide_promotion_stage"),
         ("memory_engine", "can_decide_memory_change_stage"),
@@ -97,6 +99,23 @@ ROLE_CHECK_ALLOWLIST: dict[tuple[str, str], str] = {
     ("GET", "/v1/divisions/{division_id}/choices"): "groups and barriers to pick from for a division (divisions.* / spaces.manage)",
     ("GET", "/v1/group-names"): "group names for people who write approval rules",
     ("GET", "/v1/tool-catalog"): "tool names for admins who choose tools",
+    ("GET", "/v1/tool-approvals"): "tool approval mode catalog (promote/unpromote) for policy/admin viewers",
+    ("PUT", "/v1/tool-approvals/{tool}"): "tool approval mode promote/unpromote restricted to policies.platform/policies.compliance",
+    ("DELETE", "/v1/tool-approvals/{tool}"): "tool approval mode reset restricted to policies.platform/policies.compliance",
+    ("POST", "/v1/tool-approvals/batch"): "batch tool approval mode update restricted to policies.platform/policies.compliance",
+    ("GET", "/v1/tasks/{task_id}/workflows"): "agent task workflow listing via _can_view_workflow",
+    ("GET", "/v1/tasks/{task_id}/workflows/{workflow_id}/runs"): "agent task workflow run listing via _can_view_workflow",
+    ("POST", "/v1/tasks/{task_id}/workflows/{workflow_id}/instantiate"): "agent task personal workflow draft clone via _can_view_workflow",
+    ("GET", "/v1/tasks/{task_id}/playbooks"): "agent task playbook listing via can_view_playbook",
+    ("POST", "/v1/tasks/{task_id}/playbooks/{playbook_id}/diff"): "agent task playbook diff via can_view_playbook",
+    ("POST", "/v1/tasks/{task_id}/admin/simulate-approval"): "RBAC-gated personal-session approval policy simulator",
+    ("POST", "/v1/tasks/{task_id}/admin/spend-summary"): "RBAC-gated personal-session spend summary",
+    ("GET", "/v1/tasks/{task_id}/admin/runs-list"): "RBAC-gated personal-session runs list (viewer_access-filtered)",
+    ("GET", "/v1/tasks/{task_id}/admin/model-quality"): "RBAC-gated personal-session model quality metrics",
+    ("GET", "/v1/tasks/{task_id}/admin/features-status"): "RBAC-gated personal-session feature flags status",
+    ("GET", "/v1/tasks/{task_id}/admin/connectors-status"): "RBAC-gated personal-session connector health (no secrets)",
+    ("POST", "/v1/tasks/{task_id}/compliance/audit-search"): "RBAC-gated personal-session C1-redacted audit search",
+    ("POST", "/v1/tasks/{task_id}/compliance/lineage"): "RBAC-gated personal-session data lineage trace",
     ("PATCH", "/v1/divisions/{division_id}"): "division settings update by admin",
     ("POST", "/v1/divisions/{division_id}/spaces"): "division space creation by admin",
     ("POST", "/v1/spaces/{space_id}/admission/preview"): "division admission preview by admin",
@@ -157,6 +176,7 @@ ROLE_CHECK_ALLOWLIST: dict[tuple[str, str], str] = {
     ("GET", "/v1/channel-bindings/{binding_id}/deliveries"): "bridge delivery log (member-only on private, False on personal)",
     ("POST", "/v1/channel-bindings/{binding_id}/rotate-secret"): "bridge secret rotation (member-only on private, False on personal)",
     ("POST", "/v1/bridges/{provider}/callback"): "bridge signed callback (stricter SoD check for platform creator)",
+    ("GET", "/v1/spaces/{space_id}/channel-bindings/{binding_id}"): "internal service-auth Teams bridge egress verification via _check_bridge_egress",
     # Internal task/delivery/chat routes calling bridge._check_bridge_egress or service-principal invariant guard
     ("POST", "/v1/approvals"): "agent approval creation calling bridge egress check",
     ("POST", "/v1/approvals/{approval_id}/decide"): "approval decision calling bridge egress check",
@@ -331,6 +351,7 @@ EXEMPT_ROUTES: dict[tuple[str, str], str] = {
     ("POST", "/v1/sandbox-scopes/check"): "sandbox runtime scope verification",
     ("GET", "/v1/scenarios/templates"): "static built-in scenario templates (gated in edge by _require_active_user)",
     ("GET", "/v1/spaces/{space_id}/epochs/{epoch}"): "internal epoch metadata lookup (expires wall-crossings)",
+    ("GET", "/v1/spaces/{space_id}/channel-bindings/{binding_id}"): "internal service-auth channel binding verification for outbound Teams relay",
     ("POST", "/v1/tasks/check-tool-approval"): "agent runtime tool-approval gate",
     ("POST", "/v1/tasks/{task_id}/artifacts"): "agent task artifact creation",
     ("POST", "/v1/tasks/{task_id}/reopen"): "agents-worker-only: a lead gives a subagent that is done more to do",
@@ -675,7 +696,7 @@ def test_agent_tools_manifest_pinned_hash_and_routes():
 
     manifest_path = SESSION_SVC_DIR / "agent_tools_manifest.json"
     raw = manifest_path.read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == "b38b4ccdd72fbd80675ea9dfec6a59656777a964f05731691832f6f44c0025f7"
+    assert hashlib.sha256(raw).hexdigest() == "a281be126e3351b012cdb96e86eb6b120918571298ac8a56ee9252ff96fef4f5"
     tools = json.loads(raw.decode("utf-8"))
-    assert len(tools) == 30
+    assert len(tools) == 97
     assert any(t["name"] == "events.emit" and t["path"] == "/v1/bus-events/emit" for t in tools)

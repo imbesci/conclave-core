@@ -157,6 +157,12 @@ def check_person(conn, task: dict, space: dict, tool: str) -> Viewer:
     blocked = check_tool_policy_allowed(conn, task, space, tool)
     if blocked is not None:
         raise HTTPException(403, blocked)
+    from .platform_making import MAKERS, ensure_actions_registered
+    from .tool_approvals import require_promoted_tool_approval
+
+    ensure_actions_registered()
+    if tool not in MAKERS:
+        require_promoted_tool_approval(conn, task, tool)
     root = conn.execute("select purpose from task where task_id = %s", (task["root_task_id"],)).fetchone()
     person = conn.execute("select is_service from principal where principal_id = %s", (task["requested_by"],)).fetchone()
     asked = bool(root) and (root["purpose"] == "chat" or (tool == FIND_WORK and _own_workflow(conn, task, space)))
@@ -191,7 +197,7 @@ def acting_for_task(conn, task_id: str, tool: str) -> tuple[dict, Acting]:
         kinds=frozenset(
             k for k, (_, reads) in KINDS.items()
             # A conversation gets the room's notes whatever its agent's tools are, as in ``memory_history_api``.
-            if not reads or check_tool_policy_allowed(conn, task, space, reads, check_scope=k != "note") is None
+            if not reads or check_tool_policy_allowed(conn, task, space, reads, check_scope=k != "note", enforce_promoted_approval=False) is None
         ),
         skip=frozenset(r["message_id"] for r in asked),
     )

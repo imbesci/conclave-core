@@ -12,10 +12,14 @@ Revocation is a refusal to mint: an ended epoch or a cancelled task gets nothing
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import time
 import uuid
+
+import psycopg
 
 from conclave_contracts import (
     CHILD_DENIED_TOOLS,
@@ -115,9 +119,36 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
                 (task["space_id"], task["epoch"]),
             ).fetchone()
         cc = ctx["connector_row"]
+        _SERVER_GATED_MCP = frozenset({
+            "sandbox.export",
+            "sandbox.snapshot",
+            "sandbox.office_preview_slides",
+            "sandbox.office_create",
+            "sandbox.office_mutate",
+            "sandbox.render_deliverable",
+            "crm.create_note",
+            "docs.publish",
+        })
+        ov_mode: str | None = None
+        try:
+            ov_row = conn.execute(
+                "select mode from tool_approval_override where tool = %s",
+                (req.tool,),
+            ).fetchone()
+            ov_mode = ov_row["mode"] if ov_row else None
+        except psycopg.errors.UndefinedTable:
+            ov_mode = None
+        except Exception:
+            # M8: Fail closed on override lookup error.
+            ov_mode = "required"
+        tool_requires_approval = (
+            ov_mode == "required"
+            if ov_mode in ("required", "none")
+            else (server == "actions" or req.tool in ("crm.create_note", "docs.publish"))
+        )
         safe_tools = set((cc.get("replay_safe_tools") or []) if cc else [])
         leaf = req.tool.split(".", 1)[-1]
-        is_write_connector = server == "actions" or (
+        is_write_connector = server == "actions" or req.tool in ("crm.create_note", "docs.publish") or (
             bool(cc and cc.get("access_mode") == "read_write") and req.tool not in safe_tools and leaf not in safe_tools
         )
         is_child = task["parent_task_id"] is not None or task["root_task_id"] != task["task_id"]
@@ -249,6 +280,7 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
                     service_write_ok = stages_ok
                 elif (
                     not req.approval_id
+                    and not tool_requires_approval
                     and wf_row.get("write_policy") == "auto_internal"
                     and not wf_row.get("untrusted_trigger")
                     and server != "actions"
@@ -346,6 +378,44 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
                         ).fetchone()["n"]
                         if connected_n < len(active_m):
                             denial = "all private-room members must connect this OAuth connector before shared reads"
+        if not denial and ov_mode == "required" and server != "actions" and req.tool not in _SERVER_GATED_MCP:
+            # H1 + H-7: Admin explicitly promoted this MCP tool to "required" via tool_approval_override; require a
+            # human-approved approval row bound to this exact (task_id, tool, call_id, args_digest) before minting.
+            if not req.approval_id:
+                denial = f"{req.tool} requires approval before running"
+            else:
+                apr = conn.execute(
+                    """select approval_id, status, args_digest, stages, summary from approval
+                       where approval_id = %s and task_id = %s and tool = %s and status = 'approved'""",
+                    (req.approval_id, task["task_id"], req.tool),
+                ).fetchone()
+                apr_summary = (apr.get("summary") or {}) if apr else {}
+                if not apr or apr_summary.get("auto_approved_unpromoted"):
+                    denial = f"{req.tool} requires human approval before running"
+                else:
+                    stages = apr.get("stages") or []
+                    if stages and any(s.get("status") != "approved" or not s.get("decided_by") for s in stages):
+                        denial = f"{req.tool} has unapproved approval stages"
+                    else:
+                        # H-7: Bind approval strictly to call_id and args_digest so one approval cannot mint arbitrary calls.
+                        approved_call_id = str(apr_summary.get("call_id") or "").strip()
+                        given_call_id = str(req.call_id or "").strip()
+                        if approved_call_id != given_call_id:
+                            denial = f"{req.tool} approval call_id does not match this invocation"
+                        elif req.args is None:
+                            denial = f"{req.tool} requires exact approved arguments when promoted"
+                        else:
+                            def _bdigest(obj: dict) -> str:
+                                return "sha256:" + hashlib.sha256(
+                                    json.dumps(obj, sort_keys=True, default=str, separators=(",", ":")).encode()
+                                ).hexdigest()
+                            expected_digest = (
+                                _bdigest({"call_id": given_call_id, "args": req.args})
+                                if given_call_id
+                                else _bdigest(req.args)
+                            )
+                            if expected_digest != apr.get("args_digest"):
+                                denial = f"{req.tool} arguments do not match the approved call"
         if denial:
             _deny(conn, jti, req, audience, denial)
         else:

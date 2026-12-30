@@ -76,14 +76,14 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         "workspaces",
         "Data rooms",
         "Extraction grids, bulk document uploads, question sets, and structured cell review.",
-        tool_patterns=("grids.*",),
+        tool_patterns=("grids.*", "question_sets.*"),
     ),
     FeatureSpec(
         "calculators",
         "workspaces",
         "Calculators",
         "Interactive scenario models, sensitivity tables, charts, and workbook export.",
-        tool_patterns=("scenarios.*",),
+        tool_patterns=("scenarios.*", "calculators.*"),
     ),
     FeatureSpec(
         "calculators.agents",
@@ -91,7 +91,7 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         "Agent calculator use & discovery",
         "Allow agents to discover, list, run, create, and update calculators.",
         parent_key="calculators",
-        tool_patterns=("scenarios.*",),
+        tool_patterns=("scenarios.*", "calculators.*"),
     ),
     FeatureSpec(
         "calculators.user_authoring",
@@ -119,7 +119,7 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         "workspaces",
         "Daily digest & morning brief",
         "Ranked daily digest feed and scheduled morning brief summaries.",
-        tool_patterns=("digest.*",),
+        tool_patterns=("digest.*", "conclave.morning_brief"),
     ),
     # Automations
     FeatureSpec(
@@ -134,7 +134,7 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         "Autonomous workflows",
         "Cron and event-driven workflow agents, webhook event sources, and workflow state.",
         parent_key="automations",
-        tool_patterns=("workflow_state.*", "events.*"),
+        tool_patterns=("workflows.*", "workflow_state.*", "events.*"),
     ),
     FeatureSpec(
         "automations.playbooks",
@@ -142,6 +142,7 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         "Scheduled playbooks",
         "Recurring Temporal-scheduled desk playbooks with materiality diff alerts.",
         parent_key="automations",
+        tool_patterns=("playbooks.*",),
     ),
     FeatureSpec(
         "automations.monitors",
@@ -197,12 +198,14 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         "room_tools",
         "Document co-review",
         "PDF and text co-review workflows, tracked changes, and anchored review comments.",
+        tool_patterns=("comments.*", "reviews.*"),
     ),
     FeatureSpec(
         "verification",
         "room_tools",
         "Answer & workbook verification",
         "Automated claim checking, room verification policies, workbook formula checks, and model quality.",
+        tool_patterns=("verification.*",),
     ),
     FeatureSpec(
         "verification.answers",
@@ -217,13 +220,14 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         "room_tools",
         "Desk approval sign-off",
         "Four-eyes desk approval stamps on agent answers and room artifacts.",
+        tool_patterns=("signoff.*",),
     ),
     FeatureSpec(
         "pinned_memory",
         "room_tools",
         "Pinned room context",
         "Pin labeled notes and deal assumptions to a room's sidebar for future agent runs.",
-        tool_patterns=("memory.read",),
+        tool_patterns=("memory.read", "memory.list", "memory.pin", "memory.unpin"),
     ),
     FeatureSpec(
         "autonomous_memory",
@@ -237,6 +241,7 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         "room_tools",
         "Document & run diff viewer",
         "Side-by-side and unified comparison of document versions and playbook runs.",
+        tool_patterns=("diffs.*",),
     ),
     FeatureSpec(
         "ocr_scans",
@@ -250,18 +255,21 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         "integrations",
         "External file sources",
         "Browse and import files from SharePoint, OneDrive, and mounted network folders.",
+        tool_patterns=("file_sources.*",),
     ),
     FeatureSpec(
         "chat_bridges",
         "integrations",
         "Teams channels",
         "Bind spaces to Microsoft Teams channels with interactive approval cards.",
+        tool_patterns=("actions.teams_send",),
     ),
     FeatureSpec(
         "external_notifications",
         "integrations",
         "External notification channels",
         "Deliver notifications outside the app over email, browser push, or Teams DMs.",
+        tool_patterns=("notifications.*",),
     ),
     FeatureSpec(
         "outbound_actions",

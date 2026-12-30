@@ -113,7 +113,11 @@ def test_broker_mints_scoped_tokens_and_children_only_narrow(apps, world):
         == 200
     )
     denied = b.post("/v1/task-tokens", json={"task_id": child["task_id"], "tool": "actions.email_send"})
-    assert denied.status_code == 403 and "outside" in denied.json()["detail"]["reason"]
+    assert denied.status_code == 403 and (
+        "outside" in denied.json()["detail"]["reason"] or "not available" in denied.json()["detail"]["reason"]
+    )
+    out_of_scope = b.post("/v1/task-tokens", json={"task_id": child["task_id"], "tool": "docs.search"})
+    assert out_of_scope.status_code == 403 and "outside" in out_of_scope.json()["detail"]["reason"]
     pytest.lead_task = lead["task_id"]
 
 

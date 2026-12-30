@@ -45,6 +45,10 @@
 {{- end }}
 - name: OTEL_EXPORTER_OTLP_ENDPOINT
   value: {{ .Values.otel.endpoint | quote }}
+{{- with .Values.edgeUrl }}
+- name: CONCLAVE_EDGE_URL
+  value: {{ . | quote }}
+{{- end }}
 {{- end -}}
 
 {{/* Settings only the session service needs: the first super admin, and sending things to people. */}}

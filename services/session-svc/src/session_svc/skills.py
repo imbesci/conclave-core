@@ -672,7 +672,7 @@ def build_skills_router(db, _space_fn) -> APIRouter:
     def list_task_skills(task_id: str, _=AgentsOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
             task, space, _min_ep, permitted = active_task(conn, task_id)
-            if check_tool_policy_allowed(conn, task, space, "skills.load") is not None:
+            if check_tool_policy_allowed(conn, task, space, "skills.load", enforce_promoted_approval=False) is not None:
                 return []
             # Every run sees this list, and it isn't logged as read. A name or description can come from what an agent had
             # read, so such a skill is left out unless anybody may read that. The person can still start it themselves.

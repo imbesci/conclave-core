@@ -285,7 +285,15 @@ def build_compliance_router(db: Database) -> APIRouter:
             if can(conn, viewer, "barriers.manage"):
                 rows = conn.execute(
                     """
-                    select wc.*, s.name as space_name, p.display_name as principal_name, r.display_name as requester_name
+                    select wc.*,
+                           case
+                             when s.kind = 'private' and not exists (
+                               select 1 from space_member sm where sm.space_id = s.space_id and sm.principal_id = %s
+                             ) then 'Private room'
+                             else s.name
+                           end as space_name,
+                           p.display_name as principal_name,
+                           r.display_name as requester_name
                     from wall_crossing wc
                     join space s using (space_id)
                     join principal p on p.principal_id = wc.principal_id
@@ -293,12 +301,20 @@ def build_compliance_router(db: Database) -> APIRouter:
                     where (%s::text is null or wc.status = %s)
                     order by wc.created_at desc limit 100
                     """,
-                    (status, status),
+                    (viewer, status, status),
                 ).fetchall()
             else:
                 rows = conn.execute(
                     """
-                    select wc.*, s.name as space_name, p.display_name as principal_name, r.display_name as requester_name
+                    select wc.*,
+                           case
+                             when s.kind = 'private' and not exists (
+                               select 1 from space_member sm where sm.space_id = s.space_id and sm.principal_id = %s
+                             ) then 'Private room'
+                             else s.name
+                           end as space_name,
+                           p.display_name as principal_name,
+                           r.display_name as requester_name
                     from wall_crossing wc
                     join space s using (space_id)
                     join principal p on p.principal_id = wc.principal_id

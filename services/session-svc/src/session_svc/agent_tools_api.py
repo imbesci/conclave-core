@@ -1,7 +1,6 @@
-"""Canonical manifest of core-served agent feature tools (consumed by conclave-agents).
+"""Canonical manifest of core-served agent feature and platform tools (consumed by conclave-agents).
 
-Serves a single source of truth for the 21 feature tools answered directly by session-svc
-(`scenarios.*`, `diagrams.*`, `grids.*`, `monitors.*`, `workflow_state.*`, `digest.*`, `events.emit`)
+Serves a single source of truth for all core-served tools answered directly by session-svc
 so the agent harness does not duplicate JSON schemas and REST endpoint glue per tool.
 """
 

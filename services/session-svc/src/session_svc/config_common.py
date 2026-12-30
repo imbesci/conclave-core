@@ -36,13 +36,26 @@ _RESERVED_CONNECTOR_IDS = frozenset(
         "conclave",
         "room_files",
         "grids",
+        "question_sets",
         "scenarios",
+        "calculators",
         "diagrams",
         "monitors",
         "artifacts",
-        "skills",
-        "memory",
         "history",
+        "skills",
+        "workflows",
+        "playbooks",
+        "memory",
+        "diffs",
+        "comments",
+        "reviews",
+        "verification",
+        "signoff",
+        "file_sources",
+        "notifications",
+        "admin",
+        "compliance",
         "delegate",
         "tool_search",
         "codemode",
@@ -213,6 +226,39 @@ _NEVER_REPLAY_SAFE = {
     "scenarios.update",
     "diagrams.create",
     "diagrams.update",
+    "crm.create_note",
+    "docs.publish",
+    "conclave.create_room",
+    "conclave.invite_member",
+    "conclave.fork_room",
+    "conclave.update_room",
+    "conclave.promote_item",
+    "grids.add_columns",
+    "grids.add_files",
+    "grids.rerun",
+    "grids.stop",
+    "question_sets.save",
+    "monitors.update",
+    "monitors.resume",
+    "monitors.check_now",
+    "monitors.follow",
+    "monitors.delete",
+    "calculators.save_personal",
+    "calculators.propose_promotion",
+    "workflows.update_draft",
+    "workflows.instantiate",
+    "workflows.run",
+    "skills.update_draft",
+    "memory.pin",
+    "memory.unpin",
+    "comments.add",
+    "comments.resolve",
+    "reviews.apply_comments",
+    "file_sources.import",
+    "digest.mark",
+    "notifications.manage",
+    "admin.propose_feature_request",
+    "compliance.propose_request",
 }
 
 
@@ -586,7 +632,7 @@ def workflow_for_task(conn, task: dict) -> dict | None:
 
 def is_connector_write_tool(cc: dict[str, Any] | None, server: str, tool: str) -> bool:
     """True when ``tool`` is a write/mutating call on ``server`` (respecting explicit replay_safe read lists)."""
-    if server == "actions":
+    if server == "actions" or tool in ("crm.create_note", "docs.publish"):
         return True
     if not cc or cc.get("access_mode") != "read_write":
         return False
@@ -604,6 +650,7 @@ def check_tool_policy_allowed(
     check_scope: bool = True,
     args: dict[str, Any] | None = None,
     for_approval_gate: bool = False,
+    enforce_promoted_approval: bool = True,
 ) -> str | None:
     """Enforce live platform/division/connector kill-switches, requester active status, epoch, scope, and Cedar.
 
@@ -700,6 +747,17 @@ def check_tool_policy_allowed(
                 return "arguments matched platform export DLP deny policy"
         except Exception:  # noqa: BLE001 - fail closed on a malformed stored regex
             return "arguments blocked: malformed platform export DLP deny policy"
+    # H-6: Enforce server-side promoted tool approval across ALL core task tool routes (artifacts, room_files,
+    # monitors, diagrams, grids, scenarios, skills, memory, platform tools) — never solely by harness convention.
+    if enforce_promoted_approval and not for_approval_gate:
+        from .platform_making import MAKERS, ensure_actions_registered
+        from .tool_approvals import promoted_tool_approval_denial
+
+        ensure_actions_registered()
+        if tool not in MAKERS and server not in ("actions", "sandbox", "store1", "docs", "crm"):
+            promo_denial = promoted_tool_approval_denial(conn, task, tool)
+            if promo_denial:
+                return promo_denial
     return None
 
 
@@ -717,12 +775,47 @@ def canonical_tool_args(tool: str, args: dict[str, Any]) -> dict[str, Any]:
     if tool == "actions.email_send":
         raw_to = args.get("to")
         to = sorted({str(r) for r in raw_to}) if isinstance(raw_to, list) else []
+        raw_att = args.get("attachments")
+        att = sorted({str(a).strip() for a in raw_att if str(a).strip()}) if isinstance(raw_att, list) else []
         return {
             "to": to,
             "subject": str(args.get("subject", "")),
             "body": str(args.get("body", "")),
             # Part of what is approved and checked, so never drop them from the digest.
-            **({"attachments": args["attachments"]} if args.get("attachments") else {}),
+            **({"attachments": att} if att else {}),
+        }
+    if tool == "actions.teams_send":
+        out_t: dict[str, Any] = {
+            "target": str(args.get("target", "")).strip(),
+            "message": str(args.get("message", "")),
+        }
+        if args.get("binding_id"):
+            out_t["binding_id"] = str(args["binding_id"]).strip()
+        return out_t
+    if tool == "crm.create_note":
+        raw_groups = args.get("groups")
+        groups = sorted({str(g).strip() for g in raw_groups if isinstance(g, str) and g.strip()}) if isinstance(raw_groups, list) else []
+        raw_acl = args.get("acl")
+        acl = sorted({str(u).strip() for u in raw_acl if isinstance(u, str) and u.strip()}) if isinstance(raw_acl, list) else []
+        date_val = str(args.get("date") or "").strip()
+        return {
+            "client": str(args.get("client") or "").strip(),
+            "title": str(args.get("title") or "").strip(),
+            "body": str(args.get("body") or "").strip(),
+            **({"groups": groups} if groups else {}),
+            **({"acl": acl} if acl else {}),
+            **({"date": date_val} if date_val else {}),
+        }
+    if tool == "docs.publish":
+        raw_groups = args.get("label_groups")
+        groups = sorted({str(g).strip() for g in raw_groups if isinstance(g, str) and g.strip()}) if isinstance(raw_groups, list) else []
+        aud = str(args.get("audience") or "").strip().lower()
+        return {
+            "title": str(args.get("title") or "").strip()[:240],
+            "body": str(args.get("body") or "").strip(),
+            "source": str(args.get("source") or "conclave").strip()[:120] or "conclave",
+            **({"label_groups": groups} if groups else {}),
+            **({"audience": aud} if aud else {}),
         }
     from .platform_making import MAKERS, canonical
 

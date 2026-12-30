@@ -44,7 +44,9 @@ from .messages_api import build_messages_router
 from .monitors_api import build_monitors_router
 from .notifications_api import build_notifications_router
 from .pages_api import build_pages_router
+from .platform_actions import build_platform_actions_router
 from .platform_making import build_platform_making_router
+from .platform_read_tools import build_platform_read_tools_router
 from .platform_tools import build_platform_tools_router
 from .preferences_api import build_preferences_router
 from .principals_api import build_principals_router
@@ -66,6 +68,13 @@ from .spaces_api import build_spaces_router
 from .spend import build_spend_router
 from .supervised import build_supervised_router
 from .tasks_api import _create_task_in_tx, _post_task_message_in_tx, build_tasks_router
+from .tool_approvals import (
+    CURRENT_APPROVAL_ID,
+    CURRENT_CALL_ID,
+    CURRENT_REQUEST_BODY,
+    CURRENT_REQUEST_SCOPE,
+    build_tool_approvals_router,
+)
 from .tool_catalog import build_tool_catalog_router
 from .uploads import build_uploads_router
 from .verification_api import build_verification_router
@@ -91,6 +100,73 @@ async def _lifespan(_app):
 # Initialize app & OTel instrumentation BEFORE opening the DB pool so connection #1 is also instrumented.
 app = create_app("session-svc", ready=lambda: db.check(), lifespan=_lifespan)
 db = Database()
+
+
+class _ApprovalContextMiddleware:
+    """Pure-ASGI middleware capturing approval headers, scope, and JSON body for server-side promoted-tool verification (H1/H-7)."""
+
+    def __init__(self, asgi_app) -> None:
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            return await self.app(scope, receive, send)
+        raw_headers = {k.lower(): v.decode("latin-1") for k, v in (scope.get("headers") or ())}
+        approval_id = raw_headers.get(b"x-conclave-approval-id", "").strip()
+        call_id = raw_headers.get(b"x-conclave-call-id", "").strip()
+        body_dict: dict | None = None
+        inner_receive = receive
+        method = str(scope.get("method") or "").upper()
+        path = str(scope.get("path") or "")
+        ctype = raw_headers.get(b"content-type", "").lower()
+        # Buffer JSON body only when approval verification headers are supplied on task tool calls.
+        if approval_id and method in ("POST", "PUT", "PATCH") and path.startswith("/v1/tasks/") and "json" in ctype:
+            chunks: list[bytes] = []
+            total = 0
+            more = True
+            while more and total <= 2_000_000:
+                msg = await receive()
+                if msg.get("type") != "http.request":
+                    break
+                data = msg.get("body") or b""
+                chunks.append(data)
+                total += len(data)
+                more = bool(msg.get("more_body"))
+            full_body = b"".join(chunks)
+            if full_body and total <= 2_000_000:
+                try:
+                    import json as _json
+
+                    parsed = _json.loads(full_body.decode("utf-8"))
+                    if isinstance(parsed, dict):
+                        body_dict = parsed
+                except Exception:
+                    body_dict = None
+            sent_replay = False
+
+            async def _replay_receive():
+                nonlocal sent_replay
+                if not sent_replay:
+                    sent_replay = True
+                    return {"type": "http.request", "body": full_body, "more_body": more}
+                return await receive()
+
+            inner_receive = _replay_receive
+
+        tok_a = CURRENT_APPROVAL_ID.set(approval_id)
+        tok_c = CURRENT_CALL_ID.set(call_id)
+        tok_s = CURRENT_REQUEST_SCOPE.set(scope)
+        tok_b = CURRENT_REQUEST_BODY.set(body_dict)
+        try:
+            return await self.app(scope, inner_receive, send)
+        finally:
+            CURRENT_APPROVAL_ID.reset(tok_a)
+            CURRENT_CALL_ID.reset(tok_c)
+            CURRENT_REQUEST_SCOPE.reset(tok_s)
+            CURRENT_REQUEST_BODY.reset(tok_b)
+
+
+app.add_middleware(_ApprovalContextMiddleware)
 
 app.include_router(build_principals_router(db))
 app.include_router(build_preferences_router(db))
@@ -129,6 +205,8 @@ app.include_router(build_verification_router(db))
 app.include_router(build_search_router(db))
 app.include_router(build_platform_tools_router(db))
 app.include_router(build_platform_making_router(db))
+app.include_router(build_platform_read_tools_router(db))
+app.include_router(build_platform_actions_router(db))
 app.include_router(build_monitors_router(db))
 app.include_router(build_notifications_router(db))
 app.include_router(build_reviews_router(db))
@@ -142,6 +220,7 @@ app.include_router(build_spend_router(db))
 app.include_router(build_file_sources_router(db))
 app.include_router(build_features_router(db))
 app.include_router(build_agent_tools_router())
+app.include_router(build_tool_approvals_router(db))
 app.include_router(build_tool_catalog_router(db))
 
 

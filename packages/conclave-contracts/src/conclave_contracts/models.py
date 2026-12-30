@@ -29,10 +29,49 @@ def tool_matches(pattern: str, tool: str) -> bool:
 
 
 CHILD_DENIED_TOOLS = frozenset({
-    "sandbox.reset", "sandbox.release", "conclave.start_session", "conclave.copy_to_room", "conclave.create_grid",
-    "conclave.post_to_room", "conclave.save_draft", "memory.remember", "memory.update", "memory.request_removal",
-})  # fmt: skip
-"""Tools a delegated task may never use, whatever its scope says: they wipe a session, or start more work."""
+    "sandbox.reset",
+    "sandbox.release",
+    "sandbox.copy_from_subagent",
+    "conclave.start_session",
+    "conclave.copy_to_room",
+    "conclave.create_grid",
+    "conclave.post_to_room",
+    "conclave.save_draft",
+    "conclave.create_room",
+    "conclave.invite_member",
+    "conclave.fork_room",
+    "conclave.update_room",
+    "conclave.promote_item",
+    "grids.add_columns",
+    "grids.add_files",
+    "grids.rerun",
+    "grids.stop",
+    "monitors.update",
+    "monitors.resume",
+    "monitors.check_now",
+    "monitors.follow",
+    "monitors.delete",
+    "calculators.propose_promotion",
+    "workflows.run",
+    "memory.remember",
+    "memory.update",
+    "memory.request_removal",
+    "memory.pin",
+    "memory.unpin",
+    "comments.add",
+    "comments.resolve",
+    "reviews.apply_comments",
+    "file_sources.import",
+    "digest.mark",
+    "notifications.manage",
+    "actions.email_send",
+    "actions.teams_send",
+    "crm.create_note",
+    "docs.publish",
+    "admin.propose_feature_request",
+    "compliance.propose_request",
+})
+"""Tools a delegated task may never use, whatever its scope says: they wipe a session, or mutate platform state."""
 
 
 class EpochInfo(BaseModel):
@@ -82,6 +121,10 @@ class TaskRecord(BaseModel):
     can_ask: bool = Field(
         default=False, description="Whether this run may put questions to the people in its room and wait for their answer"
     )
+    disabled_feature_tools: list[str] = Field(
+        default_factory=list,
+        description="Tool patterns disabled for this task by firm-wide or scoped feature flag policy",
+    )
     workflow_id: str | None = None
     workflow_instructions: str | None = None
     workflow_write_policy: str | None = None
@@ -97,7 +140,15 @@ class TaskTokenRequest(BaseModel):
     tool: str = Field(description="Namespaced tool, e.g. store1.search")
     approval_id: str | None = Field(
         default=None,
-        description="Optional approved approval_id binding a service-workflow write mint to one exact approved call",
+        description="Optional approved approval_id binding a service-workflow write or promoted tool mint to one exact approved call",
+    )
+    call_id: str | None = Field(
+        default=None,
+        description="Optional tool invocation call_id binding a promoted MCP tool mint to one exact call_digest",
+    )
+    args: dict[str, Any] | None = Field(
+        default=None,
+        description="Optional tool arguments verified against the approval row's args_digest when a tool is promoted",
     )
 
 

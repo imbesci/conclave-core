@@ -10,8 +10,35 @@
         }
       ],
       "default": null,
-      "description": "Optional approved approval_id binding a service-workflow write mint to one exact approved call",
+      "description": "Optional approved approval_id binding a service-workflow write or promoted tool mint to one exact approved call",
       "title": "Approval Id"
+    },
+    "args": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional tool arguments verified against the approval row's args_digest when a tool is promoted",
+      "title": "Args"
+    },
+    "call_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional tool invocation call_id binding a promoted MCP tool mint to one exact call_digest",
+      "title": "Call Id"
     },
     "task_id": {
       "title": "Task Id",

@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
+import zipfile
+import zlib
 from datetime import UTC, datetime, timedelta
 from itertools import combinations
+from pathlib import Path
 from typing import Any, Literal
 
 from conclave_contracts import server_of_tool, tool_matches
@@ -32,13 +36,44 @@ from .config_common import (
 from .jobs import periodic
 from .live import hub
 from .permissions import can, can_any, permission_scopes, require_permission, role_holders
+from .tool_approvals import requires_default_approval
 
-# Acting for a person needs that person's own confirmation, always. Rules can add steps after it and never replace it.
-CONFIRM_TOOLS = frozenset({
-    "conclave.start_session", "conclave.copy_to_room", "conclave.create_grid", "conclave.post_to_room",
-})  # fmt: skip
+# Acting for a person needs that person's own confirmation by default (toggleable via tool_approval_override).
+# Rules can add steps after it and never replace it.
+CONFIRM_TOOLS: set[str] = {
+    "conclave.start_session",
+    "conclave.copy_to_room",
+    "conclave.create_grid",
+    "conclave.post_to_room",
+    "conclave.create_room",
+    "conclave.invite_member",
+    "conclave.fork_room",
+    "conclave.update_room",
+    "conclave.promote_item",
+    "grids.add_columns",
+    "grids.add_files",
+    "grids.rerun",
+    "grids.stop",
+    "monitors.update",
+    "monitors.resume",
+    "monitors.check_now",
+    "monitors.follow",
+    "monitors.delete",
+    "calculators.propose_promotion",
+    "workflows.run",
+    "memory.pin",
+    "memory.unpin",
+    "comments.add",
+    "comments.resolve",
+    "reviews.apply_comments",
+    "file_sources.import",
+    "digest.mark",
+    "notifications.manage",
+    "admin.propose_feature_request",
+    "compliance.propose_request",
+}
 # What an agent does for one person in Conclave, whether or not they are always asked: a card about it is theirs.
-FOR_THE_PERSON = CONFIRM_TOOLS | {"conclave.save_draft"}
+FOR_THE_PERSON: set[str] = set(CONFIRM_TOOLS) | {"conclave.save_draft"}
 # What the approval of one of them keeps from when it was asked, whatever is asked again later (``Proposal.summary``).
 KEPT = ("confirm", "plan", "elsewhere", "content_labels", "content_rooms")
 CONFIRMATION = {"policy_id": None, "name": "Your confirmation", "owner_tier": "platform"}
@@ -111,9 +146,16 @@ def _both_rules(here: dict[str, Any], there: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def person_first(tool: str, ev: dict[str, Any]) -> dict[str, Any]:
-    """Put the person's own confirmation first where one is always needed, or where somebody senior decides after them."""
-    must = tool in CONFIRM_TOOLS
+def person_first(tool: str, ev: dict[str, Any], *, conn=None) -> dict[str, Any]:
+    """Put the person's own confirmation first where one is always needed (``CONFIRM_TOOLS`` unless unpromoted),
+    where a tool has default or promoted approval with no explicit governing policy, or where somebody senior
+    decides after them."""
+    tool_needs = requires_default_approval(conn, tool) if conn is not None else (tool in CONFIRM_TOOLS)
+    # Platform-making CONFIRM_TOOLS always put the person's own in-app confirmation first (unless unpromoted).
+    # Other tools (e.g. actions.*, crm.*, docs.*, or promoted read tools) synthesize the default requester
+    # confirmation only when no explicit approval_policy already matched, preserving explicit policy stages
+    # and outside-app decision rules.
+    must = tool_needs and (tool in CONFIRM_TOOLS or not ev["required"])
     stages = ev["stages"]
     if not must and not any(s["role"] == "access_role" for s in stages):
         return ev
@@ -592,22 +634,27 @@ def ensure_approval_satisfies_stages(
     if row["status"] in ("declined", "cancelled", "expired") or not required_stages:
         return row
     cur_stages: list[dict[str, Any]] = list(row.get("stages") or [])
+    was_auto = bool((row.get("summary") or {}).get("auto_approved_unpromoted"))
     if not cur_stages:
+        # M4 + M-3: Never fabricate a human requester approval from an auto_approved_unpromoted row when rules tighten.
+        human_approved = row["status"] == "approved" and not was_auto
         cur_stages = [
             {
                 "stage": 1,
                 "role": "requester",
-                "status": "approved" if row["status"] == "approved" else "pending",
-                "decided_by": row["approver"] if row["status"] == "approved" else None,
-                "decided_at": row["decided_at"].isoformat() if row.get("decided_at") else None,
+                "status": "approved" if human_approved else "pending",
+                "decided_by": row["approver"] if human_approved else None,
+                "decided_at": row["decided_at"].isoformat() if (human_approved and row.get("decided_at")) else None,
             }
         ]
 
     existing_keys = {stage_key(s) for s in cur_stages}
     missing = {stage_key(st): st for st in required_stages if stage_key(st) not in existing_keys}
-    if not missing:
+    # M-3: Even when requester is the only required stage, an auto_approved_unpromoted row MUST be downgraded to pending!
+    if not missing and not (was_auto and row["status"] == "approved"):
         return row
-    cur_stages += new_stages(conn, list(missing.values()), after=len(cur_stages))
+    if missing:
+        cur_stages += new_stages(conn, list(missing.values()), after=len(cur_stages))
 
     first_pending = next(
         (i for i, s in enumerate(cur_stages) if s.get("status") != "approved"),
@@ -615,6 +662,8 @@ def ensure_approval_satisfies_stages(
     )
     new_status = "pending" if first_pending < len(cur_stages) else "approved"
     merged_summary = {**dict(row.get("summary") or {}), **summary_doc, "stages": cur_stages}
+    if new_status == "pending":
+        merged_summary.pop("auto_approved_unpromoted", None)
     return conn.execute(
         """
         update approval
@@ -1093,7 +1142,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 untrusted_data_read=body.untrusted_data_read,
                 args=canonical_tool_args(body.tool, body.args),
             )
-            res = person_first(body.tool, res)
+            res = person_first(body.tool, res, conn=conn)
             if hide_groups:
                 res.pop("touched_groups", None)
             return res
@@ -1165,6 +1214,118 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 or (wf and wf.get("untrusted_trigger"))
             )
 
+            # H-3 + M-7: When actions.email_send includes attachments, verify access, load bytes, run deep DLP
+            # (plain text, docx/xlsx/pptx XML, PDF streams), union attachment labels, and compute SHA-256 digests
+            # BEFORE creating the approval row so approvers see filenames/hashes and relay verification succeeds!
+            email_attachments_meta: list[dict[str, Any]] = []
+            if body.tool == "actions.email_send" and isinstance(canon.get("attachments"), list) and canon["attachments"]:
+                from .artifacts_api import _scan_inline_dlp
+                from .epochs import epoch_info
+
+                ep_att = epoch_info(conn, space["space_id"], int(task["epoch"]))
+                if not ep_att or ep_att.get("end_reason") == "revocation":
+                    return {"status": "declined", "reason": "originating epoch is no longer active"}
+                ep_permitted = set(ep_att.get("permitted_label_ids") or [])
+                min_att_ep = 0
+                if space["kind"] == "private":
+                    mr = conn.execute(
+                        "select coalesce(max(joined_epoch), 0) as m from space_member where space_id = %s",
+                        (space["space_id"],),
+                    ).fetchone()
+                    min_att_ep = int(mr["m"]) if mr else 0
+                xml_tag_re = re.compile(r"<[^>]+>")
+                pdf_stream_re = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.DOTALL)
+                for aid in canon["attachments"]:
+                    art = conn.execute(
+                        "select * from artifact where artifact_id = %s and space_id = %s and deleted_at is null",
+                        (aid, space["space_id"]),
+                    ).fetchone()
+                    if not art or int(art["epoch"]) < min_att_ep or int(art["epoch"]) > int(task["epoch"]):
+                        return {"status": "declined", "reason": f"attachment {aid} is not accessible in this room"}
+                    if art.get("classification_state", "ready") != "ready":
+                        return {"status": "declined", "reason": f"attachment {aid} is not ready for outbound delivery"}
+                    if not label_set_readable(art.get("label_ids") or [], ep_permitted):
+                        return {"status": "declined", "reason": f"attachment {aid} is outside this room's permitted scope"}
+                    uri = str(art.get("uri") or "").strip()
+                    try:
+                        if uri.startswith("file://"):
+                            p = Path(uri.removeprefix("file://"))
+                            if not p.is_file():
+                                raise ValueError("file not found")
+                            att_bytes = p.read_bytes()
+                        elif uri.startswith("s3://"):
+                            import boto3
+
+                            bkt, _, key = uri.removeprefix("s3://").partition("/")
+                            if not bkt or not key:
+                                raise ValueError("invalid s3 URI")
+                            att_bytes = boto3.client("s3").get_object(Bucket=bkt, Key=key)["Body"].read()
+                        else:
+                            raise ValueError("attachment bytes unavailable")
+                    except Exception:
+                        return {"status": "declined", "reason": f"attachment {aid} bytes are not available for outbound delivery"}
+                    att_name = str(art.get("title") or art.get("name") or aid)
+                    # Extract deep text for DLP (ZIP Office XML, PDF streams, UTF-8 text)
+                    extracted_parts: list[str] = [att_name]
+                    low_name = att_name.lower()
+                    if att_bytes.startswith(b"PK\x03\x04") or low_name.endswith((".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp")):
+                        try:
+                            with zipfile.ZipFile(io.BytesIO(att_bytes)) as zf:
+                                ztot = 0
+                                for zinfo in zf.infolist():
+                                    if zinfo.is_dir() or ztot >= 20_000_000:
+                                        continue
+                                    zfn = zinfo.filename.lower()
+                                    if not zfn.endswith((".xml", ".txt", ".csv", ".json", ".md", ".html", ".htm", ".rels")):
+                                        continue
+                                    zraw = zf.read(zinfo)[: max(0, 20_000_000 - ztot)]
+                                    ztot += len(zraw)
+                                    ztxt = zraw.decode("utf-8", errors="ignore")
+                                    if zfn.endswith((".xml", ".html", ".htm", ".rels")):
+                                        ztxt = xml_tag_re.sub(" ", ztxt)
+                                    if ztxt.strip():
+                                        extracted_parts.append(ztxt)
+                        except Exception:
+                            pass
+                    elif att_bytes.startswith(b"%PDF-") or low_name.endswith(".pdf"):
+                        pdf_done = False
+                        try:
+                            from pypdf import PdfReader  # type: ignore[import-not-found]
+
+                            pr = PdfReader(io.BytesIO(att_bytes))
+                            pt = "\n".join((pg.extract_text() or "") for pg in pr.pages[:500])
+                            if pt.strip():
+                                extracted_parts.append(pt)
+                                pdf_done = True
+                        except Exception:
+                            pass
+                        if not pdf_done:
+                            ptot = 0
+                            for pm in pdf_stream_re.finditer(att_bytes):
+                                if ptot >= 10_000_000:
+                                    break
+                                raw_s = pm.group(1)
+                                try:
+                                    raw_s = zlib.decompress(raw_s)
+                                except Exception:
+                                    pass
+                                ptot += len(raw_s)
+                                extracted_parts.append(raw_s.decode("latin-1", errors="ignore"))
+                    else:
+                        extracted_parts.append(att_bytes[:10_000_000].decode("utf-8", errors="ignore"))
+                    dlp_hit = _scan_inline_dlp(conn, "\n".join(extracted_parts)[:10_000_000])
+                    if dlp_hit:
+                        return {"status": "declined", "reason": f"attachment {att_name} blocked by DLP policy ({dlp_hit})"}
+                    label_ids = sorted({*label_ids, *(int(x) for x in (art.get("label_ids") or []))})
+                    email_attachments_meta.append(
+                        {
+                            "artifact_id": str(art["artifact_id"]),
+                            "name": att_name,
+                            "size_bytes": len(att_bytes),
+                            "sha256": hashlib.sha256(att_bytes).hexdigest(),
+                        }
+                    )
+
             # For outbound actions with recipients, run recipient existence + flow check BEFORE creating any approval!
             if server == "actions" and isinstance(canon.get("to"), list):
                 recipients = canon["to"]
@@ -1208,8 +1369,9 @@ def build_approval_policy_router(db: Database) -> APIRouter:
             if proposal and proposal["elsewhere"] and any(s["role"] in IN_ROOM for s in ev["stages"]):
                 return {"status": "declined", "reason": RULE_ASKS_HERE}
             if requester.get("is_service"):
+                tool_needs = requires_default_approval(conn, body.tool)
                 if not wf:
-                    if not ev["required"]:
+                    if not ev["required"] and not tool_needs:
                         return {"status": "ok", "matched_policies": []}
                     return {
                         "status": "blocked",
@@ -1217,7 +1379,9 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                     }
                 # Division/service workflow: Tier 1 (auto_internal) is permitted ONLY when the workflow is
                 # explicitly auto_internal, the task has NOT read untrusted data, the target is a clean internal
-                # broker_jwt connector (never actions.*), and no explicit approval_policy or compliance egress rule matched.
+                # broker_jwt connector (never actions.*), the tool does not require default/promoted approval
+                # (e.g. crm.create_note, docs.publish, or a promoted read tool), and no explicit approval_policy
+                # or compliance egress rule matched.
                 explicit_policy_matched = any(
                     p.get("policy_id") is not None or p.get("owner_tier") == "compliance"
                     for p in ev["matched_policies"]
@@ -1229,8 +1393,9 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                     and cc is not None
                     and cc.get("auth_type") == "broker_jwt"
                     and not explicit_policy_matched
+                    and not tool_needs
                 )
-                if not is_write_connector and not ev["required"]:
+                if not is_write_connector and not ev["required"] and not tool_needs:
                     return {"status": "ok", "matched_policies": []}
                 if is_write_connector and auto_internal_ok:
                     return {"status": "ok", "matched_policies": []}
@@ -1251,7 +1416,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                         }
                     ]
             else:
-                if wf and is_write_connector and server == "actions" and not ev["required"]:
+                if wf and is_write_connector and server == "actions" and not ev["required"] and requires_default_approval(conn, body.tool):
                     ev = {
                         **ev,
                         "required": True,
@@ -1264,7 +1429,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                             }
                         ],
                     }
-                ev = person_first(body.tool, ev)
+                ev = person_first(body.tool, ev, conn=conn)
                 if not ev["required"]:
                     return {"status": "ok", "matched_policies": []}
 
@@ -1282,6 +1447,9 @@ def build_approval_policy_router(db: Database) -> APIRouter:
             # Compact card summary (never put full draft body on the room message — C1).
             _tool_actions = {
                 "actions.email_send": "Send email",
+                "actions.teams_send": "Send Teams message",
+                "crm.create_note": "Save CRM client note",
+                "docs.publish": "Publish document to library",
                 "sandbox.export": "Export sandbox file",
                 "sandbox.snapshot": "Snapshot sandbox workspace",
                 "sandbox.office_create": "Create Office document",
@@ -1296,6 +1464,32 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 "conclave.create_grid": "Set up a review grid",
                 "conclave.post_to_room": "Post to another room",
                 "conclave.save_draft": "Save a draft",
+                "conclave.create_room": "Create a shared room",
+                "conclave.invite_member": "Invite member to room",
+                "conclave.fork_room": "Fork conversation into new room",
+                "conclave.update_room": "Update room settings",
+                "conclave.promote_item": "Promote pre-join item to room",
+                "grids.add_columns": "Add questions to review grid",
+                "grids.add_files": "Add files to review grid",
+                "grids.rerun": "Re-run review grid cells",
+                "grids.stop": "Stop active review grid",
+                "monitors.update": "Update monitor configuration",
+                "monitors.resume": "Resume paused monitor",
+                "monitors.check_now": "Run immediate monitor check",
+                "monitors.follow": "Update monitor alert subscription",
+                "monitors.delete": "Delete monitor",
+                "calculators.propose_promotion": "Propose calculator library promotion",
+                "workflows.run": "Trigger autonomous workflow run",
+                "memory.pin": "Pin note to room context",
+                "memory.unpin": "Remove pinned room note",
+                "comments.add": "Add review comment",
+                "comments.resolve": "Resolve or reopen review comment",
+                "reviews.apply_comments": "Apply review comments as tracked changes",
+                "file_sources.import": "Import file from external source",
+                "digest.mark": "Update Daily Digest item state",
+                "notifications.manage": "Update notifications or mute settings",
+                "admin.propose_feature_request": "Propose feature flag change",
+                "compliance.propose_request": "Propose compliance exception or release",
             }
             human_action = _tool_actions.get(body.tool)
             if not human_action:
@@ -1328,6 +1522,14 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 compact_summary["content_sha256"] = str(canon["content_sha256"])[:80]
             if canon.get("body"):
                 compact_summary["preview"] = str(canon["body"])[:280]
+            if email_attachments_meta:
+                compact_summary["attachments"] = email_attachments_meta
+            # M-5: Always display the publication audience on docs.publish approval cards.
+            if body.tool == "docs.publish":
+                if canon.get("label_groups"):
+                    compact_summary["audience"] = f"Groups: {', '.join(canon['label_groups'])}"
+                elif canon.get("audience") == "firm_wide":
+                    compact_summary["audience"] = "Firm-wide (all employees)"
             # For custom connectors (or tools without built-in card fields), include a bounded, redacted argument preview (F3).
             if canon and not proposal and (
                 server not in _BUILTIN_MCP_SERVERS
@@ -1339,7 +1541,12 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                     for k, v in list(canon.items())[:12]
                 }
                 compact_summary["args_preview"] = json.dumps(safe_preview, default=str, separators=(",", ":"))[:360]
-            full_summary = {**compact_summary, "args": canon, **(proposal or {})}
+            full_summary = {
+                **compact_summary,
+                "args": canon,
+                **({"call_id": body.call_id} if body.call_id and server != "actions" else {}),
+                **(proposal or {}),
+            }
             if canon.get("body"):
                 full_summary["body"] = str(canon["body"])
 
@@ -1385,6 +1592,20 @@ def build_approval_policy_router(db: Database) -> APIRouter:
             from .send_gate import approval_requested
 
             row = approval_requested(conn, row, task)
+            # H-3: If an approval row for email_send with attachments was already approved, confirm live SHA-256 hashes still match!
+            if row["status"] == "approved" and email_attachments_meta:
+                existing_atts = {
+                    str(a.get("artifact_id")): str(a.get("sha256") or "")
+                    for a in ((row.get("summary") or {}).get("attachments") or [])
+                    if isinstance(a, dict)
+                }
+                for item in email_attachments_meta:
+                    if existing_atts.get(item["artifact_id"]) != item["sha256"]:
+                        return {
+                            "status": "declined",
+                            "approval_id": row["approval_id"],
+                            "reason": f"attachment {item['artifact_id']} changed after approval",
+                        }
             if row["status"] == "pending":
                 post_card(
                     conn,

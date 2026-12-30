@@ -30,7 +30,7 @@ def when(value) -> datetime:
 
 def test_it_has_every_tool_of_its_lead_and_nothing_else(cf, world, generic):  # noqa: F811
     root = lead(cf, world)
-    assert subagent(cf, root)["scope"] == ["actions.email_send", "docs.read", "sandbox.*", "store1.search"]
+    assert subagent(cf, root)["scope"] == ["docs.read", "sandbox.*", "store1.search"]
     assert subagent(cf, root, allowed_tools=["store1.*", "crm.get"])["scope"] == ["store1.search"]
     assert subagent(cf, root, allowed_tools=["*"])["scope"] == subagent(cf, root)["scope"]
     assert subagent(cf, root, allowed_tools=[])["scope"] == []
@@ -45,9 +45,11 @@ def test_it_has_the_connectors_its_lead_was_given_at_run_time(cf, world, generic
         "url": "https://erp.example.com/mcp", "auth_type": "none", "is_public_data": True,
     }))  # fmt: skip
     try:
+        from conclave_contracts import CHILD_DENIED_TOOLS
+
         root = cf.task(world["room"], world["ann"])
         assert f"{server}.*" in root["scope"]
-        assert subagent(cf, root["task_id"])["scope"] == root["scope"]
+        assert subagent(cf, root["task_id"])["scope"] == [t for t in root["scope"] if t not in CHILD_DENIED_TOOLS]
         assert subagent(cf, root["task_id"], allowed_tools=[f"{server}.*"])["scope"] == [f"{server}.*"]
     finally:
         ok(cf.s.delete(f"/v1/connectors/{server}", params={"actor": world["ann"]}))

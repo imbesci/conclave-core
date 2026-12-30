@@ -126,10 +126,18 @@ def _no_nul(*values: str) -> None:
 
 
 # ------------------------------------------------------------------ building a grid
-def add_columns(conn, grid: dict, space: dict, reader: Reader, questions: list[Question], set_ids: list[str]) -> list[str]:
+def add_columns(
+    conn,
+    grid: dict,
+    space: dict,
+    reader: Reader,
+    questions: list[Question],
+    set_ids: list[str],
+    extra_label_ids: list[int] | None = None,
+) -> list[str]:
     from .content_guard import classify_and_check_room_content, extract_text_values
 
-    labels = sorted({*grid["label_ids"], *set_labels(conn, set_ids, reader)})
+    labels = sorted({*grid["label_ids"], *set_labels(conn, set_ids, reader), *(extra_label_ids or [])})
     if not readable_by_space(conn, space, labels):
         raise HTTPException(403, "Those questions come from a space whose members aren't all here, so they can't be used in this one.")
     q_texts = [
@@ -177,7 +185,14 @@ def add_columns(conn, grid: dict, space: dict, reader: Reader, questions: list[Q
     return ids
 
 
-def add_rows(conn, grid: dict, space: dict, reader: Reader, artifact_ids: list[str]) -> tuple[list[str], int, int]:
+def add_rows(
+    conn,
+    grid: dict,
+    space: dict,
+    reader: Reader,
+    artifact_ids: list[str],
+    extra_label_ids: list[int] | None = None,
+) -> tuple[list[str], int, int]:
     """Add files, in the order given. Returns (new_row_ids, files_too_old, already_visible)."""
     wanted = list(dict.fromkeys(artifact_ids))
     found = conn.execute(
@@ -201,17 +216,40 @@ def add_rows(conn, grid: dict, space: dict, reader: Reader, artifact_ids: list[s
     top = conn.execute(
         "select coalesce(max(position), 0) as top from grid_row where grid_id = %s", (grid["grid_id"],)
     ).fetchone()["top"]
-    rows = conn.execute(
-        """insert into grid_row (row_id, grid_id, space_id, epoch, label_ids, artifact_id, position, added_by)
-           select w.row_id, %s, %s, %s, a.label_ids, a.artifact_id, %s + w.i, %s
-           from unnest(%s::text[], %s::text[]) with ordinality as w (row_id, artifact_id, i)
-           join artifact a using (artifact_id)
-           on conflict (grid_id, artifact_id) do nothing returning row_id""",
-        (
-            grid["grid_id"], grid["space_id"], space["current_epoch"], top, reader.principal_id,
-            [new_id("grw") for _ in usable], [f["artifact_id"] for f in usable],
-        ),
-    ).fetchall()
+    extra = list(extra_label_ids or [])
+    if extra:
+        rows = []
+        for i, f in enumerate(usable, 1):
+            merged_lids = sorted({*(f["label_ids"] or []), *extra})
+            r = conn.execute(
+                """insert into grid_row (row_id, grid_id, space_id, epoch, label_ids, artifact_id, position, added_by)
+                   values (%s, %s, %s, %s, %s, %s, %s, %s)
+                   on conflict (grid_id, artifact_id) do nothing returning row_id""",
+                (
+                    new_id("grw"),
+                    grid["grid_id"],
+                    grid["space_id"],
+                    space["current_epoch"],
+                    merged_lids,
+                    f["artifact_id"],
+                    top + i,
+                    reader.principal_id,
+                ),
+            ).fetchone()
+            if r:
+                rows.append(r)
+    else:
+        rows = conn.execute(
+            """insert into grid_row (row_id, grid_id, space_id, epoch, label_ids, artifact_id, position, added_by)
+               select w.row_id, %s, %s, %s, a.label_ids, a.artifact_id, %s + w.i, %s
+               from unnest(%s::text[], %s::text[]) with ordinality as w (row_id, artifact_id, i)
+               join artifact a using (artifact_id)
+               on conflict (grid_id, artifact_id) do nothing returning row_id""",
+            (
+                grid["grid_id"], grid["space_id"], space["current_epoch"], top, reader.principal_id,
+                [new_id("grw") for _ in usable], [f["artifact_id"] for f in usable],
+            ),
+        ).fetchall()
     return [r["row_id"] for r in rows], len(files) - len(usable), already_visible
 
 
