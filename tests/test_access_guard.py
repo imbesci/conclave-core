@@ -51,6 +51,8 @@ CENTRAL_ROLE_HELPERS = frozenset(
         ("viewer_access", "viewer_may_read_approval"),
         ("viewer_access", "approval_still_authorized_to_send"),
         ("approval_engine", "can_decide_approval_stage"),
+        ("features", "can_decide_feature_stage"),
+        ("calculator_library", "can_decide_promotion_stage"),
         ("memory_engine", "can_decide_memory_change_stage"),
         ("notify_events", "deciders"),
     }
