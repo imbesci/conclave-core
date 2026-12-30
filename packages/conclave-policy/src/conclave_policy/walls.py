@@ -89,6 +89,13 @@ def expire_space_wall_crossings(
     notice: str = "A wall-crossing window expired · running tasks stopped and agents restarted",
 ) -> bool:
     """Expire overdue wall-crossings for ``space_id``, evict ineligible members, and rotate private epoch."""
+    if not conn.execute(
+        """select 1 from wall_crossing
+           where space_id = %s and status = 'approved' and expires_at <= now()
+           limit 1""",
+        (space_id,),
+    ).fetchone():
+        return False
     expired_wcs = conn.execute(
         """update wall_crossing set status = 'expired', revoked_at = now()
            where space_id = %s and status = 'approved' and expires_at <= now()

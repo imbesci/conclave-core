@@ -9,7 +9,8 @@ import logging
 
 from conclave_db import Database
 from conclave_labels import Audience, Label, permitted_label_ids, plabels_hash
-from conclave_policy import effective_platform_label_mode, flow_allowed, groups_of, intern_label, load_catalog
+from conclave_policy import effective_platform_label_mode, flow_allowed, intern_label, load_catalog
+from conclave_policy.scope import groups_of_many
 from conclave_service import ServiceCaller, create_app
 from conclave_telemetry import bind_log_context, log_event
 from fastapi import HTTPException
@@ -74,30 +75,36 @@ def get_label(label_id: int, _=ServiceCaller) -> dict:
 
 @app.post("/v1/flow-check")
 def flow_check(body: FlowCheckIn, _=ServiceCaller) -> dict:
-    with db.tx() as conn:
-        allowed = flow_allowed(conn, body.label_ids, body.readers)
-        bind_log_context(decision="allowed" if allowed else "denied")
-        if not allowed:
-            log_event(
-                log,
-                logging.WARNING,
-                "policy.flow_denied",
-                "flow check denied",
-                label_count=len(body.label_ids),
-                reader_count=len(body.readers),
-            )
-        return {"allowed": allowed}
+    if not body.readers:
+        allowed = False
+    elif not body.label_ids:
+        allowed = True
+    else:
+        with db.readonly() as conn:
+            allowed = flow_allowed(conn, body.label_ids, body.readers)
+    bind_log_context(decision="allowed" if allowed else "denied")
+    if not allowed:
+        log_event(
+            log,
+            logging.WARNING,
+            "policy.flow_denied",
+            "flow check denied",
+            label_count=len(body.label_ids),
+            reader_count=len(body.readers),
+        )
+    return {"allowed": allowed}
 
 
 @app.post("/v1/permitted")
 def permitted(body: PermittedIn, _=ServiceCaller) -> dict:
-    with db.tx() as conn:
+    with db.readonly() as conn:
         catalog = load_catalog(conn)
         mode = effective_platform_label_mode(conn)
         if body.declared is not None:
             audience = Audience.declared(body.declared, mode)
         elif body.readers:
-            audience = Audience.participants([groups_of(conn, r) for r in body.readers], mode)
+            by_reader = groups_of_many(conn, body.readers)
+            audience = Audience.participants([by_reader[r] for r in body.readers], mode)
         else:
             raise HTTPException(400, "give readers or declared")
         ids = sorted(permitted_label_ids(catalog, audience))

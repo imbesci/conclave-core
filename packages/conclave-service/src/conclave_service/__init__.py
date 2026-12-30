@@ -97,7 +97,7 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant not permitted: {token}")
 
 
-def _validate_json_tree(value: Any) -> str | None:
+def _validate_json_tree(value: Any, *, check_strings: bool = True) -> str | None:
     """Reject NUL bytes, lone UTF-16 surrogates, non-finite floats, extreme depth (>32), and huge trees (B3/M4/M13)."""
     stack: list[tuple[Any, int]] = [(value, 0)]
     steps = 0
@@ -109,12 +109,14 @@ def _validate_json_tree(value: Any) -> str | None:
         if steps > 100_000:
             return "JSON payload exceeds maximum complexity"
         if isinstance(cur, str):
-            if "\x00" in cur:
-                return "NUL bytes are not permitted in text fields"
-            try:
-                cur.encode("utf-8")
-            except UnicodeEncodeError:
-                return "invalid Unicode surrogate in text field"
+            if check_strings:
+                if "\x00" in cur:
+                    return "NUL bytes are not permitted in text fields"
+                if not cur.isascii():
+                    try:
+                        cur.encode("utf-8")
+                    except UnicodeEncodeError:
+                        return "invalid Unicode surrogate in text field"
         elif isinstance(cur, float):
             if not math.isfinite(cur):
                 return "non-finite float (NaN/Infinity) is not permitted in JSON"
@@ -190,7 +192,10 @@ class _JsonSafetyMiddleware:
                     await resp(scope, receive, send)
                     return
             else:
-                err = _validate_json_tree(parsed)
+                # json.loads(bytes) uses surrogatepass, so raw UTF-8 surrogate bytes (0xED 0xA0..0xBF) can yield lone
+                # surrogates without a \u escape; check for NUL, \u escapes, and 0xED lead bytes.
+                needs_str_check = (b"\x00" in raw) or (b"\\u" in raw) or (b"\xed" in raw)
+                err = _validate_json_tree(parsed, check_strings=needs_str_check)
                 if err:
                     resp = JSONResponse({"detail": err}, status_code=400)
                     await resp(scope, receive, send)

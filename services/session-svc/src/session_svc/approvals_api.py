@@ -406,40 +406,40 @@ def build_approvals_router(db: Database) -> APIRouter:
     @router.get("/v1/approvals")
     def list_approvals(principal_id: str, status: str = "pending", _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
-            from .viewer_access import require_active_principal
+            from .viewer_access import (
+                pending_approval_candidates,
+                require_active_principal,
+                viewer_may_read_approval,
+            )
 
             require_active_principal(conn, principal_id)
             expire_wall_crossings(conn, principal_id=principal_id)
             expire_pending_approvals(conn)
-            rows = conn.execute(
-                """
-                select a.*, t.space_id, t.status as task_status, case when sm.principal_id is not null then s.name end as space_name
-                from approval a
-                join task t using (task_id)
-                join space s using (space_id)
-                left join space_member sm on sm.space_id = t.space_id and sm.principal_id = %s
-                where a.status = %s and (%s <> 'pending' or t.status = 'running')
-                order by a.created_at
-                """,
-                (principal_id, status, status),
-            ).fetchall()
             if status != "pending":
-                from .viewer_access import viewer_may_read_approval
-
-                return [
-                    r
-                    for r in rows
-                    if (
-                        r["approver"] == principal_id
-                        or any(
-                            isinstance(st, dict) and st.get("decided_by") == principal_id
-                            for st in (r.get("stages") or [])
+                rows = conn.execute(
+                    """
+                    select a.*, t.space_id, t.status as task_status, case when sm.principal_id is not null then s.name end as space_name
+                    from approval a
+                    join task t using (task_id)
+                    join space s using (space_id)
+                    left join space_member sm on sm.space_id = t.space_id and sm.principal_id = %(me)s
+                    where a.status = %(status)s
+                      and (
+                        a.approver = %(me)s
+                        or exists (
+                          select 1 from jsonb_array_elements(
+                            case when jsonb_typeof(a.stages) = 'array' then a.stages else '[]'::jsonb end
+                          ) st
+                          where st->>'decided_by' = %(me)s
                         )
-                    )
-                    and viewer_may_read_approval(conn, r, principal_id)
-                ]
-            from .viewer_access import viewer_may_read_approval
+                      )
+                    order by a.created_at
+                    """,
+                    {"me": principal_id, "status": status},
+                ).fetchall()
+                return [r for r in rows if viewer_may_read_approval(conn, r, principal_id)]
 
+            rows = pending_approval_candidates(conn, principal_id)
             eligible: list[dict] = []
             for r in rows:
                 ok, _ = can_decide_approval_stage(conn, r, principal_id)
@@ -530,6 +530,7 @@ def build_approvals_router(db: Database) -> APIRouter:
                 left join principal p on p.principal_id = m.author
                 where m.kind = 'chat' and m.author <> %s
                   and (s.kind <> 'private' or m.epoch >= sm.joined_epoch)
+                  and (m.body->>'text') like '%%@%%'
                   and m.body->>'text' ~* %s
                   and m.label_ids <@ %s::int[]
                   and (m.thread_root_id is null or exists (

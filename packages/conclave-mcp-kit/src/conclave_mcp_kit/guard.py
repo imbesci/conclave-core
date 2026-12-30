@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
+from typing import Any
 
 import httpx
 from conclave_contracts import EpochInfo, TaskTokenClaims, tool_matches
@@ -56,22 +58,56 @@ class Guard:
         )
         if not claims.allows(full):
             raise PermissionError(f"this token does not allow {full}")
-        epoch = await self.core.epoch(claims.space, claims.epoch, max_age=0)
+
+        has_cfg = hasattr(self.core, "runtime_config")
+        prefetch_root = bool(claims.root_task and claims.root_task != claims.task_id)
+        coros: list[Any] = [
+            self.core.epoch(claims.space, claims.epoch, max_age=0),
+            self.core.task(claims.task_id),
+        ]
+        if has_cfg:
+            max_age = 0.0 if self.server == "actions" else 2.0
+            coros.append(self.core.runtime_config(max_age=max_age))
+        if prefetch_root:
+            coros.append(self._running(claims.root_task))
+
+        results = await asyncio.gather(*coros, return_exceptions=True)
+        epoch_res = results[0]
+        task_res = results[1]
+        cfg_res = results[2] if has_cfg else None
+        root_res = results[3 if has_cfg else 2] if prefetch_root else None
+
+        if isinstance(epoch_res, BaseException):
+            raise epoch_res
+        epoch: EpochInfo = epoch_res
         if epoch.ended and epoch.end_reason == "revocation":
             raise PermissionError("access changed for this space; the task must stop")
-        task = await self.core.task(claims.task_id)
+
+        if isinstance(task_res, BaseException):
+            raise task_res
+        task: dict[str, Any] = task_res
         if task.get("status") != "running":
             raise PermissionError("access changed or task stopped; the task must stop")
         if task.get("space_id") != claims.space or task.get("epoch") != claims.epoch:
             raise PermissionError("token does not match task epoch")
+
         # A subagent stops with its run, even in the moment before core has closed the subagent's own task.
         root_id = task.get("root_task_id") or claims.root_task
-        if root_id != claims.task_id and not await self._running(root_id):
-            raise PermissionError("access changed or task stopped; the task must stop")
+        if root_id != claims.task_id:
+            if prefetch_root and root_id == claims.root_task:
+                if isinstance(root_res, BaseException):
+                    raise root_res
+                root_ok = bool(root_res)
+            else:
+                root_ok = await self._running(root_id)
+            if not root_ok:
+                raise PermissionError("access changed or task stopped; the task must stop")
+
         # Enforce live platform kill-switches and connector rollout scopes even for already-minted tokens (fail-closed).
-        if hasattr(self.core, "runtime_config"):
-            max_age = 0.0 if self.server == "actions" else 2.0
-            cfg = await self.core.runtime_config(max_age=max_age)
+        if has_cfg:
+            if isinstance(cfg_res, BaseException):
+                raise cfg_res
+            cfg: dict[str, Any] = cfg_res
             if cfg.get("actions_frozen") and self.server == "actions":
                 raise PermissionError("outbound actions are frozen by platform policy")
             if self.server in (cfg.get("disabled_servers") or []):

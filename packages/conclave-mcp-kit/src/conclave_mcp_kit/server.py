@@ -4,6 +4,7 @@ import logging
 import os
 import threading
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 
 import uvicorn
 from conclave_telemetry import instrument_asgi_app, setup_telemetry
@@ -14,6 +15,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from .auth import TaskTokenVerifier
+from .core_client import close_clients
+from .stores import close_pools
 
 log = logging.getLogger("conclave.mcp")
 
@@ -71,6 +74,18 @@ def http_app(server: MCPServer):
     app = server.streamable_http_app(
         streamable_http_path="/mcp", stateless_http=True, json_response=True, host="0.0.0.0"
     )
+    inner_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def _lifespan(starlette_app):
+        async with inner_lifespan(starlette_app) as state:
+            try:
+                yield state
+            finally:
+                await close_clients()
+                await close_pools()
+
+    app.router.lifespan_context = _lifespan
     return instrument_asgi_app(app, service_name=service_name)
 
 

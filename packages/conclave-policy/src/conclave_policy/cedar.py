@@ -98,6 +98,58 @@ def has_barrier_conflict(
     return False
 
 
+@cache
+def _eval_join_policy(
+    primary_class: str,
+    has_public: bool,
+    has_private: bool,
+    meets_admission: bool,
+    has_wall_crossing: bool,
+    barrier_conflict: bool,
+) -> bool:
+    """Evaluate ``conclave.cedar`` JoinSpace via Cedar once per unique decision vector (<= 96 states)."""
+    space_barriers = [b for b, present in (("private", has_private), ("public", has_public)) if present]
+    entities = [
+        {
+            "uid": _uid("User", "_"),
+            "attrs": {"barrier": primary_class, "barriers": [primary_class], "can_act": True},
+            "parents": [],
+        },
+        {
+            "uid": _uid("Space", "_"),
+            "attrs": {"kind": "private", "barriers": space_barriers},
+            "parents": [],
+        },
+    ]
+    request = {
+        "principal": 'User::"_"',
+        "action": 'Action::"JoinSpace"',
+        "resource": 'Space::"_"',
+        "context": {
+            "meets_admission": meets_admission,
+            "has_wall_crossing": has_wall_crossing,
+            "barrier_conflict": barrier_conflict,
+        },
+    }
+    return bool(cedarpy.is_authorized(request, _policies(), entities).allowed)
+
+
+@cache
+def _eval_tool_policy(can_act: bool, is_write: bool) -> bool:
+    """Evaluate ``conclave.cedar`` UseTool via Cedar once per unique decision vector (4 states)."""
+    entities = [
+        {"uid": _uid("User", "_"), "attrs": {"barrier": "none", "barriers": [], "can_act": can_act}, "parents": []},
+        {"uid": _uid("Tool", "_"), "attrs": {"writes": is_write}, "parents": []},
+    ]
+    request = {
+        "principal": 'User::"_"',
+        "action": 'Action::"UseTool"',
+        "resource": 'Tool::"_"',
+        "context": {},
+    }
+    return bool(cedarpy.is_authorized(request, _policies(), entities).allowed)
+
+
 def authorize_join(
     principal: dict,
     space: dict,
@@ -108,24 +160,22 @@ def authorize_join(
     conflict_pairs: set[tuple[str, str]] | frozenset[tuple[str, str]] | None = None,
 ) -> AdmissionDecision:
     """May ``principal`` join ``space``, given the barrier classes of the people already in it?"""
-    barriers = sorted({b for b in [*member_barriers, *space.get("barriers", [])] if b})
-    conflict = has_barrier_conflict(_principal_barriers(principal), barriers, conflict_pairs)
-    entities = [
-        _principal_entity(principal),
-        {"uid": _uid("Space", space["space_id"]), "attrs": {"kind": space["kind"], "barriers": barriers}, "parents": []},
-    ]
-    request = {
-        "principal": f'User::"{principal["principal_id"]}"',
-        "action": 'Action::"JoinSpace"',
-        "resource": f'Space::"{space["space_id"]}"',
-        "context": {
-            "meets_admission": meets_admission,
-            "has_wall_crossing": has_wall_crossing,
-            "barrier_conflict": conflict,
-        },
-    }
-    result = cedarpy.is_authorized(request, _policies(), entities)
-    if result.allowed:
+    p_barriers = _principal_barriers(principal)
+    primary = (principal.get("barrier") or "").strip().lower()
+    if not primary or primary == "none":
+        primary = p_barriers[0] if p_barriers else "none"
+    primary_class = primary if primary in ("private", "public") else "other"
+    barriers = {b for b in [*member_barriers, *space.get("barriers", [])] if b}
+    conflict = has_barrier_conflict(p_barriers, barriers, conflict_pairs)
+    allowed = _eval_join_policy(
+        primary_class,
+        "public" in barriers,
+        "private" in barriers,
+        bool(meets_admission),
+        bool(has_wall_crossing),
+        bool(conflict),
+    )
+    if allowed:
         return AdmissionDecision(True)
     if not meets_admission:
         return AdmissionDecision(False, "does not meet this space's admission policy")
@@ -134,14 +184,4 @@ def authorize_join(
 
 def authorize_tool(principal: dict, tool: str, *, writes: bool | None = None) -> bool:
     is_write = tool_writes(tool) if writes is None else bool(writes)
-    entities = [
-        _principal_entity(principal),
-        {"uid": _uid("Tool", tool), "attrs": {"writes": is_write}, "parents": []},
-    ]
-    request = {
-        "principal": f'User::"{principal["principal_id"]}"',
-        "action": 'Action::"UseTool"',
-        "resource": f'Tool::"{tool}"',
-        "context": {},
-    }
-    return cedarpy.is_authorized(request, _policies(), entities).allowed
+    return _eval_tool_policy(bool(principal.get("can_act", True)), is_write)

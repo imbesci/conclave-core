@@ -354,15 +354,28 @@ def _is_safe_key(key_hint: str) -> bool:
 
 
 def scrub_text(text: str) -> str:
-    out = _DSN_PASSWORD_RE.sub(r"\1[REDACTED]\2", text)
-    out = _WEBHOOK_PATH_RE.sub(r"\1/[REDACTED]", out)
-    out = _URL_QUERY_IN_TEXT_RE.sub(r"\1?[REDACTED]", out)
-    out = _PG_DETAIL_LINE_RE.sub(r"\1[REDACTED]", out)
-    out = _PG_KEY_DETAIL_RE.sub(r"\1([REDACTED])=([REDACTED])", out)
-    out = _PG_FAILING_ROW_RE.sub(r"\1([REDACTED])", out)
-    out = _PYDANTIC_INPUT_RE.sub(r"\1[REDACTED]", out)
-    out = _QUERY_SECRET_RE.sub(r"\1[REDACTED]", out)
-    out = SECRET_VALUE_RE.sub("[REDACTED]", out)
+    if len(text) < 4:
+        return text
+    out = text
+    has_scheme = "://" in out
+    if has_scheme and "@" in out:
+        out = _DSN_PASSWORD_RE.sub(r"\1[REDACTED]\2", out)
+    if "/" in out:
+        out = _WEBHOOK_PATH_RE.sub(r"\1/[REDACTED]", out)
+    if has_scheme and "?" in out:
+        out = _URL_QUERY_IN_TEXT_RE.sub(r"\1?[REDACTED]", out)
+    if ":" in out:
+        out = _PG_DETAIL_LINE_RE.sub(r"\1[REDACTED]", out)
+    if "(" in out:
+        if "=" in out:
+            out = _PG_KEY_DETAIL_RE.sub(r"\1([REDACTED])=([REDACTED])", out)
+        out = _PG_FAILING_ROW_RE.sub(r"\1([REDACTED])", out)
+    if "=" in out:
+        if "input_value=" in out:
+            out = _PYDANTIC_INPUT_RE.sub(r"\1[REDACTED]", out)
+        out = _QUERY_SECRET_RE.sub(r"\1[REDACTED]", out)
+    if len(out) >= 15:
+        out = SECRET_VALUE_RE.sub("[REDACTED]", out)
     return out
 
 

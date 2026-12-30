@@ -256,6 +256,7 @@ class LiveHub:
         # Ephemeral room typing: space_id -> { principal_id: (display_name, expires_at_monotonic, thread_root_id, vis_epoch, vis_labels) }
         self._typing: dict[str, dict[str, tuple[str, float, str | None, int | None, list[int]]]] = {}
         self._last_sweep = time.monotonic()
+        self._last_spillover_prune = 0.0
         # space_id -> set of (loop, asyncio.Queue)
         self._subs: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]]] = defaultdict(set)
         self._pg_stop = threading.Event()
@@ -881,10 +882,13 @@ class LiveHub:
                     "insert into live_frame_spillover (frame_id, space_id, payload) values (%s, %s, %s::jsonb)",
                     (frame_id, space_id, raw),
                 )
-                # Keep spillover table tiny by pruning expired transient frames (> 60s).
-                conn.execute(
-                    "delete from live_frame_spillover where created_at < now() - interval '60 seconds'"
-                )
+                # Keep spillover table tiny without scanning/deleting on every single >7KB frame.
+                now_mono = time.monotonic()
+                if now_mono - self._last_spillover_prune >= 30.0:
+                    self._last_spillover_prune = now_mono
+                    conn.execute(
+                        "delete from live_frame_spillover where created_at < now() - interval '60 seconds'"
+                    )
                 pointer = json.dumps(
                     {
                         "type": "spillover",

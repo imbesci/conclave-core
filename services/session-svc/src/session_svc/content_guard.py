@@ -85,6 +85,18 @@ _HOMOGLYPH_TABLE = str.maketrans(
 # Blank-like separators that can either split words (when replacing space) OR be deleted mid-word (R3-5).
 _SEPARATOR_EVASION_CHARS = frozenset({"\x0b", "\x0c", "\x85", "\u115f", "\u1160", "\u2800", "\u3164", "\uffa0"})
 
+# Precomputed C-speed translation tables for pure-ASCII fast path (bit-for-bit identical to Unicode loop).
+_ASCII_STRIP_TABLE = str.maketrans(
+    {cp: None for cp in range(128) if cp not in (0x09, 0x0A, 0x0D) and (cp < 0x20 or cp == 0x7F)}
+)
+_ASCII_SEP_SPACE_TABLE = str.maketrans(
+    {
+        cp: (" " if cp in (0x0B, 0x0C) else None)
+        for cp in range(128)
+        if cp not in (0x09, 0x0A, 0x0D) and (cp < 0x20 or cp == 0x7F)
+    }
+)
+
 
 # Invisible / default-ignorable characters outside Unicode category Cf that can be inserted mid-word to evade DLP (P2-N9):
 # variation selectors, Mongolian free variation selectors, Combining Grapheme Joiner (U+034F), Hangul/Braille fillers.
@@ -109,6 +121,8 @@ def normalize_dlp_base(raw: str, *, sep_as_space: bool = False) -> str:
     and re-normalize NFKC so split diacritics like ``и + ZWJ + U+0306`` recompose to ``й`` (P2-N9, R3-5)."""
     if not raw:
         return ""
+    if raw.isascii():
+        return raw.translate(_ASCII_SEP_SPACE_TABLE if sep_as_space else _ASCII_STRIP_TABLE)
     nfkc = unicodedata.normalize("NFKC", raw)
     if sep_as_space:
         cleaned = "".join(
@@ -123,9 +137,15 @@ def normalize_dlp_base(raw: str, *, sep_as_space: bool = False) -> str:
 
 def normalize_dlp_folded(raw: str, *, sep_as_space: bool = False) -> str:
     """Strip invisible chars + combining diacritics and fold Cyrillic/Greek/dash lookalikes for evasion-resistant DLP (P2-M1, P2-N9, R3-5)."""
+    if not raw:
+        return ""
+    if raw.isascii():
+        return raw.translate(_ASCII_SEP_SPACE_TABLE if sep_as_space else _ASCII_STRIP_TABLE)
     base = normalize_dlp_base(raw, sep_as_space=sep_as_space)
     if not base:
         return ""
+    if base.isascii():
+        return base
     decomposed = unicodedata.normalize("NFD", base)
     stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
     return unicodedata.normalize("NFC", stripped).translate(_HOMOGLYPH_TABLE)

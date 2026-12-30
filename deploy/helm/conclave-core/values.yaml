@@ -79,18 +79,21 @@ services:
   session:
     app: session_svc.app:app
     replicas: 2
+    workers: 1 # Keep single worker per pod for in-process LiveHub + JobLoop; scale via replicas/HPA.
     resources:
-      { requests: { cpu: 250m, memory: 256Mi }, limits: { memory: 512Mi } }
+      { requests: { cpu: 500m, memory: 512Mi }, limits: { memory: 1Gi } }
   policy:
     app: policy_svc.app:app
     replicas: 2
+    workers: 2
     resources:
-      { requests: { cpu: 100m, memory: 192Mi }, limits: { memory: 384Mi } }
+      { requests: { cpu: 250m, memory: 256Mi }, limits: { memory: 512Mi } }
   broker:
     app: broker_svc.app:app
     replicas: 2
+    workers: 2
     resources:
-      { requests: { cpu: 100m, memory: 192Mi }, limits: { memory: 384Mi } }
+      { requests: { cpu: 250m, memory: 256Mi }, limits: { memory: 512Mi } }
 
 migrations:
   enabled: true

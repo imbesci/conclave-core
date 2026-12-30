@@ -15,7 +15,6 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from .access_watch import WAKE, backstop, watch
-from .helpers import _context_label_set, _space
 from .live import hub, strip_internal, utc_iso
 from .viewer_access import (
     hidden_thread_roots,
@@ -131,7 +130,7 @@ def build_realtime_router(db: Database) -> APIRouter:
     @router.post("/v1/tasks/{task_id}/stream")
     def push_task_stream(task_id: str, body: StreamEventIn, _=AppCaller) -> dict:
         """Ephemeral live streaming update from an active agent task (never written to WORM audit)."""
-        with db.tx() as conn:
+        with db.tx(bind_trace=False) as conn:
             # FOR SHARE serializes cleanly against deliver()/set_status() exclusive task UPDATEs (M9). The root first, as
             # there: ending a run locks it and then its subagents.
             conn.execute(
@@ -139,9 +138,26 @@ def build_realtime_router(db: Database) -> APIRouter:
                 (task_id,),
             )
             t = conn.execute(
-                "select task_id, root_task_id, parent_task_id, agent_role, title, space_id, epoch, status, thread_root_id,"
-                " created_at from task where task_id = %s for share",
-                (task_id,),
+                """
+                select t.task_id, t.root_task_id, t.parent_task_id, t.agent_role, t.title, t.space_id,
+                       t.epoch, t.status, t.thread_root_id, t.created_at,
+                       rt.status as root_status, rt.created_at as root_created_at,
+                       s.current_epoch as space_current_epoch,
+                       tr.epoch as tr_epoch, tr.label_ids as tr_label_ids, tr.thread_root_id as tr_parent_id,
+                       ch.task_id as ch_task_id, ch.title as ch_title, ch.created_at as ch_created_at,
+                       array(
+                         select distinct rl.label_id from read_log rl
+                         where rl.root_task_id = t.root_task_id order by rl.label_id
+                       ) as ctx_labels
+                from task t
+                join space s on s.space_id = t.space_id
+                left join task rt on rt.task_id = t.root_task_id
+                left join message tr on tr.message_id = t.thread_root_id and tr.space_id = t.space_id
+                left join task ch on ch.task_id = %s and ch.root_task_id = t.task_id and ch.parent_task_id is not null
+                where t.task_id = %s
+                for share of t
+                """,
+                (body.child_task_id, task_id),
             ).fetchone()
             if not t:
                 raise HTTPException(404, "unknown task")
@@ -154,32 +170,36 @@ def build_realtime_router(db: Database) -> APIRouter:
                 if t["status"] != "running":
                     return {"ignored": True, "status": t["status"]}
                 if t["root_task_id"] != task_id:
-                    rt = conn.execute(
-                        "select status, created_at from task where task_id = %s for share", (t["root_task_id"],)
-                    ).fetchone()
-                    if not rt or rt["status"] != "running":
-                        return {"ignored": True, "status": rt["status"] if rt else "missing"}
-                    run_started_at = rt["created_at"]
-            space = _space(conn, t["space_id"], for_update=False)
-            if body.kind != "clear" and t["epoch"] != space["current_epoch"]:
+                    if not t["root_status"] or t["root_status"] != "running":
+                        return {"ignored": True, "status": t["root_status"] if t["root_status"] else "missing"}
+                    run_started_at = t["root_created_at"]
+            if body.kind != "clear" and t["epoch"] != t["space_current_epoch"]:
                 return {"ignored": True, "status": "stale_epoch"}
             tr_id = t.get("thread_root_id")
-            vis_epoch = int(t["epoch"])
-            vis_labels: list[int] = []
-            if tr_id:
-                r_epoch, r_labels = live_thread_visibility(conn, t["space_id"], tr_id)
-                if r_epoch is not None:
-                    vis_epoch = min(vis_epoch, r_epoch)
-                vis_labels = r_labels
+            tr_epoch, tr_labels = live_thread_visibility(
+                conn,
+                t["space_id"],
+                tr_id,
+                prefetched=True,
+                root_epoch=t["tr_epoch"],
+                root_label_ids=t["tr_label_ids"],
+                root_parent_id=t["tr_parent_id"],
+            )
+            vis_epoch = int(t["epoch"]) if tr_epoch is None else min(int(t["epoch"]), tr_epoch)
             # A draft shows what the agent has read, so it is for the people who may open the finished answer.
-            vis_labels = sorted({*vis_labels, *_context_label_set(conn, t)})
-            child = t if is_child else None
-            if body.child_task_id and not is_child:
-                child = conn.execute(
-                    "select task_id, title, created_at from task"
-                    " where task_id = %s and root_task_id = %s and parent_task_id is not null",
-                    (body.child_task_id, task_id),
-                ).fetchone()
+            vis_labels = sorted({*tr_labels, *(t["ctx_labels"] or ())})
+            if is_child:
+                child_task_id_out = None
+                child_title = t["title"]
+                child_created_at = t["created_at"]
+            elif t["ch_task_id"]:
+                child_task_id_out = t["ch_task_id"]
+                child_title = t["ch_title"]
+                child_created_at = t["ch_created_at"]
+            else:
+                child_task_id_out = None
+                child_title = None
+                child_created_at = None
             hub.publish_stream(
                 space_id=t["space_id"],
                 task_id=t["root_task_id"],
@@ -189,12 +209,12 @@ def build_realtime_router(db: Database) -> APIRouter:
                 role=t["agent_role"] if is_child and "role" not in body.model_fields_set else body.role,
                 agent_task_id=t["task_id"],
                 parent_task_id=t["parent_task_id"],
-                child_task_id=child["task_id"] if child and not is_child else None,
-                title=(body.title or "").strip() or (child["title"] if child else None),
+                child_task_id=child_task_id_out,
+                title=(body.title or "").strip() or child_title,
                 started_at=body.started_at,
                 ended_at=body.ended_at,
                 run_started_at=utc_iso(run_started_at),
-                child_created_at=utc_iso(child["created_at"]) if child else None,
+                child_created_at=utc_iso(child_created_at) if child_created_at is not None else None,
                 thread_root_id=tr_id,
                 vis_epoch=vis_epoch,
                 vis_labels=vis_labels,
@@ -226,7 +246,7 @@ def build_realtime_router(db: Database) -> APIRouter:
         # Listen first and look second: what happens in between then comes twice, not never.
         q, unsub = hub.subscribe(space_id)
         try:
-            return _live_stream(space_id, viewer, q, unsub)
+            return await asyncio.to_thread(lambda: _live_stream(space_id, viewer, q, unsub))
         except BaseException:
             unsub()
             raise
@@ -314,7 +334,7 @@ def build_realtime_router(db: Database) -> APIRouter:
                         return
                     if sees_other_things:  # more or less of the same room, which the page has to load again
                         sees_other_things = False
-                        yield f"data: {json.dumps({'type': 'space_event', 'kind': 'message', 'space_id': space_id, 'epoch': cur_min_epoch})}\n\n"
+                        yield f"data: {json.dumps({'type': 'space_event', 'kind': 'message', 'reason': 'access', 'space_id': space_id, 'epoch': cur_min_epoch})}\n\n"
                     if time.monotonic() - last_keepalive >= keepalive_interval:
                         last_keepalive = time.monotonic()
                         yield ": keepalive\n\n"

@@ -76,9 +76,28 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
     bind_log_context(task_id=req.task_id, tool=req.tool, jti=jti)
     denial: str | None = None
     with db.tx() as conn:
-        task = conn.execute("select * from task where task_id = %s", (req.task_id,)).fetchone()
-        if not task:
+        ctx = conn.execute(
+            """
+            select to_jsonb(t.*) as task_row,
+                   to_jsonb(e.*) as epoch_row,
+                   to_jsonb(p.*) as requester_row,
+                   to_jsonb(cc.*) as connector_row,
+                   to_jsonb(s.*) as space_row,
+                   rt.status as root_status,
+                   rt.purpose_ref as root_purpose_ref
+            from task t
+            join epoch e on e.space_id = t.space_id and e.epoch = t.epoch
+            join principal p on p.principal_id = t.requested_by
+            join space s on s.space_id = t.space_id
+            left join task rt on rt.task_id = t.root_task_id
+            left join connector_config cc on cc.server_id = %s
+            where t.task_id = %s
+            """,
+            (server, req.task_id),
+        ).fetchone()
+        if not ctx:
             raise HTTPException(404, "unknown task")
+        task = ctx["task_row"]
         bind_log_context(
             root_task_id=task["root_task_id"],
             space_id=task["space_id"],
@@ -86,36 +105,26 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
             principal_id=task["requested_by"],
             agent=task["agent_role"],
         )
-        epoch = conn.execute(
-            "select * from epoch where space_id = %s and epoch = %s", (task["space_id"], task["epoch"])
-        ).fetchone()
-        requester = conn.execute(
-            "select * from principal where principal_id = %s", (task["requested_by"],)
-        ).fetchone()
+        epoch = ctx["epoch_row"]
+        requester = ctx["requester_row"]
+        space_row = ctx["space_row"]
         if task["status"] == "running" and expire_space_wall_crossings(conn, task["space_id"], origin="broker-svc"):
             task = conn.execute("select * from task where task_id = %s", (req.task_id,)).fetchone()
             epoch = conn.execute(
                 "select * from epoch where space_id = %s and epoch = %s",
                 (task["space_id"], task["epoch"]),
             ).fetchone()
-        cc = conn.execute("select * from connector_config where server_id = %s", (server,)).fetchone()
+        cc = ctx["connector_row"]
         safe_tools = set((cc.get("replay_safe_tools") or []) if cc else [])
         leaf = req.tool.split(".", 1)[-1]
         is_write_connector = server == "actions" or (
             bool(cc and cc.get("access_mode") == "read_write") and req.tool not in safe_tools and leaf not in safe_tools
         )
         is_child = task["parent_task_id"] is not None or task["root_task_id"] != task["task_id"]
-        root = (
-            conn.execute("select status from task where task_id = %s", (task["root_task_id"],)).fetchone()
-            if is_child
-            else task
-        )
+        root = {"status": ctx["root_status"]} if (is_child and ctx["root_status"] is not None) else (None if is_child else task)
         wf_row = None
         if task.get("purpose") == "workflow":
-            run_ref = task.get("purpose_ref")
-            if not run_ref and task.get("root_task_id") and task["root_task_id"] != task["task_id"]:
-                rt = conn.execute("select purpose_ref from task where task_id = %s", (task["root_task_id"],)).fetchone()
-                run_ref = rt["purpose_ref"] if rt else None
+            run_ref = task.get("purpose_ref") or (ctx["root_purpose_ref"] if is_child else None)
             if run_ref:
                 wf_row = conn.execute(
                     """select w.workflow_id, w.write_policy, w.approver_mode, r.untrusted_trigger
@@ -152,9 +161,7 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
                 and wf_row is not None
                 and wf_row.get("write_policy") in ("propose_writes", "auto_internal")
             ):
-                space_meta = conn.execute(
-                    "select space_id, kind, division_id from space where space_id = %s", (task["space_id"],)
-                ).fetchone()
+                space_meta = space_row
                 if req.approval_id:
                     approved_row = conn.execute(
                         """select approval_id, authorized_by, stages from approval
@@ -275,9 +282,6 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
         eff_tools = [req.tool, "sandbox.export"] if req.tool == "sandbox.snapshot" else [req.tool]
         if not denial:
             pc = conn.execute("select * from platform_config order by version desc limit 1").fetchone()
-            space_row = conn.execute(
-                "select space_id, kind, division_id, label_mode from space where space_id = %s", (task["space_id"],)
-            ).fetchone()
             denial = check_platform_connector_policy(
                 conn,
                 space_id=task["space_id"],

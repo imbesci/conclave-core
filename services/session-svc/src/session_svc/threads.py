@@ -58,17 +58,26 @@ def require_thread(conn, space: dict, root_id: str, viewer: str | None) -> dict:
 
 
 def add_thread_summaries(
-    conn, space_id: str, rows: list[dict], *, min_epoch: int, readable: list[int], viewer: str | None = None
+    conn,
+    space_id: str,
+    rows: list[dict],
+    *,
+    min_epoch: int,
+    readable: list[int],
+    viewer: str | None = None,
+    compute_counts: bool = False,
 ) -> list[dict]:
-    """Give each message with replies its last reply (who and when), participants, and viewer's read position."""
-    roots = [r["message_id"] for r in rows if r.get("reply_count")]
+    """Give each message with replies its reply count, last reply (who and when), participants, and viewer's read position."""
+    roots = [r["message_id"] for r in rows] if compute_counts else [r["message_id"] for r in rows if r.get("reply_count")]
     if not roots:
         return rows
     found = {
         r["thread_root_id"]: r
         for r in conn.execute(
             """
-            select r.thread_root_id, max(r.created_at) as last_reply_at,
+            select r.thread_root_id,
+                   count(*)::int as reply_count,
+                   max(r.created_at) as last_reply_at,
                    (array_agg(r.author order by r.created_at desc))[1] as last_reply_by,
                    array_agg(distinct r.author) as reply_authors
             from message r
@@ -78,18 +87,21 @@ def add_thread_summaries(
             (space_id, roots, min_epoch, readable),
         ).fetchall()
     }
+    replied_roots = list(found.keys())
     read_at: dict[str, Any] = {}
-    if viewer:
+    if viewer and replied_roots:
         read_at = {
             r["thread_root_id"]: r["last_read_at"]
             for r in conn.execute(
                 """select thread_root_id, last_read_at from thread_read
                    where principal_id = %s and space_id = %s and thread_root_id = any(%s)""",
-                (viewer, space_id, roots),
+                (viewer, space_id, replied_roots),
             ).fetchall()
         }
     for row in rows:
         if s := found.get(row["message_id"]):
+            if compute_counts:
+                row["reply_count"] = int(s["reply_count"])
             row["last_reply_at"], row["last_reply_by"] = s["last_reply_at"], s["last_reply_by"]
             row["reply_authors"] = s["reply_authors"][:6]
             if viewer:

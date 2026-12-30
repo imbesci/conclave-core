@@ -504,6 +504,13 @@ def expire_pending_approvals(
 ) -> list[str]:
     """Transition any pending approvals whose ``expires_at`` has passed into ``status = 'expired'``."""
     if approval_id:
+        if not conn.execute(
+            """select 1 from approval
+               where approval_id = %s and status = 'pending' and expires_at is not null and expires_at <= now()
+               limit 1""",
+            (approval_id,),
+        ).fetchone():
+            return []
         rows = conn.execute(
             """update approval set status = 'expired', decided_at = now()
                where approval_id = %s and status = 'pending' and expires_at is not null and expires_at <= now()
@@ -511,6 +518,15 @@ def expire_pending_approvals(
             (approval_id,),
         ).fetchall()
     elif space_id:
+        if not conn.execute(
+            """select 1 from approval a
+               join task t using (task_id)
+               where t.space_id = %s
+                 and a.status = 'pending' and a.expires_at is not null and a.expires_at <= now()
+               limit 1""",
+            (space_id,),
+        ).fetchone():
+            return []
         rows = conn.execute(
             """update approval a set status = 'expired', decided_at = now()
                from task t
@@ -520,6 +536,12 @@ def expire_pending_approvals(
             (space_id,),
         ).fetchall()
     else:
+        if not conn.execute(
+            """select 1 from approval
+               where status = 'pending' and expires_at is not null and expires_at <= now()
+               limit 1"""
+        ).fetchone():
+            return []
         rows = conn.execute(
             """update approval set status = 'expired', decided_at = now()
                where status = 'pending' and expires_at is not null and expires_at <= now()

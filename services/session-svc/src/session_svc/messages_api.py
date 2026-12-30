@@ -268,6 +268,7 @@ def _feed(
     root: str | None = None,
     side: Literal["<", "<=", ">"] = "<",
     place: Place | None = None,
+    include_reply_counts: bool = True,
 ) -> list[dict]:
     """Up to ``limit`` readable messages of a room (or of the thread under ``root``), oldest first: those nearest to
     ``place`` on one ``side`` of it, or the newest. Hidden rows are left out by the query itself, so a page is never
@@ -280,7 +281,7 @@ def _feed(
     way = "asc" if side == ">" else "desc"
     replies = (
         "0"
-        if root
+        if (root or not include_reply_counts)
         else """(select count(*)::int from message r where r.space_id = m.space_id and r.thread_root_id = m.message_id
                  and r.epoch >= %(since)s and r.label_ids <@ %(labels)s::int[])"""
     )
@@ -610,9 +611,18 @@ def build_messages_router(db: Database) -> APIRouter:
             scope = (min_epoch, mine)
             if thread_root_id:
                 require_thread(conn, space, thread_root_id, viewer)
-            rows = _feed(conn, space_id, scope, limit=max(1, min(limit, 500)), root=thread_root_id)
+            rows = _feed(
+                conn,
+                space_id,
+                scope,
+                limit=max(1, min(limit, 500)),
+                root=thread_root_id,
+                include_reply_counts=False,
+            )
             if not thread_root_id:
-                add_thread_summaries(conn, space_id, rows, min_epoch=min_epoch, readable=sorted(mine), viewer=viewer)
+                add_thread_summaries(
+                    conn, space_id, rows, min_epoch=min_epoch, readable=sorted(mine), viewer=viewer, compute_counts=True
+                )
             return rows
 
     @router.get("/v1/spaces/{space_id}/messages/page")
@@ -646,25 +656,35 @@ def build_messages_router(db: Database) -> APIRouter:
                     raise HTTPException(404, "unknown message")
                 place = (row["created_at"], row["message_id"])
                 # One extra on each side says whether there is more.
-                newer = _feed(conn, space_id, scope, limit=limit // 2 + 1, root=thread_root_id, side=">", place=place)
+                newer = _feed(
+                    conn, space_id, scope, limit=limit // 2 + 1, root=thread_root_id, side=">", place=place, include_reply_counts=False
+                )
                 more_after = len(newer) > limit // 2
                 newer = newer[: limit // 2]
                 want = limit - len(newer)
-                older = _feed(conn, space_id, scope, limit=want + 1, root=thread_root_id, side="<=", place=place)
+                older = _feed(
+                    conn, space_id, scope, limit=want + 1, root=thread_root_id, side="<=", place=place, include_reply_counts=False
+                )
                 more_before = len(older) > want
                 rows = older[-want:] + newer
             elif after:
                 place = _read_place(after)
-                rows = _feed(conn, space_id, scope, limit=limit + 1, root=thread_root_id, side=">", place=place)
+                rows = _feed(
+                    conn, space_id, scope, limit=limit + 1, root=thread_root_id, side=">", place=place, include_reply_counts=False
+                )
                 more_before, more_after = True, len(rows) > limit
                 rows = rows[:limit]
             else:
                 place = _read_place(before) if before else None
-                rows = _feed(conn, space_id, scope, limit=limit + 1, root=thread_root_id, place=place)
+                rows = _feed(
+                    conn, space_id, scope, limit=limit + 1, root=thread_root_id, place=place, include_reply_counts=False
+                )
                 more_before, more_after = len(rows) > limit, before is not None
                 rows = rows[-limit:]
             if not thread_root_id:
-                add_thread_summaries(conn, space_id, rows, min_epoch=min_epoch, readable=sorted(mine), viewer=viewer)
+                add_thread_summaries(
+                    conn, space_id, rows, min_epoch=min_epoch, readable=sorted(mine), viewer=viewer, compute_counts=True
+                )
         return {
             "messages": rows,
             "older": _place(rows[0]) if rows and more_before else None,

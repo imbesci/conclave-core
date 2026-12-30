@@ -34,6 +34,19 @@ def groups_of(conn: psycopg.Connection, principal_id: str) -> frozenset[str]:
     return frozenset(r["group_id"] for r in rows) | {f"user:{principal_id}"}
 
 
+def groups_of_many(conn: psycopg.Connection, principal_ids: Iterable[str]) -> dict[str, frozenset[str]]:
+    """Batch version of ``groups_of``: one query regardless of reader count."""
+    people = sorted(set(principal_ids))
+    if not people:
+        return {}
+    rows = conn.execute(
+        "select principal_id, array_agg(group_id) as groups from principal_group where principal_id = any(%s) group by principal_id",
+        (people,),
+    ).fetchall()
+    held = {r["principal_id"]: frozenset(r["groups"]) for r in rows}
+    return {p: held.get(p, frozenset()) | {f"user:{p}"} for p in people}
+
+
 def meets_admission(groups: frozenset[str], admission: list[list[str]]) -> bool:
     """A person meets a division space's policy when they hold every group of at least one alternative."""
     return any(set(alt) <= groups for alt in admission)
@@ -142,12 +155,16 @@ def who_cannot_read(conn: psycopg.Connection, principal_ids: Iterable[str], labe
 
 def flow_allowed(conn: psycopg.Connection, label_ids: Iterable[int], readers: Iterable[str]) -> bool:
     """The flow check: may content carrying ``label_ids`` reach this set of readers?"""
-    readers, label_ids = list(readers), list(label_ids)
-    if not readers:
+    readers_list = list(readers)
+    if not readers_list:
         return False
-    catalog = load_catalog(conn, label_ids)
-    audience = Audience.participants([groups_of(conn, r) for r in readers], effective_platform_label_mode(conn))
-    return label_set_readable(label_ids, permitted_label_ids(catalog, audience))
+    labels_list = list(label_ids)
+    if not labels_list:
+        return True
+    catalog = load_catalog(conn, labels_list)
+    by_reader = groups_of_many(conn, readers_list)
+    audience = Audience.participants([by_reader[r] for r in readers_list], effective_platform_label_mode(conn))
+    return label_set_readable(labels_list, permitted_label_ids(catalog, audience))
 
 
 def audience_of(conn: psycopg.Connection, audience_doc: dict) -> Audience:

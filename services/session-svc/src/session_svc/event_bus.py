@@ -1078,110 +1078,116 @@ def build_event_bus_router(db: Database) -> APIRouter:
     @router.post("/v1/events/ingest/{source_id}")
     async def ingest_webhook_event(source_id: str, request: Request, caller=EdgeOrCoreCaller) -> dict:
         """Source-agnostic authenticated webhook receiver: uniform 401 on auth failure, signed-body dedup, namespace isolation."""
+        import asyncio
+
         raw_body = await request.body()
         if len(raw_body) > MAX_WEBHOOK_BYTES:
             raise HTTPException(413, "webhook payload exceeds 256 KB limit")
         headers = dict(request.headers)
         via_edge = getattr(caller, "name", "") in ("edge", "conclave-edge-api")
-        with db.tx() as conn:
-            src = conn.execute("select * from event_source where source_id = %s", (source_id,)).fetchone()
-            if not src or not src.get("enabled") or src["kind"] != "webhook":
-                # Uniform 401 prevents unauthenticated enumeration of configured source IDs (L2).
-                raise HTTPException(401, "invalid webhook credentials")
-            sec_row = load_secret(conn, "event_source", event_source_id=source_id)
-            if not sec_row:
-                raise HTTPException(401, "invalid webhook credentials")
-            secret = decrypt_event_source_secret(source_id, sec_row["ciphertext"], sec_row["nonce"])
-            if not _verify_webhook_auth(src, secret, raw_body, headers, via_edge=via_edge):
-                raise HTTPException(401, "invalid webhook credentials")
 
-            try:
-                body_json = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else {}
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise HTTPException(400, "webhook body must be valid UTF-8 JSON") from exc
-            from conclave_service import _validate_json_tree
+        def _process_ingest() -> dict:
+            with db.tx() as conn:
+                src = conn.execute("select * from event_source where source_id = %s", (source_id,)).fetchone()
+                if not src or not src.get("enabled") or src["kind"] != "webhook":
+                    # Uniform 401 prevents unauthenticated enumeration of configured source IDs (L2).
+                    raise HTTPException(401, "invalid webhook credentials")
+                sec_row = load_secret(conn, "event_source", event_source_id=source_id)
+                if not sec_row:
+                    raise HTTPException(401, "invalid webhook credentials")
+                secret = decrypt_event_source_secret(source_id, sec_row["ciphertext"], sec_row["nonce"])
+                if not _verify_webhook_auth(src, secret, raw_body, headers, via_edge=via_edge):
+                    raise HTTPException(401, "invalid webhook credentials")
 
-            tree_err = _validate_json_tree(body_json)
-            if tree_err:
-                raise HTTPException(400, tree_err)
-            if not isinstance(body_json, dict):
-                body_json = {"data": body_json}
+                try:
+                    body_json = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else {}
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise HTTPException(400, "webhook body must be valid UTF-8 JSON") from exc
+                from conclave_service import _validate_json_tree
 
-            mapping = src.get("mapping") or {}
-            raw_type = (
-                _extract_path(body_json, mapping.get("event_type_path"))
-                or body_json.get("event_type")
-                or body_json.get("type")
-                or mapping.get("default_event_type")
-                or "webhook.received"
-            )
-            event_type = re.sub(r"[^a-z0-9._-]+", "_", str(raw_type).strip().lower()).strip("._-")[:96] or "webhook.received"
-            # Prevent external webhooks from spoofing reserved internal event namespaces (M4).
-            if event_type.startswith(_RESERVED_INTERNAL_PREFIXES):
-                event_type = f"ext.{source_id}.{event_type}"[:96]
-            subject_ref = str(
-                _extract_path(body_json, mapping.get("subject_path"))
-                or body_json.get("subject_ref")
-                or body_json.get("id")
-                or ""
-            )[:200]
-            space_id = (
-                _extract_path(body_json, mapping.get("space_id_path"))
-                or mapping.get("default_space_id")
-                or body_json.get("space_id")
-            )
-            space_id = str(space_id).strip() if space_id else None
-            principal_id = _extract_path(body_json, mapping.get("principal_id_path")) or body_json.get("principal_id")
-            principal_id = str(principal_id).strip() if principal_id else None
-            # Take idempotency ONLY from signed body content (falling back to sha256(raw_body)) to stop header replay (M3).
-            raw_idemp = _extract_path(body_json, mapping.get("idempotency_path")) or body_json.get("idempotency_key")
-            idemp = (
-                str(raw_idemp).strip()[:200]
-                if raw_idemp
-                else ("sha256:" + hashlib.sha256(raw_body).hexdigest())
-            )
+                tree_err = _validate_json_tree(body_json)
+                if tree_err:
+                    raise HTTPException(400, tree_err)
+                if not isinstance(body_json, dict):
+                    body_json = {"data": body_json}
 
-            allowed_spaces = list(src.get("allowed_spaces") or [])
-            sp_epoch: int | None = None
-            if space_id:
-                if allowed_spaces and space_id not in allowed_spaces:
-                    raise HTTPException(403, "event source is not permitted to target this space")
-                sp = conn.execute(
-                    "select space_id, division_id, current_epoch from space where space_id = %s", (space_id,)
-                ).fetchone()
-                if not sp:
-                    raise HTTPException(400, "unknown target space_id")
-                if src.get("division_id") and sp.get("division_id") != src["division_id"]:
-                    raise HTTPException(403, "event source division does not match target space")
-                sp_epoch = int(sp["current_epoch"])
-            if principal_id and not conn.execute(
-                "select 1 from principal where principal_id = %s and active = true and not is_service",
-                (principal_id,),
-            ).fetchone():
-                principal_id = None
-
-            inserted = conn.execute(
-                """
-                insert into domain_event (
-                  kind, bus_event_id, source_id, bus_event_type, subject_ref, space_id, epoch, principal_id,
-                  label_ids, payload, trust_level, idempotency_key, chain_depth
+                mapping = src.get("mapping") or {}
+                raw_type = (
+                    _extract_path(body_json, mapping.get("event_type_path"))
+                    or body_json.get("event_type")
+                    or body_json.get("type")
+                    or mapping.get("default_event_type")
+                    or "webhook.received"
                 )
-                values ('bus.external', %s, %s, %s, %s, %s, %s, %s, '{}', %s::jsonb, 'external_untrusted', %s, 0)
-                on conflict (source_id, coalesce(space_id, ''), idempotency_key) where idempotency_key <> '' do nothing
-                returning bus_event_id, bus_event_type as event_type, created_at as received_at
-                """,
-                (new_id("bev"), source_id, event_type, subject_ref, space_id, sp_epoch, principal_id,
-                 json.dumps(body_json, default=str), idemp),
-            ).fetchone()  # fmt: skip
-            if not inserted:
-                return {"accepted": True, "duplicate": True, "source_id": source_id, "event_type": event_type}
-        return {
-            "accepted": True,
-            "duplicate": False,
-            "bus_event_id": inserted["bus_event_id"],
-            "source_id": source_id,
-            "event_type": inserted["event_type"],
-        }
+                event_type = re.sub(r"[^a-z0-9._-]+", "_", str(raw_type).strip().lower()).strip("._-")[:96] or "webhook.received"
+                # Prevent external webhooks from spoofing reserved internal event namespaces (M4).
+                if event_type.startswith(_RESERVED_INTERNAL_PREFIXES):
+                    event_type = f"ext.{source_id}.{event_type}"[:96]
+                subject_ref = str(
+                    _extract_path(body_json, mapping.get("subject_path"))
+                    or body_json.get("subject_ref")
+                    or body_json.get("id")
+                    or ""
+                )[:200]
+                space_id = (
+                    _extract_path(body_json, mapping.get("space_id_path"))
+                    or mapping.get("default_space_id")
+                    or body_json.get("space_id")
+                )
+                space_id = str(space_id).strip() if space_id else None
+                principal_id = _extract_path(body_json, mapping.get("principal_id_path")) or body_json.get("principal_id")
+                principal_id = str(principal_id).strip() if principal_id else None
+                # Take idempotency ONLY from signed body content (falling back to sha256(raw_body)) to stop header replay (M3).
+                raw_idemp = _extract_path(body_json, mapping.get("idempotency_path")) or body_json.get("idempotency_key")
+                idemp = (
+                    str(raw_idemp).strip()[:200]
+                    if raw_idemp
+                    else ("sha256:" + hashlib.sha256(raw_body).hexdigest())
+                )
+
+                allowed_spaces = list(src.get("allowed_spaces") or [])
+                sp_epoch: int | None = None
+                if space_id:
+                    if allowed_spaces and space_id not in allowed_spaces:
+                        raise HTTPException(403, "event source is not permitted to target this space")
+                    sp = conn.execute(
+                        "select space_id, division_id, current_epoch from space where space_id = %s", (space_id,)
+                    ).fetchone()
+                    if not sp:
+                        raise HTTPException(400, "unknown target space_id")
+                    if src.get("division_id") and sp.get("division_id") != src["division_id"]:
+                        raise HTTPException(403, "event source division does not match target space")
+                    sp_epoch = int(sp["current_epoch"])
+                if principal_id and not conn.execute(
+                    "select 1 from principal where principal_id = %s and active = true and not is_service",
+                    (principal_id,),
+                ).fetchone():
+                    principal_id = None
+
+                inserted = conn.execute(
+                    """
+                    insert into domain_event (
+                      kind, bus_event_id, source_id, bus_event_type, subject_ref, space_id, epoch, principal_id,
+                      label_ids, payload, trust_level, idempotency_key, chain_depth
+                    )
+                    values ('bus.external', %s, %s, %s, %s, %s, %s, %s, '{}', %s::jsonb, 'external_untrusted', %s, 0)
+                    on conflict (source_id, coalesce(space_id, ''), idempotency_key) where idempotency_key <> '' do nothing
+                    returning bus_event_id, bus_event_type as event_type, created_at as received_at
+                    """,
+                    (new_id("bev"), source_id, event_type, subject_ref, space_id, sp_epoch, principal_id,
+                     json.dumps(body_json, default=str), idemp),
+                ).fetchone()  # fmt: skip
+                if not inserted:
+                    return {"accepted": True, "duplicate": True, "source_id": source_id, "event_type": event_type}
+            return {
+                "accepted": True,
+                "duplicate": False,
+                "bus_event_id": inserted["bus_event_id"],
+                "source_id": source_id,
+                "event_type": inserted["event_type"],
+            }
+
+        return await asyncio.to_thread(_process_ingest)
 
     @router.post("/v1/bus-events/emit")
     def emit_bus_event(body: BusEventEmitIn, caller: ServiceIdentity = _EMIT_CALLER) -> dict:

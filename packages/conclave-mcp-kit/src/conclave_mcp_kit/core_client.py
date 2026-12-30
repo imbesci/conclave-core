@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import os
+import threading
 import time
+import weakref
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -10,17 +14,54 @@ import httpx
 from conclave_contracts import EpochInfo
 from conclave_telemetry import inject_trace_headers
 
+_TOKEN_CACHE_LOCK = threading.Lock()
+_TOKEN_CACHE: dict[str, tuple[str, float, tuple[int, int, int]]] = {}
+_TOKEN_STAT_TTL = 5.0
+_LIVE_CLIENTS: weakref.WeakSet[CoreClient] = weakref.WeakSet()
+
+
+async def close_clients() -> None:
+    """Close all pooled CoreClient HTTP clients bound to the current event loop (called on ASGI lifespan shutdown)."""
+    for client in list(_LIVE_CLIENTS):
+        with contextlib.suppress(Exception):
+            await client.aclose()
+
+
+def _read_projected_token(path: Path) -> str:
+    key = str(path)
+    now = time.monotonic()
+    with _TOKEN_CACHE_LOCK:
+        hit = _TOKEN_CACHE.get(key)
+        if hit is not None and now < hit[1]:
+            return hit[0]
+    st = path.stat()
+    sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+    with _TOKEN_CACHE_LOCK:
+        hit = _TOKEN_CACHE.get(key)
+        if hit is not None and hit[2] == sig:
+            _TOKEN_CACHE[key] = (hit[0], now + _TOKEN_STAT_TTL, sig)
+            return hit[0]
+    text = path.read_text().strip()
+    with _TOKEN_CACHE_LOCK:
+        _TOKEN_CACHE[key] = (text, now + _TOKEN_STAT_TTL, sig)
+    return text
+
 
 def service_headers(service: str) -> dict[str, str]:
     if os.environ.get("CONCLAVE_SERVICE_AUTH", "static") == "k8s":
-        token = Path(os.environ.get("CONCLAVE_PROJECTED_TOKEN", "/var/run/secrets/conclave/token")).read_text().strip()
+        token = _read_projected_token(
+            Path(os.environ.get("CONCLAVE_PROJECTED_TOKEN", "/var/run/secrets/conclave/token"))
+        )
     else:
         token = os.environ.get("CONCLAVE_SERVICE_TOKEN", "dev-service-token")
     return inject_trace_headers({"Authorization": f"Bearer {token}", "X-Conclave-Service": service})
 
 
 class CoreClient:
-    """Calls conclave-core as a service. Epoch lookups are cached briefly; revocation checks bypass the cache."""
+    """Calls conclave-core as a service with HTTP keep-alive connection pooling per event loop.
+
+    Epoch lookups are cached briefly; revocation checks bypass the cache.
+    """
 
     def __init__(self, service: str, session_url: str | None = None, policy_url: str | None = None,
                  transport: httpx.AsyncBaseTransport | None = None) -> None:
@@ -30,21 +71,53 @@ class CoreClient:
         self._transport = transport
         self._epochs: dict[tuple[str, int], tuple[float, EpochInfo]] = {}
         self._runtime_cfg: tuple[float, dict[str, Any]] | None = None
+        self._clients_lock = threading.Lock()
+        self._clients: dict[int, tuple[asyncio.AbstractEventLoop, httpx.AsyncClient]] = {}
+        _LIVE_CLIENTS.add(self)
 
     def _client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(headers=service_headers(self.service), timeout=10, transport=self._transport)
 
+    def _pooled(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        lid = id(loop)
+        with self._clients_lock:
+            entry = self._clients.get(lid)
+            if entry is not None and entry[0] is loop and not entry[1].is_closed:
+                return entry[1]
+            # Drop entries bound to already-closed loops; never close another live loop's in-flight client.
+            for k, (lp, _c) in list(self._clients.items()):
+                if lp.is_closed():
+                    self._clients.pop(k, None)
+            if self._transport is not None:
+                client = httpx.AsyncClient(timeout=10, transport=self._transport)
+            else:
+                # Idle connections expire before uvicorn's 5s default keep-alive timeout to avoid stale-socket retries.
+                limits = httpx.Limits(max_connections=64, max_keepalive_connections=32, keepalive_expiry=4.0)
+                client = httpx.AsyncClient(timeout=10, limits=limits)
+            self._clients[lid] = (loop, client)
+            return client
+
+    async def aclose(self) -> None:
+        loop = asyncio.get_running_loop()
+        lid = id(loop)
+        with self._clients_lock:
+            entry = self._clients.pop(lid, None)
+            for k, (lp, _c) in list(self._clients.items()):
+                if lp.is_closed():
+                    self._clients.pop(k, None)
+        if entry is not None and entry[0] is loop and not entry[1].is_closed:
+            await entry[1].aclose()
+
     async def _get(self, url: str, **params: Any) -> Any:
-        async with self._client() as c:
-            r = await c.get(url, params=params or None)
-            r.raise_for_status()
-            return r.json()
+        r = await self._pooled().get(url, headers=service_headers(self.service), params=params or None)
+        r.raise_for_status()
+        return r.json()
 
     async def _post(self, url: str, body: Any) -> Any:
-        async with self._client() as c:
-            r = await c.post(url, json=body)
-            r.raise_for_status()
-            return r.json()
+        r = await self._pooled().post(url, headers=service_headers(self.service), json=body)
+        r.raise_for_status()
+        return r.json()
 
     async def epoch(self, space: str, epoch: int, max_age: float = 15.0) -> EpochInfo:
         key = (space, epoch)
@@ -164,21 +237,26 @@ class CoreClient:
         return cfg
 
     async def principal(self, principal_id: str) -> dict | None:
-        async with self._client() as c:
-            r = await c.get(f"{self.session_url}/v1/principals/{principal_id}")
-            if r.status_code == 404:
-                return None
-            r.raise_for_status()
-            return r.json()
+        r = await self._pooled().get(
+            f"{self.session_url}/v1/principals/{principal_id}",
+            headers=service_headers(self.service),
+        )
+        if r.status_code == 404:
+            return None
+        r.raise_for_status()
+        return r.json()
 
     async def list_task_slide_packs(self, task_id: str) -> list[dict[str, Any]]:
         return await self._get(f"{self.session_url}/v1/tasks/{task_id}/slide-packs")
 
     async def resolve_task_slide_pack(self, task_id: str, ref: str | None = None) -> dict[str, Any] | None:
         params = {"ref": ref} if ref else None
-        async with self._client() as c:
-            r = await c.get(f"{self.session_url}/v1/tasks/{task_id}/slide-packs/resolve", params=params)
-            if r.status_code == 404:
-                return None
-            r.raise_for_status()
-            return r.json()
+        r = await self._pooled().get(
+            f"{self.session_url}/v1/tasks/{task_id}/slide-packs/resolve",
+            headers=service_headers(self.service),
+            params=params,
+        )
+        if r.status_code == 404:
+            return None
+        r.raise_for_status()
+        return r.json()

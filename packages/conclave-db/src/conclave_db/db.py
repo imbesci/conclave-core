@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import atexit
+import functools
 import logging
 import os
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -24,22 +26,30 @@ _WRITE_KEYWORDS = (
     "insert ",
     "update ",
     "delete ",
+    "merge ",
     "returning ",
     "set_config",
     "pg_notify",
     "nextval",
+    "setval",
     "create ",
     "alter ",
     "drop ",
     "truncate ",
+    "copy ",
+    "call ",
+    "do ",
+    "lock ",
     "for update",
     "for no key update",
+    "for share",
+    "for key share",
 )
 
 
 def _is_read_only_select(sql_text: str) -> bool:
     s = sql_text.lstrip().lower()
-    if not s.startswith("select "):
+    if not s.startswith(("select ", "with ")):
         return False
     return not any(kw in s for kw in _WRITE_KEYWORDS)
 
@@ -96,31 +106,69 @@ def connect_url() -> str:
     return "postgresql://postgres@localhost:5432/conclave_app"
 
 
-def _iam_password() -> str:
+_RDS_TOKEN_LOCK = threading.Lock()
+_RDS_TOKEN_CACHE: dict[tuple[str, int, str, str], tuple[str, float]] = {}
+_RDS_TOKEN_TTL_SECONDS = 600.0  # RDS IAM auth tokens stay valid for 15 minutes (900s)
+
+
+@functools.cache
+def _rds_client(region: str):
     import boto3
 
+    return boto3.client("rds", region_name=region)
+
+
+def _iam_password() -> str:
     host = os.environ["CONCLAVE_APP_DB_HOST"]
     port = int(os.environ.get("CONCLAVE_APP_DB_PORT", "5432"))
     user = os.environ["CONCLAVE_APP_DB_USER"]
     region = os.environ.get("AWS_REGION", "us-east-1")
-    return boto3.client("rds", region_name=region).generate_db_auth_token(host, port, user, region)
+    key = (host, port, user, region)
+    now = time.monotonic()
+    with _RDS_TOKEN_LOCK:
+        hit = _RDS_TOKEN_CACHE.get(key)
+        if hit is not None and now < hit[1]:
+            return hit[0]
+    token = _rds_client(region).generate_db_auth_token(host, port, user, region)
+    with _RDS_TOKEN_LOCK:
+        _RDS_TOKEN_CACHE[key] = (token, time.monotonic() + _RDS_TOKEN_TTL_SECONDS)
+    return token
+
+
+def _evict_iam_password() -> None:
+    host = os.environ["CONCLAVE_APP_DB_HOST"]
+    port = int(os.environ.get("CONCLAVE_APP_DB_PORT", "5432"))
+    user = os.environ["CONCLAVE_APP_DB_USER"]
+    region = os.environ.get("AWS_REGION", "us-east-1")
+    with _RDS_TOKEN_LOCK:
+        _RDS_TOKEN_CACHE.pop((host, port, user, region), None)
 
 
 class IamConnection(psycopg.Connection):
-    """Asks RDS for a fresh IAM auth token for every new connection (tokens only gate login)."""
+    """Asks RDS for a cached (10m) IAM auth token for every new connection (evicts & retries once on auth failure)."""
 
     @classmethod
     def connect(cls, conninfo: str = "", **kwargs: Any):  # type: ignore[override]
-        kwargs["password"] = _iam_password()
-        kwargs.setdefault("sslmode", "require")
-        return super().connect(conninfo, **kwargs)
+        kw = {**kwargs, "password": _iam_password()}
+        kw.setdefault("sslmode", "require")
+        try:
+            return super().connect(conninfo, **kw)
+        except psycopg.OperationalError as exc:
+            timeout_cls = getattr(psycopg.errors, "ConnectionTimeout", None)
+            if timeout_cls is not None and isinstance(exc, timeout_cls):
+                raise
+            _evict_iam_password()
+            kw["password"] = _iam_password()
+            return super().connect(conninfo, **kw)
 
 
 class Database:
     """A small pool wrapper. Every connection returns rows as dicts."""
 
-    def __init__(self, url: str | None = None, min_size: int = 1, max_size: int = 10) -> None:
+    def __init__(self, url: str | None = None, min_size: int | None = None, max_size: int | None = None) -> None:
         self.url = url or connect_url()
+        eff_min = min_size if min_size is not None else max(1, int(os.environ.get("CONCLAVE_DB_POOL_MIN", "1")))
+        eff_max = max_size if max_size is not None else max(eff_min, int(os.environ.get("CONCLAVE_DB_POOL_MAX", "20")))
         kwargs: dict[str, Any] = {"row_factory": dict_row, "autocommit": False}
         if "options=" not in self.url:
             # A connection left open in the middle of a transaction holds its locks and every event behind it.
@@ -128,13 +176,24 @@ class Database:
         connection_class = IamConnection if os.environ.get("CONCLAVE_APP_DB_IAM") == "1" else psycopg.Connection
         self.pool = ConnectionPool(
             self.url,
-            min_size=min_size,
-            max_size=max_size,
+            min_size=eff_min,
+            max_size=eff_max,
             kwargs=kwargs,
             connection_class=connection_class,
             open=True,
         )
         atexit.register(self.close)
+
+    @contextmanager
+    def readonly(self) -> Iterator[psycopg.Connection]:
+        """Autocommit read-only checkout: avoids BEGIN / set_config / COMMIT round-trips for pure SELECT reads."""
+        with self.pool.connection() as conn:
+            conn.autocommit = True
+            try:
+                yield conn
+            finally:
+                if not conn.closed:
+                    conn.autocommit = False
 
     @contextmanager
     def tx(self, *, bind_trace: bool = True) -> Iterator[psycopg.Connection]:
@@ -167,11 +226,17 @@ class Database:
                         log.debug("after_commit hook error: %s", exc)
 
     def one(self, sql: str, *params: Any) -> dict | None:
-        with self.tx(bind_trace=not _is_read_only_select(sql)) as conn:
+        if _is_read_only_select(sql):
+            with self.readonly() as conn:
+                return conn.execute(sql, params).fetchone()
+        with self.tx(bind_trace=True) as conn:
             return conn.execute(sql, params).fetchone()
 
     def all(self, sql: str, *params: Any) -> list[dict]:
-        with self.tx(bind_trace=not _is_read_only_select(sql)) as conn:
+        if _is_read_only_select(sql):
+            with self.readonly() as conn:
+                return conn.execute(sql, params).fetchall()
+        with self.tx(bind_trace=True) as conn:
             return conn.execute(sql, params).fetchall()
 
     def execute(self, sql: str, *params: Any) -> None:

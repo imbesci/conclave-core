@@ -1274,13 +1274,17 @@ def build_diagrams_router(db: Database) -> APIRouter:
     @router.get("/v1/diagrams/{diagram_id}/live-stream")
     async def diagram_live_stream(diagram_id: str, viewer: str, _=EdgeOrCoreCaller):
         """Per-viewer SSE stream for live multiplayer Excalidraw collaboration with strict C1/M19/L11 enforcement."""
+        from .access_watch import WAKE, backstop, watch
+
         dm.validate_diagram_payload(diagram_id, viewer)
-        # Fast pre-flight auth check (uniform 404 — M2, narrow cols — H2) before returning StreamingResponse.
-        with db.tx() as conn:
-            space, _mem, art, _mine = _require_viewer_diagram_meta(conn, diagram_id, viewer)
-            series_id = str(art["series_id"])
-            req_artifact_id = str(art["artifact_id"])
-            is_private = space["kind"] == "private"
+
+        def _preflight() -> tuple[str, str, bool]:
+            with db.tx(bind_trace=False) as conn:
+                space, _mem, art, _mine = _require_viewer_diagram_meta(conn, diagram_id, viewer)
+                return str(art["series_id"]), str(art["artifact_id"]), space["kind"] == "private"
+
+        # Fast pre-flight auth check (uniform 404 — M2, narrow cols — H2) offloaded from the asyncio event loop.
+        series_id, req_artifact_id, is_private = await asyncio.to_thread(_preflight)
 
         def _load_initial() -> tuple[bool, dict[str, Any], int, int, set[int], str]:
             with db.tx() as conn:
@@ -1366,7 +1370,9 @@ def build_diagrams_router(db: Database) -> APIRouter:
         async def _gen():
             # Subscribe INSIDE the generator BEFORE querying the Postgres snapshot (fixes M19 leak & race!).
             q, unsub = diagram_hub.subscribe(series_id)
+            unwake = watch.wake(viewer, q)
             try:
+                checked_at = time.monotonic()
                 can_live, initial_snap, snap_seq, cur_min_epoch, cur_mine, _base_art = await asyncio.to_thread(
                     _load_initial
                 )
@@ -1379,13 +1385,15 @@ def build_diagrams_router(db: Database) -> APIRouter:
                 seen_seqs: set[int] = set()
                 expected_next_seq = snap_seq + 1
                 gap_since: float | None = None
-                last_check = time.monotonic()
-                last_keepalive = last_check
+                last_check = checked_at
+                last_keepalive = time.monotonic()
                 check_interval = 2.0
+                anyway_after = backstop()
                 keepalive_interval = 10.0
 
                 async def _emit_resync() -> bool:
-                    nonlocal snap_seq, cur_min_epoch, cur_mine, expected_next_seq, gap_since, last_keepalive
+                    nonlocal snap_seq, cur_min_epoch, cur_mine, expected_next_seq, gap_since, last_keepalive, last_check
+                    began = time.monotonic()
                     try:
                         live_ok, fresh_snap, fresh_seq, cur_min_epoch, cur_mine, _ = await asyncio.to_thread(
                             _load_initial
@@ -1395,6 +1403,7 @@ def build_diagrams_router(db: Database) -> APIRouter:
                         nonlocal _pending_terminal
                         _pending_terminal = yield_msg
                         return False
+                    last_check = began
                     snap_seq = fresh_seq
                     seen_seqs.clear()
                     expected_next_seq = fresh_seq + 1
@@ -1406,54 +1415,43 @@ def build_diagrams_router(db: Database) -> APIRouter:
 
                 _pending_terminal: dict[str, Any] | None = None
                 _pending_resync_snap: dict[str, Any] | None = None
+                unsure = False  # an event was held back for a label that may be newer than the last check
+                checked_unreadable: set[frozenset[int]] = set()
 
                 while True:
                     now = time.monotonic()
-                    if now - last_check >= check_interval:
+                    if watch.due(viewer, last_check, alone_every=check_interval, backstop=anyway_after) or (
+                        unsure and now - last_check >= check_interval
+                    ):
+                        began = time.monotonic()
                         state, cur_min_epoch, cur_mine = await asyncio.to_thread(_check_access)
-                        last_check = time.monotonic()
+                        last_check, unsure = began, False
+                        checked_unreadable.clear()
                         if state == "revoked":
                             yield f"data: {json.dumps({'type': 'revoked', 'series_id': series_id})}\n\n"
                             return
                         if state == "paused":
                             yield f"data: {json.dumps({'type': 'live_paused', 'series_id': series_id, 'reason': 'superseded'})}\n\n"
                             return
-                        if gap_since is not None and now - gap_since >= 1.5:
-                            live_ok = await _emit_resync()
-                            if _pending_terminal is not None:
-                                yield f"data: {json.dumps(_pending_terminal, separators=(',', ':'))}\n\n"
-                                return
-                            if _pending_resync_snap is not None:
-                                yield f"data: {json.dumps(_pending_resync_snap, separators=(',', ':'))}\n\n"
-                                _pending_resync_snap = None
-                            if not live_ok:
-                                return
-                    wait_for_s = max(0.05, check_interval - (time.monotonic() - last_check))
+                    if gap_since is not None and now - gap_since >= 1.5:
+                        live_ok = await _emit_resync()
+                        if _pending_terminal is not None:
+                            yield f"data: {json.dumps(_pending_terminal, separators=(',', ':'))}\n\n"
+                            return
+                        if _pending_resync_snap is not None:
+                            yield f"data: {json.dumps(_pending_resync_snap, separators=(',', ':'))}\n\n"
+                            _pending_resync_snap = None
+                        if not live_ok:
+                            return
+                    if now - last_keepalive >= keepalive_interval:
+                        last_keepalive = now
+                        yield ": keepalive\n\n"
+                    wait_for_s = 1.5 if gap_since is not None else check_interval
                     try:
                         ev = await asyncio.wait_for(q.get(), timeout=wait_for_s)
                     except TimeoutError:
-                        now = time.monotonic()
-                        state, cur_min_epoch, cur_mine = await asyncio.to_thread(_check_access)
-                        last_check = now
-                        if state == "revoked":
-                            yield f"data: {json.dumps({'type': 'revoked', 'series_id': series_id})}\n\n"
-                            return
-                        if state == "paused":
-                            yield f"data: {json.dumps({'type': 'live_paused', 'series_id': series_id, 'reason': 'superseded'})}\n\n"
-                            return
-                        if gap_since is not None and now - gap_since >= 1.5:
-                            live_ok = await _emit_resync()
-                            if _pending_terminal is not None:
-                                yield f"data: {json.dumps(_pending_terminal, separators=(',', ':'))}\n\n"
-                                return
-                            if _pending_resync_snap is not None:
-                                yield f"data: {json.dumps(_pending_resync_snap, separators=(',', ':'))}\n\n"
-                                _pending_resync_snap = None
-                            if not live_ok:
-                                return
-                        if now - last_keepalive >= keepalive_interval:
-                            last_keepalive = now
-                            yield ": keepalive\n\n"
+                        continue
+                    if ev is WAKE:
                         continue
 
                     if ev.get("type") == "_resync_needed":
@@ -1467,6 +1465,20 @@ def build_diagrams_router(db: Database) -> APIRouter:
                         if not live_ok:
                             return
                         continue
+
+                    if watch.due(viewer, last_check, alone_every=check_interval, backstop=anyway_after) or (
+                        unsure and time.monotonic() - last_check >= check_interval
+                    ):
+                        began = time.monotonic()
+                        state, cur_min_epoch, cur_mine = await asyncio.to_thread(_check_access)
+                        last_check, unsure = began, False
+                        checked_unreadable.clear()
+                        if state == "revoked":
+                            yield f"data: {json.dumps({'type': 'revoked', 'series_id': series_id})}\n\n"
+                            return
+                        if state == "paused":
+                            yield f"data: {json.dumps({'type': 'live_paused', 'series_id': series_id, 'reason': 'superseded'})}\n\n"
+                            return
 
                     ev_seq = ev.get("seq")
                     if isinstance(ev_seq, int) and ev_seq > 0:
@@ -1494,14 +1506,42 @@ def build_diagrams_router(db: Database) -> APIRouter:
                             gap_since = None
 
                     if not _event_visible(ev, cur_min_epoch, cur_mine):
-                        if ev.get("type") == "diagram_version":
-                            # L11: A newer restricted version superseded this live room — pause live sync cleanly!
-                            yield f"data: {json.dumps({'type': 'live_paused', 'series_id': series_id, 'reason': 'superseded'})}\n\n"
-                            return
-                        continue
+                        # Re-check permissions at most once per unseen label set (or after check_interval)
+                        # if a newly interned label may have made this event visible.
+                        vis_labels = ev.get("_vis_labels")
+                        vis_set = frozenset(int(x) for x in vis_labels) if vis_labels else None
+                        if (
+                            vis_set
+                            and not label_set_readable(vis_set, cur_mine)
+                            and (vis_set not in checked_unreadable or time.monotonic() - last_check >= check_interval)
+                        ):
+                            began = time.monotonic()
+                            state, cur_min_epoch, cur_mine = await asyncio.to_thread(_check_access)
+                            last_check, unsure = began, False
+                            if state == "revoked":
+                                yield f"data: {json.dumps({'type': 'revoked', 'series_id': series_id})}\n\n"
+                                return
+                            if state == "paused":
+                                yield f"data: {json.dumps({'type': 'live_paused', 'series_id': series_id, 'reason': 'superseded'})}\n\n"
+                                return
+                            if label_set_readable(vis_set, cur_mine):
+                                checked_unreadable.clear()
+                            else:
+                                if len(checked_unreadable) >= 64:
+                                    checked_unreadable.clear()
+                                checked_unreadable.add(vis_set)
+                        if not _event_visible(ev, cur_min_epoch, cur_mine):
+                            if ev.get("type") == "diagram_version":
+                                # L11: A newer restricted version superseded this live room — pause live sync cleanly!
+                                yield f"data: {json.dumps({'type': 'live_paused', 'series_id': series_id, 'reason': 'superseded'})}\n\n"
+                                return
+                            if vis_set:
+                                unsure = True
+                            continue
                     last_keepalive = time.monotonic()
                     yield f"data: {json.dumps(strip_internal(ev), separators=(',', ':'))}\n\n"
             finally:
+                unwake()
                 unsub()
 
         return StreamingResponse(

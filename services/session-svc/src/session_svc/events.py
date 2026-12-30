@@ -48,12 +48,32 @@ def emit(
     actor: str | None = None,
     label_ids: Iterable[int] = (),
     payload: dict[str, Any] | None = None,
+    idempotency_key: str = "",
 ) -> int:
     """Record an event the triggers don't cover. Ids and labels only: never put content in ``payload``.
 
     It is the platform's own event (``source_id`` stays ``internal``), and says so: the column's default is the
-    cautious ``external_untrusted``.
+    cautious ``external_untrusted``. When ``idempotency_key`` is provided, duplicates on the same
+    ``(source_id, space_id, idempotency_key)`` are ignored and ``0`` is returned.
     """
+    if idempotency_key:
+        row = conn.execute(
+            """insert into domain_event (kind, space_id, epoch, actor, ref_id, label_ids, payload, trust_level, idempotency_key)
+               values (%s, %s, %s, %s, %s, %s, %s, 'internal_verified', %s)
+               on conflict (source_id, coalesce(space_id, ''), idempotency_key) where idempotency_key <> '' do nothing
+               returning event_id""",
+            (
+                kind,
+                space_id,
+                epoch,
+                actor,
+                ref_id,
+                sorted(set(label_ids)),
+                json.dumps(payload or {}, default=str),
+                idempotency_key[:200],
+            ),
+        ).fetchone()
+        return int(row["event_id"]) if row else 0
     row = conn.execute(
         """insert into domain_event (kind, space_id, epoch, actor, ref_id, label_ids, payload, trust_level)
            values (%s, %s, %s, %s, %s, %s, %s, 'internal_verified') returning event_id""",
@@ -106,12 +126,25 @@ def drain(
     Only the platform's own events are returned (``source_id = 'internal'``) unless ``include_external`` is set: what
     a webhook or an agent sent is passed over, whatever it calls itself.
     """
+    # Fast path for idle polling ticks: if this consumer already has a cursor and no newer event is visible in
+    # domain_event_order_idx, avoid hitting pg_locks/pg_stat_activity, INSERT ON CONFLICT, and FOR UPDATE locks.
+    existing_cur = conn.execute(
+        "select last_txid::text as last_txid, last_event from domain_event_cursor where consumer = %s",
+        (consumer,),
+    ).fetchone()
+    if existing_cur is not None and not conn.execute(
+        "select 1 from domain_event where (txid, event_id) > (%s::xid8, %s) limit 1",
+        (existing_cur["last_txid"], existing_cur["last_event"]),
+    ).fetchone():
+        return []
+
     xmin = _horizon(conn)
-    conn.execute(
-        """insert into domain_event_cursor (consumer, last_txid)
-           values (%s, %s::xid8) on conflict (consumer) do nothing""",
-        (consumer, xmin),
-    )
+    if existing_cur is None:
+        conn.execute(
+            """insert into domain_event_cursor (consumer, last_txid)
+               values (%s, %s::xid8) on conflict (consumer) do nothing""",
+            (consumer, xmin),
+        )
     cur = conn.execute(
         "select last_txid::text as last_txid, last_event from domain_event_cursor where consumer = %s for update skip locked",
         (consumer,),
@@ -318,6 +351,7 @@ class ExternalEvent(BaseModel):
     ref_id: str = Field(max_length=300)
     label_ids: list[int] = Field(default_factory=list, max_length=200)
     payload: dict[str, Any] = Field(default_factory=dict)
+    idempotency_key: str = Field(default="", max_length=200)
 
 
 class ExternalEvents(BaseModel):
@@ -333,8 +367,14 @@ def build_events_router(db: Database) -> APIRouter:
         taken = 0
         with db.tx() as conn:
             for e in body.events:
-                if e.kind in EXTERNAL_KINDS:
-                    emit(conn, e.kind, ref_id=e.ref_id, label_ids=e.label_ids, payload=e.payload)
+                if e.kind in EXTERNAL_KINDS and emit(
+                    conn,
+                    e.kind,
+                    ref_id=e.ref_id,
+                    label_ids=e.label_ids,
+                    payload=e.payload,
+                    idempotency_key=e.idempotency_key,
+                ):
                     taken += 1
         return {"recorded": taken}
 

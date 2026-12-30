@@ -205,7 +205,6 @@ class ObservabilityMiddleware:
         headers = _headers_dict(scope)
         method = str(scope.get("method", "GET")).upper()
         path = str(scope.get("path", "/"))
-        norm_path = normalize_path(path)
         caller = headers.get("x-conclave-service")
         parent_ctx = extract_trace_context(headers)
         skip_span = _should_skip_span(path, self.excluded_span_paths)
@@ -257,7 +256,6 @@ class ObservabilityMiddleware:
                     self._emit_http_log(
                         scope,
                         method,
-                        norm_path,
                         _resolve_route(scope),
                         effective_status,
                         dur_ms,
@@ -334,7 +332,6 @@ class ObservabilityMiddleware:
                         self._emit_http_log(
                             scope,
                             method,
-                            norm_path,
                             route,
                             effective_status,
                             dur_ms,
@@ -346,7 +343,6 @@ class ObservabilityMiddleware:
         self,
         scope: dict[str, Any],
         method: str,
-        path: str,
         route: str | None,
         status_code: int | None,
         dur_ms: float,

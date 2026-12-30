@@ -8,7 +8,7 @@ from typing import Any, Literal
 from conclave_contracts import EpochInfo
 from conclave_db import Database
 from conclave_labels import label_set_readable
-from conclave_policy import authorize_join, effective_platform_label_mode, groups_of, meets_admission, viewer_permitted
+from conclave_policy import authorize_join, groups_of, meets_admission, viewer_permitted
 from conclave_service import EdgeOrCoreCaller, ServiceCaller, ServiceIdentity, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -672,16 +672,7 @@ def build_spaces_router(db: Database) -> APIRouter:
                           ))) as open_questions,
                        greatest(
                          s.created_at,
-                         coalesce((select max(msg.created_at) from message msg
-                                   where msg.space_id = s.space_id
-                                     and (s.kind <> 'private' or msg.epoch >= m.joined_epoch)
-                                     and msg.label_ids <@ %(labels)s::int[]
-                                     and (msg.thread_root_id is null or exists (
-                                       select 1 from message r
-                                       where r.message_id = msg.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
-                                         and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
-                                         and r.label_ids <@ %(labels)s::int[]
-                                     ))), s.created_at),
+                         coalesce(msg_stats.last_msg_at, s.created_at),
                          coalesce((select max(t.created_at) from task t
                                    where t.space_id = s.space_id
                                      and (s.kind <> 'private' or t.epoch >= m.joined_epoch)
@@ -692,17 +683,23 @@ def build_spaces_router(db: Database) -> APIRouter:
                                          and r.label_ids <@ %(labels)s::int[]
                                      ))), s.created_at)
                        ) as last_activity_at,
-                       (select max(msg.created_at) from message msg
-                        where msg.space_id = s.space_id and msg.kind = 'agent'
-                          and (s.kind <> 'private' or msg.epoch >= m.joined_epoch)
-                          and msg.label_ids <@ %(labels)s::int[]
-                          and (msg.thread_root_id is null or exists (
-                            select 1 from message r
-                            where r.message_id = msg.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
-                              and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
-                              and r.label_ids <@ %(labels)s::int[]
-                          ))) as last_agent_at
-                from space s join space_member m using (space_id)
+                       msg_stats.last_agent_at
+                from space s
+                join space_member m using (space_id)
+                left join lateral (
+                  select max(msg.created_at) as last_msg_at,
+                         max(msg.created_at) filter (where msg.kind = 'agent') as last_agent_at
+                  from message msg
+                  where msg.space_id = s.space_id
+                    and (s.kind <> 'private' or msg.epoch >= m.joined_epoch)
+                    and msg.label_ids <@ %(labels)s::int[]
+                    and (msg.thread_root_id is null or exists (
+                      select 1 from message r
+                      where r.message_id = msg.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
+                        and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
+                        and r.label_ids <@ %(labels)s::int[]
+                    ))
+                ) msg_stats on true
                 where m.principal_id = %(pid)s and (%(include_archived)s or s.archived_at is null)
                 order by s.kind, last_activity_at desc, s.name
                 """,
@@ -725,38 +722,66 @@ def build_spaces_router(db: Database) -> APIRouter:
                 """,
                 (principal_id,),
             ).fetchall()
+            qualifying = [r for r in candidates if meets_admission(groups, r["admission"])]
             joinable = []
-            from conclave_policy import barriers_of
+            if qualifying:
+                from conclave_policy import barriers_of
 
-            person_with_barriers = {**dict(person), "barriers": barriers_of(conn, principal_id)}
-            for r in candidates:
-                qualifies = meets_admission(groups, r["admission"])
-                if not qualifies:
-                    continue
-                barriers = _space_barriers(conn, r["space_id"])
-                crossed = has_active_wall_crossing(conn, principal_id, r["space_id"])
-                if not authorize_join(
-                    person_with_barriers,
-                    r,
-                    barriers,
-                    qualifies,
-                    has_wall_crossing=crossed,
-                    conflict_pairs=barrier_conflicts(conn),
-                ).allowed:
-                    continue
-                joinable.append(
-                    {
-                        "space_id": r["space_id"],
-                        "kind": r["kind"],
-                        "name": r["name"],
-                        "current_epoch": r["current_epoch"],
-                        "division_id": r.get("division_id"),
-                        "member": False,
-                        "active_tasks": 0,
-                        "pending_approvals": 0,
-                        "activity_state": "idle",
-                    }
-                )
+                cand_ids = [r["space_id"] for r in qualifying]
+                person_with_barriers = {**dict(person), "barriers": barriers_of(conn, principal_id)}
+                conflicts = barrier_conflicts(conn)
+                barriers_by_space: dict[str, list[str]] = {sid: [] for sid in cand_ids}
+                for br in conn.execute(
+                    """
+                    select distinct space_id, b from (
+                      select m.space_id, lower(btrim(pb.barrier)) as b
+                      from space_member m join principal_barrier pb using (principal_id)
+                      where m.space_id = any(%s) and btrim(pb.barrier) <> ''
+                      union
+                      select m.space_id, lower(btrim(p.barrier)) as b
+                      from space_member m join principal p using (principal_id)
+                      where m.space_id = any(%s) and p.barrier is not null and btrim(p.barrier) <> ''
+                    ) x
+                    order by space_id, b
+                    """,
+                    (cand_ids, cand_ids),
+                ).fetchall():
+                    if br["b"]:
+                        barriers_by_space[br["space_id"]].append(str(br["b"]))
+                crossed_spaces = {
+                    wr["space_id"]
+                    for wr in conn.execute(
+                        """select distinct space_id from wall_crossing
+                           where principal_id = %s and space_id = any(%s)
+                             and status = 'approved' and expires_at > now()""",
+                        (principal_id, cand_ids),
+                    ).fetchall()
+                }
+                for r in qualifying:
+                    barriers = barriers_by_space.get(r["space_id"], [])
+                    crossed = r["space_id"] in crossed_spaces
+                    if not authorize_join(
+                        person_with_barriers,
+                        r,
+                        barriers,
+                        True,
+                        has_wall_crossing=crossed,
+                        conflict_pairs=conflicts,
+                    ).allowed:
+                        continue
+                    joinable.append(
+                        {
+                            "space_id": r["space_id"],
+                            "kind": r["kind"],
+                            "name": r["name"],
+                            "current_epoch": r["current_epoch"],
+                            "division_id": r.get("division_id"),
+                            "member": False,
+                            "active_tasks": 0,
+                            "pending_approvals": 0,
+                            "activity_state": "idle",
+                        }
+                    )
         return [*mine, *joinable]
 
 

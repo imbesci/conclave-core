@@ -163,65 +163,6 @@ def task_scope(conn, task: dict, label_ids: list[int]) -> dict[str, Any]:
     }
 
 
-def _current_reset_marker(conn, ref: ScopeRef) -> int:
-    """As ``task_scope`` says it: a conversation's own, also for its subagents. A background run can't be reset."""
-    if ref.kind == "run":
-        return 0
-    if ref.kind == "sub" and not conn.execute(
-        """select 1 from task c join task r on r.task_id = c.root_task_id join principal p on p.principal_id = r.requested_by
-           where c.task_id = %s and c.space_id = %s and r.purpose = 'chat' and not coalesce(p.is_service, false)""",
-        (ref.owner_task_id, ref.space_id),
-    ).fetchone():
-        return 0
-    return _reset_marker(conn, ref.space_id, ref.thread_root_id)
-
-
-def _at_work(conn, ref: ScopeRef) -> bool:
-    """False for a subagent that is done: its session is kept, but needs no sandbox meanwhile."""
-    if ref.kind != "sub":
-        return True
-    row = conn.execute("select status from task where task_id = %s", (ref.owner_task_id,)).fetchone()
-    return bool(row and row["status"] == "running")
-
-
-def _alive(conn, ref: ScopeRef) -> bool:
-    if ref.kind == "sub":
-        return bool(
-            conn.execute(
-                """select 1 from task c join task r on r.task_id = c.root_task_id
-                     join epoch e on e.space_id = c.space_id and e.epoch = c.epoch
-                   where c.task_id = %s and c.parent_task_id is not null and c.space_id = %s and c.epoch = %s
-                     and c.status <> 'cancelled' and r.status = 'running' and e.end_reason is distinct from 'revocation'""",
-                (ref.owner_task_id, ref.space_id, ref.epoch),
-            ).fetchone()
-        )
-    if ref.kind == "run":
-        owner = ref.owner_task_id or ref.root_task_id
-        row = conn.execute("select status from task where task_id = %s", (owner,)).fetchone()
-        return bool(row and row["status"] == "running")
-    row = conn.execute(
-        """select s.kind, s.current_epoch = e.epoch as current, e.end_reason
-           from space s join epoch e using (space_id) where s.space_id = %s and e.epoch = %s""",
-        (ref.space_id, ref.epoch),
-    ).fetchone()
-    if not row or row["end_reason"] == "revocation":
-        return False
-    if ref.thread_root_id and not conn.execute(
-        "select 1 from message where message_id = %s and space_id = %s", (ref.thread_root_id, ref.space_id)
-    ).fetchone():
-        return False
-    if row["current"]:
-        return True
-    # Someone joined or left: an answer already under way may finish, then its session goes.
-    return bool(
-        conn.execute(
-            """select 1 from task where space_id = %s and epoch = %s and status = 'running' and purpose = 'chat'
-                 and (%s or thread_root_id is not distinct from %s) limit 1""",
-            (ref.space_id, ref.epoch, row["kind"] == "personal", ref.thread_root_id),
-        ).fetchone()
-    )
-
-
 def build_sandbox_router(db: Database) -> APIRouter:
     router = APIRouter()
 
@@ -234,17 +175,162 @@ def build_sandbox_router(db: Database) -> APIRouter:
     @router.post("/v1/sandbox-scopes/check")
     def check_scopes(body: ScopesIn, _=_SandboxCaller) -> dict:
         """For clean-up: which sessions still belong to something and which are at work, in the order they were asked about."""
-        with db.tx() as conn:
-            return {
-                "scopes": [
+        refs = body.scopes
+        if not refs:
+            return {"scopes": []}
+        with db.tx(bind_trace=False) as conn:
+            sub_owner_ids = sorted({r.owner_task_id for r in refs if r.kind == "sub" and r.owner_task_id})
+            run_owner_ids = sorted(
+                {owner for r in refs if r.kind == "run" and (owner := (r.owner_task_id or r.root_task_id))}
+            )
+            conv_refs = [r for r in refs if r.kind == "conversation"]
+
+            # 1. Bulk-load all subagent tasks + their roots + epochs + requester is_service in 1 query.
+            sub_info: dict[str, dict[str, Any]] = {}
+            if sub_owner_ids:
+                for row in conn.execute(
+                    """select c.task_id, c.parent_task_id, c.space_id, c.epoch, c.status as child_status,
+                              r.status as root_status, r.purpose as root_purpose,
+                              coalesce(p.is_service, false) as is_service,
+                              e.end_reason
+                       from task c
+                       join task r on r.task_id = c.root_task_id
+                       left join principal p on p.principal_id = r.requested_by
+                       left join epoch e on e.space_id = c.space_id and e.epoch = c.epoch
+                       where c.task_id = any(%s)""",
+                    (sub_owner_ids,),
+                ).fetchall():
+                    sub_info[row["task_id"]] = row
+
+            # 2. Bulk-load run tasks in 1 query.
+            run_status: dict[str, str] = {}
+            if run_owner_ids:
+                for row in conn.execute(
+                    "select task_id, status from task where task_id = any(%s)",
+                    (run_owner_ids,),
+                ).fetchall():
+                    run_status[row["task_id"]] = row["status"]
+
+            # 3. Bulk-load conversation spaces+epochs, thread root messages, and non-current active chat tasks.
+            conv_epochs: dict[tuple[str, int], dict[str, Any]] = {}
+            conv_threads: set[tuple[str, str]] = set()
+            stale_conv_running: set[tuple[str, int, str | None]] = set()
+            if conv_refs:
+                conv_spaces = sorted({r.space_id for r in conv_refs})
+                conv_ep_nums = sorted({r.epoch for r in conv_refs})
+                wanted_ep_pairs = {(r.space_id, r.epoch) for r in conv_refs}
+                for row in conn.execute(
+                    """select s.space_id, e.epoch, s.kind, s.current_epoch = e.epoch as current, e.end_reason
+                       from space s join epoch e using (space_id)
+                       where s.space_id = any(%s) and e.epoch = any(%s)""",
+                    (conv_spaces, conv_ep_nums),
+                ).fetchall():
+                    key = (row["space_id"], int(row["epoch"]))
+                    if key in wanted_ep_pairs:
+                        conv_epochs[key] = row
+
+                thread_ids = sorted({r.thread_root_id for r in conv_refs if r.thread_root_id})
+                if thread_ids:
+                    for row in conn.execute(
+                        "select space_id, message_id from message where space_id = any(%s) and message_id = any(%s)",
+                        (conv_spaces, thread_ids),
+                    ).fetchall():
+                        conv_threads.add((row["space_id"], row["message_id"]))
+
+                stale_spaces = sorted(
                     {
-                        "alive": _alive(conn, r),
-                        "running": _at_work(conn, r),
-                        "reset_marker": _current_reset_marker(conn, r),
+                        r.space_id
+                        for r in conv_refs
+                        if (ep := conv_epochs.get((r.space_id, r.epoch))) is not None
+                        and ep["end_reason"] != "revocation"
+                        and not ep["current"]
                     }
-                    for r in body.scopes
-                ]
-            }
+                )
+                if stale_spaces:
+                    for row in conn.execute(
+                        """select distinct space_id, epoch, thread_root_id
+                           from task
+                           where space_id = any(%s) and status = 'running' and purpose = 'chat'""",
+                        (stale_spaces,),
+                    ).fetchall():
+                        stale_conv_running.add((row["space_id"], int(row["epoch"]), row["thread_root_id"]))
+                        # Sentinel for personal rooms (any thread_root_id counts).
+                        stale_conv_running.add((row["space_id"], int(row["epoch"]), "__any__"))
+
+            # 4. Bulk-load latest sandbox.reset markers for all (space_id, thread_root_id or '') pairs in 1 query.
+            reset_pairs: set[tuple[str, str]] = set()
+            for r in refs:
+                if r.kind == "conversation":
+                    reset_pairs.add((r.space_id, r.thread_root_id or ""))
+                elif r.kind == "sub" and r.owner_task_id:
+                    info = sub_info.get(r.owner_task_id)
+                    if (
+                        info is not None
+                        and info["space_id"] == r.space_id
+                        and info["root_purpose"] == "chat"
+                        and not info["is_service"]
+                    ):
+                        reset_pairs.add((r.space_id, r.thread_root_id or ""))
+            reset_markers: dict[tuple[str, str], int] = {}
+            if reset_pairs:
+                r_spaces = sorted({s for s, _ in reset_pairs})
+                r_refs = sorted({ref for _, ref in reset_pairs})
+                for row in conn.execute(
+                    """select space_id, ref_id, max(event_id) as m
+                       from domain_event
+                       where kind = %s and space_id = any(%s) and ref_id = any(%s)
+                       group by space_id, ref_id""",
+                    (RESET_KIND, r_spaces, r_refs),
+                ).fetchall():
+                    reset_markers[(row["space_id"], row["ref_id"])] = int(row["m"])
+
+            out: list[dict[str, Any]] = []
+            for r in refs:
+                kind = r.kind
+                if kind == "sub":
+                    info = sub_info.get(r.owner_task_id or "")
+                    alive = bool(
+                        info is not None
+                        and info["parent_task_id"] is not None
+                        and info["space_id"] == r.space_id
+                        and int(info["epoch"]) == r.epoch
+                        and info["child_status"] != "cancelled"
+                        and info["root_status"] == "running"
+                        and info["end_reason"] != "revocation"
+                    )
+                    running = bool(info is not None and info["child_status"] == "running")
+                    if (
+                        info is not None
+                        and info["space_id"] == r.space_id
+                        and info["root_purpose"] == "chat"
+                        and not info["is_service"]
+                    ):
+                        marker = reset_markers.get((r.space_id, r.thread_root_id or ""), 0)
+                    else:
+                        marker = 0
+                elif kind == "run":
+                    owner = r.owner_task_id or r.root_task_id or ""
+                    alive = run_status.get(owner) == "running"
+                    running = True
+                    marker = 0
+                else:
+                    ep = conv_epochs.get((r.space_id, r.epoch))
+                    if (
+                        not ep
+                        or ep["end_reason"] == "revocation"
+                        or (r.thread_root_id and (r.space_id, r.thread_root_id) not in conv_threads)
+                    ):
+                        alive = False
+                    elif ep["current"]:
+                        alive = True
+                    elif ep["kind"] == "personal":
+                        alive = (r.space_id, r.epoch, "__any__") in stale_conv_running
+                    else:
+                        alive = (r.space_id, r.epoch, r.thread_root_id) in stale_conv_running
+                    running = True
+                    marker = reset_markers.get((r.space_id, r.thread_root_id or ""), 0)
+                out.append({"alive": alive, "running": running, "reset_marker": marker})
+            return {"scopes": out}
 
     @router.post("/v1/sandbox-audit")
     def record_sandbox_audit(body: SandboxAuditIn, _=_SandboxCaller) -> dict:

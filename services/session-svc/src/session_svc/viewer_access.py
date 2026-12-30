@@ -131,30 +131,52 @@ def room_scope(
     expire_all_in_space: bool = False,
 ) -> tuple[dict, int, set[int]]:
     """The room, the first epoch ``viewer`` may see in it, and the labels they can read."""
-    person = conn.execute(
-        "select active, entry_denied from principal where principal_id = %s",
-        (viewer,),
+    row = conn.execute(
+        """
+        select s.*,
+               p.principal_id as _p_id,
+               p.active as _p_active,
+               p.entry_denied as _p_entry_denied,
+               sm.joined_epoch as _joined_epoch,
+               exists (
+                 select 1 from wall_crossing wc
+                 where wc.space_id = %s and wc.status = 'approved' and wc.expires_at <= now()
+                   and (%s or wc.principal_id = %s)
+               ) as _has_overdue_wc
+        from (select 1) _d
+        left join principal p on p.principal_id = %s
+        left join space s on s.space_id = %s
+        left join space_member sm on sm.space_id = %s and sm.principal_id = %s
+        """,
+        (space_id, expire_all_in_space, viewer, viewer, space_id, space_id, viewer),
     ).fetchone()
-    if not person:
+    if not row or row["_p_id"] is None:
         raise HTTPException(404, "unknown space")
-    if not person.get("active", True):
+    if row["_p_active"] is False:
         raise HTTPException(403, "account is inactive")
-    if person.get("entry_denied"):
+    if row["_p_entry_denied"]:
         raise HTTPException(403, "missing required site access group")
-    space = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
-    if not space:
+    if row.get("space_id") is None:
         raise HTTPException(404, "unknown space")
-    if expire_all_in_space:
-        expire_wall_crossings(conn, space_id=space_id)
-    else:
-        expire_wall_crossings(conn, space_id=space_id, principal_id=viewer)
-    member = conn.execute(
-        "select joined_epoch from space_member where space_id = %s and principal_id = %s",
-        (space_id, viewer),
-    ).fetchone()
-    if not member:
+    has_overdue_wc = bool(row.pop("_has_overdue_wc"))
+    joined_epoch = row.pop("_joined_epoch")
+    row.pop("_p_id")
+    row.pop("_p_active")
+    row.pop("_p_entry_denied")
+    space = row
+    if has_overdue_wc:
+        if expire_all_in_space:
+            expire_wall_crossings(conn, space_id=space_id)
+        else:
+            expire_wall_crossings(conn, space_id=space_id, principal_id=viewer)
+        member = conn.execute(
+            "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+            (space_id, viewer),
+        ).fetchone()
+        joined_epoch = member["joined_epoch"] if member else None
+    if joined_epoch is None:
         raise HTTPException(not_member_status, not_member_detail)
-    min_epoch = int(member["joined_epoch"]) if space["kind"] == "private" else 0
+    min_epoch = int(joined_epoch) if space["kind"] == "private" else 0
     mine = set(viewer_permitted(conn, viewer)) if with_labels else set()
     return space, min_epoch, mine
 
@@ -216,10 +238,23 @@ def hidden_thread_roots(
     return wanted - visible
 
 
-def live_thread_visibility(conn, space_id: str, thread_root_id: str | None) -> tuple[int | None, list[int]]:
+def live_thread_visibility(
+    conn,
+    space_id: str,
+    thread_root_id: str | None,
+    *,
+    prefetched: bool = False,
+    root_epoch: int | None = None,
+    root_label_ids: list[int] | None = None,
+    root_parent_id: str | None = None,
+) -> tuple[int | None, list[int]]:
     """Return ``(root_epoch, root_label_ids)`` for live-stream filtering. Missing roots return ``(-1, [])``."""
     if not thread_root_id:
         return None, []
+    if prefetched:
+        if root_epoch is None or root_parent_id is not None:
+            return -1, []
+        return int(root_epoch), list(root_label_ids or [])
     root = conn.execute(
         """select epoch, label_ids, thread_root_id from message
            where message_id = %s and space_id = %s""",
@@ -228,6 +263,48 @@ def live_thread_visibility(conn, space_id: str, thread_root_id: str | None) -> t
     if not root or root["thread_root_id"] is not None:
         return -1, []
     return int(root["epoch"]), list(root["label_ids"] or [])
+
+
+def pending_approval_candidates(conn, principal_id: str) -> list[dict]:
+    """Return pending approval rows whose current stage could be decided by ``principal_id`` (narrowed in SQL).
+
+    Callers still enforce ``can_decide_approval_stage`` and ``viewer_may_read_approval`` on every row.
+    """
+    from .permissions import can, permission_scopes
+
+    div_admin_scopes = sorted(permission_scopes(conn, principal_id, "approvals.division"))
+    return conn.execute(
+        """
+        select a.*, t.space_id, t.status as task_status,
+               case when sm.principal_id is not null then s.name end as space_name
+        from approval a
+        join task t using (task_id)
+        join space s using (space_id)
+        left join space_member sm on sm.space_id = t.space_id and sm.principal_id = %(me)s
+        cross join lateral (
+          select coalesce(a.stages -> a.current_stage ->> 'role', 'requester') as role,
+                 a.stages -> a.current_stage ->> 'role_id' as role_id,
+                 coalesce(nullif(a.stages -> a.current_stage ->> 'division_id', ''), '*') as division_id
+        ) st
+        where a.status = 'pending' and t.status = 'running'
+          and (
+            (a.approver = %(me)s and st.role = 'requester')
+            or (st.role in ('peer', 'space_member') and sm.principal_id is not null)
+            or (st.role = 'compliance' and %(compliance)s)
+            or (st.role = 'division_admin' and (st.division_id = any(%(divisions)s) or '*' = any(%(divisions)s)))
+            or (st.role = 'access_role' and exists (
+              select 1 from role_holder h where h.principal_id = %(me)s and h.role_id = st.role_id
+                and h.scope_id in ('*', st.division_id)
+            ))
+          )
+        order by a.created_at
+        """,
+        {
+            "me": principal_id,
+            "compliance": can(conn, principal_id, "approvals.compliance"),
+            "divisions": div_admin_scopes,
+        },
+    ).fetchall()
 
 
 def effective_thread_visibility(
