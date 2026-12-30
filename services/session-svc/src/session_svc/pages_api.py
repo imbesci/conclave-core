@@ -341,7 +341,7 @@ def _expire(conn, share: dict[str, Any]) -> None:
     notify(
         conn, [share["requested_by"]], kind="approval.decided", title=f"Nobody checked your page in time: {ver['title']}",
         safe_title="A request to share a page ran out of time", body="It was not shared. You can ask again.",
-        link=f"/p/{share['page_id']}", dedupe_key=f"page_share_dec:{share['share_id']}:expired", label_ids=ver["label_ids"],
+        link=f"/a/{share['page_id']}", dedupe_key=f"page_share_dec:{share['share_id']}:expired", label_ids=ver["label_ids"],
         source={"page_share_id": share["share_id"]},
     )  # fmt: skip
 
@@ -424,7 +424,7 @@ def _save_version(
         (page_id, version, title.strip(), description.strip(), html, hashlib.sha256(data).hexdigest(), len(data), epoch,
          label_ids, task_id, owner, note.strip()),
     )  # fmt: skip
-    return {"page_id": page_id, "version": version, "title": title.strip(), "url": f"/p/{page_id}", "label_ids": label_ids}
+    return {"page_id": page_id, "version": version, "title": title.strip(), "url": f"/a/{page_id}", "label_ids": label_ids}
 
 
 def _page_out(conn, page: dict[str, Any], viewer: str, found: dict[int, dict[str, Any]], via: str) -> dict[str, Any]:
@@ -740,7 +740,7 @@ def build_pages_router(db: Database) -> APIRouter:
             notify(
                 conn, [owner], kind="approval.decided",
                 title=f"{'Your page is shared' if body.allow else 'Your page was not shared'}: {ver['title']}",
-                safe_title="Your request to share a page was decided", link=f"/p/{page_id}", label_ids=ver["label_ids"],
+                safe_title="Your request to share a page was decided", link=f"/a/{page_id}", label_ids=ver["label_ids"],
                 body=f"{who} {'approved' if body.allow else 'declined'} it.{f' {reason}' if reason else ''}",
                 dedupe_key=f"page_share_dec:{share_id}", source={"page_share_id": share_id},
             )  # fmt: skip
@@ -750,7 +750,7 @@ def build_pages_router(db: Database) -> APIRouter:
                 named = [t.removeprefix("user:") for t in share["targets"] if t.startswith("user:")]
                 notify(
                     conn, [p for p in named if _share_opens(conn, page, ver, p)], kind="page.shared",
-                    title=f"{principal_name(conn, owner)} shared a page with you", link=f"/p/{page_id}",
+                    title=f"{principal_name(conn, owner)} shared a page with you", link=f"/a/{page_id}",
                     dedupe_key=f"page_shared:{share_id}", source={"page_id": page_id},
                 )  # fmt: skip
             return _share_out(conn, done)
@@ -813,7 +813,7 @@ def build_pages_router(db: Database) -> APIRouter:
             log_reads(conn, task, "artifacts", [(page_id, ver["label_ids"], {"kind": "page", "title": ver["title"]})])
             return {
                 "page_id": page_id, "title": ver["title"], "description": ver["description"], "version": ver["version"],
-                "url": f"/p/{page_id}", "html": html, "label_ids": ver["label_ids"],
+                "url": f"/a/{page_id}", "html": html, "label_ids": ver["label_ids"],
             }  # fmt: skip
 
     return router

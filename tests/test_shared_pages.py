@@ -219,7 +219,7 @@ def test_an_agent_publishes_for_who_asked_and_cannot_share(w):
     w.cf.sql("insert into read_log (task_id, root_task_id, label_id, server, object_ref) values (%s, %s, %s, 'store1', 'r1')",
              task, task, w.label)  # fmt: skip
     made = ok(w.s.post(f"/v1/tasks/{task}/pages", json={"title": "Book", "html": HTML}), 201)
-    assert made["url"] == f"/p/{made['page_id']}" and w.label in made["label_ids"]
+    assert made["url"] == f"/a/{made['page_id']}" and w.label in made["label_ids"]
     assert ok(w.get(made["page_id"], w.ben))["owner_id"] == w.ana
     assert ok(w.s.get(f"/v1/tasks/{task}/pages/{made['page_id']}"))["html"] == HTML
     again = ok(w.s.post(f"/v1/tasks/{task}/pages", json={"title": "Book", "html": HTML, "page_id": made["page_id"]}), 201)
