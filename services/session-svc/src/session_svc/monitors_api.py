@@ -27,7 +27,7 @@ from . import monitor_events  # noqa: F401  (registers its job)
 from .compliance import expire_wall_crossings
 from .config_common import check_tool_policy_allowed
 from .epochs import epoch_info
-from .helpers import _context_label_set, _principal
+from .helpers import _context_label_set, _principal, task_has_untrusted_reads
 from .launches import AgentsCaller
 from .monitor_checks import checking, checks_today, link_to, start_check, stop_check
 from .monitor_define import (
@@ -430,14 +430,7 @@ def build_monitors_router(db: Database) -> APIRouter:
 
     def _read_other_material(conn, task: dict, *, besides: tuple[str, ...] = ()) -> bool:
         """The same test approvals use: has anything in this run's context come from outside the conversation?"""
-        return bool(
-            conn.execute(
-                """select 1 from read_log where root_task_id = %s and server <> all(%s)
-                     and (server not in ('memory', 'history', 'prompt') or coalesce((evidence->>'untrusted')::boolean, false))
-                   limit 1""",
-                (task["root_task_id"], list(besides)),
-            ).fetchone()
-        )
+        return task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=True, exclude_servers=besides)
 
     @router.post("/v1/tasks/{task_id}/monitors", status_code=201)
     def agent_create(task_id: str, body: AgentCreateIn, _=AgentsCaller) -> dict:

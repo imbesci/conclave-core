@@ -283,14 +283,14 @@ def _feed(
         "0"
         if (root or not include_reply_counts)
         else """(select count(*)::int from message r where r.space_id = m.space_id and r.thread_root_id = m.message_id
-                 and r.epoch >= %(since)s and r.label_ids <@ %(labels)s::int[])"""
+                 and r.kind <> 'steer' and r.epoch >= %(since)s and r.label_ids <@ %(labels)s::int[])"""
     )
     rows = conn.execute(
         f"""
         select m.message_id, m.epoch, m.author, m.kind, m.body, m.label_ids, m.task_id, m.thread_root_id, m.created_at,
                {replies} as reply_count
         from message m
-        where m.space_id = %(space)s and {where} and m.epoch >= %(since)s and m.label_ids <@ %(labels)s::int[]
+        where m.space_id = %(space)s and {where} and m.kind <> 'steer' and m.epoch >= %(since)s and m.label_ids <@ %(labels)s::int[]
         order by m.created_at {way}, m.message_id {way} limit %(limit)s
         """,
         p,

@@ -32,7 +32,9 @@ def _task_sources(conn, root_task_id: str) -> list[dict]:
             and object_ref is not null
             and object_ref <> ''
             and object_ref <> 'derived'
-            and server not in ('skills', 'history', 'prompt')
+            and server not in ('skills', 'history', 'prompt', 'steer')
+            and (evidence ->> 'private_to_owner') is null
+            and not (server = 'memory' and coalesce(evidence ->> 'scope', '') in ('personal', 'session', 'shared'))
           order by server, object_ref, (evidence <> '{}'::jsonb) desc, id desc
         ) dedup
         order by (server = 'memory') asc, server asc, object_ref asc
@@ -294,15 +296,55 @@ def _load_citation_evidence(
                         raise HTTPException(404, "citation not found")
 
             if referenced_mem_ids:
+                from .memory_engine import can_viewer_read_memory
+
+                # Also reject private_to_owner memory citations for anyone other than the owner.
+                priv_owner = evidence.get("private_to_owner")
+                if priv_owner and priv_owner != viewer:
+                    raise HTTPException(404, "citation not found")
                 src_mems = conn.execute(
-                    "select memory_id, epoch, label_ids from memory where memory_id = any(%s) and space_id = %s",
-                    (sorted(referenced_mem_ids), src_space_id),
+                    "select * from memory where memory_id = any(%s)",
+                    (sorted(referenced_mem_ids),),
                 ).fetchall()
-                by_mid = {m["memory_id"]: m for m in src_mems}
+                by_mid = {m["memory_id"]: dict(m) for m in src_mems}
                 for mid in referenced_mem_ids:
                     m = by_mid.get(mid)
-                    if not m or int(m["epoch"]) < src_min_epoch or not label_set_readable(m["label_ids"], mine):
+                    if not m or not can_viewer_read_memory(
+                        conn, m, viewer, space=src_space, min_epoch=src_min_epoch, mine=mine
+                    ):
                         raise HTTPException(404, "citation not found")
+                # C3: Personal/session/shared read_log evidence stores only metadata+hash (zero plaintext in WORM),
+                # so hydrate title/body live from the authorized memory row (or accepted share copy) for the viewer.
+                if srv == "memory" and ref in by_mid:
+                    lm = by_mid[ref]
+                    hyd_title = lm.get("title") or ""
+                    hyd_body = lm.get("body") or ""
+                    hyd_auth = lm.get("authority") or evidence.get("authority") or "data"
+                    hyd_scope = lm.get("scope") or evidence.get("scope") or "space"
+                    if evidence.get("scope") == "shared" and lm.get("owner_id") != viewer:
+                        sh_row = conn.execute(
+                            """select accepted_title, accepted_body, accepted_authority
+                               from memory_share
+                               where memory_id = %s and recipient_id = %s
+                                 and status in ('accepted', 'muted')
+                                 and accepted_body is not null
+                               limit 1""",
+                            (lm["memory_id"], viewer),
+                        ).fetchone()
+                        if sh_row and sh_row.get("accepted_body") is not None:
+                            hyd_title = sh_row.get("accepted_title") or hyd_title
+                            hyd_body = sh_row["accepted_body"]
+                            hyd_auth = sh_row.get("accepted_authority") or hyd_auth
+                            hyd_scope = "shared"
+                    evidence = {
+                        **evidence,
+                        "memory_id": lm["memory_id"],
+                        "scope": hyd_scope,
+                        "kind": lm.get("kind") or evidence.get("kind") or "reference",
+                        "authority": hyd_auth,
+                        "title": hyd_title,
+                        "snippet": hyd_body[:2000],
+                    }
 
             src_task_ep_row = conn.execute(
                 "select epoch from task where task_id = %s", (root_task_id,)

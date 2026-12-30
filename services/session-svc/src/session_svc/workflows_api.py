@@ -26,7 +26,7 @@ from .config_common import (
 )
 from .epochs import epoch_info
 from .event_bus import CLEAR_BATCH, MAX_CHAIN_DEPTH, bus_events_by_id, next_cron_time
-from .helpers import _context_label_set, _ensure_personal_space, _event, _task, made_for_whom
+from .helpers import _context_label_set, _ensure_personal_space, _event, _task, made_for_whom, task_has_untrusted_reads
 from .launches import cancel_runs, enqueue_workflow_run
 from .model_pool import require_enabled_model
 from .permissions import can, can_any, require_permission
@@ -533,15 +533,7 @@ def finalize_workflow_run(
         ).fetchone()
         # A run in a session of its own is announced where the workflow belongs, so the person's other workflows hear of it.
         at_home = bool(wf and wf["scope"] == "user" and wf["space_id"] and wf["space_id"] != row["space_id"])
-        tainted_row = conn.execute(
-            """select exists (
-                 select 1 from read_log
-                 where root_task_id = %s
-                   and (server not in ('memory', 'prompt') or coalesce((evidence->>'untrusted')::boolean, false) = true)
-               ) as u""",
-            (task_id,),
-        ).fetchone()
-        tainted = bool(row.get("untrusted_trigger") or (tainted_row and tainted_row["u"]))
+        tainted = bool(row.get("untrusted_trigger") or task_has_untrusted_reads(conn, task_id, exempt_history=False))
         conn.execute(
             """
             insert into domain_event (
@@ -1173,15 +1165,9 @@ def build_workflows_router(db: Database) -> APIRouter:
             lids = _context_label_set(conn, task)
             if not label_set_readable(lids, permitted):
                 raise HTTPException(403, "task context labels exceed epoch scope")
-            tainted_row = conn.execute(
-                """select exists (
-                     select 1 from read_log
-                     where root_task_id = %s
-                       and (server not in ('memory', 'prompt') or coalesce((evidence->>'untrusted')::boolean, false) = true)
-                   ) as u""",
-                (task["root_task_id"],),
-            ).fetchone()
-            is_untrusted = bool(wf.get("untrusted_trigger") or (tainted_row and tainted_row["u"]))
+            is_untrusted = bool(
+                wf.get("untrusted_trigger") or task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=False)
+            )
             row = conn.execute(
                 """
                 insert into workflow_state (workflow_id, state_key, value, epoch, label_ids, untrusted, updated_by_task_id, updated_at)

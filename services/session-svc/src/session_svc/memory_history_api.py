@@ -17,7 +17,15 @@ from .compliance import expire_wall_crossings
 from .config_api import check_tool_policy_allowed
 from .content_guard import classify_and_check_room_content, space_admission_labels
 from .epochs import epoch_info
-from .helpers import _AgentsOrCoreCaller, _context_label_set, _principal, _space, _task, rooms_behind
+from .helpers import (
+    _AgentsOrCoreCaller,
+    _context_label_set,
+    _principal,
+    _space,
+    _task,
+    rooms_behind,
+    task_has_untrusted_reads,
+)
 from .house_calculators import text_with_notes
 from .live import hub
 from .permissions import can
@@ -209,15 +217,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
                 if task_id:
                     st = conn.execute("select root_task_id from task where task_id = %s", (task_id,)).fetchone()
                     if st:
-                        ut = conn.execute(
-                            """select exists (
-                                 select 1 from read_log
-                                 where root_task_id = %s
-                                   and (server not in ('memory', 'history', 'prompt') or coalesce((evidence->>'untrusted')::boolean, false) = true)
-                               ) as u""",
-                            (st["root_task_id"],),
-                        ).fetchone()
-                        pin_untrusted = bool(ut and ut["u"])
+                        pin_untrusted = task_has_untrusted_reads(conn, st["root_task_id"], exempt_history=True)
                 elif src_msg["kind"] == "agent":
                     pin_untrusted = True
             elif task_id:
@@ -244,15 +244,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     label_ids=set(labels) | set(_context_label_set(conn, task)) | prompt_lids,
                     task=task,
                 )
-                ut = conn.execute(
-                    """select exists (
-                         select 1 from read_log
-                         where root_task_id = %s
-                           and (server not in ('memory', 'history', 'prompt') or coalesce((evidence->>'untrusted')::boolean, false) = true)
-                       ) as u""",
-                    (task["root_task_id"],),
-                ).fetchone()
-                pin_untrusted = bool(ut and ut["u"])
+                pin_untrusted = task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=True)
             else:
                 epoch = int(space["current_epoch"])
 
@@ -273,6 +265,9 @@ def build_memory_history_router(db: Database) -> APIRouter:
 
             if not text_body:
                 raise HTTPException(400, "memory body cannot be empty")
+            from .memory_engine import _record_version, add_memory_evidence, assert_no_secrets
+
+            assert_no_secrets(title, text_body)
             if labels and not label_set_readable(labels, mine):
                 raise HTTPException(403, "creator lacks required label entitlements")
             ep = epoch_info(conn, space_id, epoch)
@@ -287,8 +282,12 @@ def build_memory_history_router(db: Database) -> APIRouter:
             conn.execute("select set_config('conclave.actor', %s, true)", (body.created_by,))
             row = conn.execute(
                 """
-                insert into memory (memory_id, space_id, epoch, task_id, source_message_id, label_ids, title, body, created_by, pinned, untrusted, truncated)
-                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                insert into memory (
+                  memory_id, space_id, epoch, task_id, source_message_id, label_ids,
+                  title, body, created_by, pinned, untrusted, truncated,
+                  scope, kind, authority, status, origin, updated_by
+                )
+                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'space', 'reference', 'data', 'active', 'human', %s)
                 returning *
                 """,
                 (
@@ -304,12 +303,26 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     body.pinned,
                     pin_untrusted,
                     pin_truncated,
+                    body.created_by,
                 ),
             ).fetchone()
+            _record_version(conn, dict(row), edited_by=body.created_by, change_note="Pinned to room")
+            add_memory_evidence(
+                conn,
+                memory_id=memory_id,
+                kind="pin",
+                space_id=space_id,
+                message_id=source_msg_id,
+                task_id=task_id,
+                speaker_id=body.created_by,
+                quote=text_body[:400],
+                label_ids=labels,
+            )
             hub.publish_space_event(
                 space_id, "memory", epoch=epoch, vis_epoch=epoch, vis_labels=labels, conn=conn
             )
-        return {**dict(row), "created_by_name": creator["display_name"]}
+        out = {k: v for k, v in dict(row).items() if k != "tsv"}
+        return {**out, "created_by_name": creator["display_name"]}
 
 
     @router.get("/v1/spaces/{space_id}/memories")
@@ -334,20 +347,25 @@ def build_memory_history_router(db: Database) -> APIRouter:
             if mine is not None:
                 permitted &= mine
             agent_min_epoch = _room_file_min_epoch(conn, space)
+            # Filter label_ids in SQL BEFORE applying LIMIT so restricted rows never starve readable results.
             rows = conn.execute(
                 """
                 select m.*, coalesce(p.display_name, m.created_by) as created_by_name
                 from memory m
                 left join principal p on p.principal_id = m.created_by
-                where m.space_id = %s and m.epoch >= %s
+                where m.space_id = %s
+                  and m.scope = 'space'
+                  and m.status = 'active'
+                  and m.epoch >= %s
+                  and m.label_ids <@ %s::int[]
                 order by m.created_at desc
                 limit %s
                 """,
-                (space_id, min_epoch, max(1, min(limit, 200))),
+                (space_id, min_epoch, sorted(permitted), max(1, min(limit, 200))),
             ).fetchall()
             return [
                 {
-                    **dict(r),
+                    **{k: v for k, v in dict(r).items() if k != "tsv"},
                     "agent_visible": (space["kind"] != "private" or int(r["epoch"]) >= agent_min_epoch),
                 }
                 for r in rows
@@ -362,7 +380,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
                 conn, space_id, actor, not_member_status=404, not_member_detail="unknown memory"
             )
             row = conn.execute(
-                "select * from memory where memory_id = %s and space_id = %s",
+                "select * from memory where memory_id = %s and space_id = %s and scope = 'space' and status = 'active'",
                 (memory_id, space_id),
             ).fetchone()
             if not row or row["epoch"] < min_epoch or not label_set_readable(row["label_ids"], mine):
@@ -405,11 +423,16 @@ def build_memory_history_router(db: Database) -> APIRouter:
             rows = conn.execute(
                 """
                 select m.memory_id, m.title, m.body, m.label_ids, m.epoch, m.created_by, m.created_at,
-                       m.untrusted, m.truncated,
+                       m.untrusted, m.truncated, m.scope, m.kind, m.authority, m.owner_id, m.space_id,
                        coalesce(p.display_name, m.created_by) as created_by_name
                 from memory m
                 left join principal p on p.principal_id = m.created_by
-                where m.space_id = %s and m.pinned = true and m.epoch >= %s and m.epoch <= %s
+                where m.space_id = %s
+                  and m.scope = 'space'
+                  and m.status = 'active'
+                  and m.pinned = true
+                  and m.epoch >= %s
+                  and m.epoch <= %s
                 order by m.created_at desc
                 limit 50
                 """,
@@ -439,7 +462,10 @@ def build_memory_history_router(db: Database) -> APIRouter:
 
     @router.get("/v1/tasks/{task_id}/memories/{memory_id}")
     def read_task_memory(task_id: str, memory_id: str, _=_AgentsOrCoreCaller) -> dict:
-        """Read the full unclipped text of one pinned room memory visible to an active task, recording taint."""
+        """Read the full unclipped text of any eligible memory (session, personal, shared, space, or division)
+        visible to an active task, recording IFC taint and usage only on read."""
+        from .memory_engine import eligible_memories_for_context, record_memory_read
+
         with db.tx() as conn:
             task, space, info = _active_task_for_context(conn, task_id)
             is_chat = (task.get("purpose") or "chat") == "chat"
@@ -447,37 +473,48 @@ def build_memory_history_router(db: Database) -> APIRouter:
             if blocked is not None:
                 raise HTTPException(403, blocked)
             permitted = set(info["permitted_label_ids"]) if info else set()
-            min_epoch = _room_file_min_epoch(conn, space)
-            row = conn.execute(
-                """
-                select m.memory_id, m.title, m.body, m.label_ids, m.epoch, m.created_by, m.created_at,
-                       m.untrusted, m.truncated,
-                       coalesce(p.display_name, m.created_by) as created_by_name
-                from memory m
-                left join principal p on p.principal_id = m.created_by
-                where m.memory_id = %s and m.space_id = %s and m.pinned = true and m.epoch >= %s and m.epoch <= %s
-                """,
-                (memory_id, space["space_id"], min_epoch, task["epoch"]),
-            ).fetchone()
-            if not row or not label_set_readable(row["label_ids"], permitted):
+            eligible, _ = eligible_memories_for_context(
+                conn,
+                space=space,
+                acting_user=task["requested_by"],
+                epoch_num=int(task["epoch"]),
+                permitted_label_ids=permitted,
+                thread_root_id=task.get("thread_root_id"),
+            )
+            match = next((m for m in eligible if m["memory_id"] == memory_id), None)
+            if not match:
                 raise HTTPException(404, "unknown memory")
-            _record_memory_taint(conn, task, row)
+            record_memory_read(conn, task, space, match)
             return {
-                "memory_id": row["memory_id"],
-                "title": row["title"],
-                "body": row["body"],
-                "created_by": row["created_by"],
-                "created_by_name": row["created_by_name"],
-                "created_at": row["created_at"],
-                "truncated": bool(row.get("truncated", False)),
+                "memory_id": match["memory_id"],
+                "scope": match.get("effective_scope") or match.get("scope") or "space",
+                "kind": match.get("kind") or "reference",
+                "authority": match.get("authority") or "data",
+                "subject_key": match.get("subject_key") or "",
+                "title": match["title"],
+                "body": match["body"],
+                "created_by": match["created_by"],
+                "created_by_name": match.get("created_by_name") or match["created_by"],
+                "created_at": match["created_at"],
+                "truncated": bool(match.get("truncated", False)),
+                "untrusted": bool(match.get("untrusted", False)),
             }
 
     @router.get("/v1/tasks/{task_id}/history")
-    def list_task_history(task_id: str, limit: int = 16, _=_AgentsOrCoreCaller) -> dict:
-        """Return recent same-epoch conversation turns for multi-turn chat, propagating IFC labels and FIDES taint."""
-        cap = max(1, min(limit, 24))
+    def list_task_history(task_id: str, limit: int = 24, _=_AgentsOrCoreCaller) -> dict:
+        """Return recent conversation turns for multi-turn chat, propagating IFC labels and FIDES taint.
+
+        Phase 0 guarantees:
+        - Includes persisted mid-run ``steer`` messages alongside ``chat``, ``task``, ``agent``, and ``question``.
+        - Reserves a protected character budget for the requester's own non-bridged turns so verbose assistant
+          replies cannot evict corrections.
+        - Carries personal-session history across non-revocation epoch rotations (still enforcing current labels).
+        - Marks verified non-bridged requester turns with ``trusted_requester: True``.
+        """
+        cap = max(1, min(limit, 32))
         max_turn_chars = 2_400
-        max_total_chars = 12_000
+        max_requester_chars = 6_000
+        max_other_chars = 8_000
         with db.tx() as conn:
             task, space, info = _active_task_for_context(conn, task_id)
             # Background runs (grids, monitors, verification, playbooks, scheduled briefs) get only their prompt
@@ -506,19 +543,36 @@ def build_memory_history_router(db: Database) -> APIRouter:
                 permitted = set(info["permitted_label_ids"]) if info else set()
                 if not label_set_readable(div_labels, permitted):
                     return {"turns": [], "truncated": False}
+
+            # In personal spaces, carry conversation history across non-revocation epoch rotations
+            # (labels are still strictly filtered by `permitted`). Shared rooms preserve exact epoch isolation.
+            if space["kind"] == "personal":
+                rev_row = conn.execute(
+                    """select max(epoch) as rev_ep from epoch
+                       where space_id = %s and epoch < %s and end_reason = 'revocation'""",
+                    (space["space_id"], int(task["epoch"])),
+                ).fetchone()
+                min_hist_epoch = (int(rev_row["rev_ep"]) + 1) if (rev_row and rev_row["rev_ep"] is not None) else 1
+                epoch_clause = "m.epoch >= %s and m.epoch <= %s"
+                epoch_params: tuple[Any, ...] = (min_hist_epoch, int(task["epoch"]))
+            else:
+                min_hist_epoch = int(task["epoch"])
+                epoch_clause = "m.epoch = %s"
+                epoch_params = (int(task["epoch"]),)
+
             thread_root = task.get("thread_root_id")
             earlier_hidden = False
             if thread_root:
                 root_meta = conn.execute(
-                    """
+                    f"""
                     select message_id, created_at, label_ids
-                    from message
-                    where message_id = %s
-                      and space_id = %s
-                      and epoch = %s
-                      and created_at <= %s
+                    from message m
+                    where m.message_id = %s
+                      and m.space_id = %s
+                      and {epoch_clause}
+                      and m.created_at <= %s
                     """,
-                    (thread_root, space["space_id"], task["epoch"], task["created_at"]),
+                    (thread_root, space["space_id"], *epoch_params, task["created_at"]),
                 ).fetchone()
                 if root_meta is None:
                     # Strictly boolean: tell the agent earlier thread messages exist that it cannot read,
@@ -534,7 +588,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
                             and epoch < %s
                         ) as hidden
                         """,
-                        (space["space_id"], thread_root, thread_root, task["created_at"], task["epoch"]),
+                        (space["space_id"], thread_root, thread_root, task["created_at"], min_hist_epoch),
                     ).fetchone()
                     earlier_hidden = bool(hidden_row and hidden_row["hidden"])
                 elif not label_set_readable(root_meta["label_ids"], permitted):
@@ -544,7 +598,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     # excluding any main-feed turns posted after the root message. Prioritize thread replies first,
                     # then the root message and earlier session turns so `chosen.reverse()` yields chronological order.
                     rows = conn.execute(
-                        """
+                        f"""
                         select m.message_id, m.kind, m.author, m.body, m.label_ids, m.task_id, m.created_at,
                                coalesce(p.display_name, m.author) as author_name,
                                ht.status as msg_task_status
@@ -552,8 +606,8 @@ def build_memory_history_router(db: Database) -> APIRouter:
                         left join principal p on p.principal_id = m.author
                         left join task ht on ht.task_id = m.task_id
                         where m.space_id = %s
-                          and m.epoch = %s
-                          and m.kind in ('chat', 'task', 'agent', 'question')
+                          and {epoch_clause}
+                          and m.kind in ('chat', 'task', 'agent', 'question', 'steer')
                           and (
                             m.thread_root_id = %s
                             or (
@@ -567,11 +621,11 @@ def build_memory_history_router(db: Database) -> APIRouter:
                           and coalesce(m.task_id, '') not in (%s, %s)
                           and m.created_at <= %s
                         order by coalesce(m.thread_root_id = %s, false) desc, m.created_at desc, m.message_id desc
-                        limit 64
+                        limit 96
                         """,
                         (
                             space["space_id"],
-                            task["epoch"],
+                            *epoch_params,
                             thread_root,
                             root_meta["created_at"],
                             root_meta["created_at"],
@@ -584,7 +638,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     ).fetchall()
                 else:
                     rows = conn.execute(
-                        """
+                        f"""
                         select m.message_id, m.kind, m.author, m.body, m.label_ids, m.task_id, m.created_at,
                                coalesce(p.display_name, m.author) as author_name,
                                ht.status as msg_task_status
@@ -592,17 +646,17 @@ def build_memory_history_router(db: Database) -> APIRouter:
                         left join principal p on p.principal_id = m.author
                         left join task ht on ht.task_id = m.task_id
                         where m.space_id = %s
-                          and m.epoch = %s
-                          and m.kind in ('chat', 'task', 'agent', 'question')
+                          and {epoch_clause}
+                          and m.kind in ('chat', 'task', 'agent', 'question', 'steer')
                           and (m.message_id = %s or m.thread_root_id = %s)
                           and coalesce(m.task_id, '') not in (%s, %s)
                           and m.created_at <= %s
                         order by m.created_at desc
-                        limit 48
+                        limit 80
                         """,
                         (
                             space["space_id"],
-                            task["epoch"],
+                            *epoch_params,
                             thread_root,
                             thread_root,
                             task["task_id"],
@@ -612,7 +666,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     ).fetchall()
             else:
                 rows = conn.execute(
-                    """
+                    f"""
                     select m.message_id, m.kind, m.author, m.body, m.label_ids, m.task_id, m.created_at,
                            coalesce(p.display_name, m.author) as author_name,
                            ht.status as msg_task_status
@@ -620,17 +674,17 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     left join principal p on p.principal_id = m.author
                     left join task ht on ht.task_id = m.task_id
                     where m.space_id = %s
-                      and m.epoch = %s
-                      and m.kind in ('chat', 'task', 'agent', 'question')
+                      and {epoch_clause}
+                      and m.kind in ('chat', 'task', 'agent', 'question', 'steer')
                       and m.thread_root_id is null
                       and coalesce(m.task_id, '') not in (%s, %s)
                       and m.created_at <= %s
                     order by m.created_at desc
-                    limit 48
+                    limit 80
                     """,
                     (
                         space["space_id"],
-                        task["epoch"],
+                        *epoch_params,
                         task["task_id"],
                         task["root_task_id"],
                         task["created_at"],
@@ -681,13 +735,27 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     raw_text = str(body.get("prompt") or "").strip()
                 elif r["kind"] == "question":
                     raw_text = question_turn(body)
+                elif r["kind"] == "steer":
+                    raw_text = str(body.get("text") or "").strip()
                 else:
                     raw_text = text_with_notes(body).strip()
                 return raw_text or None
 
-            # Select the most recent permitted turns within the turn and character budget (newest first, then reverse).
+            def _is_trusted_requester_turn(r: dict) -> bool:
+                body = r["body"] if isinstance(r["body"], dict) else {}
+                if body.get("via_bridge") or body.get("shared_from") or body.get("untrusted") or body.get("by_agent"):
+                    return False
+                if r["author"] != task["requested_by"]:
+                    return False
+                if r["kind"] in ("task", "steer"):
+                    return True
+                return r["kind"] == "chat" and space["kind"] == "personal"
+
+            # Select the most recent permitted turns within separate protected requester vs other character budgets
+            # so verbose assistant outputs never evict a user's earlier correction.
             chosen: list[tuple[dict, str]] = []
-            total_chars = 0
+            requester_chars = 0
+            other_chars = 0
             truncated = False
             for r in rows:
                 raw_text = _extract_turn(r)
@@ -697,16 +765,22 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     truncated = True
                     break
                 clipped = raw_text[:max_turn_chars] + ("…" if len(raw_text) > max_turn_chars else "")
-                if total_chars + len(clipped) > max_total_chars and chosen:
-                    truncated = True
-                    break
+                if _is_trusted_requester_turn(r):
+                    if requester_chars + len(clipped) > max_requester_chars and any(_is_trusted_requester_turn(x) for x, _ in chosen):
+                        truncated = True
+                        continue
+                    requester_chars += len(clipped)
+                else:
+                    if other_chars + len(clipped) > max_other_chars and chosen:
+                        truncated = True
+                        continue
+                    other_chars += len(clipped)
                 chosen.append((r, clipped))
-                total_chars += len(clipped)
 
             # LOW: Preserve the thread root topic on long threads (> cap replies) so context isn't lost.
             if thread_root and not any(r["message_id"] == thread_root for r, _ in chosen):
                 root_row = conn.execute(
-                    """
+                    f"""
                     select m.message_id, m.kind, m.author, m.body, m.label_ids, m.task_id, m.created_at,
                            coalesce(p.display_name, m.author) as author_name,
                            ht.status as msg_task_status
@@ -715,11 +789,11 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     left join task ht on ht.task_id = m.task_id
                     where m.message_id = %s
                       and m.space_id = %s
-                      and m.epoch = %s
-                      and m.kind in ('chat', 'task', 'agent', 'question')
+                      and {epoch_clause}
+                      and m.kind in ('chat', 'task', 'agent', 'question', 'steer')
                       and m.created_at <= %s
                     """,
-                    (thread_root, space["space_id"], task["epoch"], task["created_at"]),
+                    (thread_root, space["space_id"], *epoch_params, task["created_at"]),
                 ).fetchone()
                 if root_row:
                     root_text = _extract_turn(root_row)
@@ -749,20 +823,15 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     if body.get("untrusted") or body.get("shared_from") or not r.get("task_id") or from_another:
                         is_untrusted = True
                     else:
-                        ut = conn.execute(
-                            """
-                            select exists (
-                              select 1
-                              from task ht
-                              join read_log rl on rl.root_task_id = ht.root_task_id
-                              where ht.task_id = %s
-                                and (rl.server not in ('memory', 'history', 'prompt') or coalesce((rl.evidence->>'untrusted')::boolean, false) = true)
-                            ) as u
-                            """,
+                        ht_row = conn.execute(
+                            "select root_task_id from task where task_id = %s",
                             (r["task_id"],),
                         ).fetchone()
-                        is_untrusted = bool(ut and ut["u"])
+                        is_untrusted = bool(
+                            ht_row and task_has_untrusted_reads(conn, ht_row["root_task_id"], exempt_history=True)
+                        )
                 _record_history_taint(conn, task, r, untrusted=is_untrusted, extra_label_ids=div_labels)
+                trusted_req = _is_trusted_requester_turn(r)
                 turns.append(
                     {
                         "message_id": r["message_id"],
@@ -771,6 +840,8 @@ def build_memory_history_router(db: Database) -> APIRouter:
                         "author_name": r["author_name"],
                         "text": clipped,
                         "created_at": r["created_at"],
+                        **({"trusted_requester": True} if trusted_req else {}),
+                        **({"is_steer": True} if r["kind"] == "steer" else {}),
                         # Said to the people in the room, not to the agent, which should know it but not answer it.
                         **({"to_people": True} if r["kind"] == "chat" and space["kind"] != "personal" else {}),
                     }

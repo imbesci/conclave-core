@@ -485,11 +485,14 @@ def build_spaces_router(db: Database) -> APIRouter:
                 )
 
             # 3. Copy visible pinned room memories anchored to any copied message OR standalone notes created up to cutoff.
+            #    H7: Restrict strictly to active space-scoped notes (never copy session/removed/candidate rows).
             copied_src_msg_ids = list(old_msg_to_new.keys())
             src_mems = conn.execute(
                 """
                 select * from memory
                 where space_id = %s
+                  and scope = 'space'
+                  and status = 'active'
                   and epoch >= %s
                   and (
                     (source_message_id is not null and source_message_id = any(%s))
@@ -511,14 +514,15 @@ def build_spaces_router(db: Database) -> APIRouter:
                 conn.execute(
                     """
                     insert into memory (
-                        memory_id, space_id, epoch, task_id, source_message_id,
+                        memory_id, space_id, epoch, scope, kind, authority, status, task_id, source_message_id,
                         label_ids, title, body, created_by, pinned, untrusted, truncated, created_at
                     )
-                    values (%s, %s, 1, null, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    values (%s, %s, 1, 'space', %s, 'data', 'active', null, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         new_mem_id,
                         new_space_id,
+                        mem_row.get("kind") or "reference",
                         mapped_src_msg,
                         mem_labels,
                         mem_row["title"],

@@ -799,7 +799,7 @@ def build_promote_router(db: Database) -> APIRouter:
                         "select * from message where message_id = %s for update", (peek_mem["source_message_id"],)
                     ).fetchone()
                 mem_row = conn.execute(
-                    "select * from memory where memory_id = %s and space_id = %s for update",
+                    "select * from memory where memory_id = %s and space_id = %s and scope = 'space' and status = 'active' for update",
                     (body.item_id, space_id),
                 ).fetchone()
                 if (
@@ -848,6 +848,7 @@ def build_promote_router(db: Database) -> APIRouter:
                 conn.execute(
                     """update memory
                           set epoch = greatest(epoch, %s),
+                              authority = 'data',
                               label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1)
                         where memory_id = %s""",
                     (cur_ep, final_labels, mem_row["memory_id"]),

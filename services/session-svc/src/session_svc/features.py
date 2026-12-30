@@ -206,7 +206,14 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         "room_tools",
         "Pinned room context",
         "Pin labeled notes and deal assumptions to a room's sidebar for future agent runs.",
-        tool_patterns=("memory.*",),
+        tool_patterns=("memory.read",),
+    ),
+    FeatureSpec(
+        "autonomous_memory",
+        "ai_controls",
+        "Autonomous agent memory",
+        "Allow agents to autonomously capture session corrections, learn repeated preferences, search eligible memories, and request removals.",
+        tool_patterns=("memory.search", "memory.remember", "memory.update", "memory.request_removal"),
     ),
     FeatureSpec(
         "diff_viewer",

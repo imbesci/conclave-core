@@ -1150,32 +1150,18 @@ def build_approval_policy_router(db: Database) -> APIRouter:
             cc = conn.execute("select * from connector_config where server_id = %s", (server,)).fetchone()
             is_write_connector = is_connector_write_tool(cc, server, body.tool)
 
+            from .helpers import task_has_untrusted_reads
+
             reads = conn.execute(
                 "select distinct label_id from read_log where root_task_id = %s order by label_id",
                 (task["root_task_id"],),
             ).fetchall()
             label_ids = [r["label_id"] for r in reads]
-            untrusted_row = conn.execute(
-                """select exists (
-                     select 1 from read_log
-                     where root_task_id = %s
-                       and (server not in ('memory', 'history', 'prompt') or coalesce((evidence->>'untrusted')::boolean, false) = true)
-                   ) as u""",
-                (task["root_task_id"],),
-            ).fetchone()
-            untrusted = bool(untrusted_row and untrusted_row["u"])
-            # Tier 1 `auto_internal` is stricter (H1): history and any untrusted workflow_state/event/manual input count as tainted!
-            tier1_tainted_row = conn.execute(
-                """select exists (
-                     select 1 from read_log
-                     where root_task_id = %s
-                       and (server not in ('memory', 'prompt') or coalesce((evidence->>'untrusted')::boolean, false) = true)
-                   ) as u""",
-                (task["root_task_id"],),
-            ).fetchone()
+            untrusted = task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=True)
+            # Tier 1 `auto_internal` is stricter (H1): history, steers, and any untrusted workflow_state/event/manual input count as tainted!
             tier1_tainted = bool(
                 untrusted
-                or (tier1_tainted_row and tier1_tainted_row["u"])
+                or task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=False)
                 or (wf and wf.get("untrusted_trigger"))
             )
 

@@ -27,6 +27,7 @@ class Job:
     name: str
     seconds: float
     fn: Callable[[Any], Any]
+    needs_tx: bool = True
     next_at: float = field(default=0.0)
 
 
@@ -42,11 +43,11 @@ def wake_job(name: str) -> None:
         _WAKE.set()
 
 
-def periodic(name: str, *, seconds: float) -> Callable:
-    """Register ``fn(conn)`` to run about every ``seconds``, in one transaction, on one replica at a time."""
+def periodic(name: str, *, seconds: float, needs_tx: bool = True) -> Callable:
+    """Register ``fn(conn)`` (or ``fn(db)`` when ``needs_tx=False``) to run about every ``seconds``."""
 
     def register(fn: Callable[[Any], Any]) -> Callable[[Any], Any]:
-        _JOBS[name] = Job(name, seconds, fn)
+        _JOBS[name] = Job(name, seconds, fn, needs_tx=needs_tx)
         return fn
 
     return register
@@ -57,11 +58,14 @@ def run_job(db: Database, name: str) -> Any:
     job = _JOBS[name]
     # Keep high-frequency periodic poll ticks span-free when idle; jobs that resume an originating
     # trace (event_bus, notification-send, launches) attach an unsuppressed trace context for real work.
-    with suppress_tracing(), domain_context(job=name), db.tx(bind_trace=False) as conn:
-        got = conn.execute(
-            "select pg_try_advisory_xact_lock(%s) as ok", (zlib.crc32(f"conclave.job.{name}".encode()),)
-        ).fetchone()
-        return job.fn(conn) if got["ok"] else None
+    with suppress_tracing(), domain_context(job=name):
+        if not job.needs_tx:
+            return job.fn(db)
+        with db.tx(bind_trace=False) as conn:
+            got = conn.execute(
+                "select pg_try_advisory_xact_lock(%s) as ok", (zlib.crc32(f"conclave.job.{name}".encode()),)
+            ).fetchone()
+            return job.fn(conn) if got["ok"] else None
 
 
 class JobLoop:
