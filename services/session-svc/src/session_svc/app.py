@@ -43,7 +43,9 @@ from .memory_history_api import build_memory_history_router
 from .messages_api import build_messages_router
 from .monitors_api import build_monitors_router
 from .notifications_api import build_notifications_router
+from .platform_actions import build_platform_actions_router
 from .platform_making import build_platform_making_router
+from .platform_read_tools import build_platform_read_tools_router
 from .platform_tools import build_platform_tools_router
 from .preferences_api import build_preferences_router
 from .principals_api import build_principals_router
@@ -65,6 +67,7 @@ from .spaces_api import build_spaces_router
 from .spend import build_spend_router
 from .supervised import build_supervised_router
 from .tasks_api import _create_task_in_tx, _post_task_message_in_tx, build_tasks_router
+from .tool_approvals import build_tool_approvals_router
 from .tool_catalog import build_tool_catalog_router
 from .uploads import build_uploads_router
 from .verification_api import build_verification_router
@@ -128,6 +131,8 @@ app.include_router(build_verification_router(db))
 app.include_router(build_search_router(db))
 app.include_router(build_platform_tools_router(db))
 app.include_router(build_platform_making_router(db))
+app.include_router(build_platform_read_tools_router(db))
+app.include_router(build_platform_actions_router(db))
 app.include_router(build_monitors_router(db))
 app.include_router(build_notifications_router(db))
 app.include_router(build_reviews_router(db))
@@ -140,6 +145,7 @@ app.include_router(build_spend_router(db))
 app.include_router(build_file_sources_router(db))
 app.include_router(build_features_router(db))
 app.include_router(build_agent_tools_router())
+app.include_router(build_tool_approvals_router(db))
 app.include_router(build_tool_catalog_router(db))
 
 

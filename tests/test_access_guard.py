@@ -96,6 +96,23 @@ ROLE_CHECK_ALLOWLIST: dict[tuple[str, str], str] = {
     ("GET", "/v1/divisions/{division_id}/choices"): "groups and barriers to pick from for a division (divisions.* / spaces.manage)",
     ("GET", "/v1/group-names"): "group names for people who write approval rules",
     ("GET", "/v1/tool-catalog"): "tool names for admins who choose tools",
+    ("GET", "/v1/tool-approvals"): "tool approval mode catalog (promote/unpromote) for policy/admin viewers",
+    ("PUT", "/v1/tool-approvals/{tool}"): "tool approval mode promote/unpromote restricted to policies.platform/policies.compliance",
+    ("DELETE", "/v1/tool-approvals/{tool}"): "tool approval mode reset restricted to policies.platform/policies.compliance",
+    ("POST", "/v1/tool-approvals/batch"): "batch tool approval mode update restricted to policies.platform/policies.compliance",
+    ("GET", "/v1/tasks/{task_id}/workflows"): "agent task workflow listing via _can_view_workflow",
+    ("GET", "/v1/tasks/{task_id}/workflows/{workflow_id}/runs"): "agent task workflow run listing via _can_view_workflow",
+    ("POST", "/v1/tasks/{task_id}/workflows/{workflow_id}/instantiate"): "agent task personal workflow draft clone via _can_view_workflow",
+    ("GET", "/v1/tasks/{task_id}/playbooks"): "agent task playbook listing via can_view_playbook",
+    ("POST", "/v1/tasks/{task_id}/playbooks/{playbook_id}/diff"): "agent task playbook diff via can_view_playbook",
+    ("POST", "/v1/tasks/{task_id}/admin/simulate-approval"): "RBAC-gated personal-session approval policy simulator",
+    ("POST", "/v1/tasks/{task_id}/admin/spend-summary"): "RBAC-gated personal-session spend summary",
+    ("GET", "/v1/tasks/{task_id}/admin/runs-list"): "RBAC-gated personal-session runs list (viewer_access-filtered)",
+    ("GET", "/v1/tasks/{task_id}/admin/model-quality"): "RBAC-gated personal-session model quality metrics",
+    ("GET", "/v1/tasks/{task_id}/admin/features-status"): "RBAC-gated personal-session feature flags status",
+    ("GET", "/v1/tasks/{task_id}/admin/connectors-status"): "RBAC-gated personal-session connector health (no secrets)",
+    ("POST", "/v1/tasks/{task_id}/compliance/audit-search"): "RBAC-gated personal-session C1-redacted audit search",
+    ("POST", "/v1/tasks/{task_id}/compliance/lineage"): "RBAC-gated personal-session data lineage trace",
     ("PATCH", "/v1/divisions/{division_id}"): "division settings update by admin",
     ("POST", "/v1/divisions/{division_id}/spaces"): "division space creation by admin",
     ("POST", "/v1/spaces/{space_id}/admission/preview"): "division admission preview by admin",
@@ -675,7 +692,7 @@ def test_agent_tools_manifest_pinned_hash_and_routes():
 
     manifest_path = SESSION_SVC_DIR / "agent_tools_manifest.json"
     raw = manifest_path.read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == "83f6006e7a519d93c48f3036861e8884e96483773bdfebd1bfdd01ef95c3abc9"
+    assert hashlib.sha256(raw).hexdigest() == "40ed40d0a30acc618986a3776a24b816bf71ff4d148fa91b27d210f485033ccd"
     tools = json.loads(raw.decode("utf-8"))
-    assert len(tools) == 28
+    assert len(tools) == 95
     assert any(t["name"] == "events.emit" and t["path"] == "/v1/bus-events/emit" for t in tools)

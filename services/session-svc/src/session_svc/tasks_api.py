@@ -169,6 +169,8 @@ _INTERNAL_READ_SERVERS = frozenset({
     "store1", "docs", "crm", "actions", "sandbox", "conclave", "monitors", "event_bus",
     "room_files", "memory", "history", "artifacts", "diagrams", "scenarios", "grids", "skills",
     "workflow_state", "digest", "events", "prompt", "steer",
+    "question_sets", "calculators", "workflows", "playbooks", "diffs", "comments", "reviews",
+    "verification", "signoff", "file_sources", "notifications", "admin", "compliance",
 })
 
 
@@ -318,6 +320,27 @@ def _create_task_in_tx(
                         ):
                             continue
                 scope_set.add(f"{sid}.*")
+        # RBAC dynamic scoping: expand/filter admin.* and compliance.* strictly to tools this human
+        # holds permissions for, and ONLY inside their private personal session.
+        from .permissions import permission_scopes
+        from .tool_approvals import TOOL_REQUIRED_PERMISSIONS
+
+        for op_ns in ("admin", "compliance"):
+            wild = f"{op_ns}.*"
+            had_wild = wild in scope_set
+            scope_set.discard(wild)
+            for op_tool, req_perms in TOOL_REQUIRED_PERMISSIONS.items():
+                if not op_tool.startswith(f"{op_ns}."):
+                    continue
+                was_requested = had_wild or (op_tool in scope_set)
+                scope_set.discard(op_tool)
+                if not was_requested:
+                    continue
+                if requester.get("is_service") or space["kind"] != "personal":
+                    continue
+                if any(permission_scopes(conn, requested_by, p) for p in req_perms):
+                    scope_set.add(op_tool)
+
         scope = sorted(scope_set)
         if allowed_tools:
             scope = intersect_scope(allowed_tools, scope)

@@ -25,6 +25,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, ValidationError
 
 from .approval_engine import CONFIRM_TOOLS, call_digest
+from .tool_approvals import requires_default_approval
 from .artifacts_api import _scan_inline_dlp
 from .content_guard import classify_and_check_room_content
 from .diagrams_api import DIAGRAM_KIND, copy_diagram, room_for_diagram_copy
@@ -168,11 +169,11 @@ class Proposal:
 @dataclass(frozen=True)
 class Maker:
     """How one tool works. ``find`` turns names into a plan, ``card`` checks the plan and words it, ``make`` does it and
-    returns the kind and id of what it made."""
+    returns ``(kind, id)`` or ``(kind, id, extra_dict)``."""
 
     args: type[Input]
     card: Callable[[Any, Ask, dict], Proposal]
-    make: Callable[[Any, Ask, dict], tuple[str, str]]
+    make: Callable[[Any, Ask, dict], tuple[str, str] | tuple[str, str, dict[str, Any]]]
     find: Callable[[Any, Ask], dict] = lambda _conn, _ask: {}
 
 
@@ -663,6 +664,19 @@ MAKERS: dict[str, Maker] = {
     DRAFT: Maker(DraftIn, _draft_card, _draft),
 }
 
+_ACTIONS_REGISTERED = False
+
+
+def ensure_actions_registered() -> None:
+    """Idempotently register all 26 extended approval-gated platform action makers into ``MAKERS``."""
+    global _ACTIONS_REGISTERED
+    if _ACTIONS_REGISTERED:
+        return
+    _ACTIONS_REGISTERED = True
+    from .platform_actions import register_platform_actions
+
+    register_platform_actions()
+
 
 def _problem(exc: ValidationError) -> str:
     first = exc.errors()[0]
@@ -672,6 +686,7 @@ def _problem(exc: ValidationError) -> str:
 
 def canonical(tool: str, args: dict[str, Any]) -> dict[str, Any]:
     """The arguments as they are used, which is what a confirmation is bound to. 422 when they can't be."""
+    ensure_actions_registered()
     try:
         return MAKERS[tool].args.model_validate(args).model_dump()
     except ValidationError as exc:
@@ -702,7 +717,7 @@ def _asked(conn, task: dict, tool: str, args: dict, call_id: str, *, hold: str |
     space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
     # Unlike a search it reads nothing here, so it may go on after somebody joined the room.
     who = check_person(conn, task, space, tool)
-    if tool in CONFIRM_TOOLS:
+    if requires_default_approval(conn, tool):
         others = conn.execute(
             """select count(*) as n from approval a join task t using (task_id)
                where t.root_task_id = %s and a.tool = %s and a.args_digest <> %s
@@ -720,6 +735,7 @@ def _asked(conn, task: dict, tool: str, args: dict, call_id: str, *, hold: str |
 
 def propose(conn, task: dict, tool: str, args: dict, call_id: str) -> dict:
     """What the card asks the person to confirm, for the approval to keep. Refuses here what would be refused afterwards."""
+    ensure_actions_registered()
     maker, ask = MAKERS[tool], _asked(conn, task, tool, args, call_id)
     before = conn.execute(
         "select summary from approval where task_id = %s and tool = %s and args_digest = %s",
@@ -730,6 +746,7 @@ def propose(conn, task: dict, tool: str, args: dict, call_id: str) -> dict:
 
 
 def carry_out(conn, task_id: str, tool: str, args: dict, call_id: str) -> dict:
+    ensure_actions_registered()
     task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
     if not task:
         raise HTTPException(404, "unknown task")
@@ -739,28 +756,43 @@ def carry_out(conn, task_id: str, tool: str, args: dict, call_id: str) -> dict:
     ).fetchone()
     if made:
         return _reply(conn, task, made["object_kind"], made["object_id"])
+    needs_confirm = requires_default_approval(conn, tool)
     asked = conn.execute(
         "select approval_id, approver, summary, status, stages from approval where task_id = %s and tool = %s and args_digest = %s",
         (task_id, tool, call_digest(args, call_id)),
     ).fetchone()
     ok = asked if asked and asked["status"] == "approved" else None
-    if ok and tool in CONFIRM_TOOLS and ok["stages"][0].get("decided_by") != ok["approver"]:
+    if ok and needs_confirm and ok["stages"] and ok["stages"][0].get("decided_by") != ok["approver"]:
         ok = None
-    plan = (ok["summary"].get("plan") or {}) if ok else {}
-    ask = _asked(conn, task, tool, args, call_id, hold=plan.get("space_id"))
+    # When a tool was unpromoted to mode='none' and no approval policy asked for approval, compute its plan directly
+    # while still enforcing every IFC, DLP, membership, and wall-crossing check via Maker.find + Maker.card!
+    if ok:
+        plan = dict(ok["summary"].get("plan") or {})
+        ask = _asked(conn, task, tool, args, call_id, hold=plan.get("space_id"))
+    elif needs_confirm or asked:
+        raise HTTPException(403, "this hasn't been confirmed")
+    else:
+        ask = _asked(conn, task, tool, args, call_id)
+        plan = MAKERS[tool].find(conn, ask)
+        if plan.get("space_id"):
+            conn.execute("select 1 from space where space_id = %s for update", (plan["space_id"],))
     person = ask.who.principal_id
-    # Where nobody always has to confirm, a rule may still have asked for an approval.
-    if (tool in CONFIRM_TOOLS or asked) and (not ok or ok["approver"] != person):
+    if (needs_confirm or asked) and (not ok or ok["approver"] != person):
         raise HTTPException(403, "this hasn't been confirmed")
     MAKERS[tool].card(conn, ask, plan)
     conn.execute("select set_config('conclave.actor', %s, true)", (f"{person} (through an agent)",))
-    kind, object_id = MAKERS[tool].make(conn, ask, plan)
+    made_out = MAKERS[tool].make(conn, ask, plan)
+    if len(made_out) == 3:
+        kind, object_id, extra = made_out  # type: ignore[misc]
+    else:
+        kind, object_id = made_out  # type: ignore[misc]
+        extra = None
     conn.execute(
         """insert into agent_made (made_id, tool, made_for, task_id, root_task_id, call_id, approval_id, object_kind, object_id)
            values (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
         (new_id("mad"), tool, person, task_id, task["root_task_id"], call_id, ok["approval_id"] if ok else "", kind, object_id),
     )
-    return _reply(conn, task, kind, object_id)
+    return _reply(conn, task, kind, object_id, extra=extra)
 
 
 # What the agent should know about it.
@@ -782,22 +814,25 @@ _MADE = {
 }
 
 
-def _reply(conn, task: dict, kind: str, object_id: str) -> dict:
+def _reply(conn, task: dict, kind: str, object_id: str, *, extra: dict[str, Any] | None = None) -> dict:
     """What the agent hears. Where others read along it isn't given the name of something in another room to repeat."""
-    called, link, look_up = _MADE[kind]
-    row = conn.execute(look_up, (object_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "this was made, and has been deleted since")
-    out = {"link": link.format(id=object_id, space=row["space_id"])}
-    asked_in = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
-    working = _NOW.get(kind, "")
-    if row["space_id"] != task["space_id"] and not is_alone(conn, asked_in):
-        return {**out, "note": (
-            f"Done. {working}Others read this room: say only that it is ready, with the link as [your {called}](link), and "
-            "name neither the other room nor what it is about."
-        )}  # fmt: skip
-    title = {"title": row["title"]} if row["title"] else {}
-    return {**title, **out, "note": f"Done. {working}Give the person the link as [{'title' if title else f'your {called}'}](link)."}
+    if kind in _MADE:
+        called, link, look_up = _MADE[kind]
+        row = conn.execute(look_up, (object_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "this was made, and has been deleted since")
+        out = {"link": link.format(id=object_id, space=row["space_id"])}
+        asked_in = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
+        working = _NOW.get(kind, "")
+        if row["space_id"] != task["space_id"] and not is_alone(conn, asked_in):
+            return {**out, **(extra or {}), "note": (
+                f"Done. {working}Others read this room: say only that it is ready, with the link as [your {called}](link), and "
+                "name neither the other room nor what it is about."
+            )}  # fmt: skip
+        title = {"title": row["title"]} if row.get("title") else {}
+        return {**title, **out, **(extra or {}), "note": f"Done. {working}Give the person the link as [{'title' if title else f'your {called}'}](link)."}
+    # Generic reply for registered platform_actions outcomes (e.g. monitor/grid/memory/comment/request updates).
+    return {"ok": True, "kind": kind, "id": object_id, **(extra or {})}
 
 
 def build_platform_making_router(db: Database) -> APIRouter:

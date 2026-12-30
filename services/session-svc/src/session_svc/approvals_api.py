@@ -39,6 +39,7 @@ from .live import hub
 from .notify_events import principal_name, settle_approval
 from .permissions import can, permission_scopes
 from .send_gate import approval_requested, may_send, require_passed_approval
+from .tool_approvals import requires_default_approval
 
 
 class ApprovalIn(BaseModel):
@@ -257,21 +258,29 @@ def build_approvals_router(db: Database) -> APIRouter:
                     ),
                 }
             else:
-                ev = person_first(body.tool, ev)
+                ev = person_first(body.tool, ev, conn=conn)
+            auto_approve_unpromoted = (
+                not ev["required"]
+                and not requires_default_approval(conn, body.tool)
+                and not (approver_row and approver_row.get("is_service"))
+            )
             policy_id = ev["matched_policies"][0]["policy_id"] if ev["matched_policies"] else None
-            stages_init = new_stages(conn, ev["stages"])
+            stages_init = [] if auto_approve_unpromoted else new_stages(conn, ev["stages"])
             summary_doc = dict(body.summary)
-            if stages_init and "stages" not in summary_doc:
+            if auto_approve_unpromoted:
+                summary_doc["auto_approved_unpromoted"] = True
+            elif stages_init and "stages" not in summary_doc:
                 summary_doc["stages"] = stages_init
                 summary_doc["matched_policies"] = [p["name"] for p in ev["matched_policies"]]
             expire_pending_approvals(conn, space_id=task["space_id"])
             policy_ttl = int(ev.get("ttl_minutes") or 4320)
             eff_ttl = min(policy_ttl, body.ttl_minutes) if body.ttl_minutes else policy_ttl
             expires_at = datetime.now(UTC) + timedelta(minutes=eff_ttl)
+            initial_status = "approved" if auto_approve_unpromoted else "pending"
             row = conn.execute(
                 """
-                insert into approval (approval_id, task_id, approver, tool, args_digest, summary, policy_id, stages, current_stage, expires_at)
-                values (%s, %s, %s, %s, %s, %s, %s, %s, 0, %s)
+                insert into approval (approval_id, task_id, approver, tool, args_digest, summary, policy_id, stages, current_stage, expires_at, status, decided_at)
+                values (%s, %s, %s, %s, %s, %s, %s, %s, 0, %s, %s, case when %s = 'approved' then now() else null end)
                 on conflict (task_id, tool, args_digest) do update set summary = approval.summary
                 returning *
                 """,
@@ -285,6 +294,8 @@ def build_approvals_router(db: Database) -> APIRouter:
                     policy_id,
                     json.dumps(stages_init),
                     expires_at,
+                    initial_status,
+                    initial_status,
                 ),
             ).fetchone()
             row = ensure_approval_satisfies_stages(

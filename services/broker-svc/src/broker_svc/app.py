@@ -117,7 +117,7 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
         cc = ctx["connector_row"]
         safe_tools = set((cc.get("replay_safe_tools") or []) if cc else [])
         leaf = req.tool.split(".", 1)[-1]
-        is_write_connector = server == "actions" or (
+        is_write_connector = server == "actions" or req.tool in ("crm.create_note", "docs.publish") or (
             bool(cc and cc.get("access_mode") == "read_write") and req.tool not in safe_tools and leaf not in safe_tools
         )
         is_child = task["parent_task_id"] is not None or task["root_task_id"] != task["task_id"]

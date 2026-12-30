@@ -29,10 +29,44 @@ def tool_matches(pattern: str, tool: str) -> bool:
 
 
 CHILD_DENIED_TOOLS = frozenset({
-    "sandbox.reset", "sandbox.release", "conclave.start_session", "conclave.copy_to_room", "conclave.create_grid",
-    "conclave.post_to_room", "conclave.save_draft", "memory.remember", "memory.update", "memory.request_removal",
-})  # fmt: skip
-"""Tools a delegated task may never use, whatever its scope says: they wipe a session, or start more work."""
+    "sandbox.reset",
+    "sandbox.release",
+    "conclave.start_session",
+    "conclave.copy_to_room",
+    "conclave.create_grid",
+    "conclave.post_to_room",
+    "conclave.save_draft",
+    "conclave.create_room",
+    "conclave.invite_member",
+    "conclave.fork_room",
+    "conclave.update_room",
+    "conclave.promote_item",
+    "grids.add_columns",
+    "grids.add_files",
+    "grids.rerun",
+    "grids.stop",
+    "monitors.update",
+    "monitors.resume",
+    "monitors.check_now",
+    "monitors.follow",
+    "monitors.delete",
+    "calculators.propose_promotion",
+    "workflows.run",
+    "memory.remember",
+    "memory.update",
+    "memory.request_removal",
+    "memory.pin",
+    "memory.unpin",
+    "comments.add",
+    "comments.resolve",
+    "reviews.apply_comments",
+    "file_sources.import",
+    "digest.mark",
+    "notifications.manage",
+    "admin.propose_feature_request",
+    "compliance.propose_request",
+})
+"""Tools a delegated task may never use, whatever its scope says: they wipe a session, or mutate platform state."""
 
 
 class EpochInfo(BaseModel):

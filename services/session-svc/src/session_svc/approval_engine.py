@@ -32,13 +32,44 @@ from .config_common import (
 from .jobs import periodic
 from .live import hub
 from .permissions import can, can_any, permission_scopes, require_permission, role_holders
+from .tool_approvals import requires_default_approval
 
-# Acting for a person needs that person's own confirmation, always. Rules can add steps after it and never replace it.
-CONFIRM_TOOLS = frozenset({
-    "conclave.start_session", "conclave.copy_to_room", "conclave.create_grid", "conclave.post_to_room",
-})  # fmt: skip
+# Acting for a person needs that person's own confirmation by default (toggleable via tool_approval_override).
+# Rules can add steps after it and never replace it.
+CONFIRM_TOOLS: set[str] = {
+    "conclave.start_session",
+    "conclave.copy_to_room",
+    "conclave.create_grid",
+    "conclave.post_to_room",
+    "conclave.create_room",
+    "conclave.invite_member",
+    "conclave.fork_room",
+    "conclave.update_room",
+    "conclave.promote_item",
+    "grids.add_columns",
+    "grids.add_files",
+    "grids.rerun",
+    "grids.stop",
+    "monitors.update",
+    "monitors.resume",
+    "monitors.check_now",
+    "monitors.follow",
+    "monitors.delete",
+    "calculators.propose_promotion",
+    "workflows.run",
+    "memory.pin",
+    "memory.unpin",
+    "comments.add",
+    "comments.resolve",
+    "reviews.apply_comments",
+    "file_sources.import",
+    "digest.mark",
+    "notifications.manage",
+    "admin.propose_feature_request",
+    "compliance.propose_request",
+}
 # What an agent does for one person in Conclave, whether or not they are always asked: a card about it is theirs.
-FOR_THE_PERSON = CONFIRM_TOOLS | {"conclave.save_draft"}
+FOR_THE_PERSON: set[str] = set(CONFIRM_TOOLS) | {"conclave.save_draft"}
 # What the approval of one of them keeps from when it was asked, whatever is asked again later (``Proposal.summary``).
 KEPT = ("confirm", "plan", "elsewhere", "content_labels", "content_rooms")
 CONFIRMATION = {"policy_id": None, "name": "Your confirmation", "owner_tier": "platform"}
@@ -111,9 +142,16 @@ def _both_rules(here: dict[str, Any], there: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def person_first(tool: str, ev: dict[str, Any]) -> dict[str, Any]:
-    """Put the person's own confirmation first where one is always needed, or where somebody senior decides after them."""
-    must = tool in CONFIRM_TOOLS
+def person_first(tool: str, ev: dict[str, Any], *, conn=None) -> dict[str, Any]:
+    """Put the person's own confirmation first where one is always needed (``CONFIRM_TOOLS`` unless unpromoted),
+    where a tool has default or promoted approval with no explicit governing policy, or where somebody senior
+    decides after them."""
+    tool_needs = requires_default_approval(conn, tool) if conn is not None else (tool in CONFIRM_TOOLS)
+    # Platform-making CONFIRM_TOOLS always put the person's own in-app confirmation first (unless unpromoted).
+    # Other tools (e.g. actions.*, crm.*, docs.*, or promoted read tools) synthesize the default requester
+    # confirmation only when no explicit approval_policy already matched, preserving explicit policy stages
+    # and outside-app decision rules.
+    must = tool_needs and (tool in CONFIRM_TOOLS or not ev["required"])
     stages = ev["stages"]
     if not must and not any(s["role"] == "access_role" for s in stages):
         return ev
@@ -1093,7 +1131,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 untrusted_data_read=body.untrusted_data_read,
                 args=canonical_tool_args(body.tool, body.args),
             )
-            res = person_first(body.tool, res)
+            res = person_first(body.tool, res, conn=conn)
             if hide_groups:
                 res.pop("touched_groups", None)
             return res
@@ -1251,7 +1289,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                         }
                     ]
             else:
-                if wf and is_write_connector and server == "actions" and not ev["required"]:
+                if wf and is_write_connector and server == "actions" and not ev["required"] and requires_default_approval(conn, body.tool):
                     ev = {
                         **ev,
                         "required": True,
@@ -1264,7 +1302,7 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                             }
                         ],
                     }
-                ev = person_first(body.tool, ev)
+                ev = person_first(body.tool, ev, conn=conn)
                 if not ev["required"]:
                     return {"status": "ok", "matched_policies": []}
 
@@ -1282,6 +1320,9 @@ def build_approval_policy_router(db: Database) -> APIRouter:
             # Compact card summary (never put full draft body on the room message — C1).
             _tool_actions = {
                 "actions.email_send": "Send email",
+                "actions.teams_send": "Send Teams message",
+                "crm.create_note": "Save CRM client note",
+                "docs.publish": "Publish document to library",
                 "sandbox.export": "Export sandbox file",
                 "sandbox.snapshot": "Snapshot sandbox workspace",
                 "sandbox.office_create": "Create Office document",
@@ -1296,6 +1337,32 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                 "conclave.create_grid": "Set up a review grid",
                 "conclave.post_to_room": "Post to another room",
                 "conclave.save_draft": "Save a draft",
+                "conclave.create_room": "Create a shared room",
+                "conclave.invite_member": "Invite member to room",
+                "conclave.fork_room": "Fork conversation into new room",
+                "conclave.update_room": "Update room settings",
+                "conclave.promote_item": "Promote pre-join item to room",
+                "grids.add_columns": "Add questions to review grid",
+                "grids.add_files": "Add files to review grid",
+                "grids.rerun": "Re-run review grid cells",
+                "grids.stop": "Stop active review grid",
+                "monitors.update": "Update monitor configuration",
+                "monitors.resume": "Resume paused monitor",
+                "monitors.check_now": "Run immediate monitor check",
+                "monitors.follow": "Update monitor alert subscription",
+                "monitors.delete": "Delete monitor",
+                "calculators.propose_promotion": "Propose calculator library promotion",
+                "workflows.run": "Trigger autonomous workflow run",
+                "memory.pin": "Pin note to room context",
+                "memory.unpin": "Remove pinned room note",
+                "comments.add": "Add review comment",
+                "comments.resolve": "Resolve or reopen review comment",
+                "reviews.apply_comments": "Apply review comments as tracked changes",
+                "file_sources.import": "Import file from external source",
+                "digest.mark": "Update Daily Digest item state",
+                "notifications.manage": "Update notifications or mute settings",
+                "admin.propose_feature_request": "Propose feature flag change",
+                "compliance.propose_request": "Propose compliance exception or release",
             }
             human_action = _tool_actions.get(body.tool)
             if not human_action:

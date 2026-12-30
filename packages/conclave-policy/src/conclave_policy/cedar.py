@@ -8,10 +8,11 @@ from importlib import resources
 import cedarpy
 
 WRITE_SERVERS = {"actions"}
+WRITE_TOOLS = {"crm.create_note", "docs.publish"}
 
 
 def tool_writes(tool: str) -> bool:
-    return tool.split(".", 1)[0] in WRITE_SERVERS
+    return tool.split(".", 1)[0] in WRITE_SERVERS or tool in WRITE_TOOLS
 
 
 @cache
