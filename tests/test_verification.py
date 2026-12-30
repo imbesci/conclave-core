@@ -85,12 +85,20 @@ class Verify:
         return r
 
     def claim(self):
-        return self.s.post("/v1/launches/claim", json={"limit": 20}).json()
+        """The checks that wait for an agent. Work that tests of other features left behind is stopped on the way."""
+        ours = []
+        while claimed := self.s.post("/v1/launches/claim", json={"limit": 20}).json():
+            for c in claimed:
+                (row,) = self.sql("select purpose from agent_launch where launch_id = %s", c["launch_id"])
+                if row["purpose"].startswith("verify."):
+                    ours.append(c)
+                else:
+                    self.s.post(f"/v1/tasks/{c['task_id']}/result", json={"error": "stop"})
+        return ours
 
     def drain_launches(self):
-        while claimed := self.claim():
-            for c in claimed:
-                self.s.post(f"/v1/tasks/{c['task_id']}/result", json={"error": "stop"})
+        for c in self.claim():
+            self.s.post(f"/v1/tasks/{c['task_id']}/result", json={"error": "stop"})
 
     def agent(self, claims, *, label=None, usage=None):
         """Play the checker: read the document, then return ``claims``."""
@@ -152,7 +160,6 @@ CALC = {
 
 
 def test_a_room_that_checks_every_answer_settles_plain_ones_without_an_agent(v, world):
-    v.drain_launches()  # what tests before this one left waiting
     room = v.room(world["ada"], world["bo"], mode="on")
     mid = v.answer(room, world["ada"], GOOD)
     quiet = v.answer(room, world["ada"], "Happy to help. Which company?")
