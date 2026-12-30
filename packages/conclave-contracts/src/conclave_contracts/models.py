@@ -51,6 +51,8 @@ CHILD_DENIED_TOOLS = frozenset({
     "monitors.check_now",
     "monitors.follow",
     "monitors.delete",
+    "widgets.add",
+    "widgets.update",
     "calculators.propose_promotion",
     "workflows.run",
     "memory.remember",

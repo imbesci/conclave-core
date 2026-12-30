@@ -40,6 +40,8 @@ _RESERVED_CONNECTOR_IDS = frozenset(
         "scenarios",
         "calculators",
         "diagrams",
+        "pages",
+        "widgets",
         "monitors",
         "artifacts",
         "history",

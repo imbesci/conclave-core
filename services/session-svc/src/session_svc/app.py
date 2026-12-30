@@ -80,6 +80,7 @@ from .tool_approvals import (
 from .tool_catalog import build_tool_catalog_router
 from .uploads import build_uploads_router
 from .verification_api import build_verification_router
+from .widget_making import build_widget_making_router
 from .widgets_api import build_widgets_router
 from .workflows_api import build_workflows_router
 
@@ -230,6 +231,7 @@ app.include_router(build_calculator_library_router(db))
 app.include_router(build_diagrams_router(db))
 app.include_router(build_pages_router(db))
 app.include_router(build_widgets_router(db))
+app.include_router(build_widget_making_router(db))
 app.include_router(build_sandbox_router(db))
 app.include_router(build_room_closing_router(db))
 app.include_router(build_spend_router(db))

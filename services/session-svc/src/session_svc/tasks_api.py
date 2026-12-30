@@ -646,7 +646,12 @@ def _cap_evidence(ev: dict[str, Any]) -> str:
         else:
             slim[k] = v
     raw2 = json.dumps(slim, default=str)
-    return raw2 if len(raw2) <= 16_000 else json.dumps({"kind": ev.get("kind"), "title": str(ev.get("title", ""))[:200]})
+    if len(raw2) <= 16_000:
+        return raw2
+    least = {"kind": ev.get("kind"), "title": str(ev.get("title", ""))[:200]}
+    # A long answer still says what was asked, so it can be asked again.
+    with_query = json.dumps({**least, "query": ev.get("query")}, default=str)
+    return with_query if isinstance(ev.get("query"), dict) and len(with_query) <= 16_000 else json.dumps(least)
 
 
 class DeliverIn(BaseModel):

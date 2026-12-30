@@ -41,6 +41,9 @@ _BUILT_IN: dict[str, tuple[str, str, dict[str, str]]] = {
     "question_sets": ("Question sets", "Reusable review-grid question templates", {}),
     "diagrams": ("Diagrams", "Shared drawings in a room", {}),
     "pages": ("Pages", "Web pages people open at a link", {"publish": "Publish a page", "read": "Read a page"}),
+    "widgets": ("Home widgets", "Live figures on a person's own Home page", {
+        "list": "List a person's widgets", "add": "Add a widget to Home", "update": "Change a widget",
+    }),
     "monitors": ("Monitors", "Checks that run on a timer", {}),
     "skills": ("Skills", "The firm's written instructions for a task", {
         "load": "Use a skill", "update_draft": "Edit a personal draft skill",

@@ -50,6 +50,8 @@ def _task_sources(conn, root_task_id: str) -> list[dict]:
             item["kind"] = str(ev["kind"])
         if ev.get("title"):
             item["title"] = str(ev["title"])[:140]
+        if r["server"] == "store1" and isinstance(ev.get("query"), dict):
+            item["widget"] = True  # it can be put on somebody's Home page (`widget_making`)
         out.append(item)
     return out
 

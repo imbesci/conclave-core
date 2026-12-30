@@ -42,6 +42,7 @@ PREVIEW = "preview"
 MAX_WIDGETS = 40
 MAX_READS_PER_MINUTE = 30
 MAX_STORED_ROWS = 400
+MAX_SOURCE_ROWS = 200  # the most `store1.query` gives
 MAX_STORED_BYTES = 200_000
 READING_SECONDS = 40  # after this a read that never came back no longer holds the others up
 RETRY_SECONDS = 60  # how long a failed read rests before it is tried again unasked
@@ -104,6 +105,12 @@ class Ratio(Strict):
     denominator: str = Name
 
 
+class Having(Strict):
+    measure: str = Field(max_length=48)
+    op: Literal["eq", "neq", "gt", "gte", "lt", "lte", "between"]
+    value: float | list[float]
+
+
 class Sort(Strict):
     field: str = Field(max_length=48)
     direction: Literal["asc", "desc"] = "desc"
@@ -118,6 +125,7 @@ class WidgetQuery(Strict):
     group_by: list[str] = Field(default_factory=list, max_length=2)
     ratios: list[Ratio] = Field(default_factory=list, max_length=4)
     share_of_total: list[str] = Field(default_factory=list, max_length=2)
+    having: list[Having] = Field(default_factory=list, max_length=4)
     sort_by: list[Sort] = Field(default_factory=list, max_length=2)
     limit: int = Field(default=10, ge=1, le=100)
     series_by: Literal["day", "month", "quarter"] | None = None
@@ -136,6 +144,8 @@ class WidgetQuery(Strict):
         out = self.model_dump(exclude={"last_days", "compare_days"}, exclude_defaults=True, exclude_none=True)
         out["kind"], out["limit"] = self.kind, self.limit
         if self.series_by:
+            # Newest first, so a long period loses its oldest points and not its latest.
+            out.setdefault("sort_by", [{"field": "period", "direction": "desc"}])
             out["start_date"] = (today - timedelta(days=self.last_days or 365)).date().isoformat()
         if self.compare_days:
             out["compare_to"] = (today - timedelta(days=self.compare_days)).date().isoformat()
@@ -179,6 +189,11 @@ class WidgetSpec(Strict):
         if self.value is not None and self.value not in self.columns():
             raise ValueError(f"unknown column {self.value!r}")
         return self
+
+    def args(self, today: datetime) -> dict[str, Any]:
+        assert self.query
+        out = self.query.args(today)
+        return {**out, "limit": MAX_SOURCE_ROWS} if self.block == "line" else out
 
     def columns(self) -> set[str]:
         q = self.query
@@ -313,14 +328,49 @@ def _one_at_a_time(conn, principal_id: str) -> None:
     conn.execute("select pg_advisory_xact_lock(hashtextextended('board:' || %s, 0))", (principal_id,))
 
 
-def _insert(conn, owner: str, *, title: str, spec: dict, size: str, position: int, refresh_minutes: int = 15) -> str:
+def _insert(
+    conn, owner: str, *, title: str, spec: dict, size: str, position: int, refresh_minutes: int = 15, label_ids: list[int] | None = None
+) -> str:
     widget_id = new_id("wg")
     conn.execute(
-        """insert into widget (widget_id, owner_id, title, spec, size, position, refresh_minutes)
-           values (%s, %s, %s, %s, %s, %s, %s)""",
-        (widget_id, owner, title, json.dumps(spec), size, position, refresh_minutes),
+        """insert into widget (widget_id, owner_id, title, spec, size, position, refresh_minutes, label_ids)
+           values (%s, %s, %s, %s, %s, %s, %s, %s)""",
+        (widget_id, owner, title, json.dumps(spec), size, position, refresh_minutes, label_ids or []),
     )
     return widget_id
+
+
+def add_widget(
+    conn, owner: str, *, title: str, spec: WidgetSpec, size: str, refresh_minutes: int, label_ids: list[int] | None = None
+) -> str:
+    """Put a widget last on somebody's board. ``label_ids`` are of what an agent had read when it wrote the title and the question."""
+    act_as(conn, owner)
+    _require(conn, owner)
+    _one_at_a_time(conn, owner)
+    _seed(conn, owner)
+    have = conn.execute(
+        "select count(*)::int as n, coalesce(max(position), -1) + 1 as next from widget where owner_id = %s", (owner,)
+    ).fetchone()
+    if have["n"] >= MAX_WIDGETS:
+        raise HTTPException(409, f"a board holds up to {MAX_WIDGETS} widgets; remove one first")
+    return _insert(conn, owner, title=title, spec=_dump(spec), size=size, position=have["next"],
+                   refresh_minutes=refresh_minutes, label_ids=label_ids)  # fmt: skip
+
+
+def change_widget(
+    conn, was: dict[str, Any], *, title: str | None, spec: WidgetSpec | None, size: str | None, refresh_minutes: int | None,
+    label_ids: list[int] | None = None,
+) -> None:
+    new = _dump(spec) if spec else was["spec"]
+    conn.execute(
+        """update widget set title = %s, spec = %s, size = %s, refresh_minutes = %s, label_ids = %s, updated_at = now()
+           where widget_id = %s""",
+        (title or was["title"], json.dumps(new), size or was["size"], refresh_minutes or was["refresh_minutes"],
+         sorted({*was["label_ids"], *(label_ids or [])}), was["widget_id"]),
+    )  # fmt: skip
+    if new != was["spec"]:
+        # The old answer is to another question. One still being read has nowhere to go now, so it is dropped too.
+        conn.execute("delete from widget_result where widget_id = %s", (was["widget_id"],))
 
 
 def _seed(conn, owner: str) -> None:
@@ -354,18 +404,23 @@ def _due(w: dict, epoch: int | None, now: datetime, *, force: bool = False) -> b
 
 
 _WIDGETS = """
-select w.*, r.rows, coalesce(r.label_ids, '{}') as label_ids, r.epoch, r.fetched_at, r.tried_at, r.reading_at, r.error
+select w.*, r.rows, coalesce(r.label_ids, '{}') as answer_labels, r.epoch, r.fetched_at, r.tried_at, r.reading_at, r.error
 from widget w left join widget_result r using (widget_id)
 where w.owner_id = %s order by w.position, w.created_at, w.widget_id
 """
+
+
+def widgets_of(conn, owner: str, mine: set[int]) -> list[dict[str, Any]]:
+    """Their widgets, without those an agent wrote from something they may no longer read."""
+    return [w for w in conn.execute(_WIDGETS, (owner,)).fetchall() if label_set_readable(w["label_ids"], mine)]
 
 
 def _board(conn, viewer: str) -> dict[str, Any]:
     now, epoch = datetime.now(UTC), _current_epoch(conn, viewer)
     mine = viewer_permitted(conn, viewer)
     out = []
-    for w in conn.execute(_WIDGETS, (viewer,)).fetchall():
-        readable = label_set_readable(w["label_ids"], mine)
+    for w in widgets_of(conn, viewer, mine):
+        readable = label_set_readable(w["answer_labels"], mine)
         out.append({
             **{k: w[k] for k in ("widget_id", "title", "spec", "size", "refresh_minutes", "created_at", "updated_at")},
             "rows": w["rows"] if readable else None,
@@ -415,17 +470,9 @@ def build_widgets_router(db: Database) -> APIRouter:
     @router.post("/v1/widgets", status_code=201)
     def add(body: WidgetIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
         with db.tx() as conn:
-            act_as(conn, body.actor)
-            _require(conn, body.actor)
-            _one_at_a_time(conn, body.actor)
-            _seed(conn, body.actor)
-            have = conn.execute(
-                "select count(*)::int as n, coalesce(max(position), -1) + 1 as next from widget where owner_id = %s", (body.actor,)
-            ).fetchone()
-            if have["n"] >= MAX_WIDGETS:
-                raise HTTPException(409, f"a board holds up to {MAX_WIDGETS} widgets; remove one first")
-            widget_id = _insert(conn, body.actor, title=body.title, spec=_dump(body.spec), size=body.size,
-                                position=have["next"], refresh_minutes=body.refresh_minutes)  # fmt: skip
+            widget_id = add_widget(
+                conn, body.actor, title=body.title, spec=body.spec, size=body.size, refresh_minutes=body.refresh_minutes
+            )
             return {"widget_id": widget_id}
 
     @router.patch("/v1/widgets/{widget_id}")
@@ -434,15 +481,7 @@ def build_widgets_router(db: Database) -> APIRouter:
             act_as(conn, body.actor)
             _require(conn, body.actor)
             was = _own(conn, widget_id, body.actor)
-            spec = _dump(body.spec) if body.spec else was["spec"]
-            conn.execute(
-                "update widget set title = %s, spec = %s, size = %s, refresh_minutes = %s, updated_at = now() where widget_id = %s",
-                (body.title or was["title"], json.dumps(spec), body.size or was["size"],
-                 body.refresh_minutes or was["refresh_minutes"], widget_id),
-            )  # fmt: skip
-            if spec != was["spec"]:
-                # The old answer is to another question. One still being read has nowhere to go now, so it is dropped too.
-                conn.execute("delete from widget_result where widget_id = %s", (widget_id,))
+            change_widget(conn, was, title=body.title, spec=body.spec, size=body.size, refresh_minutes=body.refresh_minutes)
             return {"widget_id": widget_id}
 
     @router.delete("/v1/widgets/{widget_id}")
@@ -495,9 +534,9 @@ def build_widgets_router(db: Database) -> APIRouter:
                 mine = viewer_permitted(conn, body.viewer)
                 reads = [
                     (w["widget_id"], WidgetSpec.model_validate(w["spec"]))
-                    for w in conn.execute(_WIDGETS, (body.viewer,)).fetchall()
+                    for w in widgets_of(conn, body.viewer, mine)
                     if (body.widget_ids is None or w["widget_id"] in body.widget_ids)
-                    and _due(w, epoch, now, force=body.force or not label_set_readable(w["label_ids"], mine))
+                    and _due(w, epoch, now, force=body.force or not label_set_readable(w["answer_labels"], mine))
                 ]
             if not reads:
                 return {"task_id": None, "reads": []}
@@ -522,7 +561,7 @@ def build_widgets_router(db: Database) -> APIRouter:
             server, _dot, tool = TOOL.partition(".")
             return {
                 "task_id": task_id,
-                "reads": [{"key": k, "server": server, "tool": tool, "args": s.query.args(now)} for k, s in reads if s.query],
+                "reads": [{"key": k, "server": server, "tool": tool, "args": s.args(now)} for k, s in reads if s.query],
             }
 
     @router.post("/v1/widget-reads/{task_id}/done")
