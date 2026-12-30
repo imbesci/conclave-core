@@ -12,6 +12,7 @@ Revocation is a refusal to mint: an ended epoch or a cancelled task gets nothing
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 import hashlib
 import json
 import logging
@@ -491,44 +492,72 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
                         ).fetchone()["n"]
                         if connected_n < len(active_m):
                             denial = "all private-room members must connect this OAuth connector before shared reads"
+        promoted_args_digest: str | None = None
+        promoted_call_id: str | None = None
         if not denial and ov_mode == "required" and server != "actions" and req.tool not in _SERVER_GATED_MCP:
-            # H1 + H-7: Admin explicitly promoted this MCP tool to "required" via tool_approval_override; require a
-            # human-approved approval row bound to this exact (task_id, tool, call_id, args_digest) before minting.
+            # H1 + H-7 + Pass 3 #5/#6: Admin explicitly promoted this MCP tool to "required" via tool_approval_override;
+            # require a fresh, unused, human-approved approval row bound to this exact (task_id, tool, call_id, args_digest)
+            # before minting, bind args_digest + call_id into the JWT claims, and consume the approval atomically.
             if not req.approval_id:
                 denial = f"{req.tool} requires approval before running"
             else:
                 apr = conn.execute(
-                    """select approval_id, status, args_digest, stages, summary from approval
-                       where approval_id = %s and task_id = %s and tool = %s and status = 'approved'""",
+                    """select approval_id, status, args_digest, stages, summary, decided_at, created_at from approval
+                       where approval_id = %s and task_id = %s and tool = %s and status = 'approved'
+                       for update""",
                     (req.approval_id, task["task_id"], req.tool),
                 ).fetchone()
                 apr_summary = (apr.get("summary") or {}) if apr else {}
                 if not apr or apr_summary.get("auto_approved_unpromoted"):
                     denial = f"{req.tool} requires human approval before running"
                 else:
-                    stages = apr.get("stages") or []
-                    if stages and any(s.get("status") != "approved" or not s.get("decided_by") for s in stages):
-                        denial = f"{req.tool} has unapproved approval stages"
+                    max_age_s = max(60, int(os.environ.get("CONCLAVE_APPROVAL_MAX_AGE_SECONDS", "86400")))
+                    ref_ts = apr.get("decided_at") or apr.get("created_at")
+                    if ref_ts is not None and (datetime.now(UTC) - ref_ts).total_seconds() > max_age_s:
+                        denial = f"{req.tool} approval has expired"
+                    elif apr_summary.get("broker_minted_at") or apr_summary.get("consumed_at"):
+                        denial = f"{req.tool} approval has already been used"
                     else:
-                        # H-7: Bind approval strictly to call_id and args_digest so one approval cannot mint arbitrary calls.
-                        approved_call_id = str(apr_summary.get("call_id") or "").strip()
-                        given_call_id = str(req.call_id or "").strip()
-                        if approved_call_id != given_call_id:
-                            denial = f"{req.tool} approval call_id does not match this invocation"
-                        elif req.args is None:
-                            denial = f"{req.tool} requires exact approved arguments when promoted"
+                        stages = apr.get("stages") or []
+                        if stages and any(s.get("status") != "approved" or not s.get("decided_by") for s in stages):
+                            denial = f"{req.tool} has unapproved approval stages"
                         else:
-                            def _bdigest(obj: dict) -> str:
-                                return "sha256:" + hashlib.sha256(
-                                    json.dumps(obj, sort_keys=True, default=str, separators=(",", ":")).encode()
-                                ).hexdigest()
-                            expected_digest = (
-                                _bdigest({"call_id": given_call_id, "args": req.args})
-                                if given_call_id
-                                else _bdigest(req.args)
-                            )
-                            if expected_digest != apr.get("args_digest"):
-                                denial = f"{req.tool} arguments do not match the approved call"
+                            # H-7: Bind approval strictly to call_id and args_digest so one approval cannot mint arbitrary calls.
+                            approved_call_id = str(apr_summary.get("call_id") or "").strip()
+                            given_call_id = str(req.call_id or "").strip()
+                            if approved_call_id != given_call_id:
+                                denial = f"{req.tool} approval call_id does not match this invocation"
+                            elif req.args is None:
+                                denial = f"{req.tool} requires exact approved arguments when promoted"
+                            else:
+                                def _bdigest(obj: dict) -> str:
+                                    return "sha256:" + hashlib.sha256(
+                                        json.dumps(obj, sort_keys=True, default=str, separators=(",", ":")).encode()
+                                    ).hexdigest()
+                                expected_digest = (
+                                    _bdigest({"call_id": given_call_id, "args": req.args})
+                                    if given_call_id
+                                    else _bdigest(req.args)
+                                )
+                                if expected_digest != apr.get("args_digest"):
+                                    denial = f"{req.tool} arguments do not match the approved call"
+                                else:
+                                    promoted_args_digest = str(apr["args_digest"])
+                                    promoted_call_id = given_call_id or None
+                                    conn.execute(
+                                        """update approval
+                                              set summary = coalesce(summary, '{}'::jsonb) || %s::jsonb
+                                            where approval_id = %s""",
+                                        (
+                                            json.dumps(
+                                                {
+                                                    "broker_minted_at": datetime.now(UTC).isoformat(),
+                                                    "broker_minted_jti": jti,
+                                                }
+                                            ),
+                                            apr["approval_id"],
+                                        ),
+                                    )
         if denial:
             _deny(conn, jti, req, audience, denial)
         else:
@@ -547,6 +576,8 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
                 "root_task": task["root_task_id"],
                 "scope": req.tool,
                 "plabels_hash": epoch["plabels_hash"],
+                **({"args_digest": promoted_args_digest} if promoted_args_digest else {}),
+                **({"call_id": promoted_call_id} if promoted_call_id else {}),
             }
             conn.execute(
                 "insert into token_mint_log (jti, task_id, audience, tool, decision) values (%s, %s, %s, %s, 'allowed')",

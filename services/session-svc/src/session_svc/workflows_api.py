@@ -1092,7 +1092,7 @@ def build_workflows_router(db: Database) -> APIRouter:
 
     # ------------------------------------------------------------ task-scoped persistent state tools
 
-    def _task_workflow_scope(conn, task_id: str) -> tuple[dict, dict, dict, set[int], int]:
+    def _task_workflow_scope(conn, task_id: str, tool: str) -> tuple[dict, dict, dict, set[int], int]:
         task = _task(conn, task_id)
         if task["status"] != "running":
             raise HTTPException(409, f"task is {task['status']}")
@@ -1102,6 +1102,11 @@ def build_workflows_router(db: Database) -> APIRouter:
         space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
         if not space:
             raise HTTPException(404, "unknown space")
+        from .config_common import check_tool_policy_allowed
+
+        blocked = check_tool_policy_allowed(conn, task, space, tool)
+        if blocked:
+            raise HTTPException(403, blocked)
         ep = epoch_info(conn, task["space_id"], task["epoch"])
         if not ep or ep.get("end_reason") == "revocation":
             raise HTTPException(409, "epoch ended by an entitlement change")
@@ -1130,7 +1135,7 @@ def build_workflows_router(db: Database) -> APIRouter:
     @router.get("/v1/tasks/{task_id}/workflow-state")
     def task_list_workflow_state(task_id: str, _=ServiceCaller) -> dict:
         with db.tx() as conn:
-            task, wf, space, permitted, min_ep = _task_workflow_scope(conn, task_id)
+            task, wf, space, permitted, min_ep = _task_workflow_scope(conn, task_id, "workflow_state.list")
             rows = conn.execute(
                 "select state_key, epoch, label_ids, untrusted, updated_at from workflow_state where workflow_id = %s order by state_key",
                 (wf["workflow_id"],),
@@ -1157,7 +1162,7 @@ def build_workflows_router(db: Database) -> APIRouter:
         if not _STATE_KEY_RE.fullmatch(state_key):
             raise HTTPException(400, "invalid state_key")
         with db.tx() as conn:
-            task, wf, space, permitted, min_ep = _task_workflow_scope(conn, task_id)
+            task, wf, space, permitted, min_ep = _task_workflow_scope(conn, task_id, "workflow_state.get")
             row = conn.execute(
                 "select state_key, value, epoch, label_ids, untrusted, updated_at from workflow_state where workflow_id = %s and state_key = %s",
                 (wf["workflow_id"], state_key),
@@ -1182,7 +1187,7 @@ def build_workflows_router(db: Database) -> APIRouter:
         if len(raw.encode("utf-8")) > MAX_STATE_VALUE_BYTES:
             raise HTTPException(400, f"workflow state value exceeds {MAX_STATE_VALUE_BYTES} bytes")
         with db.tx() as conn:
-            task, wf, _space, permitted, _min_ep = _task_workflow_scope(conn, task_id)
+            task, wf, _space, permitted, _min_ep = _task_workflow_scope(conn, task_id, "workflow_state.set")
             existing = conn.execute(
                 "select 1 from workflow_state where workflow_id = %s and state_key = %s",
                 (wf["workflow_id"], state_key),
@@ -1222,7 +1227,7 @@ def build_workflows_router(db: Database) -> APIRouter:
         if not _STATE_KEY_RE.fullmatch(state_key):
             raise HTTPException(400, "invalid state_key")
         with db.tx() as conn:
-            _task_row, wf, _space, _permitted, _min_ep = _task_workflow_scope(conn, task_id)
+            _task_row, wf, _space, _permitted, _min_ep = _task_workflow_scope(conn, task_id, "workflow_state.delete")
             conn.execute(
                 "delete from workflow_state where workflow_id = %s and state_key = %s",
                 (wf["workflow_id"], state_key),

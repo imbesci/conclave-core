@@ -1,43 +1,44 @@
 {
   "properties": {
-    "agent": {
-      "title": "Agent",
+    "iss": {
+      "title": "Iss",
       "type": "string"
     },
     "aud": {
       "title": "Aud",
       "type": "string"
     },
-    "epoch": {
-      "title": "Epoch",
-      "type": "integer"
-    },
-    "exp": {
-      "title": "Exp",
-      "type": "integer"
-    },
-    "iat": {
-      "title": "Iat",
-      "type": "integer"
-    },
-    "iss": {
-      "title": "Iss",
+    "sub": {
+      "description": "task:<task_id>",
+      "title": "Sub",
       "type": "string"
     },
     "jti": {
       "title": "Jti",
       "type": "string"
     },
-    "plabels_hash": {
-      "title": "Plabels Hash",
+    "iat": {
+      "title": "Iat",
+      "type": "integer"
+    },
+    "exp": {
+      "title": "Exp",
+      "type": "integer"
+    },
+    "space": {
+      "title": "Space",
       "type": "string"
+    },
+    "epoch": {
+      "title": "Epoch",
+      "type": "integer"
     },
     "requested_by": {
       "title": "Requested By",
       "type": "string"
     },
-    "root_task": {
-      "title": "Root Task",
+    "agent": {
+      "title": "Agent",
       "type": "string"
     },
     "scope": {
@@ -45,14 +46,39 @@
       "title": "Scope",
       "type": "string"
     },
-    "space": {
-      "title": "Space",
+    "plabels_hash": {
+      "title": "Plabels Hash",
       "type": "string"
     },
-    "sub": {
-      "description": "task:<task_id>",
-      "title": "Sub",
+    "root_task": {
+      "title": "Root Task",
       "type": "string"
+    },
+    "args_digest": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "When a promoted MCP tool requires approval, binds this token strictly to one approved args_digest",
+      "title": "Args Digest"
+    },
+    "call_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "When a promoted MCP tool requires approval, binds this token strictly to one approved call_id",
+      "title": "Call Id"
     }
   },
   "required": [

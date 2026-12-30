@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 import threading
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from typing import Any
 
 import uvicorn
 from conclave_telemetry import instrument_asgi_app, setup_telemetry
@@ -19,6 +21,24 @@ from .core_client import close_clients
 from .stores import close_pools
 
 log = logging.getLogger("conclave.mcp")
+
+# Captures the exact raw MCP JSON-RPC `arguments` dict for the active `tools/call` so Guard.check() can
+# verify promoted-tool tokens bound to `claims.args_digest` without Python default-argument drift.
+CURRENT_MCP_TOOL_ARGS: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "conclave_mcp_tool_args", default=None
+)
+
+
+class _ConclaveMCPServer(MCPServer):
+    """MCPServer subclass that binds raw incoming tool arguments into CURRENT_MCP_TOOL_ARGS for Guard verification."""
+
+    async def call_tool(self, name: str, arguments: dict[str, Any], context=None):
+        raw = dict(arguments) if isinstance(arguments, dict) else {}
+        tok = CURRENT_MCP_TOOL_ARGS.set(raw)
+        try:
+            return await super().call_tool(name, arguments, context)
+        finally:
+            CURRENT_MCP_TOOL_ARGS.reset(tok)
 
 
 def audience_for(server: str) -> str:
@@ -38,7 +58,7 @@ def build_server(
     issuer = os.environ.get("CONCLAVE_BROKER_ISSUER", "https://broker.conclave.internal")
     jwks_url = None if jwks else os.environ.get("CONCLAVE_BROKER_JWKS_URL", "http://localhost:8103/.well-known/jwks.json")
     verifier = TaskTokenVerifier(audience=audience, issuer=issuer, jwks_url=jwks_url, jwks=jwks)
-    server = MCPServer(
+    server = _ConclaveMCPServer(
         name=f"conclave-{name}",
         instructions=instructions,
         auth=AuthSettings(issuer_url=issuer, resource_server_url=audience, validate_token_resource=True),

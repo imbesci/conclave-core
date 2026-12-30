@@ -166,6 +166,14 @@ class TaskTokenClaims(BaseModel):
     scope: str = Field(description="Space-separated tool names this token allows")
     plabels_hash: str
     root_task: str
+    args_digest: str | None = Field(
+        default=None,
+        description="When a promoted MCP tool requires approval, binds this token strictly to one approved args_digest",
+    )
+    call_id: str | None = Field(
+        default=None,
+        description="When a promoted MCP tool requires approval, binds this token strictly to one approved call_id",
+    )
 
     @property
     def task_id(self) -> str:
