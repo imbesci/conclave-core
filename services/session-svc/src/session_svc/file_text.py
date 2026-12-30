@@ -229,9 +229,15 @@ def build_file_text_router(db: Database) -> APIRouter:
             conn.execute("delete from space_file_chunk where artifact_id = %s", (row["artifact_id"],))
             conn.execute("delete from file_page_layout where artifact_id = %s", (row["artifact_id"],))
             art = conn.execute(
-                "select artifact_id, space_id, epoch, label_ids, uri, name, kind, size_bytes from artifact where artifact_id = %s",
+                "select artifact_id, space_id, epoch, label_ids, uri, name, kind, size_bytes, uploaded_by from artifact where artifact_id = %s",
                 (row["artifact_id"],),
             ).fetchone()
+            from .features import is_feature_enabled, is_firm_feature_enabled
+
+            if art.get("uploaded_by"):
+                ocr_enabled = is_feature_enabled(conn, "ocr_scans", art["uploaded_by"], space_id=art["space_id"])
+            else:
+                ocr_enabled = is_firm_feature_enabled(conn, "ocr_scans")
             hub.publish_space_event(
                 art["space_id"],
                 "file_text",
@@ -240,7 +246,10 @@ def build_file_text_router(db: Database) -> APIRouter:
                 vis_labels=art["label_ids"],
                 conn=conn,
             )
-            return {"file": {k: v for k, v in art.items() if k != "label_ids"} | {"claim": claim}}
+            return {
+                "file": {k: v for k, v in art.items() if k != "label_ids"}
+                | {"claim": claim, "ocr_enabled": ocr_enabled}
+            }
 
     def _claimed(conn, artifact_id: str, claim: str) -> tuple[dict, dict]:
         row = conn.execute("select * from file_text where artifact_id = %s for update", (artifact_id,)).fetchone()

@@ -305,7 +305,7 @@ def build_compliance_router(db: Database) -> APIRouter:
                       and (%s::text is null or wc.status = %s)
                     order by wc.created_at desc limit 100
                     """,
-                    (viewer, viewer, status, status),
+                    (viewer, viewer, viewer, status, status),
                 ).fetchall()
         return rows
 
@@ -453,9 +453,12 @@ def build_compliance_router(db: Database) -> APIRouter:
         if any source label references a non-declassifiable (allow_release=false) group.
         """
         with db.tx() as conn:
+            from .features import is_feature_enabled
             from .viewer_access import effective_thread_visibility, room_scope, visible_message
 
             src, src_space, _mine = visible_message(conn, body.source_message_id, body.requested_by)
+            if not is_feature_enabled(conn, "redacted_releases", body.requested_by, space_id=src["space_id"]) or not is_feature_enabled(conn, "redacted_releases", body.requested_by, space_id=body.target_space_id):
+                raise HTTPException(403, "Controlled declassification releases are disabled by feature flag policy.")
             if src["kind"] != "agent" or src["body"].get("released"):
                 raise HTTPException(404, "unknown message")
             room_scope(conn, body.target_space_id, body.requested_by)
@@ -503,10 +506,14 @@ def build_compliance_router(db: Database) -> APIRouter:
     @router.get("/v1/releases")
     def list_releases(viewer: str, status: str | None = None, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
+            from .features import is_feature_enabled, is_firm_feature_enabled
             from .viewer_access import require_active_principal
 
             require_active_principal(conn, viewer)
-            if can(conn, viewer, "approvals.compliance"):
+            is_officer = can(conn, viewer, "approvals.compliance")
+            if is_officer:
+                if not is_firm_feature_enabled(conn, "redacted_releases"):
+                    raise HTTPException(403, "Controlled declassification releases are disabled by feature flag policy.")
                 rows = conn.execute(
                     """
                     select rr.*, concat_ws(E'\n\n', m.body->>'text', nullif(m.body->>'figure_notes', '')) as original_text, m.body->'sources' as original_sources,
@@ -521,6 +528,14 @@ def build_compliance_router(db: Database) -> APIRouter:
                     """,
                     (status, status),
                 ).fetchall()
+                viewer_on = is_feature_enabled(conn, "redacted_releases", viewer)
+                rows = [
+                    r
+                    for r in rows
+                    if viewer_on
+                    or is_feature_enabled(conn, "redacted_releases", viewer, space_id=r["source_space_id"])
+                    or is_feature_enabled(conn, "redacted_releases", r["requested_by"], space_id=r["source_space_id"])
+                ]
                 for r in rows:
                     if r["original_label_ids"]:
                         r["label_details"] = conn.execute(
@@ -530,6 +545,8 @@ def build_compliance_router(db: Database) -> APIRouter:
                     else:
                         r["label_details"] = []
             else:
+                if not is_firm_feature_enabled(conn, "redacted_releases"):
+                    raise HTTPException(403, "Controlled declassification releases are disabled by feature flag policy.")
                 rows = conn.execute(
                     """
                     select rr.release_id, rr.source_message_id, rr.source_space_id, rr.target_space_id,
@@ -544,17 +561,30 @@ def build_compliance_router(db: Database) -> APIRouter:
                     """,
                     (viewer, status, status),
                 ).fetchall()
+                viewer_on = is_feature_enabled(conn, "redacted_releases", viewer)
+                rows = [
+                    r
+                    for r in rows
+                    if viewer_on or is_feature_enabled(conn, "redacted_releases", viewer, space_id=r["source_space_id"])
+                ]
         return rows
 
     @router.post("/v1/releases/{release_id}/decide")
     def decide_release(release_id: str, body: ReleaseDecision, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
+            from .features import is_feature_enabled
+
             approver = require_permission(conn, body.approver, "approvals.compliance")
             rr = conn.execute(
                 "select * from release_request where release_id = %s for update", (release_id,)
             ).fetchone()
             if not rr:
                 raise HTTPException(404, "unknown release request")
+            if body.allow and not (
+                is_feature_enabled(conn, "redacted_releases", body.approver, space_id=rr["source_space_id"])
+                or is_feature_enabled(conn, "redacted_releases", rr["requested_by"], space_id=rr["source_space_id"])
+            ):
+                raise HTTPException(403, "Controlled declassification releases are disabled by feature flag policy.")
             if body.approver == rr["requested_by"]:
                 raise HTTPException(
                     403, "separation of duties: compliance approver cannot approve own release"

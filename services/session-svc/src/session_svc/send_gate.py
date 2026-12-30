@@ -86,12 +86,20 @@ def _release_content(conn, release_id: str) -> tuple[str, str, list[str]] | None
 # ---------------------------------------------------------------- starting checks
 
 
+def _effective_room_mode(conn, space_id: str, principal_id: str | None = None) -> str:
+    from .verification import _verification_enabled_for_space
+
+    if not _verification_enabled_for_space(conn, space_id, principal_id):
+        return "off"
+    return room_modes(conn, space_id)["effective"]
+
+
 def approval_requested(conn, approval: dict, task: dict) -> dict:
     """Called when something asks to go out: start its check if the rule is on. An approval given before the rule was
     turned on doesn't cover it, so that one goes back to its approvers."""
     if not leaves_firm(approval["tool"]) or approval["status"] not in ("pending", "approved"):
         return approval
-    if room_modes(conn, task["space_id"])["effective"] != "required":
+    if _effective_room_mode(conn, task["space_id"], task.get("requested_by")) != "required":
         return approval
     check_approval(conn, approval, task)
     if approval["status"] == "approved" and _problem(conn, "approval", approval["approval_id"], approval["args_digest"]):
@@ -139,7 +147,11 @@ def check_release(conn, release: dict, *, again: bool = False) -> dict:
 
 def _release_required(conn, release: dict) -> bool:
     """True when the release's space OR any room in its source message's copy/fork/share provenance requires verification."""
-    if _required(conn, "release", release["release_id"], release["source_space_id"]):
+    from .verification import _verification_enabled_for_space
+
+    if not _verification_enabled_for_space(conn, release["source_space_id"], release.get("requested_by")):
+        return False
+    if _required(conn, "release", release["release_id"], release["source_space_id"], principal_id=release.get("requested_by")):
         return True
     src = conn.execute("select * from message where message_id = %s", (release["source_message_id"],)).fetchone()
     return bool(src and _message_provenance(conn, src).needs_verification)
@@ -153,6 +165,10 @@ def release_requested(conn, release: dict) -> None:
 @periodic("verify-pending-sends", seconds=3)
 def _check_pending_sends(conn) -> int:
     """Cover what was already waiting when a room or the firm turned the rule on."""
+    from .features import is_firm_feature_enabled
+
+    if not is_firm_feature_enabled(conn, "verification"):
+        return 0
     n = 0
     rows = conn.execute(
         """select a.* from approval a join task t using (task_id)
@@ -163,7 +179,7 @@ def _check_pending_sends(conn) -> int:
     ).fetchall()
     for a in rows:
         task = _task(conn, a["task_id"])
-        if room_modes(conn, task["space_id"])["effective"] == "required":
+        if _effective_room_mode(conn, task["space_id"], task.get("requested_by")) == "required":
             check_approval(conn, a, task)
             n += 1
     releases = conn.execute(
@@ -277,14 +293,20 @@ def _problem(conn, kind: str, subject_id: str, sha: str) -> tuple[str, str] | No
     return None
 
 
-def _required(conn, kind: str, subject_id: str, space_id: str) -> bool:
-    """The rule applies now, or it applied when this was asked for. Turning it off frees nothing that is already waiting."""
+def _required(conn, kind: str, subject_id: str, space_id: str, *, principal_id: str | None = None) -> bool:
+    """The rule applies now, or it applied when this was asked for — unless the verification feature flag itself is off."""
+    from .verification import _verification_enabled_for_space
+
+    if not _verification_enabled_for_space(conn, space_id, principal_id):
+        return False
     check = current_check(conn, kind, subject_id)
-    return bool(check and check["required"]) or room_modes(conn, space_id)["effective"] == "required"
+    return bool(check and check["required"]) or _effective_room_mode(conn, space_id, principal_id) == "required"
 
 
 def require_passed_approval(conn, approval: dict, task: dict) -> None:
-    if not leaves_firm(approval["tool"]) or not _required(conn, "approval", approval["approval_id"], task["space_id"]):
+    if not leaves_firm(approval["tool"]) or not _required(
+        conn, "approval", approval["approval_id"], task["space_id"], principal_id=task.get("requested_by")
+    ):
         return
     if _outgoing(approval) is None:
         raise _blocked("failed", "What would be sent isn't recorded with this request, so it can't be checked. Send it back.")
@@ -303,7 +325,11 @@ def require_passed_release(conn, release: dict) -> None:
 
 def approval_requires_in_app_check(conn, approval: dict, space_id: str) -> bool:
     """True when an outgoing approval requires verification that hasn't passed yet."""
-    if not leaves_firm(approval["tool"]) or not _required(conn, "approval", approval["approval_id"], space_id):
+    if not leaves_firm(approval["tool"]):
+        return False
+    t_row = conn.execute("select requested_by from task where task_id = %s", (approval["task_id"],)).fetchone()
+    req_by = t_row["requested_by"] if t_row else None
+    if not _required(conn, "approval", approval["approval_id"], space_id, principal_id=req_by):
         return False
     if _outgoing(approval) is None:
         return True
@@ -545,7 +571,7 @@ def may_send(conn, approval_id: str, args_digest: str) -> tuple[bool, str]:
         task = conn.execute("select * from task where task_id = %s", (row["task_id"],)).fetchone()
         if not task:
             return False, "blocked: this was not approved"
-        if _required(conn, "approval", approval_id, task["space_id"]) and (
+        if _required(conn, "approval", approval_id, task["space_id"], principal_id=task.get("requested_by")) and (
             _outgoing(row) is None or _problem(conn, "approval", approval_id, args_digest)
         ):
             return False, "blocked: the content has not passed its check"
@@ -630,10 +656,14 @@ def _load(conn, kind: str, subject_id: str, viewer: str, *, lock: bool = True) -
 
 
 def gate_view(conn, kind: str, subject_id: str, viewer: str) -> dict:
-    row, _, sha, space_id, decides = _load(conn, kind, subject_id, viewer, lock=False)
+    row, task, sha, space_id, decides = _load(conn, kind, subject_id, viewer, lock=False)
     if kind == "approval" and not leaves_firm(row["tool"]):
         return {"required": False, "state": "not_required", "can_decide": decides, "claims": []}
-    is_req = _required(conn, kind, subject_id, space_id) if kind == "approval" else _release_required(conn, row)
+    is_req = (
+        _required(conn, kind, subject_id, space_id, principal_id=task.get("requested_by") if task else None)
+        if kind == "approval"
+        else _release_required(conn, row)
+    )
     if not is_req:
         return {"required": False, "state": "not_required", "can_decide": decides, "claims": []}
     if kind == "approval" and _outgoing(row) is None:
@@ -683,7 +713,11 @@ def check_again(conn, kind: str, subject_id: str, viewer: str) -> dict:
     row, task, _, space_id, _ = _load(conn, kind, subject_id, viewer)
     if row["status"] != "pending" or (kind == "approval" and not leaves_firm(row["tool"])):
         raise HTTPException(409, "this has already been decided")
-    is_req = _required(conn, kind, subject_id, space_id) if kind == "approval" else _release_required(conn, row)
+    is_req = (
+        _required(conn, kind, subject_id, space_id, principal_id=task.get("requested_by") if task else None)
+        if kind == "approval"
+        else _release_required(conn, row)
+    )
     if is_req:
         if kind == "approval":
             check_approval(conn, row, task, again=True)

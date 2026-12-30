@@ -141,11 +141,32 @@ RESULT_SCHEMA: dict[str, Any] = {
 # ---------------------------------------------------------------- settings
 
 
-def room_modes(conn, space_id: str) -> dict[str, Mode]:
+def _verification_enabled_for_space(conn, space_id: str, principal_id: str | None = None) -> bool:
+    from .features import is_feature_enabled, is_firm_feature_enabled
+
+    if principal_id:
+        return is_feature_enabled(conn, "verification", principal_id, space_id=space_id)
+    if not is_firm_feature_enabled(conn, "verification"):
+        return False
+    space_rule = conn.execute(
+        """select effect from feature_flag_rule
+           where feature_key = 'verification' and scope_kind = 'space' and scope_id = %s
+             and (expires_at is null or expires_at > now())
+           limit 1""",
+        (space_id,),
+    ).fetchone()
+    if space_rule and space_rule["effect"] == "deny":
+        return False
+    return True
+
+
+def room_modes(conn, space_id: str, *, principal_id: str | None = None) -> dict[str, Mode]:
     """The room's own setting, the firm's minimum, and the stricter of the two, which is what applies."""
     row = conn.execute("select verification_mode as mode from space where space_id = %s", (space_id,)).fetchone()
     mode: Mode = row["mode"] if row else "off"
     floor: Mode = latest_platform_config(conn).get("verification_floor") or "off"
+    if not _verification_enabled_for_space(conn, space_id, principal_id):
+        return {"mode": mode, "floor": floor, "effective": "off"}
     return {"mode": mode, "floor": floor, "effective": max(mode, floor, key=MODES.index)}
 
 
@@ -272,7 +293,11 @@ def _check_new_answers(conn) -> int:
 
 
 def wants_check(conn, task: dict) -> bool:
-    return bool(task["check_answer"]) or room_modes(conn, task["space_id"])["effective"] != "off"
+    from .features import is_feature_enabled
+
+    if not is_feature_enabled(conn, "verification", task["requested_by"], space_id=task["space_id"]):
+        return False
+    return bool(task["check_answer"]) or room_modes(conn, task["space_id"], principal_id=task["requested_by"])["effective"] != "off"
 
 
 # ---------------------------------------------------------------- running a check
@@ -299,18 +324,37 @@ def _message_content(conn, message_id: str) -> tuple[str, str, list[str]] | None
 
 @periodic("verify-run", seconds=1)
 def _run_queued(conn) -> int:
+    from .features import is_feature_enabled, is_firm_feature_enabled
+
+    if not is_firm_feature_enabled(conn, "verification"):
+        return 0
     rows = conn.execute(
         """select * from content_check where status = 'queued' and current and subject_kind <> 'workbook'
-           order by required desc, created_at limit 3 for update skip locked"""
+           order by required desc, created_at limit 50 for update skip locked"""
     ).fetchall()
+    ran = 0
     for row in rows:
+        if row.get("requested_by") and not is_feature_enabled(conn, "verification", row["requested_by"], space_id=row["space_id"]):
+            # Clear denied queued rows so they cannot starve allowed checks behind them (High #6).
+            conn.execute(
+                """update content_check
+                   set status = 'failed', current = false,
+                       error = 'Verification disabled by feature flag policy',
+                       finished_at = now()
+                   where check_id = %s and status = 'queued'""",
+                (row["check_id"],),
+            )
+            continue
+        if ran >= 3:
+            break
         try:
             with conn.transaction():
                 _first_pass(conn, row)
+            ran += 1
         except Exception:
             log.exception("check %s failed", row["check_id"])
             _fail(conn, row["check_id"], "Something went wrong while checking. Try again.")
-    return len(rows)
+    return ran
 
 
 def _open_checks(conn) -> list[dict]:

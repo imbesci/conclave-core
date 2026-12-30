@@ -397,8 +397,7 @@ def visible_library_for_task(
     allow_personal = False
 
     if sp_kind == "personal":
-        # M2: Personal unapproved calculators are excluded when user authoring is disabled.
-        allow_personal = is_feature_enabled(conn, "calculators.user_authoring", requester, space_id=sp_id)
+        allow_personal = is_feature_enabled(conn, "calculators", requester, space_id=sp_id)
         allowed_divs = set(viewer_divisions(conn, requester))
         allowed_groups = set(groups_of(conn, requester))
     elif sp_kind == "division":
@@ -1230,8 +1229,7 @@ def require_calculators_enabled(conn, principal_id: str, space_id: str | None = 
 
 
 def require_user_authoring_enabled(conn, principal_id: str, space_id: str | None = None) -> None:
-    if not is_feature_enabled(conn, "calculators.user_authoring", principal_id, space_id=space_id):
-        raise HTTPException(403, "User-created calculators are disabled by feature flag policy.")
+    require_calculators_enabled(conn, principal_id, space_id=space_id)
 
 
 def _open_promotions(conn) -> list[dict]:

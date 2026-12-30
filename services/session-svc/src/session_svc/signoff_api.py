@@ -69,6 +69,10 @@ def why_not_approve(
     doesn't make it yours."""
     if space.get("closed_by") is not None:
         return "This room is closed."
+    from .features import is_feature_enabled
+
+    if not is_feature_enabled(conn, "desk_signoff", viewer, space_id=space["space_id"]):
+        return "Desk approval sign-off is disabled by feature flag policy."
     if kind == "message":
         if row["kind"] != "agent":
             return "Only an agent's answer can be marked as desk-approved."

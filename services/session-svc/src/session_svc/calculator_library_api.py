@@ -399,8 +399,8 @@ def _serialize_library_detail(
     *,
     viewer: str,
 ) -> dict[str, Any]:
-    agents_on = is_feature_enabled(conn, "calculators.agents", viewer)
-    authoring_on = is_feature_enabled(conn, "calculators.user_authoring", viewer)
+    agents_on = is_feature_enabled(conn, "calculators", viewer)
+    authoring_on = agents_on
     ver_rows = conn.execute(
         """
         select * from calculator_def_version
@@ -688,8 +688,8 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             v_groups = set(groups_of(conn, viewer))
             v_space_mems = lib.viewer_space_memberships(conn, viewer)
             v_spaces = set(v_space_mems.keys())
-            agents_on = is_feature_enabled(conn, "calculators.agents", viewer)
-            authoring_on = is_feature_enabled(conn, "calculators.user_authoring", viewer)
+            agents_on = is_feature_enabled(conn, "calculators", viewer)
+            authoring_on = agents_on
             can_manage_any = can(conn, viewer, "calculators.manage")
 
             status_clause = "" if include_archived else "and c.status <> 'archived'"
@@ -806,9 +806,10 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 "select group_id, display_name from acg_group where group_id = any(%s::text[]) order by display_name",
                 (sorted(v_groups),),
             ).fetchall()
+            calcs_on = is_feature_enabled(conn, "calculators", viewer)
             return {
-                "agents_enabled": is_feature_enabled(conn, "calculators.agents", viewer),
-                "user_authoring_enabled": is_feature_enabled(conn, "calculators.user_authoring", viewer),
+                "agents_enabled": calcs_on,
+                "user_authoring_enabled": calcs_on,
                 "divisions": [dict(d) for d in divisions],
                 "groups": [dict(g) for g in groups],
             }
@@ -2291,7 +2292,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             # A run that may only run calculators still has to know which ones it must run.
             if all(check_tool_policy_allowed(conn, task, space, f"scenarios.{x}") is not None for x in ("list", "run")):
                 return []
-            if not is_feature_enabled(conn, "calculators.agents", task["requested_by"], space_id=space["space_id"]):
+            if not is_feature_enabled(conn, "calculators", task["requested_by"], space_id=space["space_id"]):
                 return []
 
             lib_rows = lib.visible_library_for_task(

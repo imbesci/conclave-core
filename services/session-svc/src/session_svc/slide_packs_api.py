@@ -49,6 +49,7 @@ from pydantic import BaseModel, Field
 from .compliance import expire_wall_crossings, has_active_wall_crossing
 from .config_api import check_tool_policy_allowed
 from .config_common import barrier_conflicts
+from .features import is_feature_enabled
 from .permissions import can, permission_scopes, require_permission
 from .room_files import active_task
 from .uploads import _division_upload_labels, _room_file_min_epoch
@@ -828,6 +829,8 @@ def build_slide_packs_router(db: Database) -> APIRouter:
         """Lightweight pre-upload permission check so edge rejects unauthorized uploads before storing or indexing."""
         with db.tx() as conn:
             person = _require_active_human(conn, actor)
+            if not is_feature_enabled(conn, "office_deliverables", actor, space_id=space_id):
+                raise HTTPException(403, "Office deliverables & brand kits are disabled by feature flag policy.")
             if pack_id:
                 rd = _visible_pack_for_viewer(conn, pack_id, actor, person)
                 if not _can_manage_scope(
@@ -905,6 +908,8 @@ def build_slide_packs_router(db: Database) -> APIRouter:
     ) -> dict[str, Any]:
         with db.tx() as conn:
             person = _require_active_human(conn, viewer)
+            if not is_feature_enabled(conn, "office_deliverables", viewer, space_id=space_id):
+                raise HTTPException(403, "Office deliverables & brand kits are disabled by feature flag policy.")
             v_divs = _viewer_divisions(conn, viewer, person)
             v_groups = set(groups_of(conn, viewer))
             v_space_mems = _viewer_space_memberships(conn, viewer)
@@ -1068,6 +1073,8 @@ def build_slide_packs_router(db: Database) -> APIRouter:
     def get_slide_pack(pack_id: str, viewer: str, include_uris: bool = False, _=EdgeOrCoreCaller) -> dict[str, Any]:
         with db.tx() as conn:
             person = _require_active_human(conn, viewer)
+            if not is_feature_enabled(conn, "office_deliverables", viewer):
+                raise HTTPException(403, "Office deliverables & brand kits are disabled by feature flag policy.")
             rd = _visible_pack_for_viewer(conn, pack_id, viewer, person)
             maps = _batch_scope_labels(conn, [rd])
             return _serialize_pack(
@@ -1083,6 +1090,8 @@ def build_slide_packs_router(db: Database) -> APIRouter:
     def create_slide_pack(body: SlidePackCreateIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
         with db.tx() as conn:
             _require_active_human(conn, body.actor)
+            if not is_feature_enabled(conn, "office_deliverables", body.actor, space_id=body.space_id if body.scope == "space" else None):
+                raise HTTPException(403, "Office deliverables & brand kits are disabled by feature flag policy.")
             slug = _validate_slug(body.slug)
             name = _clean_line(body.name, 120)
             if not name:
@@ -1212,6 +1221,8 @@ def build_slide_packs_router(db: Database) -> APIRouter:
     def patch_slide_pack(pack_id: str, body: SlidePackPatchIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
         with db.tx() as conn:
             person = _require_active_human(conn, body.actor)
+            if not is_feature_enabled(conn, "office_deliverables", body.actor):
+                raise HTTPException(403, "Office deliverables & brand kits are disabled by feature flag policy.")
             # H2: Enforce visibility (scope, private-room joined_epoch, labels) BEFORE manage check (404 if invisible!)
             rd = _visible_pack_for_viewer(conn, pack_id, body.actor, person, for_update=True)
             if not _can_manage_scope(
@@ -1364,6 +1375,8 @@ def build_slide_packs_router(db: Database) -> APIRouter:
     def archive_slide_pack(pack_id: str, actor: str, _=EdgeOrCoreCaller) -> dict[str, Any]:
         with db.tx() as conn:
             person = _require_active_human(conn, actor)
+            if not is_feature_enabled(conn, "office_deliverables", actor):
+                raise HTTPException(403, "Office deliverables & brand kits are disabled by feature flag policy.")
             # H2: Enforce visibility (scope, private-room joined_epoch, labels) BEFORE manage check (404 if invisible!)
             rd = _visible_pack_for_viewer(conn, pack_id, actor, person, for_update=True)
             if not _can_manage_scope(

@@ -78,6 +78,10 @@ def open_grid(conn, grid_id: str, viewer: str, *, lock: bool = False) -> tuple[d
     reader = reader_in(conn, space, viewer) if space else None
     if not reader or not can_read(reader, grid):
         raise HTTPException(404, "This grid isn't available. It may have been deleted, or you may no longer have access.")
+    from .features import is_feature_enabled
+
+    if not is_feature_enabled(conn, "data_rooms", viewer, space_id=space["space_id"]):
+        raise HTTPException(403, "Data rooms are disabled by feature flag policy.")
     if lock:
         if space.get("archived_at") is not None:
             raise HTTPException(409, "This session is archived. Unarchive it to make changes.")

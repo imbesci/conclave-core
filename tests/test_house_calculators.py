@@ -320,11 +320,11 @@ def test_paused_or_switched_off_means_no_rule(env):
     env["sql"]("update calculator_def set agent_discoverable = false where calc_id = %s", env["shared"])
     assert check(env, task(env), "Net IRR is 14.9%.") == []
     env["sql"]("update calculator_def set agent_discoverable = true where calc_id = %s", env["shared"])
-    env["sql"]("update feature_flag set default_enabled = false where feature_key = 'calculators.agents'")
+    env["sql"]("update feature_flag set default_enabled = false where feature_key = 'calculators'")
     try:
         assert check(env, task(env), "Net IRR is 14.9%.") == []
     finally:
-        env["sql"]("update feature_flag set default_enabled = true where feature_key = 'calculators.agents'")
+        env["sql"]("update feature_flag set default_enabled = true where feature_key = 'calculators'")
     assert s.get(f"/v1/tasks/{task(env)}/calculators").status_code == 200
 
 

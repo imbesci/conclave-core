@@ -54,7 +54,7 @@ _NAMES = {c: name for c, name, _ in CATEGORIES}
 # ---------------------------------------------------------------------------------------------- who, where, when
 @periodic("notification-fanout", seconds=1)
 def fan_out(conn) -> int:
-    from .features import is_firm_feature_enabled
+    from .features import is_feature_enabled, is_firm_feature_enabled
 
     if not is_firm_feature_enabled(conn, "external_notifications"):
         return 0
@@ -74,8 +74,12 @@ def fan_out(conn) -> int:
         conn.execute("update notification set fanned_out_at = now() where notification_id = %s", (n["notification_id"],))
         if n["read_at"] or n["cleared_at"] or n["age"] > STALE_HOURS * 3600 or n["kind"] == "brief":
             continue  # the brief goes out by its own choice of channels, see queue_brief
+        if not is_feature_enabled(conn, "external_notifications", pid, space_id=n.get("space_id")):
+            continue
         pref, reach = preferences(conn, pid), reachable(conn, pid)
         for ch in OUTSIDE:
+            if ch == "teams" and not is_feature_enabled(conn, "microsoft_teams", pid, space_id=n.get("space_id")):
+                continue
             if firm[ch]["usable"] and reach[ch] and _chosen(conn, n, pref, ch):
                 made += _queue(conn, n, ch, _not_before(n, pref, ch))
     return made
@@ -129,8 +133,14 @@ def _queue(conn, n: dict, channel: str, at: datetime) -> int:
 def queue_brief(conn, notification_id: str, principal_id: str, channels: list[str]) -> None:
     """Send a morning brief to the channels its reader chose. ``notification_id`` is the brief's own notification:
     ``fan_out`` leaves that one alone, so these are its only deliveries."""
+    from .features import is_feature_enabled
+
+    if not is_feature_enabled(conn, "external_notifications", principal_id):
+        return
     firm, reach = firm_channels(conn), reachable(conn, principal_id)
     for ch in channels:
+        if ch == "teams" and not is_feature_enabled(conn, "microsoft_teams", principal_id):
+            continue
         if ch not in firm or not firm[ch]["usable"] or not reach[ch]:
             continue
         targets = [""]
@@ -222,10 +232,22 @@ def _skip_reason(conn, n: dict | None, pref: dict, ch: str) -> str | None:
 
 
 def _prepare(conn, r: dict, firm: dict, gathered: set[str]) -> tuple[dict | None, str]:
+    from .features import is_feature_enabled
+
     pid, ch = r["principal_id"], r["channel"]
     person = conn.execute("select * from principal where principal_id = %s", (pid,)).fetchone()
     if not person or not person["active"]:
         return None, "inactive"
+    n = (
+        conn.execute("select * from notification where notification_id = %s", (r["notification_id"],)).fetchone()
+        if r["kind"] != "brief" and r.get("notification_id")
+        else None
+    )
+    space_id = n.get("space_id") if n else None
+    if not is_feature_enabled(conn, "external_notifications", pid, space_id=space_id):
+        return None, "feature off"
+    if ch == "teams" and not is_feature_enabled(conn, "microsoft_teams", pid, space_id=space_id):
+        return None, "feature off"
     if not firm[ch]["usable"]:
         return None, "channel off"
     if not reachable(conn, pid)[ch]:
@@ -236,7 +258,6 @@ def _prepare(conn, r: dict, firm: dict, gathered: set[str]) -> tuple[dict | None
         message = outside_brief(conn, build_brief(conn, pid), firm[ch]["allow_body"])
         # A brief whose notification is gone (0054 left such deliveries without one) is still named by something.
         return {**message, "id": r["notification_id"] or r["delivery_id"], "to": _address(conn, person, r)}, ""
-    n = conn.execute("select * from notification where notification_id = %s", (r["notification_id"],)).fetchone()
     pref = preferences(conn, pid)
     why = _skip_reason(conn, n, pref, ch)
     if why is not None:

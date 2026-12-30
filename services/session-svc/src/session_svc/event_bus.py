@@ -547,6 +547,19 @@ def _launch(conn, workflow_id: str, *, trigger_id: str, trigger_kind: str, event
     wf = conn.execute("select * from workflow_agent where workflow_id = %s and enabled = true", (workflow_id,)).fetchone()
     if not wf:
         return False
+    from .features import is_feature_enabled
+
+    wf_actor = wf.get("owner_id") or wf.get("created_by") or "system"
+    if not is_feature_enabled(conn, "workflows", wf_actor, space_id=wf.get("space_id")):
+        _record_skipped_run(
+            conn,
+            wf,
+            trigger_id=trigger_id,
+            trigger_kind=trigger_kind,
+            event_ids=event_ids,
+            reason="Autonomous workflows are disabled by feature flag policy",
+        )
+        return False
     parent_row = (
         conn.execute(
             """select trace_id, traceparent from domain_event
@@ -835,7 +848,7 @@ def _pass_over_due_crons(conn) -> None:
 def _periodic_dispatch_event_bus(conn) -> int:
     from .features import is_firm_feature_enabled
 
-    if not is_firm_feature_enabled(conn, "automations.workflows"):
+    if not is_firm_feature_enabled(conn, "workflows"):
         # What comes due while workflows are switched off is passed over, not saved up for when they are back on.
         _pass_over_due_crons(conn)
         _pass_over_events(conn)

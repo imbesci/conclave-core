@@ -363,7 +363,7 @@ def test_others_here_learn_nothing_and_limits_and_switches_hold(m):
     for tool, args in ((POST, {"room": deal, "text": "x"}), (COPY, {"item": "art_1", "room": deal}), (GRID, {"title": "t", "questions": [LAW]})):
         assert m.ask(child, tool, args)["status"] == "blocked"
         m.make(child, tool, args, status=403)
-        key = f"platform_tools.{tool.removeprefix('conclave.')}"
+        key = "platform_tools"
         m.f.sql("update feature_flag set default_enabled = false where feature_key = %s", key)
         try:
             with m.tx() as conn:
@@ -613,8 +613,8 @@ def test_what_is_off_in_the_room_it_is_for_or_comes_from_is_refused(m):
     for n, (feature, room, tool, args) in enumerate((
         ("calculators", source, COPY, copy_calc), ("calculators", target, COPY, copy_calc),
         ("diagrams", source, COPY, copy_diagram), ("diagrams", target, COPY, copy_diagram),
-        ("platform_tools.copy_to_room", target, COPY, copy_calc), ("platform_tools.create_grid", target, GRID, grid),
-        ("platform_tools.post_to_room", target, POST, post), ("platform_tools", target, POST, post), ("data_rooms", target, GRID, grid),
+        ("platform_tools", target, COPY, copy_calc), ("platform_tools", target, GRID, grid),
+        ("platform_tools", target, POST, post), ("data_rooms", target, GRID, grid),
     )):  # fmt: skip
         with m.off(feature, room):
             out = m.ask(task, tool, args, f"off{n}")

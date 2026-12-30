@@ -766,9 +766,9 @@ def _count_failure(
 # ------------------------------------------------------------------ jobs
 @periodic("monitor-tick", seconds=15)
 def _tick(conn) -> int:
-    from .features import is_firm_feature_enabled
+    from .features import is_feature_enabled, is_firm_feature_enabled
 
-    if not is_firm_feature_enabled(conn, "automations.monitors"):
+    if not is_firm_feature_enabled(conn, "monitors"):
         return 0
     _pause_orphans(conn)
     started = 0
@@ -781,8 +781,21 @@ def _tick(conn) -> int:
                        else coalesce(m.next_check_at <= now(), false) end
              )
              and not exists (select 1 from monitor_check c where c.monitor_id = m.monitor_id and c.status = 'running')
-           order by least(coalesce(m.retry_at, m.next_check_at), m.event_due_at) limit 20 for update of m skip locked"""
+           order by least(coalesce(m.retry_at, m.next_check_at), m.event_due_at) limit 100 for update of m skip locked"""
     ).fetchall():
+        if not is_feature_enabled(conn, "monitors", m["run_as"], space_id=m["space_id"]):
+            # Push due timestamps forward so denied monitors never starve allowed monitors behind them (High #6).
+            conn.execute(
+                """update monitor
+                   set next_check_at = greatest(coalesce(next_check_at, now()), now()) + interval '5 minutes',
+                       retry_at = null,
+                       event_due_at = null
+                   where monitor_id = %s""",
+                (m["monitor_id"],),
+            )
+            continue
+        if started >= 20:
+            break
         if checking(conn, m["monitor_id"]):
             continue
         now = datetime.now(UTC)

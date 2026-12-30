@@ -432,6 +432,10 @@ def build_notifications_router(db: Database) -> APIRouter:
             raise HTTPException(400, "this browser’s push service isn’t supported")
         with db.tx() as conn:
             _me(conn, body.principal_id)
+            from .features import is_feature_enabled
+
+            if not is_feature_enabled(conn, "external_notifications", body.principal_id):
+                raise HTTPException(403, "External notification channels are disabled by feature flag policy.")
             if not firm_channels(conn)["push"]["usable"]:
                 raise HTTPException(409, "push notifications are not available")
             # A browser has one subscription: whoever signs in on it last owns it.

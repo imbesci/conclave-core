@@ -81,7 +81,7 @@ def in_rank(rows: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
 
 def rules_for_task(conn, task: dict, space: dict, *, min_ep: int, permitted: set[int]) -> list[tuple[str, dict[str, Any]]]:
     """The required figures that apply to this run, where its agent may use calculators at all."""
-    if not is_feature_enabled(conn, "calculators.agents", task["requested_by"], space_id=space["space_id"]):
+    if not is_feature_enabled(conn, "calculators", task["requested_by"], space_id=space["space_id"]):
         return []
     if check_tool_policy_allowed(conn, task, space, "scenarios.run") is not None:
         return []

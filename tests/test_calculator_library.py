@@ -284,7 +284,8 @@ def test_three_feature_flags_hierarchy_and_room_files_separation(env):
     s = env["s"]
 
     eff = s.get("/v1/features/effective", params={"principal_id": P + "ana"}).json()["features"]
-    assert eff["calculators"] is True and eff["calculators.agents"] is True and eff["calculators.user_authoring"] is True
+    assert eff["calculators"] is True
+    assert "calculators.agents" not in eff and "calculators.user_authoring" not in eff
 
     # Room calculator excluded from room-files, included in tasks/calculators!
     room_sc_id = ok(s.post(f"/v1/spaces/{env['credit_space']}/scenarios", json={"created_by": P + "ana", "template_id": "rate-shock"}), 201)["scenario_id"]
@@ -292,34 +293,21 @@ def test_three_feature_flags_hierarchy_and_room_files_separation(env):
     assert all(f["artifact_id"] != room_sc_id for f in s.get(f"/v1/tasks/{t1}/room-files").json())
     assert any(c.get("scenario_id") == room_sc_id for c in s.get(f"/v1/tasks/{t1}/calculators").json())
 
-    # 1. Disable `calculators.agents` -> agents blocked while humans can STILL author!
-    _set_flag(s, "calculators.agents", "disable", "Block agents")
+    # Disable whole `calculators` feature -> blocks both agent discovery/tools and human authoring/library/instantiation!
+    ok(s.post("/v1/features/calculators/kill", json={"actor": P + "plat", "killed": True, "reason": "Emergency stop"}))
+    eff_killed = s.get("/v1/features/effective", params={"principal_id": P + "ana"}).json()["features"]
+    assert eff_killed["calculators"] is False
     assert s.get(f"/v1/tasks/{t1}/calculators").json() == []
     assert s.post(f"/v1/tasks/{t1}/scenarios/list", json={}).status_code == 403
     assert s.post(f"/v1/tasks/{t1}/scenarios/run", json={"scenario_id": room_sc_id}).status_code == 403
     assert s.post(f"/v1/tasks/{t1}/scenarios", json={"document": _fund_doc()}).status_code == 403
-    assert _create_calc(s, "ana", "while-agents-off").status_code == 201
-    _set_flag(s, "calculators.agents", "enable", "Re-enable")
-
-    # 2. Disable `calculators.user_authoring` -> custom authoring blocked, built-in instantiate & defaults still work!
-    _set_flag(s, "calculators.user_authoring", "disable", "Read-only templates")
     assert s.post("/v1/calculators", json={"actor": P + "ana", "document": _fund_doc()}).status_code == 403
-    assert s.post(f"/v1/spaces/{env['credit_space']}/scenarios", json={"created_by": P + "ana", "document": _fund_doc()}).status_code == 403
-    assert s.post(f"/v1/scenarios/{room_sc_id}/versions", json={"saved_by": P + "ana", "document": _fund_doc()}).status_code == 403
-    assert s.post("/v1/calculators/clc_builtin_rate-shock/instantiate", json={"actor": P + "ana", "space_id": env["credit_space"]}).status_code == 201
-    assert s.post(f"/v1/scenarios/{room_sc_id}/versions", json={"saved_by": P + "ana", "defaults": {"rate_shock": 100}}).status_code == 201
-
-    # 3. Kill parent `calculators` -> cascades OFF to both child flags and refuses human routes (M8)!
-    ok(s.post("/v1/features/calculators/kill", json={"actor": P + "plat", "killed": True, "reason": "Emergency stop"}))
-    eff_killed = s.get("/v1/features/effective", params={"principal_id": P + "ana"}).json()["features"]
-    assert eff_killed["calculators"] is False and eff_killed["calculators.agents"] is False and eff_killed["calculators.user_authoring"] is False
     assert s.get("/v1/calculators", params={"viewer": P + "ana"}).status_code == 403
     assert s.get(f"/v1/scenarios/{room_sc_id}", params={"viewer": P + "ana"}).status_code == 403
     assert s.post("/v1/calculators/clc_builtin_rate-shock/instantiate", json={"actor": P + "ana", "space_id": env["credit_space"]}).status_code == 403
 
-    # Restore all flags cleanly for subsequent tests!
+    # Restore flag cleanly for subsequent tests!
     ok(s.post("/v1/features/calculators/kill", json={"actor": P + "plat", "killed": False, "reason": "Restore"}))
-    _set_flag(s, "calculators.user_authoring", "enable", "Restore")
 
 
 def test_fable_audit_security_regressions(env):
@@ -398,21 +386,18 @@ def test_fable_audit_security_regressions(env):
     assert pr_req["stages"][0]["kind"] == "room_peer"
     assert _decide(s, pr_req["request_id"], "boris").status_code == 200
 
-    # M2 + M8: With user_authoring OFF -> agent custom doc create, personal instantiate, and personal catalog blocked
+    # M2 + M8: With calculators OFF -> agent custom doc create, personal instantiate, personal catalog,
+    # and room_files.search / room_files.read for scenario artifacts are all blocked.
     ok(s.patch(f"/v1/calculators/{cid}", json={"actor": P + "ana", "agent_discoverable": True}))
-    _set_flag(s, "calculators.user_authoring", "disable", "Audit M2")
+    _set_flag(s, "calculators", "disable", "Audit M2/M8")
     t_m2 = _new_task(env, env["ana_personal"], P + "ana")
     assert s.post(f"/v1/tasks/{t_m2}/scenarios", json={"document": _fund_doc()}).status_code == 403
     assert s.post(f"/v1/calculators/{cid}/instantiate", json={"actor": P + "ana", "space_id": env["ana_personal"]}).status_code == 403
     assert "audit-regression-calc" not in _task_slugs(s, t_m2)
-    _set_flag(s, "calculators.user_authoring", "enable", "Restore")
-
-    # M8: With calculators.agents OFF -> room_files.search & room_files.read exclude scenario artifacts
-    _set_flag(s, "calculators.agents", "disable", "Audit M8")
     t_m8 = _new_task(env, env["credit_space"], P + "ana")
     assert all(it["artifact_id"] != sc_room for it in s.post(f"/v1/tasks/{t_m8}/room-files/search", json={"query": ""}).json()["items"])
     assert s.post(f"/v1/tasks/{t_m8}/room-files/read", json={"artifact_id": sc_room}).status_code == 404
-    _set_flag(s, "calculators.agents", "enable", "Restore")
+    _set_flag(s, "calculators", "enable", "Restore")
 
     # M13: Deleting source calculator preserves applied promotion record (ON DELETE SET NULL)
     sql("delete from calculator_def where calc_id = %s", cid)

@@ -813,6 +813,10 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             ).fetchone()
             if not pb:
                 raise HTTPException(404, "unknown playbook")
+            from .features import is_feature_enabled
+
+            if not is_feature_enabled(conn, "playbooks", body.actor, space_id=pb.get("space_id")):
+                raise HTTPException(403, "Scheduled playbooks are disabled by feature flag policy.")
             latest = conn.execute(
                 """select playbook_id from playbook
                    where coalesce(division_id, '') = %s and slug = %s
@@ -843,6 +847,11 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "unknown playbook")
             if viewer and not can_view_playbook(conn, row, viewer):
                 raise HTTPException(404, "unknown playbook")
+            if viewer:
+                from .features import is_feature_enabled
+
+                if not is_feature_enabled(conn, "playbooks", viewer, space_id=row.get("space_id")):
+                    raise HTTPException(403, "Scheduled playbooks are disabled by feature flag policy.")
             return row
 
     return router

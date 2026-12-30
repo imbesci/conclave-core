@@ -57,6 +57,10 @@ def visible_monitor(conn, monitor_id: str, viewer: str, *, lock: bool = False) -
             raise missing
     if not scope.may_read(m):
         raise missing
+    from .features import is_feature_enabled
+
+    if not is_feature_enabled(conn, "monitors", viewer, space_id=m["space_id"]):
+        raise HTTPException(403, "Monitors & watchlists are disabled by feature flag policy.")
     return m, scope, space
 
 

@@ -431,11 +431,14 @@ def send_briefs(conn) -> int:
 def _start_brief(conn, pref: dict, now: datetime) -> int:
     """One person's brief for the local date it was due on. ``brief_last_for_date`` only ever moves forward, which makes
     each date's brief happen once: after a clock change, a moved time zone, or on a second replica."""
+    from .features import is_feature_enabled
     from .notify_delivery import queue_brief
 
     pid = pref["principal_id"]
     for_date = pref["next_brief_at"].astimezone(zone(pref)).date()
     conn.execute("update user_preference set next_brief_at = %s where principal_id = %s", (next_brief(pref, now), pid))
+    if not is_feature_enabled(conn, "digest", pid):
+        return 0
     if pref["next_brief_at"] < now - timedelta(hours=LATE_HOURS):
         return 0
     if pref["brief_last_for_date"] is not None and pref["brief_last_for_date"] >= for_date:

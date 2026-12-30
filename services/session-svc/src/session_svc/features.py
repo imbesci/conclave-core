@@ -68,111 +68,48 @@ class FeatureSpec:
 
 
 FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
-    # Workspaces
+    # Workspaces & analytical suites
     FeatureSpec(
         "data_rooms",
         "workspaces",
         "Data rooms",
-        "Extraction grids, bulk document uploads, question sets, and structured cell review.",
+        "Extraction grids, bulk/ZIP uploads, question sets, split-screen cell review, and Excel export.",
         tool_patterns=("grids.*", "question_sets.*"),
     ),
     FeatureSpec(
         "calculators",
         "workspaces",
-        "Calculators",
-        "Interactive scenario models, sensitivity tables, charts, and workbook export.",
+        "Calculators & scenario modeler",
+        "Interactive scenario models, sensitivity tables, visual calculator builder, governed library, and agent calculator tools.",
         tool_patterns=("scenarios.*", "calculators.*"),
-    ),
-    FeatureSpec(
-        "calculators.agents",
-        "workspaces",
-        "Agent calculator use & discovery",
-        "Allow agents to discover, list, run, create, and update calculators.",
-        parent_key="calculators",
-        tool_patterns=("scenarios.*", "calculators.*"),
-    ),
-    FeatureSpec(
-        "calculators.user_authoring",
-        "workspaces",
-        "User-created calculators",
-        "Allow users to create calculators from scratch, edit formulas and structure, and submit calculators for shared approval.",
-        parent_key="calculators",
     ),
     FeatureSpec(
         "diagrams",
         "workspaces",
-        "Diagrams",
-        "Collaborative whiteboard and architecture diagrams embedded in rooms or standalone.",
+        "Collaborative diagrams",
+        "Multiplayer Excalidraw whiteboards embedded in rooms or standalone, with cursors, templates, and AI revisions.",
         tool_patterns=("diagrams.*",),
     ),
     FeatureSpec(
-        "digest",
+        "memory",
         "workspaces",
-        "Daily digest & morning brief",
-        "Ranked daily digest feed and scheduled morning brief summaries.",
-        tool_patterns=("digest.*", "conclave.morning_brief"),
+        "Memory",
+        "Governed Memories hub, pinned room context, autonomous extraction and graduation, peer sharing, publishing, and Pre-Flight Inspector.",
+        tool_patterns=("memory.*",),
     ),
-    # Automations
+    # Documents, sandbox & visuals
     FeatureSpec(
-        "automations",
-        "automations",
-        "Automations suite",
-        "Master switch for autonomous workflows, scheduled playbooks, monitors, and shared skills.",
-    ),
-    FeatureSpec(
-        "automations.workflows",
-        "automations",
-        "Autonomous workflows",
-        "Cron and event-driven workflow agents, webhook event sources, and workflow state.",
-        parent_key="automations",
-        tool_patterns=("workflows.*", "workflow_state.*", "events.*"),
-    ),
-    FeatureSpec(
-        "automations.playbooks",
-        "automations",
-        "Scheduled playbooks",
-        "Recurring Temporal-scheduled desk playbooks with materiality diff alerts.",
-        parent_key="automations",
-        tool_patterns=("playbooks.*",),
-    ),
-    FeatureSpec(
-        "automations.monitors",
-        "automations",
-        "Monitors & watchers",
-        "Continuous metric monitors, threshold alerts, and background watcher runs.",
-        parent_key="automations",
-        tool_patterns=("monitors.*",),
-    ),
-    FeatureSpec(
-        "automations.skills",
-        "automations",
-        "Skills & templates",
-        "Reusable slash-command prompt templates and procedural agent skills.",
-        parent_key="automations",
-        tool_patterns=("skills.*",),
-    ),
-    # In-room & document tools
-    FeatureSpec(
-        "sandbox",
+        "sandbox_python",
         "room_tools",
-        "Isolated sandbox",
-        "Master switch for isolated task sandboxes (Python execution and Office deliverables).",
-        tool_patterns=("sandbox.*",),
-    ),
-    FeatureSpec(
-        "sandbox.python",
-        "room_tools",
-        "Python & shell execution",
-        "Run Python analysis scripts, shell commands, and background jobs in a task sandbox.",
-        parent_key="sandbox",
+        "Sandboxed Python & shell workbench",
+        "Run Python analysis scripts, shell commands, and persistent workbenches in isolated microVMs.",
         tool_patterns=("sandbox.python", "sandbox.exec", "sandbox.job_status"),
     ),
     FeatureSpec(
-        "sandbox.office_deliverables",
+        "office_deliverables",
         "room_tools",
-        "Office deliverables & live editing",
-        "Create, mutate, and live-edit Word, Excel, PowerPoint, and PDF deliverables.",
-        parent_key="sandbox",
+        "Office deliverables & brand kits",
+        "Generate and revise Word, Excel, PowerPoint, and PDF deliverables with Corporate Brand Kits, Slide Packs, and Geometric QA (disable Sandboxed Python separately to block arbitrary Python file generation).",
         tool_patterns=(
             "sandbox.office_create",
             "sandbox.office_mutate",
@@ -185,54 +122,115 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         ),
     ),
     FeatureSpec(
+        "in_browser_editing",
+        "room_tools",
+        "In-browser document editing",
+        "Live WASM editing for Word, Excel, and PowerPoint files plus the direct Markdown, HTML, CSV, JSON, and chart editor.",
+    ),
+    FeatureSpec(
         "document_review",
         "room_tools",
-        "Document co-review",
-        "PDF and text co-review workflows, tracked changes, and anchored review comments.",
+        "Document co-review & tracked changes",
+        "Anchored co-review comments across PDFs, Office files, and text, Word tracked changes, AI Apply Comments, and Quick-Revise.",
         tool_patterns=("comments.*", "reviews.*"),
-    ),
-    FeatureSpec(
-        "verification",
-        "room_tools",
-        "Answer & workbook verification",
-        "Automated claim checking, room verification policies, workbook formula checks, and model quality.",
-        tool_patterns=("verification.*",),
-    ),
-    FeatureSpec(
-        "desk_signoff",
-        "room_tools",
-        "Desk approval sign-off",
-        "Four-eyes desk approval stamps on agent answers and room artifacts.",
-        tool_patterns=("signoff.*",),
-    ),
-    FeatureSpec(
-        "pinned_memory",
-        "room_tools",
-        "Pinned room context",
-        "Pin labeled notes and deal assumptions to a room's sidebar for future agent runs.",
-        tool_patterns=("memory.read", "memory.list", "memory.pin", "memory.unpin"),
-    ),
-    FeatureSpec(
-        "autonomous_memory",
-        "ai_controls",
-        "Autonomous agent memory",
-        "Allow agents to autonomously capture session corrections, learn repeated preferences, search eligible memories, and request removals.",
-        tool_patterns=("memory.search", "memory.remember", "memory.update", "memory.request_removal"),
-    ),
-    FeatureSpec(
-        "diff_viewer",
-        "room_tools",
-        "Document & run diff viewer",
-        "Side-by-side and unified comparison of document versions and playbook runs.",
-        tool_patterns=("diffs.*",),
     ),
     FeatureSpec(
         "ocr_scans",
         "room_tools",
         "Scanned document OCR",
-        "On-box OCR extraction and line-level citation highlights for scanned PDFs.",
+        "On-box OCR extraction and bounding-box citation highlights for scanned PDFs.",
     ),
-    # Integrations & outbound actions
+    FeatureSpec(
+        "inline_visuals",
+        "room_tools",
+        "Inline visuals & interactive frames",
+        "Render interactive inline charts, Mermaid diagrams, and sandboxed HTML/SVG previews.",
+    ),
+    # Automations & briefings
+    FeatureSpec(
+        "monitors",
+        "automations",
+        "Monitors & watchlists",
+        "Continuous metric monitors, watchlists, threshold alerts, and background watcher runs.",
+        tool_patterns=("monitors.*",),
+    ),
+    FeatureSpec(
+        "workflows",
+        "automations",
+        "Autonomous workflows & event bus",
+        "Cron and webhook-driven workflow agents, event sources, and workflow state.",
+        tool_patterns=("workflows.*", "workflow_state.*", "events.*"),
+    ),
+    FeatureSpec(
+        "playbooks",
+        "automations",
+        "Scheduled playbooks",
+        "Recurring Temporal-scheduled desk playbooks with materiality diff alerts.",
+        tool_patterns=("playbooks.*",),
+    ),
+    FeatureSpec(
+        "skills",
+        "automations",
+        "Slash-command skills",
+        "Reusable slash-command prompt templates with typed parameters and composer autocomplete.",
+        tool_patterns=("skills.*",),
+    ),
+    FeatureSpec(
+        "digest",
+        "automations",
+        "Daily digest & morning brief",
+        "AI-curated daily digest feed and scheduled morning brief summaries.",
+        tool_patterns=("digest.*", "conclave.morning_brief"),
+    ),
+    # AI & quality controls
+    FeatureSpec(
+        "parallel_subagents",
+        "ai_controls",
+        "Parallel subagents",
+        "Allow lead agents to delegate work to parallel subagents with nested progress cards and Gantt swimlane views.",
+        tool_patterns=("delegate",),
+    ),
+    FeatureSpec(
+        "agent_questions",
+        "ai_controls",
+        "Interactive agent questions",
+        "Allow agents to pause at key decisions, ask structured multi-type questions in the room, and resume with the answer.",
+        tool_patterns=("questions.*",),
+    ),
+    FeatureSpec(
+        "platform_tools",
+        "ai_controls",
+        "Agent platform actions",
+        "Allow agents to search across a person's rooms, summarize what needs them, and create or copy items across rooms with confirmation.",
+        tool_patterns=("conclave.*",),
+    ),
+    FeatureSpec(
+        "model_picker",
+        "ai_controls",
+        "Model & reasoning-effort picker",
+        "Let users override the default model or reasoning effort per conversation or in personal preferences.",
+    ),
+    FeatureSpec(
+        "verification",
+        "ai_controls",
+        "Automated verification & formula audits",
+        "Claim-by-claim Proof Drawer checks, room verification policies, pre-send gates, workbook formula audits, and model quality telemetry.",
+        tool_patterns=("verification.*",),
+    ),
+    # Sign-off, releases & integrations
+    FeatureSpec(
+        "desk_signoff",
+        "integrations",
+        "Desk approval sign-off",
+        "Four-eyes desk approval stamps on agent answers and room artifacts.",
+        tool_patterns=("signoff.*",),
+    ),
+    FeatureSpec(
+        "redacted_releases",
+        "integrations",
+        "Controlled declassification",
+        "Allow users to request redacted releases of restricted messages to wider rooms for Compliance approval.",
+    ),
     FeatureSpec(
         "external_file_sources",
         "integrations",
@@ -241,18 +239,10 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         tool_patterns=("file_sources.*",),
     ),
     FeatureSpec(
-        "chat_bridges",
+        "custom_connectors",
         "integrations",
-        "Teams channels",
-        "Bind spaces to Microsoft Teams channels with interactive approval cards.",
-        tool_patterns=("actions.teams_send",),
-    ),
-    FeatureSpec(
-        "external_notifications",
-        "integrations",
-        "External notification channels",
-        "Deliver notifications outside the app over email, browser push, or Teams DMs.",
-        tool_patterns=("notifications.*",),
+        "Custom MCP connectors",
+        "Configure and use external custom MCP servers and OBO OAuth integrations beyond built-in firm data stores.",
     ),
     FeatureSpec(
         "outbound_actions",
@@ -262,100 +252,17 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         tool_patterns=("actions.*",),
     ),
     FeatureSpec(
-        "custom_connectors",
+        "microsoft_teams",
         "integrations",
-        "Custom MCP connectors",
-        "Configure and use external custom MCP servers beyond built-in firm data stores.",
-    ),
-    # AI power controls
-    FeatureSpec(
-        "model_picker",
-        "ai_controls",
-        "Model & thinking-level picker",
-        "Let users override the default model or reasoning effort per conversation.",
+        "Microsoft Teams integration",
+        "Teams bot account linking, interactive Adaptive Card approvals, and room-to-Teams channel bridges.",
+        tool_patterns=("actions.teams_send",),
     ),
     FeatureSpec(
-        "agent_modes",
-        "ai_controls",
-        "Agent focus modes",
-        "Explicit Sandbox, Research, and Audit mode switcher in the room composer.",
-    ),
-    FeatureSpec(
-        "inline_visuals",
-        "ai_controls",
-        "Inline charts, Mermaid & HTML frames",
-        "Render interactive inline SVG charts, Mermaid diagrams, and sandboxed HTML previews.",
-    ),
-    FeatureSpec(
-        "agent_questions",
-        "ai_controls",
-        "Agent questions",
-        "Let an agent stop at a key decision, ask the people in the room, and go on with their answer.",
-        tool_patterns=("questions.*",),
-    ),
-    FeatureSpec(
-        "platform_tools",
-        "ai_controls",
-        "Agents use Conclave for people",
-        "Let an agent find a person's work across their rooms, say what is waiting for them, and make things in their rooms "
-        "once they confirm, with that person's access.",
-        tool_patterns=("conclave.*",),
-    ),
-    FeatureSpec(
-        "platform_tools.find_work",
-        "ai_controls",
-        "Find my work",
-        "Search a person's rooms for them. In a shared room, only what everyone there can open.",
-        parent_key="platform_tools",
-        tool_patterns=("conclave.find_work",),
-    ),
-    FeatureSpec(
-        "platform_tools.start_session",
-        "ai_controls",
-        "Start a session",
-        "Open a private session for a person and start an agent on a brief, each time after they confirm it.",
-        parent_key="platform_tools",
-        tool_patterns=("conclave.start_session",),
-    ),
-    FeatureSpec(
-        "platform_tools.copy_to_room",
-        "ai_controls",
-        "Copy to another room",
-        "Copy a calculator or diagram to another of the person's rooms, each time after they confirm it.",
-        parent_key="platform_tools",
-        tool_patterns=("conclave.copy_to_room",),
-    ),
-    FeatureSpec(
-        "platform_tools.create_grid",
-        "ai_controls",
-        "Set up a review grid",
-        "Make a review grid in one of the person's rooms and start working out its answers, each time after they confirm it.",
-        parent_key="platform_tools",
-        tool_patterns=("conclave.create_grid",),
-    ),
-    FeatureSpec(
-        "platform_tools.post_to_room",
-        "ai_controls",
-        "Post to another room",
-        "Post an agent's answer or text to another of the person's rooms, each time after they confirm the exact text.",
-        parent_key="platform_tools",
-        tool_patterns=("conclave.post_to_room",),
-    ),
-    FeatureSpec(
-        "platform_tools.save_draft",
-        "ai_controls",
-        "Save a draft skill or workflow",
-        "Save a skill or workflow for a person, private to them and turned off until they turn it on themselves.",
-        parent_key="platform_tools",
-        tool_patterns=("conclave.save_draft",),
-    ),
-    FeatureSpec(
-        "platform_tools.needs_me",
-        "ai_controls",
-        "What needs me",
-        "List the approvals, questions, mentions and finished work waiting for a person, in their private sessions only.",
-        parent_key="platform_tools",
-        tool_patterns=("conclave.needs_me",),
+        "external_notifications",
+        "integrations",
+        "External notification channels",
+        "Deliver notifications outside the app over email, browser push, or Teams DMs.",
     ),
 )
 
@@ -640,7 +547,17 @@ def is_firm_feature_enabled(conn, feature_key: str) -> bool:
         ).fetchone()
         if g_rule:
             if g_rule["effect"] == "deny":
-                return False
+                has_allow = conn.execute(
+                    """
+                    select 1 from feature_flag_rule
+                    where feature_key = %s and scope_kind <> 'global' and effect = 'allow'
+                      and (expires_at is null or expires_at > now())
+                    limit 1
+                    """,
+                    (cur,),
+                ).fetchone()
+                if not has_allow:
+                    return False
         elif not row["default_enabled"]:
             # If globally default-off, still allow background runner only if at least one active scoped allow exists.
             has_allow = conn.execute(
@@ -683,23 +600,29 @@ def globally_disabled_feature_tools(conn) -> list[str]:
             """
         ).fetchall()
     }
+    def _is_globally_off(key: str) -> bool:
+        f = flags.get(key)
+        p = flags.get(f.get("parent_key")) if (f and f.get("parent_key")) else None
+        killed = bool((f and f.get("kill_switched")) or (p and p.get("kill_switched")))
+        off_everywhere = (
+            bool(f and (not f.get("default_enabled", True) or key in global_denies) and key not in allow_rules)
+            or bool(
+                p
+                and (not p.get("default_enabled", True) or f.get("parent_key") in global_denies)
+                and f.get("parent_key") not in allow_rules
+            )
+        )
+        return killed or off_everywhere
+
     patterns: set[str] = set()
     for spec in FEATURE_CATALOG:
         if not spec.tool_patterns:
             continue
-        f = flags.get(spec.key)
-        p = flags.get(spec.parent_key) if spec.parent_key else None
-        killed = bool((f and f.get("kill_switched")) or (p and p.get("kill_switched")))
-        off_everywhere = (
-            bool(f and (not f.get("default_enabled", True) or spec.key in global_denies) and spec.key not in allow_rules)
-            or bool(
-                p
-                and (not p.get("default_enabled", True) or spec.parent_key in global_denies)
-                and spec.parent_key not in allow_rules
-            )
-        )
-        if killed or off_everywhere:
+        if _is_globally_off(spec.key):
             patterns.update(spec.tool_patterns)
+    # When both Python execution and Office deliverables are globally disabled, disable the entire sandbox server.
+    if _is_globally_off("sandbox_python") and _is_globally_off("office_deliverables"):
+        patterns.add("sandbox.*")
     return sorted(patterns)
 
 
@@ -712,7 +635,9 @@ def disabled_tools_for_task(conn, task: dict[str, Any], space: dict[str, Any] | 
     for spec in FEATURE_CATALOG:
         if spec.tool_patterns and not eff.get(spec.key, True):
             disabled.extend(spec.tool_patterns)
-    return disabled
+    if not eff.get("sandbox_python", True) and not eff.get("office_deliverables", True):
+        disabled.append("sandbox.*")
+    return sorted(set(disabled))
 
 
 # ---------------------------------------------------------------- ownership & stage authz

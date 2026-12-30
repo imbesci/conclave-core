@@ -577,6 +577,15 @@ def build_platform_config_router(db: Database) -> APIRouter:
                    from connector_config where server_id = %s for update""",
                 (sid,),
             ).fetchone()
+            if (
+                not _is_internal_system_caller(caller, body.actor)
+                and sid not in _BUILTIN_MCP_SERVERS
+                and (prev is None or body.enabled is not False)
+            ):
+                from .features import is_feature_enabled
+
+                if not is_feature_enabled(conn, "custom_connectors", body.actor):
+                    raise HTTPException(403, "Custom MCP connectors are disabled by feature flag policy.")
             # P2-C4: Preserve existing classification & read_only_tools when omitted on edit (e.g. toggling enabled).
             if body.label_groups is not None:
                 clean_label_groups = sorted({g.strip() for g in body.label_groups if g and g.strip()})
@@ -770,6 +779,11 @@ def build_platform_config_router(db: Database) -> APIRouter:
         """Probe the connector's MCP endpoint via a pinned IP, refresh its cached tool catalog, and bump catalog_version."""
         with db.tx() as conn:
             require_permission(conn, body.actor, "connectors.manage")
+            if server_id not in _BUILTIN_MCP_SERVERS:
+                from .features import is_feature_enabled
+
+                if not is_feature_enabled(conn, "custom_connectors", body.actor):
+                    raise HTTPException(403, "Custom MCP connectors are disabled by feature flag policy.")
             cc = conn.execute("select * from connector_config where server_id = %s", (server_id,)).fetchone()
             if not cc:
                 raise HTTPException(404, f"unknown connector {server_id!r}")

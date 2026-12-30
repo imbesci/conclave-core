@@ -625,6 +625,12 @@ def build_chat_router(db: Database) -> APIRouter:
                 return {"replies": []}
             if not e.user_id:
                 raise HTTPException(400, "user_id is required")
+            from .features import is_feature_enabled, is_firm_feature_enabled
+
+            if not is_firm_feature_enabled(conn, "microsoft_teams") or (
+                pid and not is_feature_enabled(conn, "microsoft_teams", pid)
+            ):
+                return {"replies": [_reply(f"Conclave is switched off for {NAMES[provider]}.", private=True)]}
             if not firm_channels(conn)[provider]["enabled"]:
                 return {"replies": [_reply(f"Conclave is switched off for {NAMES[provider]}.", private=True)]}
             if frozen(conn):
@@ -647,6 +653,10 @@ def build_chat_router(db: Database) -> APIRouter:
         """What to send now. Every item was checked just before this returned; report each one back."""
         out: list[dict] = []
         with db.tx() as conn:
+            from .features import is_firm_feature_enabled
+
+            if not is_firm_feature_enabled(conn, "microsoft_teams"):
+                return []
             firm = firm_channels(conn)
             for c in claim(conn, [provider], body.limit, prepare_room=_prepare_room):
                 m = c["message"]
@@ -692,6 +702,10 @@ def build_chat_router(db: Database) -> APIRouter:
         person = _require_active(conn, body.principal_id)
         if person.get("is_service"):
             raise HTTPException(403, "service accounts cannot connect a chat account")
+        from .features import is_feature_enabled
+
+        if not is_feature_enabled(conn, "microsoft_teams", body.principal_id):
+            raise HTTPException(403, "Microsoft Teams integration is disabled by feature flag policy.")
         row = _link_request(
             conn.execute(
                 """select r.*, c.workspace_name from ephemeral_token r

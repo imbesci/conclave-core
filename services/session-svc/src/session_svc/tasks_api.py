@@ -213,6 +213,10 @@ def _create_task_in_tx(
             raise HTTPException(400, "nested delegation beyond depth 1 is not permitted")
         if parent["status"] != "running":
             raise HTTPException(409, "parent task is not running")
+        from .features import is_feature_enabled
+
+        if not is_feature_enabled(conn, "parallel_subagents", parent["requested_by"], space_id=parent["space_id"]):
+            raise HTTPException(403, "parallel subagents are disabled by feature flag policy")
         space_id, epoch, requested_by = parent["space_id"], parent["epoch"], parent["requested_by"]
         scope = intersect_scope(definition["tools"], parent["scope"])
         if allowed_tools is not None:  # an empty list means no tools, not no limit
@@ -273,7 +277,9 @@ def _create_task_in_tx(
         scope_set = set(definition["tools"])
         # Dynamically include enabled custom MCP connectors permitted for this space/division on lead runs
         # so admins can register new remote MCP servers without code edits or restarts.
-        if agent_role == "lead":
+        from .features import is_feature_enabled
+
+        if agent_role == "lead" and is_feature_enabled(conn, "custom_connectors", requested_by, space_id=space_id):
             disabled_servers = set(pc.get("disabled_servers") or [])
             div_id = space.get("division_id")
             div_ceiling: list[str] = []
@@ -976,11 +982,13 @@ def build_tasks_router(db: Database) -> APIRouter:
                 if wf.get("token_budget") is not None:
                     wf_b = int(wf["token_budget"])
                     token_budget = min(token_budget, wf_b) if token_budget is not None else wf_b
+            from .features import disabled_tools_for_task
             from .questions_api import questions_allowed
 
             return {
                 **t,
                 "can_ask": questions_allowed(conn, t),
+                "disabled_feature_tools": disabled_tools_for_task(conn, t, space),
                 # A scheduled playbook runs in the name of the room and otherwise looks like a run from the conversation.
                 "unattended": bool(_principal(conn, t["requested_by"]).get("is_service")),
                 "token_budget": token_budget,

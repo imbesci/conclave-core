@@ -142,7 +142,7 @@ def build_room_files_router(db) -> APIRouter:
             from .features import is_feature_enabled
 
             allow_scenario_files = is_feature_enabled(
-                conn, "calculators.agents", task["requested_by"], space_id=space["space_id"]
+                conn, "calculators", task["requested_by"], space_id=space["space_id"]
             )
             scenario_clause = "" if allow_scenario_files else "and a.kind <> 'scenario'"
             q = body.query.replace("\x00", "").strip()
@@ -250,7 +250,7 @@ def build_room_files_router(db) -> APIRouter:
             if art["kind"] == "scenario":
                 from .features import is_feature_enabled
 
-                if not is_feature_enabled(conn, "calculators.agents", task["requested_by"], space_id=space["space_id"]):
+                if not is_feature_enabled(conn, "calculators", task["requested_by"], space_id=space["space_id"]):
                     raise HTTPException(404, "no such file in room")
             last_page = max(body.page, body.to_page or body.page) if body.page is not None else None
             sheet = _escape_ilike(body.sheet.strip().replace("\x00", "")) if body.sheet else None

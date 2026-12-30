@@ -538,20 +538,28 @@ supervise("grid", open=_open_grids, tend=tend_grid)
 @periodic("grid-feed", seconds=2)
 def feed_waiting(conn) -> int:
     """Start runs whose file has just been read."""
+    from .features import is_feature_enabled, is_firm_feature_enabled
+
+    if not is_firm_feature_enabled(conn, "data_rooms"):
+        return 0
     ready = conn.execute(
         """select distinct g.grid_id from grid_run g join grid_row r using (row_id) left join file_text f using (artifact_id)
            where g.state = 'waiting' and coalesce(f.state, 'ready') in ('ready', 'no_text', 'failed')
              and (coalesce(f.state, 'ready') <> 'ready'
                   or (select count(*) from grid_run o where o.grid_id = g.grid_id and o.state = 'started') < %s)
-           limit 50""",
+           limit 500""",
         (RUNS_AHEAD,),
     ).fetchall()
+    fed = 0
     for g in ready:
+        if fed >= 50:
+            break
         grid = conn.execute("select * from grid where grid_id = %s for update skip locked", (g["grid_id"],)).fetchone()
-        if grid:
+        if grid and is_feature_enabled(conn, "data_rooms", grid["created_by"], space_id=grid["space_id"]):
             feed(conn, grid["grid_id"])
             _touch(conn, grid)
-    return len(ready)
+            fed += 1
+    return fed
 
 
 def readable_by_space(conn, space: dict, label_ids: list[int]) -> bool:

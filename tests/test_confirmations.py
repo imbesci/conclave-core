@@ -267,12 +267,12 @@ def test_only_for_a_person_in_a_conversation_and_only_when_switched_on(d):
         from session_svc.features import ensure_feature_catalog
 
         ensure_feature_catalog(conn)
-    d.f.sql("update feature_flag set default_enabled = false where feature_key = 'platform_tools.start_session'")
+    d.f.sql("update feature_flag set default_enabled = false where feature_key = 'platform_tools'")
     try:
         assert d.gate(task)["status"] == "blocked"
         d.start(task, status=403)
     finally:
-        d.f.sql("update feature_flag set default_enabled = true where feature_key = 'platform_tools.start_session'")
+        d.f.sql("update feature_flag set default_enabled = true where feature_key = 'platform_tools'")
     d.start(task)
     body = {"task_id": task, "tool": TOOL, "args_digest": "x", "summary": {}}
     assert d.s.post("/v1/approvals", json=body).status_code == 400, "no way around the check"

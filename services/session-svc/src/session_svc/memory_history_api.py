@@ -166,6 +166,10 @@ def build_memory_history_router(db: Database) -> APIRouter:
             creator = _principal(conn, body.created_by)
             if not creator.get("active", True):
                 raise HTTPException(403, "account is inactive")
+            from .features import is_feature_enabled
+
+            if not is_feature_enabled(conn, "memory", body.created_by, space_id=space_id):
+                raise HTTPException(403, "Memory is disabled by feature flag policy.")
             mem = conn.execute(
                 "select joined_epoch from space_member where space_id = %s and principal_id = %s",
                 (space_id, body.created_by),
@@ -335,6 +339,10 @@ def build_memory_history_router(db: Database) -> APIRouter:
                 space, min_epoch, mine = room_scope(
                     conn, space_id, viewer, not_member_status=403, not_member_detail="not a member"
                 )
+                from .features import is_feature_enabled
+
+                if not is_feature_enabled(conn, "memory", viewer, space_id=space_id):
+                    raise HTTPException(403, "Memory is disabled by feature flag policy.")
             else:
                 expire_wall_crossings(conn, space_id=space_id)
                 space = _space(conn, space_id, for_update=False)
@@ -379,6 +387,10 @@ def build_memory_history_router(db: Database) -> APIRouter:
             space, min_epoch, mine = room_scope(
                 conn, space_id, actor, not_member_status=404, not_member_detail="unknown memory"
             )
+            from .features import is_feature_enabled
+
+            if not is_feature_enabled(conn, "memory", actor, space_id=space_id):
+                raise HTTPException(403, "Memory is disabled by feature flag policy.")
             row = conn.execute(
                 "select * from memory where memory_id = %s and space_id = %s and scope = 'space' and status = 'active'",
                 (memory_id, space_id),

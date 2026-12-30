@@ -595,7 +595,7 @@ def _post(conn, ask: Ask, plan: dict) -> tuple[str, str]:
 def _draft_card(conn, ask: Ask, plan: dict) -> Proposal:
     """Nobody is asked unless a rule says so. Then others in the room hear no more than of anything else done elsewhere."""
     a = ask.args
-    if not is_feature_enabled(conn, f"automations.{a.kind}s", ask.who.principal_id, space_id=ask.space["space_id"]):
+    if not is_feature_enabled(conn, f"{a.kind}s", ask.who.principal_id, space_id=ask.space["space_id"]):
         raise HTTPException(403, f"{a.kind}s are turned off for this person")
     if not label_set_readable(ask.labels, ask.who.labels):
         raise HTTPException(403, NOT_TO_KEEP)

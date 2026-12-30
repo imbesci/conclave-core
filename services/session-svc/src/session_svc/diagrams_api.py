@@ -239,6 +239,10 @@ def _require_viewer_diagram_meta(conn, diagram_id: str, viewer: str):
         raise
     if not _can_viewer_read_row(space, min_ep, mine, art):
         raise HTTPException(404, "diagram not found")
+    from .features import is_feature_enabled
+
+    if not is_feature_enabled(conn, "diagrams", viewer, space_id=space["space_id"]):
+        raise HTTPException(403, "Collaborative diagrams are disabled by feature flag policy.")
     return space, {"joined_epoch": min_ep}, art, mine
 
 
@@ -255,6 +259,10 @@ def _require_viewer_diagram(conn, diagram_id: str, viewer: str):
         if exc.status_code == 404:
             raise HTTPException(404, "diagram not found") from exc
         raise
+    from .features import is_feature_enabled
+
+    if not is_feature_enabled(conn, "diagrams", viewer, space_id=space["space_id"]):
+        raise HTTPException(403, "Collaborative diagrams are disabled by feature flag policy.")
     return space, {"joined_epoch": min_ep}, dict(art), mine
 
 

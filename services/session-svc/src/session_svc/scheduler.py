@@ -485,7 +485,7 @@ def build_scheduler_router(db: Database, create_task_fn, post_task_message_fn) -
         with db.tx() as conn:
             from .features import is_firm_feature_enabled
 
-            if not is_firm_feature_enabled(conn, "automations.playbooks"):
+            if not is_firm_feature_enabled(conn, "playbooks"):
                 return {"skipped": True, "reason": "Scheduled playbooks feature is disabled"}
             if body.idempotency_key:
                 lock_key = int.from_bytes(
@@ -582,12 +582,20 @@ def build_scheduler_router(db: Database, create_task_fn, post_task_message_fn) -
                     conn, target_space_id, space.get("division_id"), space.get("barriers")
                 )
                 triggered_by = requester
+                from .features import is_feature_enabled
+
+                if not is_feature_enabled(conn, "playbooks", requester, space_id=target_space_id):
+                    return {"skipped": True, "reason": "Scheduled playbooks feature is disabled for this space"}
             else:
                 if not body.triggered_by:
                     raise HTTPException(400, "triggered_by is required for manual playbook runs")
                 person = _require_active(conn, body.triggered_by)
                 if person.get("is_service"):
                     raise HTTPException(403, "service principals cannot trigger manual playbook runs")
+                from .features import is_feature_enabled
+
+                if not is_feature_enabled(conn, "playbooks", body.triggered_by, space_id=target_space_id):
+                    raise HTTPException(403, "Scheduled playbooks are disabled by feature flag policy.")
                 if not can_view_playbook(conn, pb, body.triggered_by):
                     raise HTTPException(404, "unknown playbook")
                 if pb.get("division_id") and (
@@ -669,6 +677,10 @@ def build_scheduler_router(db: Database, create_task_fn, post_task_message_fn) -
             pb = conn.execute("select * from playbook where playbook_id = %s", (playbook_id,)).fetchone()
             if not pb or not can_view_playbook(conn, pb, viewer):
                 raise HTTPException(404, "unknown playbook")
+            from .features import is_feature_enabled
+
+            if pb.get("space_id") and not is_feature_enabled(conn, "playbooks", viewer, space_id=pb["space_id"]):
+                raise HTTPException(403, "Scheduled playbooks are disabled by feature flag policy.")
             rows = conn.execute(
                 """
                 select r.*,
@@ -690,7 +702,12 @@ def build_scheduler_router(db: Database, create_task_fn, post_task_message_fn) -
                 (viewer, pb["division_id"] or "", pb["slug"], max(1, min(limit, 100))),
             ).fetchall()
             mine = viewer_permitted(conn, viewer)
-            return [_strip_run_join_fields(r) for r in rows if _run_visible_to_viewer(conn, r, viewer, mine)]
+            return [
+                _strip_run_join_fields(r)
+                for r in rows
+                if _run_visible_to_viewer(conn, r, viewer, mine)
+                and is_feature_enabled(conn, "playbooks", viewer, space_id=r["space_id"])
+            ]
 
     @router.get("/v1/playbook-runs/{run_id}")
     def get_playbook_run(run_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict:

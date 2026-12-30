@@ -261,7 +261,7 @@ def test_only_for_somebody_in_a_conversation_and_only_while_it_is_on(m):
     task = m.run()
     child = ok(m.s.post("/v1/tasks", json={"space_id": m.mine, "requested_by": m.id("ivy"), "agent_role": m.maker, "parent_task_id": task}))
     m.save(child["task_id"], SKILL, status=403)
-    for feature, args in (("platform_tools.save_draft", SKILL), ("automations.skills", SKILL), ("automations.workflows", FLOW)):
+    for feature, args in (("platform_tools", SKILL), ("skills", SKILL), ("workflows", FLOW)):
         with m.off(feature, m.mine):
             m.save(task, args, feature, status=403)
     m.done(child["task_id"], task)

@@ -496,7 +496,33 @@ def _check_bridge_egress(
     pc = latest_platform_config(conn)
     if pc.get("actions_frozen") or "channel_bridge" in (pc.get("disabled_servers") or []):
         return "channel bridge delivery paused by platform kill-switch"
+    from .features import is_feature_enabled, is_firm_feature_enabled
+
+    if not is_firm_feature_enabled(conn, "microsoft_teams"):
+        return "Microsoft Teams integration is disabled by feature flag policy"
+    # Enforce explicit room/division deny rules even when no external users are mapped yet (H3).
+    room_denied = conn.execute(
+        """
+        select 1 from feature_flag_rule
+        where feature_key = 'microsoft_teams'
+          and effect = 'deny'
+          and (expires_at is null or expires_at > now())
+          and (
+            (scope_kind = 'space' and scope_id = %s)
+            or (scope_kind = 'division' and %s::text is not null and scope_id = %s)
+          )
+        limit 1
+        """,
+        (space["space_id"], space.get("division_id"), space.get("division_id")),
+    ).fetchone()
+    if room_denied:
+        return "Microsoft Teams integration is disabled for this room by feature flag policy"
     mapped = _mapped_principals_for_binding(conn, binding)
+    if mapped and any(not is_feature_enabled(conn, "microsoft_teams", pid, space_id=space["space_id"]) for pid in mapped):
+        return "Microsoft Teams integration is disabled by feature flag policy"
+    if not mapped and binding.get("created_by"):
+        if not is_feature_enabled(conn, "microsoft_teams", binding["created_by"], space_id=space["space_id"]):
+            return "Microsoft Teams integration is disabled by feature flag policy"
     # H6 & Pass2-H7: Private rooms MUST have at least one mapped user, AND creator + mapped users must still be
     # active room members; for division rooms, any non-compliance mapped user must also remain an active member!
     if space["kind"] == "private" and not mapped:
@@ -635,7 +661,7 @@ def publish_approval_to_bridges(
     """Emit an interactive Adaptive Card for an approval to every enabled bridge on `space`."""
     from .features import is_firm_feature_enabled
 
-    if approval["tool"] in FOR_THE_PERSON or not is_firm_feature_enabled(conn, "chat_bridges"):
+    if approval["tool"] in FOR_THE_PERSON or not is_firm_feature_enabled(conn, "microsoft_teams"):
         return []  # this is between the person and the agent
     bindings = conn.execute(
         """select * from channel_binding
@@ -1001,6 +1027,10 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
             space = conn.execute("select * from space where space_id = %s", (row["space_id"],)).fetchone()
             if not space or not _can_manage_space_bridge(conn, space, body.actor):
                 raise HTTPException(403, "not authorized to rotate this channel binding secret")
+            from .features import is_feature_enabled
+
+            if not is_feature_enabled(conn, "microsoft_teams", body.actor, space_id=row["space_id"]):
+                raise HTTPException(403, "Microsoft Teams integration is disabled by feature flag policy.")
             if space["kind"] == "private" and body.actor != (row["secret_issued_to"] or row["created_by"]):
                 raise HTTPException(403, "in a private room only the person who holds this secret can replace it")
             new_secret = secrets.token_hex(32)
@@ -1221,6 +1251,11 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
             if not first_time(conn, f"bridge:{binding['binding_id']}", sig_hash, keep_seconds=600):
                 raise HTTPException(401, "replayed bridge webhook callback")
 
+            from .features import is_firm_feature_enabled
+
+            if not is_firm_feature_enabled(conn, "microsoft_teams"):
+                raise HTTPException(403, "Microsoft Teams integration is disabled by feature flag policy.")
+
             # L3: Parse all action fields strictly from the HMAC-verified `raw_body`, never unsigned outer fields!
             try:
                 signed = json.loads(body.raw_body)
@@ -1256,6 +1291,10 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                 raise HTTPException(403, "service principals cannot act via channel bridges")
 
             space_id = binding["space_id"]
+            from .features import is_feature_enabled
+
+            if not is_feature_enabled(conn, "microsoft_teams", principal_id, space_id=space_id):
+                raise HTTPException(403, "Microsoft Teams integration is disabled by feature flag policy.")
             expire_wall_crossings(conn, space_id=space_id, principal_id=principal_id)
             space = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
             if not space:
@@ -1424,7 +1463,7 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
             from .epochs import epoch_info
             from .features import is_firm_feature_enabled
 
-            if not is_firm_feature_enabled(conn, "chat_bridges"):
+            if not is_firm_feature_enabled(conn, "microsoft_teams"):
                 raise HTTPException(403, "Teams channel bridges are disabled by feature flag policy")
             ep = epoch_info(conn, space_id, int(space["current_epoch"]))
             permitted = list(ep["permitted_label_ids"]) if ep else []

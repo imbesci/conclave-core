@@ -757,6 +757,10 @@ def build_workflows_router(db: Database) -> APIRouter:
             ).fetchone()
             if not wf:
                 raise HTTPException(404, "unknown workflow")
+            from .features import is_feature_enabled
+
+            if not is_feature_enabled(conn, "workflows", body.actor, space_id=wf.get("space_id")):
+                raise HTTPException(403, "Autonomous workflows are disabled by feature flag policy.")
             if not _can_manage_workflow(conn, wf, body.actor):
                 raise HTTPException(403, "not authorized to modify this workflow")
             if body.model_id is not None and body.model_id.strip() != wf["model_id"]:
@@ -859,6 +863,10 @@ def build_workflows_router(db: Database) -> APIRouter:
             ).fetchone()
             if not wf:
                 raise HTTPException(404, "unknown workflow")
+            from .features import is_feature_enabled
+
+            if not is_feature_enabled(conn, "workflows", actor, space_id=wf.get("space_id")):
+                raise HTTPException(403, "Autonomous workflows are disabled by feature flag policy.")
             if not _can_manage_workflow(conn, wf, actor):
                 raise HTTPException(403, "not authorized to delete this workflow")
             # Cancel all queued/running launches and tasks BEFORE deleting the workflow row (M5).
@@ -874,6 +882,10 @@ def build_workflows_router(db: Database) -> APIRouter:
             tpl = conn.execute("select * from workflow_agent where workflow_id = %s", (workflow_id,)).fetchone()
             if not tpl or tpl["scope"] != "template" or not _can_view_workflow(conn, tpl, body.actor):
                 raise HTTPException(404, "unknown workflow template")
+            from .features import is_feature_enabled
+
+            if not is_feature_enabled(conn, "workflows", body.actor, space_id=body.space_id):
+                raise HTTPException(403, "Autonomous workflows are disabled by feature flag policy.")
             tpl_trigs = conn.execute(
                 "select * from workflow_trigger where workflow_id = %s order by created_at", (workflow_id,)
             ).fetchall()
@@ -974,6 +986,10 @@ def build_workflows_router(db: Database) -> APIRouter:
             wf = conn.execute("select * from workflow_agent where workflow_id = %s", (workflow_id,)).fetchone()
             if not wf or not _can_view_workflow(conn, wf, body.actor):
                 raise HTTPException(404, "unknown workflow")
+            from .features import is_feature_enabled
+
+            if not is_feature_enabled(conn, "workflows", body.actor, space_id=wf.get("space_id")):
+                raise HTTPException(403, "Autonomous workflows are disabled by feature flag policy.")
             is_manager = _can_manage_workflow(conn, wf, body.actor)
             # H2: Only the owner may manually trigger owner-run workflows (never let Member B run as Member A!).
             if wf["run_as"] == "owner":
@@ -1023,6 +1039,10 @@ def build_workflows_router(db: Database) -> APIRouter:
             wf = conn.execute("select * from workflow_agent where workflow_id = %s", (workflow_id,)).fetchone()
             if not wf or not _can_view_workflow(conn, wf, viewer):
                 raise HTTPException(404, "unknown workflow")
+            from .features import is_feature_enabled
+
+            if not is_feature_enabled(conn, "workflows", viewer, space_id=wf.get("space_id")):
+                raise HTTPException(403, "Autonomous workflows are disabled by feature flag policy.")
             is_mem, sp_kind, min_ep = _viewer_space_floor(conn, wf.get("space_id"), viewer)
             mine = set(viewer_permitted(conn, viewer))
             rows = conn.execute(
@@ -1044,6 +1064,10 @@ def build_workflows_router(db: Database) -> APIRouter:
             wf = conn.execute("select * from workflow_agent where workflow_id = %s", (workflow_id,)).fetchone()
             if not wf or not _can_view_workflow(conn, wf, viewer):
                 raise HTTPException(404, "unknown workflow")
+            from .features import is_feature_enabled
+
+            if not is_feature_enabled(conn, "workflows", viewer, space_id=wf.get("space_id")):
+                raise HTTPException(403, "Autonomous workflows are disabled by feature flag policy.")
             is_mem, sp_kind, min_ep = _viewer_space_floor(conn, wf.get("space_id"), viewer)
             # Non-member admins cannot inspect room-scoped workflow state (H4).
             if not is_mem:

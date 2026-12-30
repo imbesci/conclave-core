@@ -512,6 +512,7 @@ class HumanArtifactVersionIn(BaseModel):
     note: str = Field(default="", max_length=500)
     post_message: bool = True
     only_if_latest: bool = False  # refuse with ``newer_version`` when somebody saved one after this
+    source: Literal["editor", "tracked_changes"] = "editor"
 
 
 class ArtifactReviseCheckIn(BaseModel):
@@ -1201,6 +1202,16 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
         _reject_nul(body.uploaded_by, body.uri, body.name, body.kind, body.note, body.meta, body.chunks)
         with db.tx() as conn:
             space, mem, parent, mine = viewer_artifact(conn, space_id, artifact_id, body.uploaded_by)
+            from .features import is_feature_enabled
+
+            req_flag = "document_review" if body.source == "tracked_changes" else "in_browser_editing"
+            if not is_feature_enabled(conn, req_flag, body.uploaded_by, space_id=space_id):
+                raise HTTPException(
+                    403,
+                    "Document co-review is disabled by feature flag policy."
+                    if req_flag == "document_review"
+                    else "In-browser document editing is disabled by feature flag policy.",
+                )
             if parent["kind"] in ("diagram", "scenario"):
                 raise HTTPException(
                     400, f"cannot upload a file version onto a {parent['kind']} series; use the {parent['kind']} editor"

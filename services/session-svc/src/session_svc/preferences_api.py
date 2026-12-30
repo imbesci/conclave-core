@@ -140,15 +140,20 @@ def build_preferences_router(db: Database) -> APIRouter:
             )
             # Only a new choice is checked: a model turned off since must not stop anyone saving the rest. With no provider
             # chosen, the agents service's own settings may add a default that core can't see, and it checks every run.
-            if default_model != base["default_model"]:
-                pc = latest_platform_config(conn)
-                if pc.get("model_provider"):
-                    require_enabled_model(pc, default_model)
             default_thinking = (
                 body.default_thinking
                 if body.default_thinking is not None
                 else base["default_thinking"]
             )
+            if default_model != base["default_model"] or default_thinking != base["default_thinking"]:
+                from .features import is_feature_enabled
+
+                if not is_feature_enabled(conn, "model_picker", principal_id):
+                    raise HTTPException(403, "Model & reasoning-effort picker is disabled by feature flag policy.")
+            if default_model != base["default_model"]:
+                pc = latest_platform_config(conn)
+                if pc.get("model_provider"):
+                    require_enabled_model(pc, default_model)
             extras = (
                 _merge_extras(base["extras"], body.extras)
                 if body.extras is not None

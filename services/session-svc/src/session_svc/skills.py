@@ -539,6 +539,10 @@ def build_skills_router(db, _space_fn) -> APIRouter:
                 raise HTTPException(404, "unknown skill")
             if not _can_manage_skill(conn, sk, body.actor, viewer_divs=vdivs):
                 raise HTTPException(403, "not authorized to modify this skill")
+            from .features import is_feature_enabled
+
+            if not is_feature_enabled(conn, "skills", body.actor):
+                raise HTTPException(403, "Slash-command skills are disabled by feature flag policy.")
             if body.name is not None:
                 name = _clean_single_line(body.name, 120)
                 if not name:
@@ -608,6 +612,10 @@ def build_skills_router(db, _space_fn) -> APIRouter:
                 raise HTTPException(404, "unknown skill")
             if not _can_manage_skill(conn, sk, actor, viewer_divs=vdivs):
                 raise HTTPException(403, "not authorized to delete this skill")
+            from .features import is_feature_enabled
+
+            if not is_feature_enabled(conn, "skills", actor):
+                raise HTTPException(403, "Slash-command skills are disabled by feature flag policy.")
             conn.execute("select set_config('conclave.actor', %s, true)", (actor,))
             conn.execute("delete from skill where skill_id = %s", (skill_id,))
             return {"deleted": True, "skill_id": skill_id}
@@ -616,6 +624,10 @@ def build_skills_router(db, _space_fn) -> APIRouter:
     def render_skill(skill_id: str, body: SkillRenderIn, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             person = _require_active(conn, body.viewer)
+            from .features import is_feature_enabled
+
+            if not is_feature_enabled(conn, "skills", body.viewer, space_id=body.space_id):
+                raise HTTPException(403, "Slash-command skills are disabled by feature flag policy.")
             vdivs = _viewer_divisions(conn, body.viewer, person)
             sk = conn.execute("select * from skill where skill_id = %s", (skill_id,)).fetchone()
             if not sk or not sk.get("enabled") or not _can_read_skill(conn, sk, body.viewer, vdivs):

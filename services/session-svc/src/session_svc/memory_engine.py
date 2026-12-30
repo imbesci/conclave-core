@@ -1633,7 +1633,7 @@ def create_or_reinforce_autonomous_memory(
     requester = task["requested_by"]
     if str(requester).startswith("svc:"):
         raise HTTPException(403, "service tasks cannot create personal or session memories")
-    if not is_feature_enabled(conn, "autonomous_memory", requester, space_id=space["space_id"]):
+    if not is_feature_enabled(conn, "memory", requester, space_id=space["space_id"]):
         raise HTTPException(403, "Autonomous memory is disabled by feature flag policy.")
     if scope not in ("session", "personal"):
         raise HTTPException(400, "agents may only save 'session' or 'personal' memories")
@@ -2350,7 +2350,7 @@ def create_agent_removal_request(
       flagged with `untrusted_source` if the run read untrusted external data); the memory stays active until approved.
     """
     requester = task["requested_by"]
-    if not is_feature_enabled(conn, "autonomous_memory", requester, space_id=space["space_id"]):
+    if not is_feature_enabled(conn, "memory", requester, space_id=space["space_id"]):
         raise HTTPException(403, "Autonomous memory is disabled by feature flag policy.")
     mem = conn.execute("select * from memory where memory_id = %s", (memory_id,)).fetchone()
     if not mem or mem["status"] in ("removed", "expired", "superseded"):

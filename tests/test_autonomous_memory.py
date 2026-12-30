@@ -645,21 +645,22 @@ def test_phase2_autonomy_minja_defense_salience_supersede_undo_removal_and_kills
     assert dec["snapshot_body"] == "", "applied personal removal request must redact snapshot_body (M13)"
     assert ok(s.get(f"/v1/memories/{cand_id}", params={"viewer": "alice_m"}))["status"] == "removed"
 
-    # 7. Independent `autonomous_memory` feature flag kill switch blocks autonomous tools while leaving manual pins active
+    # 7. Whole-feature `memory` kill switch blocks autonomous tools, context injection, and human memory hub
     with psycopg.connect(db_url, autocommit=True) as conn:
-        conn.execute("update feature_flag set kill_switched = true where feature_key = 'autonomous_memory'")
+        conn.execute("update feature_flag set kill_switched = true where feature_key = 'memory'")
     try:
         blocked = s.post(
             f"/v1/tasks/{t_p1}/memories/remember",
             json={"call_id": "call_killed", "scope": "session", "kind": "fact", "title": "X", "body": "Blocked"},
         )
         assert blocked.status_code == 403
+        assert s.get("/v1/memories", params={"viewer": "alice_m"}).status_code == 403
         ctx_killed = ok(s.post(f"/v1/tasks/{t_p1}/memories/context", json={"prompt": "test"}))
         assert ctx_killed["autonomous_memory_enabled"] is False
-        assert ctx_killed["recalled"] == [] and ctx_killed["active_directives"] == []
+        assert ctx_killed["recalled"] == [] and ctx_killed["active_directives"] == [] and ctx_killed["pinned_room_notes"] == []
     finally:
         with psycopg.connect(db_url, autocommit=True) as conn:
-            conn.execute("update feature_flag set kill_switched = false where feature_key = 'autonomous_memory'")
+            conn.execute("update feature_flag set kill_switched = false where feature_key = 'memory'")
 
 
 def test_phase3_hybrid_fts_trgm_vector_recall_and_zero_turn0_taint_escalation(mem_world, db_url):

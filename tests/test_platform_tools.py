@@ -263,8 +263,6 @@ def test_each_can_be_turned_off_and_so_can_what_it_finds(d):
         ensure_feature_catalog(conn)
     for key, blocked, allowed in (
         ("platform_tools", ["find-work", "needs-me"], []),
-        ("platform_tools.find_work", ["find-work"], ["needs-me"]),
-        ("platform_tools.needs_me", ["needs-me"], ["find-work"]),
     ):
         turn(key, False)
         try:

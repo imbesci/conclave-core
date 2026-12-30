@@ -289,6 +289,10 @@ def _require_viewer_scenario(conn, scenario_id: str, viewer: str) -> tuple[dict,
         raise HTTPException(404, "calculator not found") if exc.status_code == 404 else exc from None
     if art["kind"] != SCENARIO_KIND:
         raise HTTPException(404, "calculator not found")
+    from .features import is_feature_enabled
+
+    if not is_feature_enabled(conn, "calculators", viewer, space_id=space["space_id"]):
+        raise HTTPException(403, "Calculators are disabled by feature flag policy.")
     return dict(space), {"joined_epoch": min_epoch}, dict(art), mine
 
 

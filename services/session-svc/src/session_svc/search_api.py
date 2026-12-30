@@ -246,8 +246,22 @@ def run_search(conn, who: Viewer, body: SearchIn) -> Results:
     groups: list[tuple[Source, Found]] = []
     incomplete = False
     wanted = [] if filters.nothing or not (query or ask.filtered or filters.kinds) else SOURCES.values()
+    from .features import evaluate_features
+
+    _SOURCE_FEATURES = {
+        "grid": "data_rooms",
+        "scenario": "calculators",
+        "diagram": "diagrams",
+        "monitor": "monitors",
+        "skill": "skills",
+        "note": "memory",
+    }
+    eff_features = evaluate_features(conn, who.principal_id, space_id=body.space_id) if wanted else {}
     for source in wanted:
         if (filters.kinds and source.kind not in filters.kinds) or (ask.filtered and not source.by_room):
+            continue
+        req_flag = _SOURCE_FEATURES.get(source.kind)
+        if req_flag and not eff_features.get(req_flag, True):
             continue
         try:
             with conn.transaction():

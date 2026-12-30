@@ -542,7 +542,14 @@ def build_reviews_router(db: Database) -> APIRouter:
             space, _mem, art, mine = viewer_artifact(conn, space_id, artifact_id, body.actor)
             if space.get("archived_at") is not None:
                 raise HTTPException(409, "this session is archived; unarchive it to apply comments")
-            require_enabled_model(latest_platform_config(conn), body.model_id)
+            from .features import is_feature_enabled
+
+            if not is_feature_enabled(conn, "document_review", body.actor, space_id=space_id):
+                raise HTTPException(403, "Document review is disabled by feature flag policy.")
+            can_pick_model = is_feature_enabled(conn, "model_picker", body.actor, space_id=space_id)
+            effective_model_id = (body.model_id or "").strip() or None if can_pick_model else None
+            effective_thinking = body.thinking_level if can_pick_model else None
+            require_enabled_model(latest_platform_config(conn), effective_model_id)
             mode = _mode(art)
             if mode not in TEXT_MODES | OFFICE_MODES:
                 raise HTTPException(400, "comments can't be applied to this type of document")
@@ -649,8 +656,8 @@ def build_reviews_router(db: Database) -> APIRouter:
                 group_limit=3,
                 allowed_tools=READ_TOOLS,
                 source_artifact_ids=[artifact_id, *([body.comments_on] if other else [])],
-                model_id=(body.model_id or "").strip() or None,
-                thinking_level=body.thinking_level,
+                model_id=effective_model_id,
+                thinking_level=effective_thinking,
             )
             _signal(conn, review)
             return _shown(conn, review)
@@ -923,6 +930,10 @@ def build_reviews_router(db: Database) -> APIRouter:
         """
         with db.tx() as conn:
             space, mem, art, mine = viewer_artifact(conn, space_id, artifact_id, body.actor)
+            from .features import is_feature_enabled
+
+            if not is_feature_enabled(conn, "in_browser_editing", body.actor, space_id=space_id):
+                raise HTTPException(403, "In-browser document editing is disabled by feature flag policy.")
             if space.get("archived_at") is not None:
                 raise HTTPException(409, "this session is archived; unarchive it to edit")
             mode = _mode(art)

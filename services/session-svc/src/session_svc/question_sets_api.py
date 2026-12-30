@@ -138,6 +138,10 @@ def build_question_sets_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             if not _principal(conn, body.actor).get("active", True):
                 raise HTTPException(403, "account is inactive")
+            from .features import is_feature_enabled
+
+            if not is_feature_enabled(conn, "data_rooms", body.actor, space_id=body.space_id):
+                raise HTTPException(403, "Data rooms are disabled by feature flag policy.")
             epoch, labels = _where_kept(conn, body)
             n = conn.execute("select count(*)::int as n from question_set where owner_id = %s", (body.actor,)).fetchone()["n"]
             if n >= MAX_SETS_PER_PERSON:
@@ -154,12 +158,15 @@ def build_question_sets_router(db: Database) -> APIRouter:
             return _shown(row, body.actor)
 
     def _own(conn, set_id: str, actor: str) -> dict:
+        from .features import is_feature_enabled
         from .viewer_access import require_active_principal
 
         require_active_principal(conn, actor)
         row = conn.execute("select * from question_set where set_id = %s for update", (set_id,)).fetchone()
         if not row or row["owner_id"] != actor:
             raise HTTPException(404, "That question set isn't yours to change. Save a copy instead.")
+        if not is_feature_enabled(conn, "data_rooms", actor, space_id=row.get("space_id")):
+            raise HTTPException(403, "Data rooms are disabled by feature flag policy.")
         return row
 
     @router.put("/v1/question-sets/{set_id}")

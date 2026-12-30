@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from .config_common import connector_permits_space, latest_platform_config
+from .config_common import _BUILTIN_MCP_SERVERS, connector_permits_space, latest_platform_config
 from .epochs import epoch_info
 from .permissions import require_permission
 from .viewer_access import require_active_principal
@@ -359,6 +359,11 @@ def build_secrets_router(db: Database) -> APIRouter:
         hint = _mask_secret_hint(cleaned)
         with db.tx() as conn:
             require_permission(conn, body.actor, "connectors.manage")
+            if server_id not in _BUILTIN_MCP_SERVERS:
+                from .features import is_feature_enabled
+
+                if not is_feature_enabled(conn, "custom_connectors", body.actor):
+                    raise HTTPException(403, "Custom MCP connectors are disabled by feature flag policy.")
             if not conn.execute("select 1 from connector_config where server_id = %s", (server_id,)).fetchone():
                 raise HTTPException(404, f"unknown connector {server_id!r}")
             row = store_secret(
@@ -423,6 +428,11 @@ def build_secrets_router(db: Database) -> APIRouter:
             pc = latest_platform_config(conn)
             if server_id in (pc.get("disabled_servers") or []):
                 return {"configured": False, "token": "", "blocked_reason": "server_disabled"}
+            if server_id not in _BUILTIN_MCP_SERVERS:
+                from .features import is_feature_enabled
+
+                if not is_feature_enabled(conn, "custom_connectors", task["requested_by"], space_id=space["space_id"]):
+                    return {"configured": False, "token": "", "blocked_reason": "feature_disabled"}
             cc = conn.execute("select * from connector_config where server_id = %s", (server_id,)).fetchone()
             if not cc or not cc.get("enabled"):
                 return {"configured": False, "token": "", "blocked_reason": "connector_unavailable"}
@@ -519,6 +529,11 @@ def build_secrets_router(db: Database) -> APIRouter:
             raise HTTPException(400, "token must be at least 4 printable characters without line breaks")
         with db.tx() as conn:
             require_active_principal(conn, body.actor)
+            if server_id not in _BUILTIN_MCP_SERVERS:
+                from .features import is_feature_enabled
+
+                if not is_feature_enabled(conn, "custom_connectors", body.actor):
+                    raise HTTPException(403, "Custom MCP connectors are disabled by feature flag policy.")
             cc = conn.execute(
                 "select server_id, auth_type, enabled from connector_config where server_id = %s",
                 (server_id,),
@@ -612,6 +627,11 @@ def build_secrets_router(db: Database) -> APIRouter:
             pc = latest_platform_config(conn)
             if server_id in (pc.get("disabled_servers") or []):
                 return {"configured": False, "token": "", "blocked_reason": "server_disabled"}
+            if server_id not in _BUILTIN_MCP_SERVERS:
+                from .features import is_feature_enabled
+
+                if not is_feature_enabled(conn, "custom_connectors", task["requested_by"], space_id=space["space_id"]):
+                    return {"configured": False, "token": "", "blocked_reason": "feature_disabled"}
             cc = conn.execute(
                 "select * from connector_config where server_id = %s", (server_id,)
             ).fetchone()

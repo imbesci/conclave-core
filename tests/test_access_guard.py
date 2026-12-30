@@ -76,6 +76,7 @@ ROLE_CHECK_ALLOWLIST: dict[tuple[str, str], str] = {
     ("POST", "/v1/wall-crossings/{crossing_id}/revoke"): "compliance wall-crossing revocation",
     ("GET", "/v1/releases"): "compliance controlled-release queue",
     ("POST", "/v1/releases/{release_id}/decide"): "compliance controlled-release decision",
+    ("GET", "/v1/features/effective"): "effective feature flags return booleans only (checks approvals.compliance for redacted_releases pilot)",
     ("GET", "/v1/barriers/conflicts"): "compliance/platform barrier conflict list",
     ("POST", "/v1/barriers/conflicts"): "compliance barrier conflict upsert",
     ("DELETE", "/v1/barriers/conflicts"): "compliance barrier conflict delete",

@@ -568,28 +568,35 @@ def build_approvals_router(db: Database) -> APIRouter:
                 }
                 for r in mention_rows
             ]
+            from .features import evaluate_features
+
+            eff_features = evaluate_features(conn, principal_id)
             # Material-change escalations from scheduled & manual desk playbooks (strictly filtered by membership, epoch & labels).
-            alert_rows = conn.execute(
-                """
-                select r.run_id, r.previous_run_id, r.playbook_id, r.playbook_slug, p.name as playbook_name,
-                       r.space_id, s.name as space_name, r.task_id, r.trigger_kind,
-                       r.delivered_message_id, r.diff_summary, r.completed_at,
-                       m.label_ids as label_ids, m.body->>'text' as text
-                from playbook_run r
-                join playbook p on p.playbook_id = r.playbook_id
-                join space s on s.space_id = r.space_id
-                join space_member sm on sm.space_id = r.space_id and sm.principal_id = %s
-                join message m on m.message_id = r.delivered_message_id
-                where r.status = 'done'
-                  and r.material_change = true
-                  and r.completed_at >= now() - interval '72 hours'
-                  and (s.kind <> 'private' or m.epoch >= sm.joined_epoch)
-                  and m.label_ids <@ %s::int[]
-                order by r.completed_at desc
-                limit 10
-                """,
-                (principal_id, readable_lids),
-            ).fetchall()
+            alert_rows = (
+                conn.execute(
+                    """
+                    select r.run_id, r.previous_run_id, r.playbook_id, r.playbook_slug, p.name as playbook_name,
+                           r.space_id, s.name as space_name, r.task_id, r.trigger_kind,
+                           r.delivered_message_id, r.diff_summary, r.completed_at,
+                           m.label_ids as label_ids, m.body->>'text' as text
+                    from playbook_run r
+                    join playbook p on p.playbook_id = r.playbook_id
+                    join space s on s.space_id = r.space_id
+                    join space_member sm on sm.space_id = r.space_id and sm.principal_id = %s
+                    join message m on m.message_id = r.delivered_message_id
+                    where r.status = 'done'
+                      and r.material_change = true
+                      and r.completed_at >= now() - interval '72 hours'
+                      and (s.kind <> 'private' or m.epoch >= sm.joined_epoch)
+                      and m.label_ids <@ %s::int[]
+                    order by r.completed_at desc
+                    limit 10
+                    """,
+                    (principal_id, readable_lids),
+                ).fetchall()
+                if eff_features.get("playbooks", True)
+                else []
+            )
             alerts = [
                 {
                     "run_id": r["run_id"],
@@ -636,10 +643,9 @@ def build_approvals_router(db: Database) -> APIRouter:
             # Pending calculator promotion requests this person can decide right now (metadata only — never fetch snapshots).
             from .calculator_library import can_decide_promotion_stage
             from .calculator_library_api import _scope_label
-            from .features import is_feature_enabled
 
             calculator_promotions = []
-            if is_feature_enabled(conn, "calculators", principal_id):
+            if eff_features.get("calculators", True):
                 pending_cpr_rows = conn.execute(
                     """
                     select r.request_id, r.request_kind, r.source_calc_id, r.source_version,
@@ -678,82 +684,85 @@ def build_approvals_router(db: Database) -> APIRouter:
                 share_barriers_compatible,
             )
 
-            mem_managed_scopes = permission_scopes(conn, principal_id, "memory.manage")
-            has_global_mem_manage = "*" in mem_managed_scopes
             memory_change_requests = []
-            # M9: Push candidate narrowing into SQL so >100 global pending requests cannot starve a user's Inbox.
-            pending_mcr_rows = conn.execute(
-                """
-                select r.*, coalesce(p.display_name, r.requested_by) as requested_by_name,
-                       d.display_name as target_division_name, s.name as target_space_name
-                from memory_change_request r
-                left join principal p on p.principal_id = r.requested_by
-                left join division d on d.division_id = r.target_division_id
-                left join space s on s.space_id = r.target_space_id
-                where r.status = 'pending'
-                  and (
-                    (r.request_kind = 'remove_active' and r.requested_by = %s)
-                    or (r.target_space_id is not null and exists (
-                          select 1 from space_member sm
-                          where sm.space_id = r.target_space_id and sm.principal_id = %s
-                       ))
-                    or (r.target_division_id is not null and (%s or r.target_division_id = any(%s)))
-                  )
-                order by r.created_at desc
-                limit 100
-                """,
-                (principal_id, principal_id, has_global_mem_manage, sorted(mem_managed_scopes)),
-            ).fetchall()
-            for mr in pending_mcr_rows:
-                mrd = dict(mr)
-                if can_decide_memory_change_stage(conn, mrd, principal_id)[0]:
-                    memory_change_requests.append({**mrd, "can_decide": True})
-
-            mine_for_shares = set(viewer_permitted(conn, principal_id))
-            memory_shares_pending = [
-                {k: v for k, v in dict(r).items() if k != "label_ids"}
-                for r in conn.execute(
+            memory_shares_pending = []
+            memory_graduation_ready = []
+            if eff_features.get("memory", True):
+                mem_managed_scopes = permission_scopes(conn, principal_id, "memory.manage")
+                has_global_mem_manage = "*" in mem_managed_scopes
+                # M9: Push candidate narrowing into SQL so >100 global pending requests cannot starve a user's Inbox.
+                pending_mcr_rows = conn.execute(
                     """
-                    select sh.*, m.title, m.body, m.kind, m.authority, m.version, m.body_sha256, m.label_ids,
-                           coalesce(p.display_name, sh.owner_id) as owner_name,
-                           (sh.status = 'accepted' and sh.accepted_version is not null and m.version > sh.accepted_version) as needs_reacceptance
-                    from memory_share sh
-                    join memory m on m.memory_id = sh.memory_id
-                    join principal p on p.principal_id = sh.owner_id
-                    where sh.recipient_id = %s
-                      and p.active
-                      and not p.is_service
-                      and m.status = 'active'
+                    select r.*, coalesce(p.display_name, r.requested_by) as requested_by_name,
+                           d.display_name as target_division_name, s.name as target_space_name
+                    from memory_change_request r
+                    left join principal p on p.principal_id = r.requested_by
+                    left join division d on d.division_id = r.target_division_id
+                    left join space s on s.space_id = r.target_space_id
+                    where r.status = 'pending'
                       and (
-                        sh.status = 'offered'
-                        or (sh.status = 'accepted' and sh.accepted_version is not null and m.version > sh.accepted_version)
+                        (r.request_kind = 'remove_active' and r.requested_by = %s)
+                        or (r.target_space_id is not null and exists (
+                              select 1 from space_member sm
+                              where sm.space_id = r.target_space_id and sm.principal_id = %s
+                           ))
+                        or (r.target_division_id is not null and (%s or r.target_division_id = any(%s)))
                       )
-                    order by sh.updated_at desc
-                    limit 20
+                    order by r.created_at desc
+                    limit 100
                     """,
-                    (principal_id,),
+                    (principal_id, principal_id, has_global_mem_manage, sorted(mem_managed_scopes)),
                 ).fetchall()
-                if label_set_readable(r["label_ids"] or [], mine_for_shares)
-                and share_barriers_compatible(conn, r["owner_id"], principal_id)
-            ]
+                for mr in pending_mcr_rows:
+                    mrd = dict(mr)
+                    if can_decide_memory_change_stage(conn, mrd, principal_id)[0]:
+                        memory_change_requests.append({**mrd, "can_decide": True})
 
-            memory_graduation_ready = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    select m.memory_id, m.title, m.body, m.kind, m.subject_key, m.untrusted, m.updated_at,
-                           count(distinct e.space_id)::int as distinct_sessions
-                    from memory m
-                    join memory_evidence e on e.memory_id = m.memory_id and e.space_id is not null
-                    where m.scope = 'personal' and m.owner_id = %s and m.status = 'candidate'
-                    group by m.memory_id
-                    having count(distinct e.space_id) >= %s
-                    order by m.updated_at desc
-                    limit 15
-                    """,
-                    (principal_id, REPETITION_GRADUATION_SESSIONS),
-                ).fetchall()
-            ]
+                mine_for_shares = set(viewer_permitted(conn, principal_id))
+                memory_shares_pending = [
+                    {k: v for k, v in dict(r).items() if k != "label_ids"}
+                    for r in conn.execute(
+                        """
+                        select sh.*, m.title, m.body, m.kind, m.authority, m.version, m.body_sha256, m.label_ids,
+                               coalesce(p.display_name, sh.owner_id) as owner_name,
+                               (sh.status = 'accepted' and sh.accepted_version is not null and m.version > sh.accepted_version) as needs_reacceptance
+                        from memory_share sh
+                        join memory m on m.memory_id = sh.memory_id
+                        join principal p on p.principal_id = sh.owner_id
+                        where sh.recipient_id = %s
+                          and p.active
+                          and not p.is_service
+                          and m.status = 'active'
+                          and (
+                            sh.status = 'offered'
+                            or (sh.status = 'accepted' and sh.accepted_version is not null and m.version > sh.accepted_version)
+                          )
+                        order by sh.updated_at desc
+                        limit 20
+                        """,
+                        (principal_id,),
+                    ).fetchall()
+                    if label_set_readable(r["label_ids"] or [], mine_for_shares)
+                    and share_barriers_compatible(conn, r["owner_id"], principal_id)
+                ]
+
+                memory_graduation_ready = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        select m.memory_id, m.title, m.body, m.kind, m.subject_key, m.untrusted, m.updated_at,
+                               count(distinct e.space_id)::int as distinct_sessions
+                        from memory m
+                        join memory_evidence e on e.memory_id = m.memory_id and e.space_id is not null
+                        where m.scope = 'personal' and m.owner_id = %s and m.status = 'candidate'
+                        group by m.memory_id
+                        having count(distinct e.space_id) >= %s
+                        order by m.updated_at desc
+                        limit 15
+                        """,
+                        (principal_id, REPETITION_GRADUATION_SESSIONS),
+                    ).fetchall()
+                ]
         return {
             "approvals": approvals,
             "questions": questions,
