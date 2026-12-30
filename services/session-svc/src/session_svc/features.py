@@ -108,6 +108,13 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         tool_patterns=("diagrams.*",),
     ),
     FeatureSpec(
+        "pages",
+        "workspaces",
+        "Pages",
+        "Publish interactive web pages from a session and share them by link, with a second person approving wider access.",
+        tool_patterns=("pages.*",),
+    ),
+    FeatureSpec(
         "digest",
         "workspaces",
         "Daily digest & morning brief",

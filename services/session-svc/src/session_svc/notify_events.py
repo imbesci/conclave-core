@@ -312,6 +312,17 @@ def settle_calculator_promotion(
     _publish_settled(conn, rows, notify_users)
 
 
+def settle_page_share(conn, share_id: str, why: str, *, notify_users: Iterable[str] = ()) -> None:
+    """A request to share a page was decided or ended: nobody has to look at it any more."""
+    rows = conn.execute(
+        """update notification set settled = %s, read_at = coalesce(read_at, now())
+           where kind = 'page.approval_requested' and source ->> 'page_share_id' = %s and settled = ''
+           returning principal_id""",
+        (why[:200], share_id),
+    ).fetchall()
+    _publish_settled(conn, rows, notify_users)
+
+
 def settle_monitor_attention(
     conn,
     monitor_id: str,

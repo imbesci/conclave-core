@@ -54,6 +54,7 @@ CENTRAL_ROLE_HELPERS = frozenset(
         ("features", "can_decide_feature_stage"),
         ("calculator_library", "can_decide_promotion_stage"),
         ("memory_engine", "can_decide_memory_change_stage"),
+        ("pages_api", "can_decide_page_share"),
         ("notify_events", "deciders"),
     }
 )
@@ -674,7 +675,7 @@ def test_agent_tools_manifest_pinned_hash_and_routes():
 
     manifest_path = SESSION_SVC_DIR / "agent_tools_manifest.json"
     raw = manifest_path.read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == "83f6006e7a519d93c48f3036861e8884e96483773bdfebd1bfdd01ef95c3abc9"
+    assert hashlib.sha256(raw).hexdigest() == "88184607af331ce4be1da007d8dbed192972068bb4245315541eb9cc90adcae0"
     tools = json.loads(raw.decode("utf-8"))
-    assert len(tools) == 28
+    assert len(tools) == 30
     assert any(t["name"] == "events.emit" and t["path"] == "/v1/bus-events/emit" for t in tools)

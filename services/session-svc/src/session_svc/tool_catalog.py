@@ -35,6 +35,7 @@ _BUILT_IN: dict[str, tuple[str, str, dict[str, str]]] = {
     "scenarios": ("Calculators", "Scenario calculators, shared and in a room", {}),
     "grids": ("Review grids", "The same questions asked of many files", {}),
     "diagrams": ("Diagrams", "Shared drawings in a room", {}),
+    "pages": ("Pages", "Web pages people open at a link", {"publish": "Publish a page", "read": "Read a page"}),
     "monitors": ("Monitors", "Checks that run on a timer", {}),
     "skills": ("Skills", "The firm's written instructions for a task", {"load": "Use a skill"}),
     "memory": ("Memory", "Session, personal, room, and division memories. Autonomous writes can be turned off via feature flags", {

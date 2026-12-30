@@ -515,6 +515,14 @@ _SAFE_FIELDS: dict[str, frozenset[str]] = {
         "policy_id", "target_scope", "division_id", "stages", "allow_self_approve",
         "reminder_hours", "ttl_hours", "updated_by", "updated_at",
     }),
+    # A page's title is what somebody wrote, so it stays out. So does the reason for a share.
+    "shared_page": frozenset({
+        "page_id", "space_id", "owner_id", "audience", "current_version", "archived_at", "created_at", "updated_at",
+    }),
+    "shared_page_share": frozenset({
+        "share_id", "page_id", "version", "content_sha256", "targets", "requested_by", "current_stage", "reminder_hours",
+        "ttl_hours", "reminded_at", "status", "decided_by", "decided_at", "ended_by", "created_at", "updated_at",
+    }),
     "agent_made": frozenset({
         "made_id", "tool", "made_for", "task_id", "root_task_id", "call_id", "approval_id", "object_kind", "object_id",
         "created_at",
