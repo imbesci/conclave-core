@@ -628,6 +628,9 @@ def rooms_behind(conn, *, runs: list[str] = (), things: list[str] = ()) -> list[
                    select 'thing', r.workflow_id from task w join workflow_run r on r.run_id = w.purpose_ref
                    where n.kind = 'run' and w.task_id = n.id and w.purpose = 'workflow'
                    union all
+                   select 'thing', a.copied_from_artifact_id from artifact a
+                   where n.kind = 'thing' and a.artifact_id = n.id and a.copied_from_artifact_id is not null
+                   union all
                    select 'run', t.root_task_id from task t where n.kind = 'thing' and t.task_id in (
                      select task_id from message where message_id = n.id
                      union all
@@ -649,6 +652,9 @@ def rooms_behind(conn, *, runs: list[str] = (), things: list[str] = ()) -> list[
                  union
                  select e.space_id from n join memory_evidence e on e.memory_id = n.id
                  where n.kind = 'thing' and e.space_id is not null
+                 union
+                 select a.copied_from_space_id from n join artifact a on a.artifact_id = n.id
+                 where n.kind = 'thing' and a.copied_from_space_id is not null
                  union
                  select v.origin from n join message m on m.message_id = n.id cross join lateral (values
                    (m.body ->> 'shared_from_space_id'), (m.body ->> 'forked_from_space_id'), (m.body ->> 'origin_space_id')) v (origin)

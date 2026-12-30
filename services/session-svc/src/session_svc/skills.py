@@ -653,13 +653,16 @@ def build_skills_router(db, _space_fn) -> APIRouter:
                 "label_ids": sk["label_ids"],
             }
 
-    def _task_visible_skills(conn, task: dict, space: dict, permitted: set[int]) -> list[dict]:
+    def _task_visible_skills(
+        conn, task: dict, space: dict, permitted: set[int], *, scope_filter: str = "all"
+    ) -> list[dict]:
         """Skills visible to an agent task: global + space's division (if division space) + personal (ONLY in personal space)."""
         div_id = space.get("division_id") if space["kind"] == "division" else None
         rows = conn.execute(
             """
             select * from skill
             where enabled = true
+              and (%s = 'all' or scope = %s)
               and (
                 scope = 'global'
                 or (scope = 'division' and %s::text is not null and division_id = %s::text)
@@ -669,9 +672,9 @@ def build_skills_router(db, _space_fn) -> APIRouter:
               case scope when 'personal' then 0 when 'division' then 1 else 2 end,
               name asc
             """,
-            (div_id, div_id, space["kind"], task["requested_by"]),
+            (scope_filter, scope_filter, div_id, div_id, space["kind"], task["requested_by"]),
         ).fetchall()
-        # Deduplicate by slug in priority order (personal > division > global).
+        # Deduplicate by slug in priority order (personal > division > global) within the requested scope.
         seen: set[str] = set()
         out: list[dict] = []
         for r in rows:
@@ -723,8 +726,9 @@ def build_skills_router(db, _space_fn) -> APIRouter:
             blocked = check_tool_policy_allowed(conn, task, space, "skills.list")
             if blocked is not None:
                 raise HTTPException(403, blocked)
-            skills = list(_task_visible_skills(conn, task, space, permitted))
-            if include_disabled and space["kind"] == "personal":
+            # L6: Apply scope_filter before slug deduplication so scope='global' is never shadowed by a personal slug.
+            skills = list(_task_visible_skills(conn, task, space, permitted, scope_filter=scope))
+            if include_disabled and scope in ("all", "personal") and space["kind"] == "personal":
                 member_cnt = conn.execute(
                     "select count(*) as n from space_member where space_id = %s", (space["space_id"],)
                 ).fetchone()["n"]

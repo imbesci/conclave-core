@@ -225,8 +225,8 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         "platform_tools",
         "ai_controls",
         "Agent platform actions",
-        "Allow agents to search across a person's rooms, summarize what needs them, and create or copy items across rooms with confirmation.",
-        tool_patterns=("conclave.*",),
+        "Allow agents to search across a person's rooms, summarize what needs them, manage notifications, and create or copy items across rooms with confirmation.",
+        tool_patterns=("conclave.*", "notifications.*"),
     ),
     FeatureSpec(
         "model_picker",

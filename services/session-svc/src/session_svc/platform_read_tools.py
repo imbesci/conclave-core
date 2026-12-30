@@ -734,12 +734,19 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             task, acting = acting_for_task(conn, task_id, "conclave.list_groups")
             space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
             viewer = acting.reach.principal_id
-            if acting.alone:
+            # M3: A linked Teams channel has readers outside Conclave; expose only the room's own declared groups.
+            linked_teams = bool(
+                conn.execute(
+                    "select 1 from channel_binding where space_id = %s and provider = 'teams' and enabled and deleted_at is null limit 1",
+                    (space["space_id"],),
+                ).fetchone()
+            )
+            if acting.alone and not linked_teams:
                 allowed_groups = _member_groups_clean(conn, viewer)
                 allowed_divs = _member_accessible_divisions(conn, viewer)
-            elif space["kind"] == "division":
-                # In a division room, expose only groups declared for this division/room admission that the viewer holds,
-                # so private deal/barrier groups of any individual member can never leak.
+            elif space["kind"] == "division" or linked_teams:
+                # In a division room or Teams-bridged room, expose only groups declared for this room/division
+                # that the viewer holds, so private deal/barrier groups of any member can never leak.
                 declared: set[str] = {
                     g for clause in (space.get("admission") or []) for g in (clause or []) if not g.startswith("user:")
                 }
@@ -799,12 +806,28 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 if not q or q in r["division_id"].casefold() or q in r["display_name"].casefold()
             ][: body.limit]
 
+            # L7: Record audit/lineage trace in read_log without adding false ACG taint labels.
+            if groups or divisions:
+                summary_txt = ", ".join([*(g["group_id"] for g in groups), *(d["division_id"] for d in divisions)])
+                log_reads(
+                    conn,
+                    task,
+                    "conclave",
+                    [
+                        (
+                            f"groups:{space['space_id']}",
+                            [],
+                            {"kind": "passage", "title": "Groups and divisions", "text": summary_txt[:4000], "from_space": space["space_id"]},
+                        )
+                    ],
+                )
+
             return {
                 "groups": groups,
                 "divisions": divisions,
                 "count": len(groups),
                 "division_count": len(divisions),
-                "scope": PRIVATE_SCOPE if acting.alone else SHARED_SCOPE,
+                "scope": PRIVATE_SCOPE if (acting.alone and not linked_teams) else SHARED_SCOPE,
             }
 
     @router.get("/v1/tasks/{task_id}/conclave/list-channels")
@@ -814,9 +837,12 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
         _=AgentsOrCoreCaller,
     ) -> dict:
         """List active external chat channel bindings (binding_id) linked to this room (no secrets/webhooks)."""
+        from .features import is_feature_enabled
+
         with db.tx() as conn:
             task, space, _min_ep, _permitted = _require_task_tool(conn, task_id, "conclave.list_channels")
-            check_person(conn, task, space, "conclave.list_channels")
+            who = check_person(conn, task, space, "conclave.list_channels")
+            teams_on = is_feature_enabled(conn, "microsoft_teams", who.principal_id, space_id=space["space_id"])
             rows = conn.execute(
                 """select binding_id, provider, external_channel_name, space_id,
                           post_agent_answers, post_approvals, enabled
@@ -826,6 +852,7 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                    order by external_channel_name, binding_id""",
                 (space["space_id"], provider, provider),
             ).fetchall()
+            # L1: Exclude Teams channels whenever the microsoft_teams feature flag is disabled/killed.
             channels = [
                 {
                     "binding_id": r["binding_id"],
@@ -837,7 +864,27 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                     "enabled": bool(r["enabled"]),
                 }
                 for r in rows
+                if r["provider"] != "teams" or teams_on
             ]
+            # L7: Record audit trace in read_log when linked channels are returned.
+            if channels:
+                log_reads(
+                    conn,
+                    task,
+                    "conclave",
+                    [
+                        (
+                            f"channels:{space['space_id']}",
+                            [],
+                            {
+                                "kind": "passage",
+                                "title": "Linked channels",
+                                "text": ", ".join(c["external_channel_name"] for c in channels)[:4000],
+                                "from_space": space["space_id"],
+                            },
+                        )
+                    ],
+                )
             return {"channels": channels, "count": len(channels), "space_id": space["space_id"]}
 
     @router.get("/v1/tasks/{task_id}/notifications")
@@ -860,57 +907,77 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 raise HTTPException(403, NOT_PRIVATE)
             viewer = acting.reach.principal_id
             permitted = acting.reach.labels
-            rows = conn.execute(
-                f"""select n.*, s.name as space_name
-                    from notification n left join space s using (space_id)
-                    where n.principal_id = %(pid)s and n.cleared_at is null
-                      and (not %(unread)s or n.read_at is null)
-                      and {VISIBLE_SQL}
-                    order by n.updated_at desc, n.notification_id desc
-                    limit 200""",
-                {"pid": viewer, "unread": unread, "permitted": sorted(permitted)},
-            ).fetchall()
             vis_cache: dict[tuple[Any, ...], bool] = {}
             items: list[dict[str, Any]] = []
             seen_labels: set[int] = set()
+            reads: list[tuple[str, list[int], dict[str, Any]]] = []
             unread_count = 0
-            for r in rows:
-                cat = category_of(r["kind"], r["severity"])
-                if category and cat != category:
-                    continue
-                if not approval_notification_visible(conn, r, for_delivery=False, cache=vis_cache):
-                    continue
-                if r["read_at"] is None:
-                    unread_count += 1
-                if len(items) < cap:
-                    r_labels = [int(x) for x in (r["label_ids"] or [])]
-                    open_body = set(r_labels) <= permitted
-                    if open_body:
-                        seen_labels.update(r_labels)
-                    items.append(
-                        {
-                            "notification_id": r["notification_id"],
-                            "kind": r["kind"],
-                            "category": cat,
-                            "severity": r["severity"],
-                            "title": r["title"],
-                            "body": r["body"] if open_body else "",
-                            "link": r["link"],
-                            "count": r["group_count"],
-                            "settled": bool(r["settled"]),
-                            "space_id": r["space_id"],
-                            "space_name": r.get("space_name"),
-                            "read": r["read_at"] is not None,
-                            "updated_at": r["updated_at"],
-                        }
-                    )
-            if items:
-                log_reads(
-                    conn,
-                    task,
-                    "notifications",
-                    [("notifications_list", sorted(seen_labels), {"kind": "passage", "title": "Notifications", "untrusted": True})],
-                )
+            # L5: Paginate across batches so category filtering doesn't miss matches beyond the first 200 rows.
+            cursor_at = None
+            cursor_id = ""
+            batch_size = 200
+            for _page in range(10):
+                rows = conn.execute(
+                    f"""select n.*, s.name as space_name
+                        from notification n left join space s using (space_id)
+                        where n.principal_id = %(pid)s and n.cleared_at is null
+                          and (not %(unread)s or n.read_at is null)
+                          and (%(at)s::timestamptz is null or (n.updated_at, n.notification_id) < (%(at)s, %(id)s))
+                          and {VISIBLE_SQL}
+                        order by n.updated_at desc, n.notification_id desc
+                        limit %(lim)s""",
+                    {
+                        "pid": viewer,
+                        "unread": unread,
+                        "at": cursor_at,
+                        "id": cursor_id,
+                        "permitted": sorted(permitted),
+                        "lim": batch_size,
+                    },
+                ).fetchall()
+                if not rows:
+                    break
+                for r in rows:
+                    cat = category_of(r["kind"], r["severity"])
+                    if category and cat != category:
+                        continue
+                    if not approval_notification_visible(conn, r, for_delivery=False, cache=vis_cache):
+                        continue
+                    if r["read_at"] is None:
+                        unread_count += 1
+                    if len(items) < cap:
+                        r_labels = [int(x) for x in (r["label_ids"] or [])]
+                        open_body = set(r_labels) <= permitted
+                        eff_labels = r_labels if open_body else []
+                        seen_labels.update(eff_labels)
+                        # M5: Log one read per notification with its exact from_space and labels so source-room rules apply.
+                        ev: dict[str, Any] = {"kind": "passage", "title": r["title"], "untrusted": True}
+                        if r.get("space_id"):
+                            ev["from_space"] = r["space_id"]
+                        reads.append((r["notification_id"], eff_labels, ev))
+                        items.append(
+                            {
+                                "notification_id": r["notification_id"],
+                                "kind": r["kind"],
+                                "category": cat,
+                                "severity": r["severity"],
+                                "title": r["title"],
+                                "body": r["body"] if open_body else "",
+                                "link": r["link"],
+                                "count": r["group_count"],
+                                "settled": bool(r["settled"]),
+                                "space_id": r["space_id"],
+                                "space_name": r.get("space_name"),
+                                "read": r["read_at"] is not None,
+                                "updated_at": r["updated_at"],
+                            }
+                        )
+                if len(rows) < batch_size or len(items) >= cap:
+                    break
+                cursor_at = rows[-1]["updated_at"]
+                cursor_id = rows[-1]["notification_id"]
+            if reads:
+                log_reads(conn, task, "notifications", reads)
             return {
                 "notifications": items,
                 "count": len(items),

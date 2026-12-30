@@ -774,32 +774,43 @@ def build_pages_router(db: Database) -> APIRouter:
     @router.get("/v1/tasks/{task_id}/pages")
     def agent_list_pages(task_id: str, q: str = "", _=AgentsOrCoreCaller) -> dict[str, Any]:
         """`pages.list`: list active pages published in this session that the task may read."""
+        from .platform_tools import is_alone
+        from .uploads import _escape_ilike
+
         with db.tx() as conn:
             task, space, min_epoch, permitted = _require_active_task(conn, task_id, "pages.list")
             _require_enabled(conn, task["requested_by"], space["space_id"])
+            alone = is_alone(conn, space)
+            needle = q.strip()
+            like = f"%{_escape_ilike(needle)}%" if needle else ""
+            # M4 & L5: Exclude owner-only pages whenever others share this room, and push all filters into SQL before LIMIT.
             rows = conn.execute(
                 """select p.page_id, p.owner_id, p.audience, p.current_version, p.updated_at,
                           v.title, v.description, v.epoch, v.label_ids, v.note
                    from shared_page p
                    join shared_page_version v
                      on v.page_id = p.page_id and v.version = p.current_version
-                   where p.space_id = %s and p.archived_at is null
+                   where p.space_id = %(space)s and p.archived_at is null
+                     and (p.audience <> 'owner' or (%(alone)s and p.owner_id = %(owner)s))
+                     and (%(kind)s <> 'private' or (v.epoch >= %(min_ep)s and v.epoch <= %(max_ep)s))
+                     and v.label_ids <@ %(permitted)s::int[]
+                     and (%(like)s = '' or v.title ilike %(like)s escape '\\' or coalesce(v.description, '') ilike %(like)s escape '\\')
                    order by p.updated_at desc, p.page_id asc
-                   limit 100""",
-                (space["space_id"],),
+                   limit 50""",
+                {
+                    "space": space["space_id"],
+                    "alone": alone,
+                    "owner": task["requested_by"],
+                    "kind": space["kind"],
+                    "min_ep": min_epoch,
+                    "max_ep": int(task["epoch"]),
+                    "permitted": sorted(permitted),
+                    "like": like,
+                },
             ).fetchall()
-            needle = q.strip().casefold()
             items: list[dict[str, Any]] = []
             reads: list[tuple[str, list[int], dict[str, Any]]] = []
             for r in rows:
-                if r["audience"] == "owner" and r["owner_id"] != task["requested_by"]:
-                    continue
-                if space["kind"] == "private" and not (min_epoch <= r["epoch"] <= task["epoch"]):
-                    continue
-                if not label_set_readable(r["label_ids"], permitted):
-                    continue
-                if needle and needle not in r["title"].casefold() and needle not in (r["description"] or "").casefold():
-                    continue
                 items.append(
                     {
                         "page_id": r["page_id"],
@@ -813,8 +824,6 @@ def build_pages_router(db: Database) -> APIRouter:
                     }
                 )
                 reads.append((r["page_id"], list(r["label_ids"] or []), {"kind": "page", "title": r["title"]}))
-                if len(items) >= 50:
-                    break
             if reads:
                 log_reads(conn, task, "artifacts", reads)
             return {"pages": items, "count": len(items)}
@@ -843,6 +852,8 @@ def build_pages_router(db: Database) -> APIRouter:
     @router.get("/v1/tasks/{task_id}/pages/{page_id}")
     def agent_read(task_id: str, page_id: str, _=AgentsOrCoreCaller) -> dict[str, Any]:
         """`pages.read`: the newest version's HTML, to change it. Only pages of this session, by the session's rules."""
+        from .platform_tools import is_alone
+
         with db.tx() as conn:
             task, space, min_epoch, permitted = _require_active_task(conn, task_id, "pages.read")
             page = _page(conn, page_id)
@@ -850,7 +861,7 @@ def build_pages_router(db: Database) -> APIRouter:
             if (
                 page["space_id"] != space["space_id"]
                 or page["archived_at"]
-                or (page["audience"] == "owner" and page["owner_id"] != task["requested_by"])
+                or (page["audience"] == "owner" and (not is_alone(conn, space) or page["owner_id"] != task["requested_by"]))
                 or (space["kind"] == "private" and not min_epoch <= ver["epoch"] <= task["epoch"])
                 or not label_set_readable(ver["label_ids"], permitted)
             ):

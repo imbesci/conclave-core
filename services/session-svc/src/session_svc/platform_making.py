@@ -30,6 +30,7 @@ from .content_guard import classify_and_check_room_content
 from .diagrams_api import DIAGRAM_KIND, copy_diagram, room_for_diagram_copy
 from .epochs import epoch_info
 from .features import disabled_tools_for_task, is_feature_enabled
+from .file_text import _announce as announce_file_text
 from .file_text import copy_text
 from .grid_questions import AnswerType, Question
 from .grid_read import MAX_COLUMNS, MAX_ROWS
@@ -261,9 +262,106 @@ def _in_room(conn, ask: Ask, plan: dict, labels: list[int]) -> tuple[dict, str]:
 
 
 # ------------------------------------------------------------------------------------------------ artifact cloning
+# L3: Safe format metadata allowlist copied onto cloned artifacts (never private source room/file/import keys).
+_CLONE_META_ALLOWLIST = frozenset(
+    {"sheets", "raw_sha256", "sensitivity_labels", "page_count", "mime_type", "width", "height", "columns", "row_count"}
+)
+
+
 def _artifact_no_reshare(art: dict) -> bool:
     meta = art.get("meta") if isinstance(art.get("meta"), dict) else {}
     return bool(meta.get("released") or meta.get("no_reshare"))
+
+
+def _check_no_reshare(conn, art: dict, *, neutral_404: bool = False) -> None:
+    """Block copying any no-reshare/released artifact or one whose bytes/text match a no-reshare artifact (M7/L4)."""
+    blocked = _artifact_no_reshare(art)
+    if not blocked and (sha := str(art.get("content_sha256") or "")):
+        blocked = bool(
+            conn.execute(
+                """select 1 from artifact
+                   where content_sha256 = %s and content_sha256 <> ''
+                     and (meta ->> 'no_reshare' = 'true' or meta ->> 'released' = 'true')
+                   limit 1""",
+                (sha,),
+            ).fetchone()
+        )
+    if not blocked and (tsha := str(art.get("text_sha256") or "")):
+        blocked = bool(
+            conn.execute(
+                """select 1 from artifact
+                   where text_sha256 = %s
+                     and (meta ->> 'no_reshare' = 'true' or meta ->> 'released' = 'true')
+                   limit 1""",
+                (tsha,),
+            ).fetchone()
+        )
+    if blocked:
+        if neutral_404:
+            raise HTTPException(404, "no calculator or diagram, or file, of this person has that id")
+        raise HTTPException(403, "Compliance-released items marked no-reshare cannot be copied to another room.")
+
+
+def _check_agent_artifact_verification(
+    conn,
+    art: dict,
+    source_space: dict,
+    target_space: dict | None,
+) -> set[int]:
+    """Enforce verification gate on agent-authored artifacts leaving their room and return extra task context labels (H2)."""
+    from .send_gate import require_verified_message
+    from .verification import room_modes
+
+    is_agent = bool(art.get("task_id") or art.get("origin_is_agent"))
+    if not is_agent:
+        return set()
+    # Trace clone chain back to original task/space if this is a clone of an agent-authored file.
+    orig_task_id = art.get("task_id")
+    orig_space_id = source_space["space_id"]
+    cur = art
+    seen: set[str] = {art["artifact_id"]}
+    for _ in range(10):
+        if orig_task_id:
+            break
+        parent_id = cur.get("copied_from_artifact_id")
+        if not parent_id or parent_id in seen:
+            break
+        seen.add(parent_id)
+        parent = conn.execute("select * from artifact where artifact_id = %s", (parent_id,)).fetchone()
+        if not parent:
+            break
+        cur = parent
+        orig_space_id = parent["space_id"]
+        orig_task_id = parent.get("task_id")
+
+    extra_labels: set[int] = set()
+    check_spaces = {source_space["space_id"], orig_space_id}
+    if target_space is not None:
+        check_spaces.add(target_space["space_id"])
+    ver_required = any(room_modes(conn, sid)["effective"] == "required" for sid in check_spaces)
+
+    if orig_task_id:
+        t = conn.execute("select * from task where task_id = %s", (orig_task_id,)).fetchone()
+        root_tid = t["root_task_id"] if t else orig_task_id
+        if t:
+            extra_labels |= set(_context_label_set(conn, t))
+        src_agent_msg = conn.execute(
+            """select * from message
+               where space_id = %s and kind = 'agent' and task_id = %s
+               order by created_at desc limit 1""",
+            (orig_space_id, root_tid),
+        ).fetchone()
+        if src_agent_msg:
+            require_verified_message(
+                conn,
+                src_agent_msg,
+                target_space_id=target_space["space_id"] if target_space is not None else source_space["space_id"],
+            )
+        elif ver_required:
+            raise HTTPException(409, "Verification is required before copying agent-created files.")
+    elif ver_required:
+        raise HTTPException(409, "Verification is required before copying agent-created files.")
+    return extra_labels
 
 
 def _check_copyable_artifact(
@@ -275,22 +373,36 @@ def _check_copyable_artifact(
     extra_labels: list[int],
     *,
     check_target: bool = True,
-) -> list[int]:
-    """Validate that an uploaded file, sandbox export, or inline artifact can be safely cloned, returning its labels."""
+    allow_unscreened_solo: bool = False,
+) -> tuple[list[int], bool]:
+    """Validate that an uploaded file, sandbox export, or inline artifact can be safely cloned.
+
+    Returns ``(classified_labels, is_unscreened_binary)``. Enforces H2 (verification gate + task context labels),
+    H3 (screening/no_text/missing file_text blocked for multi-person destinations), and M7 (no-reshare hash check).
+    """
     if art.get("deleted_at") is not None:
         raise HTTPException(404, "no calculator or diagram, or file, of this person has that id")
     if (art.get("classification_state") or "ready") != "ready":
         raise HTTPException(409, "This file has not finished security screening and cannot be copied yet.")
-    if _artifact_no_reshare(art):
-        raise HTTPException(403, "Compliance-released items marked no-reshare cannot be copied to another room.")
+    _check_no_reshare(conn, art)
+    is_unscreened = False
     if art.get("inline_content") is None and art["kind"] not in (SCENARIO_KIND, DIAGRAM_KIND):
         ft = conn.execute("select state from file_text where artifact_id = %s", (art["artifact_id"],)).fetchone()
         if ft and ft["state"] in ("waiting", "reading"):
             raise HTTPException(409, "This file is still being read and cannot be copied yet.")
         if ft and ft["state"] == "failed":
             raise HTTPException(409, "This file could not be read for security screening and cannot be copied.")
+        has_chunks = bool(
+            conn.execute("select 1 from space_file_chunk where artifact_id = %s limit 1", (art["artifact_id"],)).fetchone()
+        )
+        is_unscreened = bool(art.get("unscreened_copy")) or (bool(ft) and ft["state"] == "no_text") or (ft is None and not has_chunks)
+        if is_unscreened and not allow_unscreened_solo:
+            raise HTTPException(
+                409, "This binary file has not been extracted and screened for text and cannot be copied to another room."
+            )
+    task_ctx_labels = _check_agent_artifact_verification(conn, art, source_space, target_space)
     div_labels = _division_upload_labels(conn, source_space)
-    base_labels = sorted({*(art.get("label_ids") or []), *div_labels, *extra_labels})
+    base_labels = sorted({*(art.get("label_ids") or []), *div_labels, *extra_labels, *task_ctx_labels})
     meta = art.get("meta") if isinstance(art.get("meta"), dict) else {}
     raw_mips = meta.get("sensitivity_labels")
     mips = [str(x) for x in raw_mips if isinstance(x, str)] if isinstance(raw_mips, list) else []
@@ -309,7 +421,7 @@ def _check_copyable_artifact(
         include_adm = target_space["kind"] == "division" or (
             target_space["kind"] == "private" and bool(target_space.get("admission"))
         )
-        return classify_and_check_room_content(
+        labels = classify_and_check_room_content(
             conn,
             space=target_space,
             actor=actor,
@@ -320,7 +432,8 @@ def _check_copyable_artifact(
             enforce_epoch=False,
             include_space_admission=include_adm,
         )
-    return classify_and_check_room_content(
+        return labels, is_unscreened
+    labels = classify_and_check_room_content(
         conn,
         space=source_space,
         actor=actor,
@@ -331,6 +444,7 @@ def _check_copyable_artifact(
         enforce_epoch=False,
         include_space_admission=False,
     )
+    return labels, is_unscreened
 
 
 def _clone_artifact_to_room(
@@ -341,33 +455,55 @@ def _clone_artifact_to_room(
     actor: str,
     label_ids: list[int],
     source_space_id: str,
+    unscreened_copy: bool = False,
 ) -> dict[str, Any]:
-    """Clone an artifact and its extracted text/chunks into ``target_space`` at its current epoch."""
+    """Clone an artifact and its extracted text/chunks into ``target_space`` at its current epoch.
+
+    Preserves agent origin without masquerading as a human upload (H2), stores provenance on dedicated DB columns
+    outside public ``meta`` (H1/L3), marks unscreened solo copies (H3), and emits ``file.text_ready`` for monitors (M2).
+    """
     new_art_id = new_id("art")
     target_space_id = target_space["space_id"]
     target_epoch = int(target_space.get("current_epoch") or target_space.get("epoch") or 1)
     clean_labels = sorted({int(x) for x in label_ids})
-    meta = dict(art.get("meta") if isinstance(art.get("meta"), dict) else {})
-    meta["copied_from_artifact_id"] = art["artifact_id"]
-    meta["copied_from_space_id"] = source_space_id
-    meta["copied_by"] = actor
-    uploaded_by = actor if (art.get("uploaded_by") is not None or art.get("inline_content") is None) else art.get("uploaded_by")
+    raw_meta = art.get("meta") if isinstance(art.get("meta"), dict) else {}
+    safe_meta = {k: v for k, v in raw_meta.items() if k in _CLONE_META_ALLOWLIST}
+    origin_is_agent = bool(art.get("task_id") or art.get("origin_is_agent"))
+    # H2: Only preserve uploaded_by for genuine human uploads; never mark agent-made files as human-uploaded.
+    uploaded_by = actor if (art.get("uploaded_by") is not None and not origin_is_agent) else None
     conn.execute(
         """insert into artifact (
                artifact_id, space_id, epoch, task_id, label_ids, uri, kind, name, size_bytes,
                uploaded_by, page_count, meta, series_id, version, parent_artifact_id,
                title, mime_type, content_sha256, render_mode, inline_content,
-               classification_state, text_sha256
+               classification_state, text_sha256,
+               copied_from_artifact_id, copied_from_space_id, origin_is_agent, unscreened_copy
            )
-           values (%s, %s, %s, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, null, %s, %s, %s, %s, %s, 'ready', %s)""",
+           values (%s, %s, %s, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, null, %s, %s, %s, %s, %s, 'ready', %s, %s, %s, %s, %s)""",
         (
             new_art_id, target_space_id, target_epoch, clean_labels, art["uri"], art["kind"], art["name"],
-            art["size_bytes"], uploaded_by, art.get("page_count"), json.dumps(meta), new_art_id,
+            art["size_bytes"], uploaded_by, art.get("page_count"), json.dumps(safe_meta), new_art_id,
             art.get("title") or art["name"], art.get("mime_type") or "", art.get("content_sha256") or "",
             art.get("render_mode") or "", art.get("inline_content"), art.get("text_sha256"),
+            art["artifact_id"], source_space_id, origin_is_agent, bool(unscreened_copy),
         ),
     )
     copy_text(conn, art["artifact_id"], new_art_id, target_space_id, target_epoch)
+    # M2: Emit file.text_ready with the clone's labels so room monitors react to copied files.
+    ft_new = conn.execute("select state from file_text where artifact_id = %s", (new_art_id,)).fetchone()
+    if (ft_new and ft_new["state"] in ("ready", "no_text")) or (ft_new is None and not unscreened_copy):
+        announce_file_text(
+            conn,
+            {
+                "artifact_id": new_art_id,
+                "space_id": target_space_id,
+                "epoch": target_epoch,
+                "label_ids": clean_labels,
+                "kind": art["kind"],
+                "uploaded_by": uploaded_by,
+            },
+            ft_new["state"] if ft_new else "ready",
+        )
     return {
         "artifact_id": new_art_id,
         "source_artifact_id": art["artifact_id"],
@@ -392,10 +528,12 @@ def _resolve_start_file(conn, ask: Ask, ref: str) -> tuple[dict, dict]:
         (ask.space["space_id"], floor),
     ).fetchall()
     want = ref.strip().casefold()
+    # L4: In a shared room, filename lookup checks only files readable by everyone in the room (preventing existence probing).
     matches = [
         r for r in rows
         if (r["name"].strip().casefold() == want or (r.get("title") or "").strip().casefold() == want)
         and ask.who.can_read(ask.space["space_id"], r["epoch"], r["label_ids"])
+        and (ask.alone or readable_by_space(conn, ask.space, r["label_ids"] or []))
     ]
     if not matches:
         raise HTTPException(404, f"no readable file or artifact called {ref!r} (pass its artifact_id)")
@@ -428,10 +566,11 @@ def _start_card(conn, ask: Ask, plan: dict) -> Proposal:
         art, src_room = _item(conn, ask, aid)
         if art["kind"] in _COPIES:
             div_lids = _division_upload_labels(conn, src_room)
-            flabels = sorted({*(art.get("label_ids") or []), *div_lids})
+            ver_lids = _check_agent_artifact_verification(conn, art, src_room, None)
+            flabels = sorted({*(art.get("label_ids") or []), *div_lids, *ver_lids})
         else:
-            flabels = _check_copyable_artifact(
-                conn, art, src_room, None, ask.who.principal_id, ask.labels, check_target=False
+            flabels, _unscreened = _check_copyable_artifact(
+                conn, art, src_room, None, ask.who.principal_id, ask.labels, check_target=False, allow_unscreened_solo=True
             )
         all_labels.update(flabels)
         src_rooms.add(src_room["space_id"])
@@ -456,47 +595,65 @@ def _start_card(conn, ask: Ask, plan: dict) -> Proposal:
     )
 
 
-def _start(conn, ask: Ask, plan: dict) -> tuple[str, str]:
+def _start(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
+    from .verification import MODES as VER_MODES
+    from .verification import room_modes
+
     person = ask.who.principal_id
     file_ids: list[str] = list(plan.get("file_ids") or [])
-    resolved_files: list[tuple[dict, dict, list[int]]] = []
+    # M1: Lock every source artifact row in sorted artifact_id order before re-reading labels/content!
+    if file_ids:
+        conn.execute(
+            "select artifact_id from artifact where artifact_id = any(%s) order by artifact_id for update",
+            (sorted(file_ids),),
+        ).fetchall()
+    resolved_files: list[tuple[dict, dict, list[int], bool]] = []
     all_labels: set[int] = set(ask.labels)
     src_rooms: set[str] = set()
     for aid in file_ids:
         art, src_room = _item(conn, ask, aid)
         if art["kind"] in _COPIES:
-            flabels = sorted({*(art.get("label_ids") or []), *_division_upload_labels(conn, src_room)})
+            ver_lids = _check_agent_artifact_verification(conn, art, src_room, None)
+            flabels = sorted({*(art.get("label_ids") or []), *_division_upload_labels(conn, src_room), *ver_lids})
+            is_unscreened = False
         else:
-            flabels = _check_copyable_artifact(
-                conn, art, src_room, None, person, ask.labels, check_target=False
+            flabels, is_unscreened = _check_copyable_artifact(
+                conn, art, src_room, None, person, ask.labels, check_target=False, allow_unscreened_solo=True
             )
         all_labels.update(flabels)
         src_rooms.add(src_room["space_id"])
         src_rooms.update(rooms_behind(conn, things=[art["artifact_id"]]))
-        resolved_files.append((art, src_room, flabels))
+        resolved_files.append((art, src_room, flabels, is_unscreened))
     sorted_labels = sorted(all_labels)
     new = open_personal_session(conn, person, ask.args.title)
     new_permitted = set(epoch_info(conn, new["space_id"], new["epoch"])["permitted_label_ids"])
     if not label_set_readable(sorted_labels, new_permitted):
         raise HTTPException(403, NOT_THERE)
+    # H2: Inherit the strictest verification mode across the current room and every source room (matching fork_room).
+    origin_spaces = {ask.space["space_id"], *src_rooms, *rooms_behind(conn, runs=[ask.task["root_task_id"]])}
+    strictest = max((room_modes(conn, sid)["mode"] for sid in origin_spaces), key=VER_MODES.index, default="off")
+    if strictest != "off":
+        conn.execute(
+            "update space set verification_mode = %s, verification_changed_by = %s, verification_changed_at = now() where space_id = %s",
+            (strictest, person, new["space_id"]),
+        )
     attached: list[dict[str, Any]] = []
     by = f"{_principal(conn, person)['display_name']}, through an agent"
-    for art, src_room, flabels in resolved_files:
+    for art, src_room, flabels, is_unscreened in resolved_files:
         if art["kind"] in _COPIES:
             copy_fn = copy_calculator if art["kind"] == SCENARIO_KIND else copy_diagram
             copied = copy_fn(conn, art, new["space_id"], person, saved_by_name=by)
             new_aid = copied["artifact_id"]
             merged_lids = sorted({*(copied.get("label_ids") or []), *flabels})
+            origin_is_agent = bool(art.get("task_id") or art.get("origin_is_agent"))
             conn.execute(
                 """update artifact
                       set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1),
-                          meta = coalesce(meta, '{}'::jsonb) || %s::jsonb
+                          copied_from_artifact_id = %s,
+                          copied_from_space_id = %s,
+                          origin_is_agent = %s
                     where artifact_id = %s""",
-                (
-                    merged_lids,
-                    json.dumps({"copied_from_artifact_id": art["artifact_id"], "copied_from_space_id": src_room["space_id"], "copied_by": person}),
-                    new_aid,
-                ),
+                (merged_lids, art["artifact_id"], src_room["space_id"], origin_is_agent, new_aid),
             )
             attached.append(
                 {
@@ -515,6 +672,7 @@ def _start(conn, ask: Ask, plan: dict) -> tuple[str, str]:
                 actor=person,
                 label_ids=flabels,
                 source_space_id=src_room["space_id"],
+                unscreened_copy=is_unscreened,
             )
             attached.append(
                 {
@@ -545,7 +703,10 @@ def _start(conn, ask: Ask, plan: dict) -> tuple[str, str]:
         ]
     run = start_chat_run(conn, new["space_id"], person, prompt, about, label_ids=sorted_labels)
     _carry_reads(conn, ask.task, ask.space, run, extra_labels=sorted_labels, extra_rooms=src_rooms)
-    return "space", new["space_id"]
+    extra: dict[str, Any] = {"task_id": run["task_id"]}
+    if attached:
+        extra["attached_files"] = attached
+    return "space", new["space_id"], extra
 
 
 def _carry_reads(
@@ -584,15 +745,21 @@ def _item(conn, ask: Ask, artifact_id: str) -> tuple[dict, dict]:
         art = None
     if not art:
         raise HTTPException(404, "no calculator or diagram, or file, of this person has that id")
+    # L4: In a shared room, never return distinct error messages for files outside the room's shared visibility.
+    hidden_from_room = not ask.alone and (
+        room["space_id"] != ask.space["space_id"] or not readable_by_space(conn, ask.space, art["label_ids"] or [])
+    )
+    # M7: Check no_reshare (including hash match) BEFORE the calculator/diagram early return!
+    _check_no_reshare(conn, art, neutral_404=hidden_from_room)
     if art["kind"] in _COPIES:
         what, _path, feature = _COPIES[art["kind"]]
         if not is_feature_enabled(conn, feature, ask.who.principal_id, space_id=room["space_id"]):
             raise HTTPException(403, f"{what}s are turned off in the room that it is in")
         return art, room
     if (art.get("classification_state") or "ready") != "ready":
+        if hidden_from_room:
+            raise HTTPException(404, "no calculator or diagram, or file, of this person has that id")
         raise HTTPException(409, "This file has not finished security screening and cannot be copied yet.")
-    if _artifact_no_reshare(art):
-        raise HTTPException(403, "Compliance-released items marked no-reshare cannot be copied to another room.")
     return art, room
 
 
@@ -610,8 +777,10 @@ def _copy_find(conn, ask: Ask) -> dict:
 def _copy_card(conn, ask: Ask, plan: dict) -> Proposal:
     art, source = _item(conn, ask, plan["artifact_id"])
     person = ask.who.principal_id
+    target_preview = _planned(conn, ask, plan)
     if art["kind"] in _COPIES:
-        labels = sorted(art["label_ids"] or [])
+        ver_lids = _check_agent_artifact_verification(conn, art, source, target_preview)
+        labels = sorted({*(art["label_ids"] or []), *ver_lids})
         room, seen_by = _in_room(conn, ask, plan, labels)
         what, path, _feature = _COPIES[art["kind"]]
         if art["kind"] == SCENARIO_KIND:
@@ -626,8 +795,16 @@ def _copy_card(conn, ask: Ask, plan: dict) -> Proposal:
             stays, plan, labels=labels, rooms=(source["space_id"], *rooms_behind(conn, things=[art["artifact_id"]])),
             link=(f"Open this {what}", f"/{path}/{art['artifact_id']}"),
         )  # fmt: skip
-    target_preview = _planned(conn, ask, plan)
-    labels = _check_copyable_artifact(conn, art, source, target_preview, person, ask.labels, check_target=True)
+    labels, _is_unscreened = _check_copyable_artifact(
+        conn,
+        art,
+        source,
+        target_preview,
+        person,
+        ask.labels,
+        check_target=True,
+        allow_unscreened_solo=is_alone(conn, target_preview),
+    )
     room, seen_by = _in_room(conn, ask, plan, labels)
     display_name = one_line(art.get("name") or art.get("title") or art["artifact_id"])
     return Proposal(
@@ -639,28 +816,58 @@ def _copy_card(conn, ask: Ask, plan: dict) -> Proposal:
     )  # fmt: skip
 
 
-def _copy(conn, ask: Ask, plan: dict) -> tuple[str, str]:
+def _copy(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
+    # M1: Lock source artifact row FOR UPDATE before re-reading labels/state so concurrent relabels cannot be lost.
+    conn.execute("select 1 from artifact where artifact_id = %s for update", (plan["artifact_id"],))
     art, source = _item(conn, ask, plan["artifact_id"])
     person = ask.who.principal_id
+    target_preview = _planned(conn, ask, plan)
     if art["kind"] in _COPIES:
+        ver_lids = _check_agent_artifact_verification(conn, art, source, target_preview)
+        base_lids = sorted({*(art["label_ids"] or []), *ver_lids})
+        room, _ = _in_room(conn, ask, plan, base_lids)
         by = f"{_principal(conn, person)['display_name']}, through an agent"
         copy = copy_calculator if art["kind"] == SCENARIO_KIND else copy_diagram
-        return art["kind"], copy(conn, art, plan["space_id"], person, saved_by_name=by)["artifact_id"]
-    target = conn.execute("select * from space where space_id = %s for update", (plan["space_id"],)).fetchone()
-    if not target or target.get("archived_at") is not None:
-        raise HTTPException(404, NO_ROOM)
-    labels = _check_copyable_artifact(conn, art, source, target, person, ask.labels, check_target=True)
-    if not readable_by_space(conn, target, labels):
-        raise HTTPException(403, NOT_FOR_ALL)
+        copied = copy(conn, art, room["space_id"], person, saved_by_name=by)
+        new_aid = copied["artifact_id"]
+        merged_lids = sorted({*(copied.get("label_ids") or []), *base_lids})
+        if not readable_by_space(conn, room, merged_lids):
+            raise HTTPException(403, NOT_FOR_ALL)
+        origin_is_agent = bool(art.get("task_id") or art.get("origin_is_agent"))
+        conn.execute(
+            """update artifact
+                  set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1),
+                      copied_from_artifact_id = %s,
+                      copied_from_space_id = %s,
+                      origin_is_agent = %s
+                where artifact_id = %s""",
+            (merged_lids, art["artifact_id"], source["space_id"], origin_is_agent, new_aid),
+        )
+        return art["kind"], new_aid, {"source_space_id": source["space_id"]}
+    labels, is_unscreened = _check_copyable_artifact(
+        conn,
+        art,
+        source,
+        target_preview,
+        person,
+        ask.labels,
+        check_target=True,
+        allow_unscreened_solo=is_alone(conn, target_preview),
+    )
+    room, _ = _in_room(conn, ask, plan, labels)
     cloned = _clone_artifact_to_room(
         conn,
         art,
-        target_space=target,
+        target_space=room,
         actor=person,
         label_ids=labels,
         source_space_id=source["space_id"],
+        unscreened_copy=is_unscreened,
     )
-    return "artifact", cloned["artifact_id"]
+    return "artifact", cloned["artifact_id"], {
+        "source_artifact_id": art["artifact_id"],
+        "source_space_id": source["space_id"],
+    }
 
 
 # ------------------------------------------------------------------------------------------------ a review grid
@@ -1001,9 +1208,13 @@ def canonical(tool: str, args: dict[str, Any]) -> dict[str, Any]:
     """The arguments as they are used, which is what a confirmation is bound to. 422 when they can't be."""
     ensure_actions_registered()
     try:
-        return MAKERS[tool].args.model_validate(args).model_dump()
+        dumped = MAKERS[tool].args.model_validate(args).model_dump()
     except ValidationError as exc:
         raise HTTPException(422, _problem(exc)) from None
+    # M6: Keep start_session digests backward-compatible with pre-existing cards when `files` is empty/omitted.
+    if tool == START and not dumped.get("files"):
+        dumped.pop("files", None)
+    return dumped
 
 
 def one_at_a_time(conn, root_task_id: str) -> None:
@@ -1073,10 +1284,15 @@ def preflight_carry_out(conn, task_id: str, tool: str, args: dict, call_id: str)
         raise HTTPException(404, "unknown task")
     one_at_a_time(conn, task["root_task_id"])  # so that a call sent twice finds what the first one made
     made = conn.execute(
-        "select object_kind, object_id from agent_made where task_id = %s and call_id = %s and tool = %s", (task_id, call_id, tool)
+        "select object_kind, object_id, extra from agent_made where task_id = %s and call_id = %s and tool = %s",
+        (task_id, call_id, tool),
     ).fetchone()
     if made:
-        return _reply(conn, task, made["object_kind"], made["object_id"]), None, None, None
+        saved_extra = made.get("extra") if isinstance(made.get("extra"), dict) else None
+        is_elsewhere = bool(
+            (saved_extra or {}).get("space_id") and (saved_extra or {}).get("space_id") != task["space_id"]
+        ) or made["object_kind"] in ("space", "wall_crossing", "release_request", "feature_request")
+        return _reply(conn, task, made["object_kind"], made["object_id"], extra=saved_extra or None, elsewhere=is_elsewhere), None, None, None
     needs_confirm = requires_default_approval(conn, tool)
     asked = conn.execute(
         "select approval_id, approver, summary, status, stages, decided_at, created_at from approval where task_id = %s and tool = %s and args_digest = %s",
@@ -1158,9 +1374,12 @@ def carry_out(conn, task_id: str, tool: str, args: dict, call_id: str) -> dict:
         kind, object_id = made_out  # type: ignore[misc]
         extra = None
     conn.execute(
-        """insert into agent_made (made_id, tool, made_for, task_id, root_task_id, call_id, approval_id, object_kind, object_id)
-           values (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-        (new_id("mad"), tool, person, task_id, ask.task["root_task_id"], call_id, ok["approval_id"] if ok else "", kind, object_id),
+        """insert into agent_made (made_id, tool, made_for, task_id, root_task_id, call_id, approval_id, object_kind, object_id, extra)
+           values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)""",
+        (
+            new_id("mad"), tool, person, task_id, ask.task["root_task_id"], call_id,
+            ok["approval_id"] if ok else "", kind, object_id, json.dumps(extra or {}, default=str),
+        ),
     )
     is_elsewhere = bool(plan.get("space_id") and plan["space_id"] != ask.space["space_id"]) or kind in (
         "space",
@@ -1185,7 +1404,7 @@ _MADE = {
     "artifact": (
         "copy",
         "/spaces/{space}/artifacts/{id}",
-        "select coalesce(nullif(title, ''), name) as title, name, kind as artifact_kind, space_id, meta->>'copied_from_artifact_id' as source_artifact_id from artifact where artifact_id = %s and deleted_at is null",
+        "select coalesce(nullif(title, ''), name) as title, name, kind as artifact_kind, space_id from artifact where artifact_id = %s and deleted_at is null",
     ),
     "grid": ("review grid", "/grids/{id}", "select title, space_id from grid where grid_id = %s"),
     # In no room: only the person themselves sees them.
@@ -1195,37 +1414,13 @@ _MADE = {
 }
 
 
-def _typed_ids_for_made(conn, kind: str, object_id: str, row: dict) -> dict[str, Any]:
-    """Structured parameter IDs derived deterministically from DB state (identical on first call and idempotent replay)."""
+def _typed_ids_for_made(kind: str, object_id: str, row: dict) -> dict[str, Any]:
+    """Structured parameter IDs derived deterministically from the made object (immutable across replays — L2)."""
     params: dict[str, Any] = {"kind": kind, "id": object_id}
     if row.get("space_id"):
         params["space_id"] = row["space_id"]
     if kind == "space":
         params["space_id"] = object_id
-        first_task = conn.execute(
-            "select task_id from task where space_id = %s order by created_at asc, task_id asc limit 1",
-            (object_id,),
-        ).fetchone()
-        if first_task:
-            params["task_id"] = first_task["task_id"]
-        cloned = conn.execute(
-            """select artifact_id, name, kind, size_bytes, meta->>'copied_from_artifact_id' as source_artifact_id
-               from artifact
-               where space_id = %s and deleted_at is null and meta ? 'copied_from_artifact_id'
-               order by created_at asc, artifact_id asc""",
-            (object_id,),
-        ).fetchall()
-        if cloned:
-            params["attached_files"] = [
-                {
-                    "artifact_id": c["artifact_id"],
-                    "source_artifact_id": c["source_artifact_id"],
-                    "name": c["name"],
-                    "kind": c["kind"],
-                    "size_bytes": c["size_bytes"],
-                }
-                for c in cloned
-            ]
     elif kind == SCENARIO_KIND:
         params["artifact_id"] = object_id
         params["scenario_id"] = object_id
@@ -1238,8 +1433,6 @@ def _typed_ids_for_made(conn, kind: str, object_id: str, row: dict) -> dict[str,
             params["name"] = row["name"]
         if row.get("artifact_kind"):
             params["artifact_kind"] = row["artifact_kind"]
-        if row.get("source_artifact_id"):
-            params["source_artifact_id"] = row["source_artifact_id"]
     elif kind == "grid":
         params["grid_id"] = object_id
     elif kind == "skill":
@@ -1264,6 +1457,7 @@ def _reply(
 ) -> dict:
     """What the agent hears. Where others read along it isn't given the name of something in another room to repeat."""
     asked_in = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
+    alone = is_alone(conn, asked_in)
     if kind in _MADE:
         called, link, look_up = _MADE[kind]
         row = conn.execute(look_up, (object_id,)).fetchone()
@@ -1271,19 +1465,24 @@ def _reply(
             raise HTTPException(404, "this was made, and has been deleted since")
         out = {"link": link.format(id=object_id, space=row["space_id"])}
         working = _NOW.get(kind, "")
-        if row["space_id"] != task["space_id"] and not is_alone(conn, asked_in):
+        if row["space_id"] != task["space_id"] and not alone:
             # M5: Never merge `extra` or IDs/metadata of another room when others read along.
             return {**out, "note": (
                 f"Done. {working}Others read this room: say only that it is ready, with the link as [your {called}](link), and "
                 "name neither the other room nor what it is about."
             )}  # fmt: skip
         title = {"title": row["title"]} if row.get("title") else {}
-        typed = _typed_ids_for_made(conn, kind, object_id, row)
-        return {**typed, **title, **out, **(extra or {}), "note": f"Done. {working}Give the person the link as [{'title' if title else f'your {called}'}](link)."}
+        typed = _typed_ids_for_made(kind, object_id, row)
+        safe_extra = dict(extra or {})
+        src_space = safe_extra.pop("source_space_id", None)
+        # L3: Never expose private source_artifact_id into a shared room when copying from another room.
+        if not alone and src_space and src_space != task["space_id"]:
+            safe_extra.pop("source_artifact_id", None)
+        return {**typed, **title, **out, **safe_extra, "note": f"Done. {working}Give the person the link as [{'title' if title else f'your {called}'}](link)."}
     # Generic reply for registered platform_actions outcomes (e.g. monitor/grid/memory/comment/request updates).
     # M-1: Strip `extra` (which may contain private room/monitor/item names) whenever acting elsewhere from a shared room!
     extra_space = (extra or {}).get("space_id")
-    if not is_alone(conn, asked_in) and (elsewhere or (extra_space and extra_space != task["space_id"])):
+    if not alone and (elsewhere or (extra_space and extra_space != task["space_id"])):
         return {
             "ok": True,
             "kind": kind,

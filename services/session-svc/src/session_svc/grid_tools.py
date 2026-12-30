@@ -148,7 +148,6 @@ def build_grid_tools_router(db: Database) -> APIRouter:
                     {
                         "column_id": c["column_id"],
                         "title": c["title"],
-                        "question": c["question"],
                         "answer_type": c["answer_type"],
                     }
                     for c in columns
