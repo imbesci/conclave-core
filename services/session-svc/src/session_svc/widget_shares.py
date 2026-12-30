@@ -181,6 +181,9 @@ def _out(conn, share: dict[str, Any], *, content: bool = False) -> dict[str, Any
 
 
 def _lock(conn, share_id: str) -> dict[str, Any]:
+    peek = conn.execute("select board_id from widget_share where share_id = %s", (share_id,)).fetchone()
+    if peek and peek["board_id"]:  # deciding or ending one version of a board ends another, so one at a time for each board
+        conn.execute("select pg_advisory_xact_lock(hashtextextended('team_board:' || %s, 0))", (peek["board_id"],))
     row = conn.execute("select * from widget_share where share_id = %s for update", (share_id,)).fetchone()
     if not row:
         raise HTTPException(404, "request not found")
@@ -205,6 +208,8 @@ def _expire(conn, share: dict[str, Any]) -> None:
 
 def _tell_owner(conn, share: dict[str, Any], what: str, body: str) -> None:
     kind, where = _words(share)
+    if share["board_id"] and not _live(conn, share["board_id"]):
+        where = "/board"  # nobody has a board to open
     notify(
         conn, [share["requested_by"]], kind="approval.decided", title=f"{what}: {share['title']}",
         safe_title=f"Your request to share a {kind} is over", body=body, link=where,
@@ -231,16 +236,23 @@ def pending_for(conn, viewer: str) -> list[dict[str, Any]]:
         (viewer, viewer),
     ).fetchall()
     return [
-        _out(conn, dict(r), content=True) | ({"replaces": _live(conn, r["board_id"])} if r["board_id"] else {})
+        _out(conn, dict(r), content=True) | ({"replaces": _live(conn, r["board_id"], viewer)} if r["board_id"] else {})
         for r in rows
         if can_decide_widget_share(conn, dict(r), viewer)[0]
     ]
 
 
-def _live(conn, board_id: str) -> dict[str, Any] | None:
-    """What people see of a board now, to compare a new version with."""
+def _live(conn, board_id: str, viewer: str | None = None) -> dict[str, Any] | None:
+    """What people see of a board now, to compare a new version with. A widget `viewer` may not read is only counted."""
     row = conn.execute("select * from widget_share where board_id = %s and status = 'approved'", (board_id,)).fetchone()
-    return {"title": row["title"], "content": row["content"], "targets": _target_names(conn, row["targets"])} if row else None
+    if not row:
+        return None
+    mine = viewer_permitted(conn, viewer) if viewer else set()
+    widgets = [w for w in row["content"]["widgets"] if not viewer or label_set_readable(w["label_ids"], mine)]
+    return {
+        "title": row["title"], "content": {"widgets": widgets}, "hidden": len(row["content"]["widgets"]) - len(widgets),
+        "targets": _target_names(conn, row["targets"]),
+    }  # fmt: skip
 
 
 # ------------------------------------------------------------------ looked after by Temporal
@@ -273,12 +285,12 @@ def build_widget_shares_router(db: Database) -> APIRouter:
     router = APIRouter()
 
     @router.get("/v1/widget-shares")
-    def shared_with_me(viewer: str, _=EdgeOrCoreCaller) -> list[dict[str, Any]]:
-        """What others have shared with this person, to add to their own Home."""
+    def shared_with_me(viewer: str, share_id: str | None = None, _=EdgeOrCoreCaller) -> list[dict[str, Any]]:
+        """What others have shared with this person, to add to their own Home: the latest, or the one a link names."""
         with db.tx() as conn:
             require_active_principal(conn, viewer)
             _require(conn, viewer)
-            return [_out(conn, s, content=True) for s in _shared_with(conn, viewer)]
+            return [_out(conn, s, content=True) for s in _shared_with(conn, viewer, share_id)]
 
     @router.get("/v1/widget-shares/targets")
     def targets(viewer: str, _=EdgeOrCoreCaller) -> dict[str, Any]:

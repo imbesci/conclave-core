@@ -107,6 +107,15 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         tool_patterns=("pages.*",),
     ),
     FeatureSpec(
+        "pages.store",
+        "workspaces",
+        "Saving on pages",
+        "Let pages keep what people do on them, such as ticked tasks, votes and sign-ups, shared by everybody who can open the page.",
+        parent_key="pages",
+        # No tool has this name. It tells the harness to leave out what `description_if` in the manifest says about saving.
+        tool_patterns=("pages.store",),
+    ),
+    FeatureSpec(
         "board",
         "workspaces",
         "Board",

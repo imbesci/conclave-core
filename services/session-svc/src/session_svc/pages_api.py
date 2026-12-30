@@ -63,6 +63,8 @@ AgentsOrCoreCaller = require_caller_roles(
 )
 
 FEATURE = "pages"
+STORE_FEATURE = "pages.store"
+SAVED_STAYS = "something people saved on this page may not leave its session; remove it from the page first"
 MAX_HTML_BYTES = 2_000_000
 MAX_VERSIONS = 200
 TICKET_SECONDS = 120
@@ -461,12 +463,31 @@ def _page_out(conn, page: dict[str, Any], viewer: str, found: dict[int, dict[str
     return out
 
 
+def store_enabled(conn, page: dict[str, Any], principal_id: str) -> bool:
+    """Whether this person can use what is saved on the page. The room it was made in can have a rule of its own."""
+    return is_feature_enabled(conn, STORE_FEATURE, principal_id, space_id=page["space_id"])
+
+
 def _saves(conn, page_id: str, version: int) -> bool:
-    """Whether people can save things on it (`page_items`), which whoever checks it is told."""
+    """Whether people can save things on it (`page_items`), which whoever checks it is told. However its code gets there."""
     row = conn.execute(
-        "select html like %s as yes from shared_page_version where page_id = %s and version = %s", ("%conclave.store%", page_id, version)
+        "select html like %s and html like %s as yes from shared_page_version where page_id = %s and version = %s", ("%conclave%", "%store%", page_id, version)
     ).fetchone()
     return bool(row and row["yes"])
+
+
+def _check_saved(conn, page_id: str) -> None:
+    """What people saved goes out with a page, and until then it was only checked for its own session."""
+    texts = [f"{r['key']}\n{json.dumps(r['value'], ensure_ascii=False)}" for r in conn.execute(
+        "select key, value from shared_page_item where page_id = %s and private_to = '' and value is not null", (page_id,)
+    ).fetchall()]  # fmt: skip
+    try:
+        hit = _scan_inline_dlp(conn, *texts)
+        check_text_dlp_global(conn, texts=texts, actor=None)
+    except HTTPException as exc:
+        raise HTTPException(409, SAVED_STAYS) from exc
+    if hit:
+        raise HTTPException(409, SAVED_STAYS)
 
 
 def _lock_share(conn, share_id: str) -> dict[str, Any]:
@@ -576,9 +597,13 @@ def build_pages_router(db: Database) -> APIRouter:
                     raise HTTPException(404, NOT_FOUND)
                 ver = _version(conn, page_id, share["version"])
                 return {**_page_out(conn, page, viewer, {ver["version"]: ver}, "shared"), "via": "review",
-                        "review": _share_out(conn, share, viewer=viewer), "saves": _saves(conn, page_id, ver["version"])}  # fmt: skip
+                        "review": _share_out(conn, share, viewer=viewer), "saves": _saves(conn, page_id, ver["version"]),
+                        "store": store_enabled(conn, page, viewer)}  # fmt: skip
             found, via = resolve_access(conn, page, viewer)
-            return _page_out(conn, page, viewer, found, via)
+            store = store_enabled(conn, page, viewer)
+            closed = conn.execute("select archived_at is not null as yes from space where space_id = %s", (page["space_id"],)).fetchone()["yes"]
+            out = _page_out(conn, page, viewer, found, via)
+            return {**out, "store": store, "closed": closed, "saves": (closed or not store) and _saves(conn, page_id, out["version"])}
 
     @router.post("/v1/pages/{page_id}/open")
     def open_page(page_id: str, body: OpenIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
@@ -681,6 +706,7 @@ def build_pages_router(db: Database) -> APIRouter:
                 raise HTTPException(
                     403, "This session holds content that Compliance released to it alone, so its pages can't be shared further."
                 )
+            _check_saved(conn, page_id)
             reason = body.reason.strip()
             check_text_dlp_global(conn, texts=[reason], actor=body.actor)
             if conn.execute(
@@ -730,6 +756,7 @@ def build_pages_router(db: Database) -> APIRouter:
                 require_active_human(conn, owner)
                 if not label_set_readable(ver["label_ids"], viewer_permitted(conn, owner)):
                     raise HTTPException(409, "the page's owner may no longer read what it was made from")
+                _check_saved(conn, page_id)
             reason = body.reason.strip()
             check_text_dlp_global(conn, texts=[reason], actor=body.principal_id)
             act_as(conn, body.principal_id)

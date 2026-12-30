@@ -20,11 +20,21 @@ from .calculator_library import require_active_human
 from .content_guard import check_text_dlp_global
 from .helpers import act_as
 from .notify_events import principal_name
-from .pages_api import NOT_FOUND, _lock_share, _page, _require_enabled, can_decide_page_share, resolve_access
+from .pages_api import (
+    NOT_FOUND,
+    _lock_share,
+    _page,
+    _require_enabled,
+    can_decide_page_share,
+    resolve_access,
+    store_enabled,
+)
 
 MAX_VALUE_BYTES = 50_000
+# What everybody shares, and as much again for what each person keeps to themselves.
 MAX_PAGE_BYTES = 5_000_000
 MAX_ITEMS = 2_000
+CLOSED = "the session this page is from is closed, so nothing can be saved on it"
 
 
 class SaveIn(BaseModel):
@@ -40,6 +50,11 @@ class SaveIn(BaseModel):
         if "\x00" in v or not v.strip():
             raise ValueError("give the item a name")
         return v
+
+
+def _require_store(conn, page: dict[str, Any], principal_id: str) -> None:
+    if not store_enabled(conn, page, principal_id):
+        raise HTTPException(403, "saving on pages is turned off")
 
 
 def _list(conn, page_id: str, viewer: str, since: int | None) -> dict[str, Any]:
@@ -75,6 +90,7 @@ def build_page_items_router(db: Database) -> APIRouter:
                     raise HTTPException(404, NOT_FOUND)
             else:
                 resolve_access(conn, page, viewer)
+            _require_store(conn, page, viewer)
             return {**_list(conn, page_id, viewer, since), "me": {"id": viewer, "name": principal_name(conn, viewer)}}
 
     @router.post("/v1/pages/{page_id}/items")
@@ -83,10 +99,18 @@ def build_page_items_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             require_active_human(conn, body.actor)
             _require_enabled(conn, body.actor)
+            # The room, then the page: neither can be closed, taken down or shared while this is being saved.
+            space = dict(conn.execute(
+                "select s.* from space s join shared_page p using (space_id) where p.page_id = %s for share of s", (page_id,)
+            ).fetchone() or {})  # fmt: skip
+            conn.execute("select 1 from shared_page where page_id = %s for share", (page_id,))
             page = _page(conn, page_id)
             resolve_access(conn, page, body.actor)
+            _require_store(conn, page, body.actor)
             if page["archived_at"]:
                 raise HTTPException(409, "this page is taken down")
+            if space["archived_at"]:
+                raise HTTPException(409, CLOSED)
             text = None if body.value is None else json.dumps(body.value, ensure_ascii=False)
             if text is not None:
                 if len(text.encode()) > MAX_VALUE_BYTES:
@@ -98,12 +122,19 @@ def build_page_items_router(db: Database) -> APIRouter:
                 out = conn.execute(
                     "select 1 from shared_page_share where page_id = %s and status in ('pending', 'approved') limit 1", (page_id,)
                 ).fetchone()
-                space = conn.execute("select * from space where space_id = %s", (page["space_id"],)).fetchone()
-                check_text_dlp_global(conn, texts=texts, actor=body.actor, allowed_space=None if out else dict(space))
-            act_as(conn, body.actor)
+                check_text_dlp_global(conn, texts=texts, actor=body.actor, allowed_space=None if out else space)
             # One after the other for each page, so that `rev` never goes back and the limits hold.
             conn.execute("select pg_advisory_xact_lock(hashtextextended('page_items:' || %s, 0))", (page_id,))
             owner = body.actor if body.mine else ""
+            if text is not None:
+                # What was removed long ago. Only next to what is saved now, as that is what tells open pages of a change. It
+                # isn't this person who removed it, so it comes before `act_as`.
+                conn.execute(
+                    """delete from shared_page_item where page_id = %s and private_to = %s and value is null
+                         and updated_at < now() - interval '1 day'""",
+                    (page_id, owner),
+                )
+            act_as(conn, body.actor)
             if text is None:
                 conn.execute(
                     """update shared_page_item set value = null, saved_by = %s, rev = nextval('shared_page_item_rev'), updated_at = now()
@@ -111,12 +142,9 @@ def build_page_items_router(db: Database) -> APIRouter:
                     (body.actor, page_id, owner, body.key),
                 )
                 return {"ok": True}
-            conn.execute(
-                "delete from shared_page_item where page_id = %s and value is null and updated_at < now() - interval '1 day'", (page_id,)
-            )
             used = conn.execute(
                 """select count(*)::int as n, coalesce(sum(octet_length(value::text)), 0)::bigint as size from shared_page_item
-                   where page_id = %s and not (private_to = %s and key = %s)""",
+                   where page_id = %s and private_to = %s and key <> %s and value is not null""",
                 (page_id, owner, body.key),
             ).fetchone()
             if used["n"] >= MAX_ITEMS or used["size"] + len(text.encode()) > MAX_PAGE_BYTES:

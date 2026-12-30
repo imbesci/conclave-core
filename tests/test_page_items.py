@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import os
+
+import psycopg
 import pytest
 from conftest import CoreFactory, ok
+from psycopg.rows import dict_row
 from test_shared_pages import World
 
 
@@ -99,6 +103,115 @@ def test_whoever_checks_a_page_is_told_that_people_can_save_on_it(w):
     plain = ok(w.ask(w.page, "firm"), 201)
     assert ok(w.get(w.page, w.cat, share_id=plain["share_id"]))["saves"] is False
     page = ok(w.s.post(f"/v1/spaces/{w.room}/pages", json={"actor": w.ana, "title": "T", "html": "<script>conclave.store.list()</script>"}), 201)["page_id"]
+    share = ok(w.ask(page, "firm"), 201)
+    assert ok(w.get(page, w.cat, share_id=share["share_id"]))["saves"] is True
+    ok(w.decide(share, w.cat, allow=False))
+
+
+def test_saving_can_be_turned_off_on_its_own(w, db_sql):
+    from session_svc.features import disabled_tools_for_task, globally_disabled_feature_tools
+
+    html = "<script>conclave.store.list()</script>"
+    page = ok(w.s.post(f"/v1/spaces/{w.room}/pages", json={"actor": w.ana, "title": "T", "html": html}), 201)["page_id"]
+    ok(w.save(w.ana, "a", 1))
+
+    def told() -> tuple[bool, bool]:
+        out = ok(w.get(page, w.ana))
+        return out["store"], out["saves"]
+
+    def blocked(who: str) -> tuple[bool, bool]:
+        with psycopg.connect(os.environ["CONCLAVE_APP_DB_URL"], row_factory=dict_row) as conn:
+            for_task = disabled_tools_for_task(conn, {"requested_by": who, "space_id": w.room}, None)
+            return "pages.store" in for_task, "pages.store" in globally_disabled_feature_tools(conn)
+
+    assert told() == (True, False) and blocked(w.ana) == (False, False)
+    db_sql("update feature_flag set kill_switched = true where feature_key = 'pages.store'")
+    try:
+        assert w.list(w.ana).status_code == w.save(w.ana, "a", 2).status_code == 403
+        assert told() == (False, True) and w.open(page, w.ana).status_code == 200, "the page itself still opens"
+        assert blocked(w.ana) == (True, True)
+    finally:
+        db_sql("update feature_flag set kill_switched = false where feature_key = 'pages.store'")
+    # For what is made in one room only, wherever it is opened from.
+    db_sql(
+        """insert into feature_flag_rule (rule_id, feature_key, scope_kind, scope_id, effect, created_by)
+           values ('r_store', 'pages.store', 'space', %s, 'deny', 'admin')""",
+        w.room,
+    )
+    try:
+        assert w.list(w.ben).status_code == 403 and blocked(w.ana) == (True, False)
+    finally:
+        db_sql("delete from feature_flag_rule where rule_id = 'r_store'")
+    assert w.seen(w.ben) == {"a": (1, w.ana)}, "what was saved is still there"
+    db_sql("update feature_flag set kill_switched = true where feature_key = 'pages'")
+    try:
+        assert w.list(w.ana).status_code == 403 and blocked(w.ana) == (True, True)
+    finally:
+        db_sql("update feature_flag set kill_switched = false where feature_key = 'pages'")
+
+
+def test_what_may_not_leave_the_session_is_not_shared_with_the_page(w):
+    code = w.cf.uid("TITANX").upper()
+    group = {"group_id": w.cf.group("titan", allow_release=False), "display_name": "Titan", "allow_release": False}
+    for who in (w.ana, w.ben):
+        w.cf.sql("insert into principal_group (principal_id, group_id) values (%s, %s)", who, group["group_id"])
+    ok(w.save(w.ben, "bid", f"PROJECT {code} is 42"))
+    ok(w.save(w.ben, "mine", f"PROJECT {code}", mine=True))
+    ok(w.s.post("/v1/groups", json={**group, "dlp_patterns": [code]}))
+    try:
+        res = w.ask(w.page, f"user:{w.dan}")
+        assert res.status_code == 409 and "may not leave its session" in res.text and code not in res.text
+        ok(w.save(w.ana, "bid"))
+        share = ok(w.ask(w.page, f"user:{w.dan}"), 201)  # what somebody keeps to themselves goes nowhere
+        assert w.save(w.ben, "bid", f"PROJECT {code}").status_code == 403, "from when it is asked"
+        w.cf.sql("update shared_page_item set value = to_jsonb(%s::text) where page_id = %s and key = 'bid'", code, w.page)
+        assert w.decide(share, w.cat).status_code == 409, "and once more when it is decided"
+        assert w.list(w.dan).status_code == 404
+        ok(w.decide(share, w.cat, allow=False))
+    finally:
+        ok(w.s.post("/v1/groups", json={**group, "dlp_patterns": []}))
+
+
+def test_a_closed_session_keeps_what_was_saved_as_it_is(w):
+    ok(w.save(w.ana, "a", 1))
+    ok(w.s.post(f"/v1/spaces/{w.room}/close", json={"actor": w.ana}))
+    assert ok(w.get(w.page, w.ben))["closed"] is True
+    for res in (w.save(w.ben, "a"), w.save(w.ben, "b", 2)):
+        assert res.status_code == 409 and "closed" in res.text
+    assert w.seen(w.ben) == {"a": (1, w.ana)}
+    ok(w.s.post(f"/v1/spaces/{w.room}/reopen", json={"actor": w.ana}))
+    ok(w.save(w.ben, "a", 2))
+
+
+def test_removing_makes_room_and_nobody_fills_the_page_for_others(w, monkeypatch):
+    from session_svc import page_items
+
+    monkeypatch.setattr(page_items, "MAX_ITEMS", 2)
+    for key in ("a", "b"):
+        ok(w.save(w.ana, key, 1))
+        ok(w.save(w.ben, key, 1, mine=True))
+    assert w.save(w.ana, "c", 1).status_code == w.save(w.ben, "c", 1, mine=True).status_code == 409
+    ok(w.save(w.ana, "a"))
+    ok(w.save(w.ana, "c", 1))
+    ok(w.save(w.ana, "a", 1, mine=True))
+
+
+def test_a_page_left_open_hears_of_a_removal_however_late(w):
+    ok(w.save(w.ana, "a", 1))
+    ok(w.save(w.ana, "b", 1))
+    rev = ok(w.list(w.ben))["rev"]
+    ok(w.save(w.ana, "b"))
+    w.cf.sql("update shared_page_item set updated_at = now() - interval '2 days' where page_id = %s", w.page)
+    ok(w.save(w.ana, "note", 1, mine=True))
+    assert [i["key"] for i in ok(w.list(w.ben, since=rev))["items"]] == ["a"]
+    ok(w.save(w.ana, "c", 1))
+    left = w.cf.sql("select key from shared_page_item where page_id = %s and private_to = '' order by key", w.page)
+    assert [r["key"] for r in left] == ["a", "c"], "it is cleared away with the next change that everybody sees"
+
+
+def test_saving_is_noticed_however_the_code_writes_it(w):
+    html = "<script>const {store} = conclave; store.list()</script>"
+    page = ok(w.s.post(f"/v1/spaces/{w.room}/pages", json={"actor": w.ana, "title": "T", "html": html}), 201)["page_id"]
     share = ok(w.ask(page, "firm"), 201)
     assert ok(w.get(page, w.cat, share_id=share["share_id"]))["saves"] is True
     ok(w.decide(share, w.cat, allow=False))

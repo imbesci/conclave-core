@@ -141,3 +141,39 @@ def test_what_can_not_go_on_a_board(w):
     assert w.ask(w.new("Ben's", w.ben)).status_code == 404 and w.ask("wg_nope").status_code == 404
     assert w.ask(to=(f"group:{w.cf.group('other')}",)).status_code == 422
     assert w.ask(title="  ").status_code == 422 and w.ask(board="tb_nope").status_code == 404
+
+
+def test_whoever_checks_a_change_is_not_shown_what_they_may_not_read(w):
+    gus = w.cf.principal("gus", groups=[w.team])
+    w.cf.role(gus, "platform_admin")
+    w.cf.sql("update widget set label_ids = %s where widget_id = %s", [w.label], w.widget)
+    board = w.live()
+    share = ok(w.ask(w.second, board=board), 201)
+    was = lambda who: next(s for s in ok(w.s.get("/v1/widget-shares/to-check", params={"viewer": who})) if s["share_id"] == share["share_id"])["replaces"]
+    assert ([x["title"] for x in was(gus)["content"]["widgets"]], was(gus)["hidden"]) == (["Second"], 1)
+    assert ([x["title"] for x in was(w.cat)["content"]["widgets"]], was(w.cat)["hidden"]) == (["Falcon", "Second"], 0)
+
+
+def test_a_declined_first_version_links_home_and_a_declined_change_to_the_board(w):
+    first = ok(w.ask(title="First"), 201)
+    ok(w.decide(first, w.cat, allow=False))
+    board = w.live(title="Live")
+    ok(w.decide(ok(w.ask(board=board, title="Change"), 201), w.cat, allow=False))
+    links = {n["title"].rsplit(": ", 1)[1]: n["link"] for n in w.told(w.ana, "approval.decided")}
+    assert (links["First"], links["Live"], links["Change"]) == ("/board", f"/board/{board}", f"/board/{board}")
+
+
+def test_stopping_and_approving_a_board_at_once(w):
+    from concurrent.futures import ThreadPoolExecutor
+
+    for _ in range(8):
+        board = w.live()
+        live = ok(w.open(board, w.ana))["share_id"]
+        change = ok(w.ask(board=board), 201)
+        with ThreadPoolExecutor(2) as pool:
+            stop = pool.submit(w.s.post, f"/v1/widget-shares/{live}/end", json={"actor": w.ana})
+            allow = pool.submit(w.decide, change, w.cat)
+        codes = (stop.result().status_code, allow.result().status_code)
+        assert codes in ((200, 409), (409, 200)), codes
+        if codes[1] == 200:
+            ok(w.s.post(f"/v1/widget-shares/{change['share_id']}/end", json={"actor": w.ana}))

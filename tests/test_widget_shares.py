@@ -145,3 +145,16 @@ def test_reminders_then_the_end_and_removing_the_widget_ends_it_too(w):
     ok(w.s.delete(f"/v1/widgets/{w.widget}", params={"actor": w.ana}))
     assert again["share_id"] not in w.to_check(w.cat) and w.decide(again, w.cat).status_code == 404
     assert all(n["settled"] for n in w.told(w.cat, "widget.approval_requested"))
+
+
+def test_a_link_finds_a_share_that_the_list_is_too_short_for(w):
+    share = ok(w.share("layout", f"user:{w.ben}"), 201)
+    w.cf.sql(
+        """insert into widget_share (share_id, widget_id, kind, title, content, content_sha256, label_ids, targets, reason, requested_by, stages, status, created_at)
+           select share_id || '_' || n, widget_id, kind, title, content, content_sha256, label_ids, targets, reason, requested_by, stages, status,
+                  created_at + n * interval '1 second' from widget_share, generate_series(1, 100) n where share_id = %s""",
+        share["share_id"],
+    )
+    assert share["share_id"] not in [s["share_id"] for s in w.mine(w.ben)]
+    one = lambda who: ok(w.s.get("/v1/widget-shares", params={"viewer": who, "share_id": share["share_id"]}))
+    assert [s["share_id"] for s in one(w.ben)] == [share["share_id"]] and one(w.eve) == []

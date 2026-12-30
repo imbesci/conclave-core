@@ -60,10 +60,12 @@ def _open_to(conn, viewer: str, board_id: str | None = None) -> list[dict[str, A
 
 def boards_named(conn, viewer: str, widget_ids: list[str]) -> list[str]:
     """The versions of team boards these widgets are on, if this person may still open them."""
-    on = {r["share_id"] for r in conn.execute(
-        "select distinct share_id from widget where owner_id = %s and share_id is not null and widget_id = any(%s)", (viewer, widget_ids)
-    ).fetchall()}  # fmt: skip
-    return [s["share_id"] for s in _open_to(conn, viewer) if s["share_id"] in on] if on else []
+    on = conn.execute(
+        """select distinct s.share_id, s.board_id from widget w join widget_share s using (share_id)
+           where w.owner_id = %s and w.widget_id = any(%s)""",
+        (viewer, widget_ids),
+    ).fetchall()
+    return [r["share_id"] for r in on if any(s["share_id"] == r["share_id"] for s in _open_to(conn, viewer, r["board_id"]))]
 
 
 def _copy(conn, viewer: str, share: dict[str, Any]) -> None:
