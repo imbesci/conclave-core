@@ -57,6 +57,7 @@ CENTRAL_ROLE_HELPERS = frozenset(
         ("calculator_library", "can_decide_promotion_stage"),
         ("memory_engine", "can_decide_memory_change_stage"),
         ("pages_api", "can_decide_page_share"),
+        ("widget_shares", "can_decide_widget_share"),
         ("notify_events", "deciders"),
     }
 )

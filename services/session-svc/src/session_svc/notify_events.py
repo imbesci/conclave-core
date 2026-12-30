@@ -323,6 +323,17 @@ def settle_page_share(conn, share_id: str, why: str, *, notify_users: Iterable[s
     _publish_settled(conn, rows, notify_users)
 
 
+def settle_widget_share(conn, share_id: str, why: str, *, notify_users: Iterable[str] = ()) -> None:
+    """The same for a request to share a widget."""
+    rows = conn.execute(
+        """update notification set settled = %s, read_at = coalesce(read_at, now())
+           where kind = 'widget.approval_requested' and source ->> 'widget_share_id' = %s and settled = ''
+           returning principal_id""",
+        (why[:200], share_id),
+    ).fetchall()
+    _publish_settled(conn, rows, notify_users)
+
+
 def settle_monitor_attention(
     conn,
     monitor_id: str,

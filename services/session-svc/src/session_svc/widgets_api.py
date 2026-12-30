@@ -490,6 +490,9 @@ def build_widgets_router(db: Database) -> APIRouter:
             act_as(conn, actor)
             _require(conn, actor)
             _own(conn, widget_id, actor)
+            from .widget_shares import end_for_widget
+
+            end_for_widget(conn, widget_id, actor)
             conn.execute("delete from widget where widget_id = %s", (widget_id,))
             return {"ok": True}
 

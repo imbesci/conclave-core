@@ -276,6 +276,7 @@ APPROVAL_REQUEST_KINDS = frozenset({
     "feature.approval_requested",
     "calculator.approval_requested",
     "page.approval_requested",
+    "widget.approval_requested",
 })
 
 
@@ -309,6 +310,7 @@ def approval_notification_visible(
         "feature.approval_requested": "feature_request_id",
         "calculator.approval_requested": "calculator_promotion_id",
         "page.approval_requested": "page_share_id",
+        "widget.approval_requested": "widget_share_id",
     }[kind]
     ref_id = str(source.get(ref_key) or "")
     if not ref_id:
@@ -385,6 +387,16 @@ def _eval_approval_notification_visible(
             return False
         if for_delivery or not settled:
             return not settled and share["status"] == "pending" and can_decide_page_share(conn, dict(share), pid)[0]
+        return pid in (share["decided_by"], share["requested_by"])
+
+    if kind == "widget.approval_requested":
+        from .widget_shares import can_decide_widget_share
+
+        share = conn.execute("select * from widget_share where share_id = %s", (ref_id,)).fetchone()
+        if not share:
+            return False
+        if for_delivery or not settled:
+            return not settled and share["status"] == "pending" and can_decide_widget_share(conn, dict(share), pid)[0]
         return pid in (share["decided_by"], share["requested_by"])
 
     from .calculator_library import can_decide_promotion_stage
