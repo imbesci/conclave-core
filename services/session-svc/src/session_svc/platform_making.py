@@ -24,8 +24,7 @@ from conclave_service import new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, ValidationError
 
-from .approval_engine import CONFIRM_TOOLS, call_digest
-from .tool_approvals import requires_default_approval
+from .approval_engine import call_digest
 from .artifacts_api import _scan_inline_dlp
 from .content_guard import classify_and_check_room_content
 from .diagrams_api import DIAGRAM_KIND, copy_diagram, room_for_diagram_copy
@@ -45,6 +44,7 @@ from .search_sources import Viewer
 from .skills import _PLACEHOLDER_RE, SkillCreateIn, SkillParamDef, free_slug, make_skill
 from .spaces_api import open_personal_session
 from .tasks_api import start_chat_run
+from .tool_approvals import requires_default_approval
 from .uploads import _room_file_min_epoch
 from .verification import message_text
 from .viewer_access import visible_artifact_scope
@@ -774,6 +774,7 @@ def preflight_carry_out(conn, task_id: str, tool: str, args: dict, call_id: str)
         ok = None
     if ok:
         from datetime import UTC, datetime
+
         from .tool_approvals import approval_max_age_seconds
 
         ref_ts = ok.get("decided_at") or ok.get("created_at")

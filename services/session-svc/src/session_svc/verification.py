@@ -157,9 +157,7 @@ def _verification_enabled_for_space(conn, space_id: str, principal_id: str | Non
            limit 1""",
         (space_id,),
     ).fetchone()
-    if space_rule and space_rule["effect"] == "deny":
-        return False
-    return True
+    return not (space_rule and space_rule["effect"] == "deny")
 
 
 def room_modes(conn, space_id: str, *, principal_id: str | None = None) -> dict[str, Mode]:

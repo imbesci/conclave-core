@@ -15,7 +15,7 @@ import json
 import mimetypes
 import os
 import tempfile
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, datetime, time
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -25,13 +25,19 @@ import psycopg
 from conclave_db import Database
 from conclave_db.service_auth import outbound_headers
 from conclave_labels import Label, label_set_readable
-from conclave_policy import authorize_join, flow_allowed, groups_of, intern_label, meets_admission, viewer_permitted
+from conclave_policy import (
+    authorize_join,
+    flow_allowed,
+    groups_of,
+    intern_label,
+    meets_admission,
+    viewer_permitted,
+)
 from conclave_service import new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BeforeValidator, Field, StringConstraints
 
 from . import calculator_library as calc_lib
-from . import house_calculators as house_calc
 from . import scenario_model as sm
 from .anchors import anchor_json, normalize_anchor
 from .artifacts_api import (
@@ -53,8 +59,6 @@ from .content_guard import (
 from .epochs import epoch_info, members, settle_entitlements, start_new_epoch
 from .features import (
     DEFAULT_APPROVAL_POLICY,
-    MAX_FUTURE_DAYS,
-    apply_feature_change_in_tx,
     ensure_feature_catalog,
     is_feature_owner,
     notify_feature_stage_in_tx,
@@ -62,11 +66,11 @@ from .features import (
 from .file_sources_api import _usable as usable_file_source
 from .file_text import copy_text
 from .grid_questions import Question
-from .grid_read import MAX_COLUMNS, MAX_ROWS, columns_of, open_grid, reader_in
+from .grid_read import MAX_COLUMNS, MAX_ROWS, columns_of, open_grid
 from .grid_runs import feed, require_agents
 from .grid_runs import plan as plan_grid_runs
 from .grid_runs import stop as stop_grid_runs
-from .grids_api import NEWEST_FIRST, _changed, _visible_ids, add_columns, add_rows, add_cells
+from .grids_api import NEWEST_FIRST, _changed, _visible_ids, add_cells, add_columns, add_rows
 from .helpers import (
     _admit,
     _advisory_lock_key,
@@ -82,26 +86,33 @@ from .launches import enqueue_run
 from .live import hub
 from .mentions import CHAT_ROLES, parse_mentions, room_people, who_can_see
 from .model_pool import require_enabled_model
-from .monitor_checks import checks_today, checking, start_check, stop_check
-from .monitor_define import ConditionIn, FigureIn, MonitorIn, clean_definition, clean_people, parse_definition, update_definition
+from .monitor_checks import checking, checks_today, start_check, stop_check
+from .monitor_define import (
+    ConditionIn,
+    FigureIn,
+    MonitorIn,
+    clean_definition,
+    clean_people,
+    parse_definition,
+    update_definition,
+)
 from .monitor_schedule import next_check
 from .monitor_store import may_edit, owner_gone, visible_monitor
 from .notify import notify, user_channel
 from .notify_events import principal_name, settle_monitor_attention
 from .notify_prefs import next_brief, preferences
-from .permissions import can, can_any, permission_scopes
+from .permissions import can, permission_scopes
 from .platform_making import (
+    MAKERS,
     Ask,
     GridQuestion,
     Input,
-    MAKERS,
     Maker,
     Named,
     OneLine,
     Proposal,
     _audience,
     _in_room,
-    _members,
     _reply,
     _target,
     canonical,
@@ -113,29 +124,26 @@ from .platform_making import (
 )
 from .platform_tools import is_alone
 from .promote_api import PromoteIn, promote_item_in_tx
-from .tool_approvals import TOOL_REQUIRED_PERMISSIONS
 from .read_state import mark_room
-from .reviews_api import (
-    MAX_PROMPT_CHARS,
-    PURPOSE as REVIEW_PURPOSE,
-    READ_TOOLS as REVIEW_READ_TOOLS,
-    TEXT_MODES as REVIEW_TEXT_MODES,
-    _mode as review_mode,
-    _prompt as review_prompt,
-    _signal as review_signal,
-    result_schema as review_result_schema,
-)
+from .reviews_api import MAX_PROMPT_CHARS
+from .reviews_api import PURPOSE as REVIEW_PURPOSE
+from .reviews_api import READ_TOOLS as REVIEW_READ_TOOLS
+from .reviews_api import TEXT_MODES as REVIEW_TEXT_MODES
+from .reviews_api import _mode as review_mode
+from .reviews_api import _prompt as review_prompt
+from .reviews_api import _signal as review_signal
+from .reviews_api import result_schema as review_result_schema
 from .room_files import AgentsOrCoreCaller
 from .scenarios_api import _scan_doc_dlp
 from .send_gate import message_provenance_summary, release_requested
 from .stored_files import StoredFile, save_artifact, version_epoch
 from .text_edits import chart_blocks, text_blocks
+from .tool_approvals import TOOL_REQUIRED_PERMISSIONS
 from .uploads import _division_upload_labels, _room_file_min_epoch
 from .verification import room_modes
 from .viewer_access import (
     effective_thread_visibility,
     message_visible_in_scope,
-    require_active_principal,
     room_scope,
     visible_message,
 )
@@ -174,7 +182,7 @@ def _edge_internal_post(path: str, payload: dict[str, Any]) -> dict[str, Any] | 
         detail: Any
         try:
             detail = resp.json().get("detail", resp.text)
-        except Exception:
+        except (ValueError, AttributeError):  # not JSON, or not an object
             detail = resp.text
         raise HTTPException(resp.status_code, detail)
     return resp.json()

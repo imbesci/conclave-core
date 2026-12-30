@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+import time
 import uuid
 from contextlib import contextmanager
 from typing import Any
@@ -171,6 +172,18 @@ class CoreFactory:
         with psycopg.connect(os.environ["CONCLAVE_APP_DB_URL"], autocommit=True, row_factory=dict_row) as conn:
             cur = conn.execute(query, args)
             return cur.fetchall() if cur.description else None
+
+
+def settle() -> None:
+    """Wait until every transaction open now has ended, on any database of this Postgres. Until then a reader that goes by
+    the oldest open one (a grid's cursor, the audit export) rightly holds back, or repeats, what was just written."""
+    with psycopg.connect(os.environ["CONCLAVE_APP_DB_URL"], autocommit=True) as conn:
+        (now,) = conn.execute("select pg_current_xact_id()::text").fetchone()
+        for _ in range(600):
+            if conn.execute("select pg_snapshot_xmin(pg_current_snapshot()) > %s::text::xid8", (now,)).fetchone()[0]:
+                return
+            time.sleep(0.1)
+    raise AssertionError("a transaction has been open on this Postgres for a minute")
 
 
 @pytest.fixture(scope="session")

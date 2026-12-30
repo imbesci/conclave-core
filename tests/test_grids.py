@@ -8,7 +8,7 @@ import threading
 import uuid
 
 import pytest
-from conftest import CoreFactory, ok
+from conftest import CoreFactory, ok, settle
 
 LEVERAGE = {"title": "Leverage", "question": "What is the maximum leverage ratio?", "answer_type": "number", "unit": "x",
             "flag_rule": {"when": "above", "value": "5"}}  # fmt: skip
@@ -452,6 +452,7 @@ def test_changes_since_a_cursor_bring_only_what_changed(cf, world, room):
     s, ann = cf.s, world["ann"]
     grid = make(s, room, ann, [upload(s, room, ann, f"{i}.pdf") for i in range(3)], [LAW])
     work(s)
+    settle()
     page = rows(s, grid, ann, limit=2)
     assert len(page["rows"]) == 2 and len(rows(s, grid, ann, limit=2, offset=2)["rows"]) == 1
     cf.sql("update file_text set finished_at = now() - interval '1 hour' where space_id = %s", room)
@@ -666,6 +667,7 @@ def test_hidden_column_edits_do_not_change_columns_key_or_since_poll_and_future_
         conn.execute("update grid_column set label_ids = %s where column_id = %s", ([lbl_sec], col_sec))
         conn.execute("update file_text set finished_at = now() - interval '1 hour' where artifact_id = %s", (art,))
 
+    settle()
     before_bob, before_alice = rows(s, grid, bob), rows(s, grid, alice)
     row_id = before_bob["rows"][0]["row_id"]
 

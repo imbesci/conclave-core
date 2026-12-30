@@ -151,7 +151,7 @@ class _ApprovalContextMiddleware:
                         body_dict = parsed
                     else:
                         body_error = "request body must be a JSON object"
-                except Exception:
+                except (ValueError, RecursionError):
                     body_error = "request body could not be parsed as JSON"
             sent_replay = False
 

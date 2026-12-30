@@ -3,7 +3,7 @@ name = "conclave-contracts"
 version = "0.1.0"
 description = "Shared wire contracts: tokens, epochs, tasks, labeled MCP results and agent definitions"
 requires-python = ">=3.12"
-dependencies = ["pydantic>=2.9"]
+dependencies = ["pydantic>=2.9", "pypdf[crypto]>=5.0"]
 
 [build-system]
 requires = ["hatchling"]

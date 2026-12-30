@@ -227,7 +227,7 @@ class CoreClient:
         if r.status_code == 403:
             try:
                 detail = r.json().get("detail") or "channel bridge egress denied"
-            except Exception:
+            except (ValueError, AttributeError):  # not JSON, or not an object
                 detail = "channel bridge egress denied"
             return {"blocked": detail}
         r.raise_for_status()

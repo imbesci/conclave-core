@@ -11,6 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from conftest import settle
 
 
 @pytest.fixture(scope="module")
@@ -239,6 +240,7 @@ def test_worm_audit_export_chain_and_tamper_detection(apps, comp_world, tmp_path
     s.post(
         "/v1/entitlements/events", json={"principal_id": "c_elena", "group_id": "c-credit", "op": "add"}
     ).raise_for_status()
+    settle()
     b2 = s.post("/v1/audit/export").json()
     assert b2["exported"] is True and b2["prev_hash"] == b1["bundle_hash"]
 

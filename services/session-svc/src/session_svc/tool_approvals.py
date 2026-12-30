@@ -237,7 +237,7 @@ def get_tool_approval_override(conn, tool: str) -> dict[str, Any] | None:
     except psycopg.errors.UndefinedTable:
         # Handle narrow pre-migration unit fixtures only.
         return None
-    except Exception:
+    except Exception:  # noqa: BLE001
         # Fail closed (M8): never silently fall back to "none" if the override lookup errors.
         return {
             "tool": tool,

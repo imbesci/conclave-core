@@ -12,16 +12,15 @@ Revocation is a refusal to mint: an ended epoch or a cancelled task gets nothing
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 import hashlib
 import json
 import logging
 import os
 import time
 import uuid
+from datetime import UTC, datetime
 
 import psycopg
-
 from conclave_contracts import (
     CHILD_DENIED_TOOLS,
     TaskTokenRequest,
@@ -168,9 +167,8 @@ def _broker_feature_denial(conn, task: dict, space_row: dict | None, server: str
             return f"{eff_tools[0]} is disabled by feature flag policy"
         if any(t in _OFFICE_TOOLS for t in eff_tools) and not off_on:
             return f"{eff_tools[0]} is disabled by feature flag policy"
-    elif server not in ("store1", "docs", "crm"):
-        if not _broker_feature_enabled(conn, "custom_connectors", pid, space_row):
-            return f"custom connector {server} is disabled by feature flag policy"
+    elif server not in ("store1", "docs", "crm") and not _broker_feature_enabled(conn, "custom_connectors", pid, space_row):
+        return f"custom connector {server} is disabled by feature flag policy"
     return None
 
 
@@ -250,8 +248,7 @@ def mint(req: TaskTokenRequest, _=AppCaller) -> TaskTokenResponse:
             ov_mode = ov_row["mode"] if ov_row else None
         except psycopg.errors.UndefinedTable:
             ov_mode = None
-        except Exception:
-            # M8: Fail closed on override lookup error.
+        except Exception:  # noqa: BLE001 - M8: fail closed when the override can't be read
             ov_mode = "required"
         tool_requires_approval = (
             ov_mode == "required"

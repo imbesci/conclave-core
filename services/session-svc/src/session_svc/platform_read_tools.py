@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -18,7 +17,14 @@ import httpx
 from conclave_db import Database
 from conclave_db.service_auth import outbound_headers
 from conclave_labels import Label, label_set_readable
-from conclave_policy import authorize_join, barrier_conflicts, groups_of, intern_label, meets_admission, viewer_permitted
+from conclave_policy import (
+    authorize_join,
+    barrier_conflicts,
+    groups_of,
+    intern_label,
+    meets_admission,
+    viewer_permitted,
+)
 from conclave_service import new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -30,7 +36,8 @@ from .approval_engine import evaluate_approval_policies, person_first
 from .artifacts_api import _scan_inline_dlp
 from .audit import _sanitize_audit_record
 from .brief import MAX_LINES, brief_lines
-from .comments_api import comment_labels, for_agent as comment_for_agent, load_comments
+from .comments_api import comment_labels, load_comments
+from .comments_api import for_agent as comment_for_agent
 from .compliance import expire_wall_crossings, has_active_wall_crossing
 from .config_common import (
     can_view_playbook,
@@ -43,20 +50,23 @@ from .diffs import _build_hunks, _chunk_lines, _load_visible_run, _text_lines
 from .epochs import epoch_info
 from .features import FEATURE_CATALOG, ensure_feature_catalog, get_feature_settings
 from .grid_questions import STARTER_SETS, Question
-from .grid_read import MAX_COLUMNS, MAX_ROWS, VISIBLE_ROWS, Reader, can_read, columns_of, progress, read_rows
+from .grid_read import MAX_COLUMNS, MAX_ROWS, VISIBLE_ROWS, Reader, can_read, columns_of, read_rows
 from .helpers import (
     _context_label_set,
-    _principal,
     _space_barriers,
     check_cross_division_room_allowed,
 )
 from .house_calculators import text_with_notes
 from .model_quality import PERIODS, model_quality
-from .monitor_store import Viewer as MonitorViewer, detail as monitor_detail, summaries as monitor_summaries
+from .monitor_store import Viewer as MonitorViewer
+from .monitor_store import detail as monitor_detail
+from .monitor_store import summaries as monitor_summaries
 from .permissions import can, can_any, permission_scopes
 from .platform_tools import NOT_PRIVATE, PRIVATE_SCOPE, SHARED_SCOPE, acting_for_task, check_person, is_alone
 from .room_files import AgentsOrCoreCaller, active_task, log_reads
-from .runs_api import MAX_RUNS, _RUNNING, _readable as _readable_runs, _view as _run_view
+from .runs_api import _RUNNING, MAX_RUNS
+from .runs_api import _readable as _readable_runs
+from .runs_api import _view as _run_view
 from .scenario_templates import list_templates as list_scenario_templates
 from .scheduler import compute_run_diff, extract_metrics
 from .search_sources import people_called
@@ -68,8 +78,7 @@ from .skills import (
     _validate_params,
     may_read_draft,
 )
-from .spend import _caps, _COST, _month
-from .uploads import _room_file_min_epoch
+from .spend import _COST, _caps, _month
 from .verification import check_message, current_check, message_run, message_text, text_digest
 from .verification_api import answer_state
 from .workflows_api import (
@@ -104,7 +113,7 @@ def _call_edge(method: str, path: str, *, payload: dict[str, Any] | None = None,
             try:
                 body = r.json()
                 detail = str(body.get("detail") or body)
-            except Exception:
+            except (ValueError, AttributeError):  # not JSON, or not an object
                 detail = r.text[:300]
             raise HTTPException(r.status_code, detail or f"edge error {r.status_code}")
         return r.json()
@@ -1198,7 +1207,7 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 (workflow_id, cap),
             ).fetchall()
             out = []
-            seen_labels: set[int] = set(int(x) for x in (wf.get("label_ids") or []))
+            seen_labels: set[int] = {int(x) for x in (wf.get("label_ids") or [])}
             for r in runs:
                 if r.get("label_ids") and not label_set_readable(r["label_ids"], readable_labels):
                     continue
@@ -2128,7 +2137,11 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
     @router.post("/v1/tasks/{task_id}/compliance/lineage")
     def compliance_lineage_for_task(task_id: str, body: ComplianceLineageIn, _=AgentsOrCoreCaller) -> dict:
         with db.tx() as conn:
-            from .viewer_access import compliance_may_see_space_item, require_active_principal, thread_root_visible
+            from .viewer_access import (
+                compliance_may_see_space_item,
+                require_active_principal,
+                thread_root_visible,
+            )
 
             _task, _space, actor = _require_operator_task(conn, task_id, "compliance.lineage", "audit.view")
             person = require_active_principal(conn, actor)

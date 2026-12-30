@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import re
-import zipfile
-import zlib
 from datetime import UTC, datetime, timedelta
 from itertools import combinations
 from pathlib import Path
@@ -1219,6 +1216,8 @@ def build_approval_policy_router(db: Database) -> APIRouter:
             # BEFORE creating the approval row so approvers see filenames/hashes and relay verification succeeds!
             email_attachments_meta: list[dict[str, Any]] = []
             if body.tool == "actions.email_send" and isinstance(canon.get("attachments"), list) and canon["attachments"]:
+                from conclave_contracts.attachment_text import Unreadable, attachment_texts
+
                 from .artifacts_api import _scan_inline_dlp
                 from .epochs import epoch_info
 
@@ -1233,157 +1232,6 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                         (space["space_id"],),
                     ).fetchone()
                     min_att_ep = int(mr["m"]) if mr else 0
-                import html as _html
-
-                xml_tag_re = re.compile(r"<[^>]+>")
-                pdf_stream_re = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.DOTALL)
-                max_raw_bytes = 25 * 1024 * 1024
-                max_zip_bytes = 50 * 1024 * 1024
-                max_zip_entries = 2000
-                max_zip_depth = 4
-                scan_chunk_chars = 1_000_000
-                scan_overlap_chars = 8_192
-
-                def _scan_text_chunked(text: str) -> str | None:
-                    if not text:
-                        return None
-                    if len(text) <= scan_chunk_chars:
-                        return _scan_inline_dlp(conn, text)
-                    step = scan_chunk_chars - scan_overlap_chars
-                    for pos in range(0, len(text), step):
-                        hit = _scan_inline_dlp(conn, text[pos : pos + scan_chunk_chars])
-                        if hit:
-                            return hit
-                        if pos + scan_chunk_chars >= len(text):
-                            break
-                    return None
-
-                def _decode_text_variants(raw: bytes) -> list[str]:
-                    variants: list[str] = []
-                    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
-                        variants.append(raw.decode("utf-32", errors="ignore"))
-                    elif raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-                        variants.append(raw.decode("utf-16", errors="ignore"))
-                    else:
-                        sample = raw[:4096]
-                        if sample and len(sample) >= 4:
-                            odd_zeros = sum(1 for i in range(1, len(sample), 2) if sample[i] == 0)
-                            even_zeros = sum(1 for i in range(0, len(sample), 2) if sample[i] == 0)
-                            half = len(sample) // 2
-                            if odd_zeros > half * 0.4 and even_zeros < half * 0.1:
-                                variants.append(raw.decode("utf-16-le", errors="ignore"))
-                            elif even_zeros > half * 0.4 and odd_zeros < half * 0.1:
-                                variants.append(raw.decode("utf-16-be", errors="ignore"))
-                        variants.append(raw.decode("utf-8", errors="ignore"))
-                        if b"\x00" in raw:
-                            variants.append(raw.replace(b"\x00", b"").decode("utf-8", errors="ignore"))
-                    return [v for v in variants if v]
-
-                def _scan_bytes_deep(fname: str, data: bytes, *, depth: int, budget: list[int], entries: list[int]) -> str | None:
-                    if len(data) > max_raw_bytes:
-                        return f"attachment exceeds maximum DLP scan size ({max_raw_bytes // (1024 * 1024)} MB)"
-                    low = fname.lower()
-                    is_zip = data.startswith(b"PK\x03\x04") or low.endswith(
-                        (".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".zip")
-                    )
-                    is_pdf = data.startswith(b"%PDF-") or low.endswith(".pdf")
-                    if is_zip:
-                        if depth > max_zip_depth:
-                            return "nested archive depth exceeds DLP scan limit"
-                        try:
-                            with zipfile.ZipFile(io.BytesIO(data)) as zf:
-                                for zinfo in zf.infolist():
-                                    if zinfo.is_dir():
-                                        continue
-                                    entries[0] += 1
-                                    if entries[0] > max_zip_entries:
-                                        return "archive entry count exceeds DLP scan limit"
-                                    if zinfo.flag_bits & 0x1:
-                                        return "encrypted archive entries cannot be DLP-scanned"
-                                    if zinfo.file_size > max_zip_bytes - budget[0]:
-                                        return "decompressed archive exceeds DLP scan size limit"
-                                    zraw = zf.read(zinfo)
-                                    budget[0] += len(zraw)
-                                    if budget[0] > max_zip_bytes:
-                                        return "decompressed archive exceeds DLP scan size limit"
-                                    zfn = zinfo.filename.lower()
-                                    if zraw.startswith((b"PK\x03\x04", b"%PDF-")) or zfn.endswith(
-                                        (".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".zip", ".pdf")
-                                    ):
-                                        hit = _scan_bytes_deep(
-                                            zinfo.filename, zraw, depth=depth + 1, budget=budget, entries=entries
-                                        )
-                                        if hit:
-                                            return hit
-                                    elif zfn.endswith((".xml", ".html", ".htm", ".rels")):
-                                        for ztxt in _decode_text_variants(zraw):
-                                            # Pass 3 #11: scan BOTH space-joined AND concatenated XML text (catches split Word runs!)
-                                            spaced = _html.unescape(xml_tag_re.sub(" ", ztxt))
-                                            hit = _scan_text_chunked(spaced)
-                                            if hit:
-                                                return hit
-                                            joined = _html.unescape(xml_tag_re.sub("", ztxt))
-                                            hit = _scan_text_chunked(joined)
-                                            if hit:
-                                                return hit
-                                    elif zfn.endswith((".txt", ".csv", ".json", ".md", ".yaml", ".yml", ".tsv", ".log")):
-                                        for ztxt in _decode_text_variants(zraw):
-                                            hit = _scan_text_chunked(ztxt)
-                                            if hit:
-                                                return hit
-                                    else:
-                                        # Scan unknown embedded binary/text payloads too (e.g., OLE embeddings / raw streams).
-                                        for ztxt in _decode_text_variants(zraw):
-                                            hit = _scan_text_chunked(ztxt)
-                                            if hit:
-                                                return hit
-                        except zipfile.BadZipFile:
-                            return "corrupted or unreadable archive cannot be DLP-scanned"
-                        except RuntimeError:
-                            return "encrypted or unreadable archive cannot be DLP-scanned"
-                        return None
-                    if is_pdf:
-                        pdf_ok = False
-                        try:
-                            from pypdf import PdfReader  # type: ignore[import-not-found]
-
-                            pr = PdfReader(io.BytesIO(data))
-                            if pr.is_encrypted:
-                                return "encrypted PDF cannot be DLP-scanned"
-                            if len(pr.pages) > 500:
-                                return "PDF page count exceeds DLP scan limit (500 pages)"
-                            for pg in pr.pages:
-                                pt = pg.extract_text() or ""
-                                if pt:
-                                    hit = _scan_text_chunked(pt)
-                                    if hit:
-                                        return hit
-                            pdf_ok = True
-                        except Exception:
-                            pdf_ok = False
-                        stream_budget = 0
-                        for pm in pdf_stream_re.finditer(data):
-                            raw_s = pm.group(1)
-                            try:
-                                raw_s = zlib.decompress(raw_s)
-                            except Exception:
-                                pass
-                            stream_budget += len(raw_s)
-                            if stream_budget > max_zip_bytes:
-                                return "decompressed PDF streams exceed DLP scan limit"
-                            for stxt in _decode_text_variants(raw_s):
-                                hit = _scan_text_chunked(stxt)
-                                if hit:
-                                    return hit
-                        if not pdf_ok and stream_budget == 0:
-                            return "unreadable PDF cannot be DLP-scanned"
-                        return None
-                    for txt in _decode_text_variants(data):
-                        hit = _scan_text_chunked(txt)
-                        if hit:
-                            return hit
-                    return None
-
                 for aid in canon["attachments"]:
                     art = conn.execute(
                         "select * from artifact where artifact_id = %s and space_id = %s and deleted_at is null",
@@ -1395,33 +1243,42 @@ def build_approval_policy_router(db: Database) -> APIRouter:
                         return {"status": "declined", "reason": f"attachment {aid} is not ready for outbound delivery"}
                     if not label_set_readable(art.get("label_ids") or [], ep_permitted):
                         return {"status": "declined", "reason": f"attachment {aid} is outside this room's permitted scope"}
-                    # Pass 3 #10: Support inline artifacts (e.g. agent-created markdown/html) just like actions-mcp!
+                    uri = str(art.get("uri") or "").strip()
                     try:
-                        if art.get("inline_content") is not None:
-                            att_bytes = str(art["inline_content"]).encode("utf-8")
-                        else:
-                            uri = str(art.get("uri") or "").strip()
-                            if uri.startswith("file://"):
-                                p = Path(uri.removeprefix("file://"))
-                                if not p.is_file():
-                                    raise ValueError("file not found")
-                                att_bytes = p.read_bytes()
-                            elif uri.startswith("s3://"):
-                                import boto3
+                        if art.get("inline_content") is not None:  # made here: a chart, a page, a diagram
+                            att_bytes = str(art["inline_content"]).encode()
+                        elif uri.startswith("file://"):
+                            p = Path(uri.removeprefix("file://"))
+                            if not p.is_file():
+                                raise ValueError("file not found")
+                            att_bytes = p.read_bytes()
+                        elif uri.startswith("s3://"):
+                            import boto3
 
-                                bkt, _, key = uri.removeprefix("s3://").partition("/")
-                                if not bkt or not key:
-                                    raise ValueError("invalid s3 URI")
-                                att_bytes = boto3.client("s3").get_object(Bucket=bkt, Key=key)["Body"].read()
-                            else:
-                                raise ValueError("attachment bytes unavailable")
-                    except Exception:
+                            bkt, _, key = uri.removeprefix("s3://").partition("/")
+                            if not bkt or not key:
+                                raise ValueError("invalid s3 URI")
+                            att_bytes = boto3.client("s3").get_object(Bucket=bkt, Key=key)["Body"].read()
+                        else:
+                            raise ValueError("attachment bytes unavailable")
+                    except Exception:  # noqa: BLE001 - from a disk or a bucket: not sent, whatever went wrong
                         return {"status": "declined", "reason": f"attachment {aid} bytes are not available for outbound delivery"}
                     att_name = str(art.get("title") or art.get("name") or aid)
-                    name_hit = _scan_inline_dlp(conn, att_name)
-                    if name_hit:
-                        return {"status": "declined", "reason": f"attachment {att_name} blocked by DLP policy ({name_hit})"}
-                    dlp_hit = _scan_bytes_deep(att_name, att_bytes, depth=0, budget=[0], entries=[0])
+                    # Read in full or refused: the same reader checks it again before it is sent. What reading the
+                    # file on upload found is checked too, because that includes the words on scanned pages.
+                    try:
+                        att_texts = attachment_texts(att_name, att_bytes)
+                    except Unreadable as exc:
+                        return {
+                            "status": "declined",
+                            "reason": f"{att_name} can't be checked for sensitive content, so it can't be sent: {exc}.",
+                        }
+                    stored = conn.execute(
+                        "select heading, text from space_file_chunk where artifact_id = %s order by ord", (art["artifact_id"],)
+                    ).fetchall()
+                    dlp_hit = _scan_inline_dlp(
+                        conn, att_name, *att_texts, "\n".join(f"{c['heading']}\n{c['text']}" for c in stored)
+                    )
                     if dlp_hit:
                         return {"status": "declined", "reason": f"attachment {att_name} blocked by DLP policy ({dlp_hit})"}
                     label_ids = sorted({*label_ids, *(int(x) for x in (art.get("label_ids") or []))})

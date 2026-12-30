@@ -88,8 +88,9 @@ class Verify:
         return self.s.post("/v1/launches/claim", json={"limit": 20}).json()
 
     def drain_launches(self):
-        for c in self.claim():
-            self.s.post(f"/v1/tasks/{c['task_id']}/result", json={"error": "stop"})
+        while claimed := self.claim():
+            for c in claimed:
+                self.s.post(f"/v1/tasks/{c['task_id']}/result", json={"error": "stop"})
 
     def agent(self, claims, *, label=None, usage=None):
         """Play the checker: read the document, then return ``claims``."""
@@ -151,6 +152,7 @@ CALC = {
 
 
 def test_a_room_that_checks_every_answer_settles_plain_ones_without_an_agent(v, world):
+    v.drain_launches()  # what tests before this one left waiting
     room = v.room(world["ada"], world["bo"], mode="on")
     mid = v.answer(room, world["ada"], GOOD)
     quiet = v.answer(room, world["ada"], "Happy to help. Which company?")

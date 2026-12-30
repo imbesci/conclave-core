@@ -520,9 +520,9 @@ def _check_bridge_egress(
     mapped = _mapped_principals_for_binding(conn, binding)
     if mapped and any(not is_feature_enabled(conn, "microsoft_teams", pid, space_id=space["space_id"]) for pid in mapped):
         return "Microsoft Teams integration is disabled by feature flag policy"
-    if not mapped and binding.get("created_by"):
-        if not is_feature_enabled(conn, "microsoft_teams", binding["created_by"], space_id=space["space_id"]):
-            return "Microsoft Teams integration is disabled by feature flag policy"
+    owner = binding.get("created_by")
+    if not mapped and owner and not is_feature_enabled(conn, "microsoft_teams", owner, space_id=space["space_id"]):
+        return "Microsoft Teams integration is disabled by feature flag policy"
     # H6 & Pass2-H7: Private rooms MUST have at least one mapped user, AND creator + mapped users must still be
     # active room members; for division rooms, any non-compliance mapped user must also remain an active member!
     if space["kind"] == "private" and not mapped:

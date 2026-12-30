@@ -208,7 +208,7 @@ def _data(block: str, kind: str, measures: list[dict], *, value: str | None = No
 
 # What the gallery offers. `default` ones are on a new board, in this order.
 PRESETS: list[dict[str, Any]] = [
-    {"key": "inbox", "title": "For you", "description": "Approvals, questions and other things waiting for you.",
+    {"key": "inbox", "title": "For you", "description": "What waits for you to decide or answer, then your unread notifications.",
      "size": "m", "default": True, "spec": {"type": "inbox"}},
     {"key": "recent", "title": "Recent chats", "description": "The chats you were in last.",
      "size": "m", "default": True, "spec": {"type": "recent"}},

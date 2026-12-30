@@ -497,6 +497,7 @@ def test_migration_0073_preserves_denies_pilots_kills_and_timed_requests():
     """Verify migration 0073 against C1-C4 and H1-H2 on a seeded pre-0073 database."""
     import os
     from importlib import resources
+
     import psycopg
     from psycopg.rows import dict_row
     from session_svc.features import evaluate_features
@@ -610,10 +611,9 @@ def test_migration_0073_preserves_denies_pilots_kills_and_timed_requests():
 
         # Run 0076 migration
         mig_0073 = next(f for f in files if f.name.startswith("0076_"))
-        with psycopg.connect(url, autocommit=True) as conn:
-            with conn.transaction():
-                conn.execute(mig_0073.read_text())
-                conn.execute("insert into schema_migration (name) values (%s)", (mig_0073.name,))
+        with psycopg.connect(url, autocommit=True) as conn, conn.transaction():
+            conn.execute(mig_0073.read_text())
+            conn.execute("insert into schema_migration (name) values (%s)", (mig_0073.name,))
 
         with psycopg.connect(url, row_factory=dict_row) as conn:
             # C1: parent global deny on sandbox carried to sandbox_python & office_deliverables
@@ -819,6 +819,7 @@ def test_migration_0073_differential_zero_leaks_and_subfeature_escalations():
     import os
     import random
     from importlib import resources
+
     import psycopg
     from psycopg.rows import dict_row
     from session_svc.features import evaluate_features
