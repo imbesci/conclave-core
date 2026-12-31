@@ -150,6 +150,17 @@ from session_svc.verification.send_gate import message_provenance_summary, relea
 from session_svc.verification.verification import room_modes
 
 _DB: Database | None = None
+
+
+def _use_database(db: Database) -> None:
+    global _DB
+    _DB = db
+
+
+def _current_database() -> Database | None:
+    return _DB
+
+
 _MAX_FOLDER_IMPORT_BYTES = 25 * 1024 * 1024
 
 ShortStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
@@ -713,7 +724,7 @@ def _promote_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]
         conn,
         plan["space_id"],
         PromoteIn(actor=ask.who.principal_id, kind=plan["kind"], item_id=plan["item_id"]),
-        db=_DB,
+        db=_current_database(),
     )
     return plan["kind"], plan["item_id"], res
 
@@ -918,8 +929,9 @@ def _grid_stop_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any
     grid, _space, reader = open_grid(conn, plan["grid_id"], person, lock=True)
     rows = _visible_ids(conn, grid["grid_id"], reader, ask.args.row_ids)
     cols = [c["column_id"] for c in columns_of(conn, grid["grid_id"], reader)]
-    if _DB is not None:
-        stopped = stop_grid_runs(conn, _DB, grid, rows, cols)
+    db = _current_database()
+    if db is not None:
+        stopped = stop_grid_runs(conn, db, grid, rows, cols)
     else:
         conn.execute(
             """update grid_run set state = 'cancelled', finished_at = now()
@@ -2760,8 +2772,7 @@ def register_platform_actions() -> None:
 
 
 def build_platform_actions_router(db: Database) -> APIRouter:
-    global _DB
-    _DB = db
+    _use_database(db)
     register_platform_actions()
     router = APIRouter()
 
