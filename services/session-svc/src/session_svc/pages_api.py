@@ -517,6 +517,18 @@ def pending_for(conn, viewer: str) -> list[dict[str, Any]]:
     ]
 
 
+def published_in_run(conn, root_task_id: str) -> list[dict[str, str]]:
+    """The pages a run made or changed, its subagents' too, in the order it first did."""
+    rows = conn.execute(
+        """select v.page_id from shared_page_version v join task t on t.task_id = v.task_id
+           join shared_page p on p.page_id = v.page_id
+           where t.root_task_id = %s and p.archived_at is null
+           group by v.page_id order by min(v.created_at), v.page_id limit 6""",
+        (root_task_id,),
+    ).fetchall()
+    return [{"page_id": r["page_id"]} for r in rows]
+
+
 def build_pages_router(db: Database) -> APIRouter:
     router = APIRouter()
 

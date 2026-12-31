@@ -47,6 +47,7 @@ from .jobs import periodic
 from .live import hub, utc_iso
 from .messages_api import latest_versions
 from .notify import notify
+from .pages_api import published_in_run
 from .room_files import log_reads
 from .scheduler import finalize_playbook_run, service_principal_id
 from .spend import require_budget
@@ -1401,9 +1402,12 @@ def build_tasks_router(db: Database) -> APIRouter:
                 enriched_body["workflow_run_id"] = wf["workflow_run_id"]
             same_epoch = space["current_epoch"] == task["epoch"]
             permitted = set(info["permitted_label_ids"]) if info else set()
-            # What the figures rest on is for core to say, never for the answer itself.
-            for claimed in ("calculations", "calculations_more", "house_figures", "figure_notes"):
+            # What the figures rest on, and which pages were published, is for core to say, never for the answer itself.
+            for claimed in ("calculations", "calculations_more", "house_figures", "figure_notes", "pages"):
                 enriched_body.pop(claimed, None)
+            # Only ids: whoever reads the answer is asked about each page again, and not everyone may open it.
+            if pages := published_in_run(conn, task["root_task_id"]):
+                enriched_body["pages"] = pages
             plain_text = str(enriched_body.get("text") or "")
             if not payload.failed:
                 if not same_epoch:

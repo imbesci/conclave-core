@@ -276,3 +276,23 @@ def test_agents_are_told_the_libraries_there_are():
     text = next(d["text"] for d in tool["description_if"] if d["tool"] == "pages.libraries")
     assert set(re.findall(r"\b[a-z0-9]+@[0-9.]+[0-9]", text)) == set(LIBRARIES)
     assert "conclave:" not in tool["description"] and "three" not in tool["description"]
+
+
+def test_an_answer_says_which_pages_its_run_published(w):
+    ok(w.s.post("/v1/agent-definitions", json={"role": "pager", "version": 1, "tools": ["pages.*"], "description": "t"}))
+    publish = lambda task, **more: ok(w.s.post(f"/v1/tasks/{task}/pages", json={"title": "Book", "html": HTML, **more}), 201)["page_id"]
+    answer = lambda task, **more: ok(w.s.post(f"/v1/tasks/{task}/deliver", json={"body": {"text": "Done", **more}}))["message_id"]
+    body = lambda msg: w.cf.sql("select body from message where message_id = %s", msg)[0]["body"]
+
+    task = w.cf.task(w.room, w.ana, role="pager")["task_id"]
+    first, second = publish(task), publish(task)
+    publish(task, page_id=first)
+    gone = publish(task)
+    ok(w.s.patch(f"/v1/pages/{gone}", json={"actor": w.ana, "archived": True}))
+    assert body(answer(task))["pages"] == [{"page_id": first}, {"page_id": second}]
+
+    later = w.cf.task(w.room, w.ana, role="pager")["task_id"]
+    publish(later, page_id=second)
+    assert body(answer(later, pages=[{"page_id": first}]))["pages"] == [{"page_id": second}]
+    nothing = w.cf.task(w.room, w.ana, role="pager")["task_id"]
+    assert "pages" not in body(answer(nothing, pages=[{"page_id": first}])), "an answer can't claim a page"
