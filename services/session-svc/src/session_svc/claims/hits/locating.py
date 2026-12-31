@@ -84,42 +84,7 @@ def _hit_sentence_bounds(
     return hit_sent, full_sent, (sent_lo, sent_hi)
 
 
-def _materialize_hit_meta(href: _HitRef, *, deadline: float | None = None) -> _HitMeta:
-    """H-1 + H-2 + M-1 + M-2 + M-3 + M-5: Lazily materialize `_HitMeta` using cached O(1)/O(log H) indices."""
-    if href.passage is None or href.hit is None or href.hit_info is None:
-        return _HitMeta()
-    p = href.passage
-    s = p.source
-    hit = href.hit
-    hit_info = href.hit_info
-    cell_ctx = href.cell_ctx
-    col_name = (
-        cell_ctx.columns[cell_ctx.col_index]
-        if (
-            cell_ctx is not None
-            and cell_ctx.col_index is not None
-            and cell_ctx.col_index < len(cell_ctx.columns)
-        )
-        else ""
-    )
-    row_label = cell_ctx.row_label if cell_ctx is not None else ""
-    if cell_ctx is not None:
-        (
-            tbl_start,
-            tbl_idx,
-            row_idx,
-            tbl_caps,
-            non_data_pref,
-            top_col_subs,
-            sec_rows,
-            col_is_hdr_val,
-            lbl_dup,
-            tbl_footnotes,
-        ) = p.table_block_info(hit.start, row_label, deadline=deadline)
-    else:
-        tbl_start, tbl_idx, row_idx, tbl_caps, non_data_pref = -1, -1, -1, (), ()
-        top_col_subs, sec_rows, col_is_hdr_val, lbl_dup, tbl_footnotes = (), (), (), False, ()
-
+def _cell_context(cell_ctx, top_col_subs, sec_rows, col_is_hdr_val):
     non_metric_cells: list[tuple[int, str]] = []
     if cell_ctx is not None and cell_ctx.cells:
         for ci, cval in enumerate(cell_ctx.cells):
@@ -150,21 +115,10 @@ def _materialize_hit_meta(href: _HitRef, *, deadline: float | None = None) -> _H
         for sub_r in sec_rows:
             if sub_r and sub_r[0].strip():
                 sec_banners.append(sub_r[0].strip())
+    return non_metric_cells, col_subs, sec_banners
 
-    hpath, sec_lo, sec_hi = p.heading_context_at(hit.start)
-    loc_frag = s.object_ref.split("#", 1)[1] if "#" in s.object_ref else ""
-    sheet_or_loc = "|".join(
-        x
-        for x in (
-            f"sheet={s.sheet}" if s.sheet else "",
-            f"page={s.page}" if s.page is not None else "",
-            loc_frag,
-        )
-        if x
-    )
-    hit_sent, full_sent, sent_bounds = _hit_sentence_bounds(
-        s.text, hit.start, hit.end, sec_lo=sec_lo, sec_hi=sec_hi
-    )
+
+def _raw_labels(p, s, hit, cell_ctx, col_name, row_label, tbl_start):
     raw_col_name = col_name
     raw_row_label = row_label
     value_marker = ""
@@ -224,6 +178,64 @@ def _materialize_hit_meta(href: _HitRef, *, deadline: float | None = None) -> _H
         pm = _PRE_VALUE_APPROX_RE.search(pre_win)
         if pm is not None:
             value_marker = pm.group(0).strip()
+    return raw_col_name, raw_row_label, value_marker
+
+
+def _materialize_hit_meta(href: _HitRef, *, deadline: float | None = None) -> _HitMeta:
+    """H-1 + H-2 + M-1 + M-2 + M-3 + M-5: Lazily materialize `_HitMeta` using cached O(1)/O(log H) indices."""
+    if href.passage is None or href.hit is None or href.hit_info is None:
+        return _HitMeta()
+    p = href.passage
+    s = p.source
+    hit = href.hit
+    hit_info = href.hit_info
+    cell_ctx = href.cell_ctx
+    col_name = (
+        cell_ctx.columns[cell_ctx.col_index]
+        if (
+            cell_ctx is not None
+            and cell_ctx.col_index is not None
+            and cell_ctx.col_index < len(cell_ctx.columns)
+        )
+        else ""
+    )
+    row_label = cell_ctx.row_label if cell_ctx is not None else ""
+    if cell_ctx is not None:
+        (
+            tbl_start,
+            tbl_idx,
+            row_idx,
+            tbl_caps,
+            non_data_pref,
+            top_col_subs,
+            sec_rows,
+            col_is_hdr_val,
+            lbl_dup,
+            tbl_footnotes,
+        ) = p.table_block_info(hit.start, row_label, deadline=deadline)
+    else:
+        tbl_start, tbl_idx, row_idx, tbl_caps, non_data_pref = -1, -1, -1, (), ()
+        top_col_subs, sec_rows, col_is_hdr_val, lbl_dup, tbl_footnotes = (), (), (), False, ()
+
+    non_metric_cells, col_subs, sec_banners = _cell_context(cell_ctx, top_col_subs, sec_rows, col_is_hdr_val)
+
+    hpath, sec_lo, sec_hi = p.heading_context_at(hit.start)
+    loc_frag = s.object_ref.split("#", 1)[1] if "#" in s.object_ref else ""
+    sheet_or_loc = "|".join(
+        x
+        for x in (
+            f"sheet={s.sheet}" if s.sheet else "",
+            f"page={s.page}" if s.page is not None else "",
+            loc_frag,
+        )
+        if x
+    )
+    hit_sent, full_sent, sent_bounds = _hit_sentence_bounds(
+        s.text, hit.start, hit.end, sec_lo=sec_lo, sec_hi=sec_hi
+    )
+    raw_col_name, raw_row_label, value_marker = _raw_labels(
+        p, s, hit, cell_ctx, col_name, row_label, tbl_start
+    )
     return _HitMeta(
         src_dates=href.src_dates,
         near=hit_info.near,

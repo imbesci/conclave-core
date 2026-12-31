@@ -35,6 +35,197 @@ def _escape_ilike(val: str) -> str:
     return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _classify_upload(space_id: str, body: SpaceUploadIn, conn, filename, space, _mine):
+    sha = str(body.meta.get("raw_sha256") or "")
+    interleaved_chunks = chunk_texts_for_hash(body.chunks)
+    text_hash = normalized_text_sha256(interleaved_chunks)
+    prior_labels: set[int] = set()
+    prior_chunk_texts: list[str] = []
+    if sha:
+        conn.execute("select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"{space_id}:{sha}",))
+        prior_rows = conn.execute(
+            """select artifact_id, space_id, label_ids, meta from artifact
+                       where content_sha256 = %s and content_sha256 <> ''""",
+            (sha,),
+        ).fetchall()
+        for pr in prior_rows:
+            prior_labels |= set(pr["label_ids"] or [])
+            pm = pr["meta"] if isinstance(pr["meta"], dict) else {}
+            if pm.get("no_reshare") or pm.get("released"):
+                msg = (
+                    "Compliance-released items cannot be re-uploaded into this room."
+                    if (pr["space_id"] == space_id or label_set_readable(pr["label_ids"] or [], _mine))
+                    else "This content is restricted and cannot be shared in this room."
+                )
+                raise HTTPException(403, msg)
+        if prior_rows and (body.text_pending or not body.chunks):
+            crows = conn.execute(
+                """select heading, text from space_file_chunk
+                           where artifact_id = any(%s) order by ord""",
+                ([pr["artifact_id"] for pr in prior_rows],),
+            ).fetchall()
+            for cr in crows:
+                if cr.get("heading"):
+                    prior_chunk_texts.append(cr["heading"])
+                if cr.get("text"):
+                    prior_chunk_texts.append(cr["text"])
+    if text_hash:
+        prior_txt = conn.execute(
+            """select space_id, label_ids, meta from artifact
+                       where text_sha256 = %s""",
+            (text_hash,),
+        ).fetchall()
+        for pr in prior_txt:
+            prior_labels |= set(pr["label_ids"] or [])
+            pm = pr["meta"] if isinstance(pr["meta"], dict) else {}
+            if pm.get("no_reshare") or pm.get("released"):
+                msg = (
+                    "Compliance-released items cannot be re-uploaded into this room."
+                    if (pr["space_id"] == space_id or label_set_readable(pr["label_ids"] or [], _mine))
+                    else "This content is restricted and cannot be shared in this room."
+                )
+                raise HTTPException(403, msg)
+
+    meta_mips = body.meta.get("sensitivity_labels")
+    all_mips = [
+        *body.sensitivity_labels,
+        *(meta_mips if isinstance(meta_mips, list) else []),
+    ]
+    raw_sheets = body.meta.get("sheets")
+    sheet_names = [str(x) for x in raw_sheets if isinstance(x, str)] if isinstance(raw_sheets, list) else []
+    scan_texts = [
+        filename,
+        body.caption or "",
+        *sheet_names,
+        *interleaved_chunks,
+        *prior_chunk_texts,
+    ]
+    label_ids = classify_and_check_room_content(
+        conn,
+        space=space,
+        actor=body.uploaded_by,
+        texts=scan_texts,
+        sensitivity_labels=all_mips,
+        explicit_groups=body.label_groups,
+        source_any_of_groups=body.source_any_of_groups,
+        existing_label_ids=prior_labels,
+        include_space_admission=True,
+    )
+    return sha, text_hash, label_ids
+
+
+def _save_upload(
+    space_id: str, body: SpaceUploadIn, conn, filename, space, sha, text_hash, label_ids
+) -> dict:
+    from session_svc.documents.artifacts.render_modes import infer_mime_type, infer_render_mode
+
+    artifact_id = new_id("art")
+    epoch = int(space["current_epoch"])
+    rmode = infer_render_mode(body.kind, filename)
+    mime = infer_mime_type(rmode, filename)
+    incomplete_read = bool(
+        body.meta.get("no_text") or body.meta.get("truncated") or body.meta.get("unreadable_pages")
+    )
+    classification_state = "pending" if body.text_pending else ("failed" if incomplete_read else "ready")
+    conn.execute("select set_config('conclave.actor', %s, true)", (body.uploaded_by,))
+    conn.execute(
+        """
+                insert into artifact (
+                    artifact_id, space_id, epoch, task_id, label_ids, uri, kind, name, size_bytes,
+                    uploaded_by, page_count, meta, series_id, version, title, mime_type, content_sha256,
+                    render_mode, classification_state, text_sha256
+                )
+                values (%s, %s, %s, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s, %s, %s)
+                """,
+        (
+            artifact_id,
+            space_id,
+            epoch,
+            label_ids,
+            body.uri,
+            body.kind,
+            filename,
+            body.size_bytes,
+            body.uploaded_by,
+            body.page_count,
+            json.dumps(body.meta),
+            artifact_id,
+            filename,
+            mime,
+            sha,
+            rmode,
+            classification_state,
+            text_hash,
+        ),
+    )
+    state = store_text(
+        conn,
+        {
+            "artifact_id": artifact_id,
+            "space_id": space_id,
+            "epoch": epoch,
+            "label_ids": label_ids,
+            "kind": body.kind,
+            "uploaded_by": body.uploaded_by,
+        },
+        [c.model_dump() for c in body.chunks],
+        pending=body.text_pending,
+        notice=body.notice,
+    )
+    message_id: str | None = None
+    if body.post_message:
+        message_id = new_id("msg")
+        att = {
+            "artifact_id": artifact_id,
+            "series_id": artifact_id,
+            "version": 1,
+            "name": filename,
+            "title": filename,
+            "kind": body.kind,
+            "render_mode": rmode,
+            "mime_type": mime,
+            "size_bytes": body.size_bytes,
+            "page_count": body.page_count,
+            "chunk_count": len(body.chunks),
+            "meta": body.meta,
+        }
+        msg_body = {
+            "text": (body.caption or "").strip() or f"Shared {filename}",
+            "attachments": [att],
+        }
+        conn.execute(
+            """
+                    insert into message (message_id, space_id, epoch, author, kind, body, label_ids)
+                    values (%s, %s, %s, %s, 'chat', %s, %s)
+                    """,
+            (message_id, space_id, epoch, body.uploaded_by, json.dumps(msg_body), label_ids),
+        )
+    hub.publish_space_event(space_id, "upload", epoch=epoch, conn=conn)
+    return {
+        "artifact_id": artifact_id,
+        "series_id": artifact_id,
+        "version": 1,
+        "space_id": space_id,
+        "epoch": epoch,
+        "name": filename,
+        "title": filename,
+        "kind": body.kind,
+        "render_mode": rmode,
+        "mime_type": mime,
+        "content_sha256": sha,
+        "size_bytes": body.size_bytes,
+        "page_count": body.page_count,
+        "chunk_count": len(body.chunks),
+        "text_state": state,
+        "notice": body.notice,
+        "meta": body.meta,
+        "label_ids": label_ids,
+        "uploaded_by": body.uploaded_by,
+        "message_id": message_id,
+        "already_here": False,
+    }
+
+
 def build_uploads_router(db, _space_fn) -> APIRouter:
     router = APIRouter()
 
@@ -53,7 +244,6 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
             space, _min_epoch, _mine = room_scope(
                 conn, space_id, body.uploaded_by, not_member_status=403, not_member_detail="not a member"
             )
-            from session_svc.documents.artifacts.render_modes import infer_mime_type, infer_render_mode
 
             idem_key = (body.idempotency_key or str(body.meta.get("import_idempotency_key") or "")).strip()
             if idem_key:
@@ -77,87 +267,7 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
                         "already_here": True,
                     }
 
-            sha = str(body.meta.get("raw_sha256") or "")
-            interleaved_chunks = chunk_texts_for_hash(body.chunks)
-            text_hash = normalized_text_sha256(interleaved_chunks)
-            prior_labels: set[int] = set()
-            prior_chunk_texts: list[str] = []
-            if sha:
-                conn.execute("select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"{space_id}:{sha}",))
-                prior_rows = conn.execute(
-                    """select artifact_id, space_id, label_ids, meta from artifact
-                       where content_sha256 = %s and content_sha256 <> ''""",
-                    (sha,),
-                ).fetchall()
-                for pr in prior_rows:
-                    prior_labels |= set(pr["label_ids"] or [])
-                    pm = pr["meta"] if isinstance(pr["meta"], dict) else {}
-                    if pm.get("no_reshare") or pm.get("released"):
-                        msg = (
-                            "Compliance-released items cannot be re-uploaded into this room."
-                            if (
-                                pr["space_id"] == space_id or label_set_readable(pr["label_ids"] or [], _mine)
-                            )
-                            else "This content is restricted and cannot be shared in this room."
-                        )
-                        raise HTTPException(403, msg)
-                if prior_rows and (body.text_pending or not body.chunks):
-                    crows = conn.execute(
-                        """select heading, text from space_file_chunk
-                           where artifact_id = any(%s) order by ord""",
-                        ([pr["artifact_id"] for pr in prior_rows],),
-                    ).fetchall()
-                    for cr in crows:
-                        if cr.get("heading"):
-                            prior_chunk_texts.append(cr["heading"])
-                        if cr.get("text"):
-                            prior_chunk_texts.append(cr["text"])
-            if text_hash:
-                prior_txt = conn.execute(
-                    """select space_id, label_ids, meta from artifact
-                       where text_sha256 = %s""",
-                    (text_hash,),
-                ).fetchall()
-                for pr in prior_txt:
-                    prior_labels |= set(pr["label_ids"] or [])
-                    pm = pr["meta"] if isinstance(pr["meta"], dict) else {}
-                    if pm.get("no_reshare") or pm.get("released"):
-                        msg = (
-                            "Compliance-released items cannot be re-uploaded into this room."
-                            if (
-                                pr["space_id"] == space_id or label_set_readable(pr["label_ids"] or [], _mine)
-                            )
-                            else "This content is restricted and cannot be shared in this room."
-                        )
-                        raise HTTPException(403, msg)
-
-            meta_mips = body.meta.get("sensitivity_labels")
-            all_mips = [
-                *body.sensitivity_labels,
-                *(meta_mips if isinstance(meta_mips, list) else []),
-            ]
-            raw_sheets = body.meta.get("sheets")
-            sheet_names = (
-                [str(x) for x in raw_sheets if isinstance(x, str)] if isinstance(raw_sheets, list) else []
-            )
-            scan_texts = [
-                filename,
-                body.caption or "",
-                *sheet_names,
-                *interleaved_chunks,
-                *prior_chunk_texts,
-            ]
-            label_ids = classify_and_check_room_content(
-                conn,
-                space=space,
-                actor=body.uploaded_by,
-                texts=scan_texts,
-                sensitivity_labels=all_mips,
-                explicit_groups=body.label_groups,
-                source_any_of_groups=body.source_any_of_groups,
-                existing_label_ids=prior_labels,
-                include_space_admission=True,
-            )
+            sha, text_hash, label_ids = _classify_upload(space_id, body, conn, filename, space, _mine)
             if body.skip_known and sha:
                 known = known_files(conn, space, body.uploaded_by, [sha]).get(sha)
                 if known:
@@ -169,113 +279,7 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
                             (label_ids, known["artifact_id"]),
                         )
                     return {**known, "space_id": space_id, "already_here": True}
-            artifact_id = new_id("art")
-            epoch = int(space["current_epoch"])
-            rmode = infer_render_mode(body.kind, filename)
-            mime = infer_mime_type(rmode, filename)
-            incomplete_read = bool(
-                body.meta.get("no_text") or body.meta.get("truncated") or body.meta.get("unreadable_pages")
-            )
-            classification_state = (
-                "pending" if body.text_pending else ("failed" if incomplete_read else "ready")
-            )
-            conn.execute("select set_config('conclave.actor', %s, true)", (body.uploaded_by,))
-            conn.execute(
-                """
-                insert into artifact (
-                    artifact_id, space_id, epoch, task_id, label_ids, uri, kind, name, size_bytes,
-                    uploaded_by, page_count, meta, series_id, version, title, mime_type, content_sha256,
-                    render_mode, classification_state, text_sha256
-                )
-                values (%s, %s, %s, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s, %s, %s)
-                """,
-                (
-                    artifact_id,
-                    space_id,
-                    epoch,
-                    label_ids,
-                    body.uri,
-                    body.kind,
-                    filename,
-                    body.size_bytes,
-                    body.uploaded_by,
-                    body.page_count,
-                    json.dumps(body.meta),
-                    artifact_id,
-                    filename,
-                    mime,
-                    sha,
-                    rmode,
-                    classification_state,
-                    text_hash,
-                ),
-            )
-            state = store_text(
-                conn,
-                {
-                    "artifact_id": artifact_id,
-                    "space_id": space_id,
-                    "epoch": epoch,
-                    "label_ids": label_ids,
-                    "kind": body.kind,
-                    "uploaded_by": body.uploaded_by,
-                },
-                [c.model_dump() for c in body.chunks],
-                pending=body.text_pending,
-                notice=body.notice,
-            )
-            message_id: str | None = None
-            if body.post_message:
-                message_id = new_id("msg")
-                att = {
-                    "artifact_id": artifact_id,
-                    "series_id": artifact_id,
-                    "version": 1,
-                    "name": filename,
-                    "title": filename,
-                    "kind": body.kind,
-                    "render_mode": rmode,
-                    "mime_type": mime,
-                    "size_bytes": body.size_bytes,
-                    "page_count": body.page_count,
-                    "chunk_count": len(body.chunks),
-                    "meta": body.meta,
-                }
-                msg_body = {
-                    "text": (body.caption or "").strip() or f"Shared {filename}",
-                    "attachments": [att],
-                }
-                conn.execute(
-                    """
-                    insert into message (message_id, space_id, epoch, author, kind, body, label_ids)
-                    values (%s, %s, %s, %s, 'chat', %s, %s)
-                    """,
-                    (message_id, space_id, epoch, body.uploaded_by, json.dumps(msg_body), label_ids),
-                )
-            hub.publish_space_event(space_id, "upload", epoch=epoch, conn=conn)
-            return {
-                "artifact_id": artifact_id,
-                "series_id": artifact_id,
-                "version": 1,
-                "space_id": space_id,
-                "epoch": epoch,
-                "name": filename,
-                "title": filename,
-                "kind": body.kind,
-                "render_mode": rmode,
-                "mime_type": mime,
-                "content_sha256": sha,
-                "size_bytes": body.size_bytes,
-                "page_count": body.page_count,
-                "chunk_count": len(body.chunks),
-                "text_state": state,
-                "notice": body.notice,
-                "meta": body.meta,
-                "label_ids": label_ids,
-                "uploaded_by": body.uploaded_by,
-                "message_id": message_id,
-                "already_here": False,
-            }
+            return _save_upload(space_id, body, conn, filename, space, sha, text_hash, label_ids)
 
     @router.post("/v1/spaces/{space_id}/files/known")
     def which_are_known(space_id: str, body: KnownFilesIn, _=EdgeOrCoreCaller) -> dict:

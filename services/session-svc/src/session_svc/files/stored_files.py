@@ -128,6 +128,44 @@ def require_room_save(conn, space: dict, *source_epochs: int, detail: str = "") 
         )
 
 
+def _labels_seen_before(conn, saved_by: str, space_id, sha, text_hash):
+    prior_hash_labels: set[int] = set()
+    actor_perm = viewer_permitted(conn, saved_by)
+    if sha:
+        prior_rows = conn.execute(
+            """select space_id, label_ids, meta from artifact
+               where content_sha256 = %s and content_sha256 <> ''""",
+            (sha,),
+        ).fetchall()
+        for pr in prior_rows:
+            prior_hash_labels |= {int(x) for x in (pr["label_ids"] or [])}
+            pm = pr["meta"] if isinstance(pr["meta"], dict) else {}
+            if pm.get("no_reshare") or pm.get("released"):
+                msg = (
+                    "Compliance-released items cannot be re-uploaded into this room."
+                    if (pr["space_id"] == space_id or label_set_readable(pr["label_ids"] or [], actor_perm))
+                    else "This content is restricted and cannot be shared in this room."
+                )
+                raise HTTPException(403, msg)
+    if text_hash:
+        prior_txt_rows = conn.execute(
+            """select space_id, label_ids, meta from artifact
+               where text_sha256 = %s""",
+            (text_hash,),
+        ).fetchall()
+        for pr in prior_txt_rows:
+            prior_hash_labels |= {int(x) for x in (pr["label_ids"] or [])}
+            pm = pr["meta"] if isinstance(pr["meta"], dict) else {}
+            if pm.get("no_reshare") or pm.get("released"):
+                msg = (
+                    "Compliance-released items cannot be re-uploaded into this room."
+                    if (pr["space_id"] == space_id or label_set_readable(pr["label_ids"] or [], actor_perm))
+                    else "This content is restricted and cannot be shared in this room."
+                )
+                raise HTTPException(403, msg)
+    return prior_hash_labels, actor_perm
+
+
 def save_artifact(
     conn,
     file: StoredFile,
@@ -183,40 +221,7 @@ def save_artifact(
     ]
     text_hash = normalized_text_sha256([inline_content or "", *chunk_texts])
 
-    prior_hash_labels: set[int] = set()
-    actor_perm = viewer_permitted(conn, saved_by)
-    if sha:
-        prior_rows = conn.execute(
-            """select space_id, label_ids, meta from artifact
-               where content_sha256 = %s and content_sha256 <> ''""",
-            (sha,),
-        ).fetchall()
-        for pr in prior_rows:
-            prior_hash_labels |= {int(x) for x in (pr["label_ids"] or [])}
-            pm = pr["meta"] if isinstance(pr["meta"], dict) else {}
-            if pm.get("no_reshare") or pm.get("released"):
-                msg = (
-                    "Compliance-released items cannot be re-uploaded into this room."
-                    if (pr["space_id"] == space_id or label_set_readable(pr["label_ids"] or [], actor_perm))
-                    else "This content is restricted and cannot be shared in this room."
-                )
-                raise HTTPException(403, msg)
-    if text_hash:
-        prior_txt_rows = conn.execute(
-            """select space_id, label_ids, meta from artifact
-               where text_sha256 = %s""",
-            (text_hash,),
-        ).fetchall()
-        for pr in prior_txt_rows:
-            prior_hash_labels |= {int(x) for x in (pr["label_ids"] or [])}
-            pm = pr["meta"] if isinstance(pr["meta"], dict) else {}
-            if pm.get("no_reshare") or pm.get("released"):
-                msg = (
-                    "Compliance-released items cannot be re-uploaded into this room."
-                    if (pr["space_id"] == space_id or label_set_readable(pr["label_ids"] or [], actor_perm))
-                    else "This content is restricted and cannot be shared in this room."
-                )
-                raise HTTPException(403, msg)
+    prior_hash_labels, actor_perm = _labels_seen_before(conn, saved_by, space_id, sha, text_hash)
 
     base_existing = sorted(
         {*label_ids, *_division_upload_labels(conn, space), *((revises or {}).get("label_ids") or [])}

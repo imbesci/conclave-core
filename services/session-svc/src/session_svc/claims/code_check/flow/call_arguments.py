@@ -33,105 +33,7 @@ class CallArguments:
             isinstance(cb, ast.Name) and cb.id in _SANDBOX_SAFE_MAP_BUILTINS and cb.id not in self.assigned
         )
 
-    def _eval_func_args(self, fn_name: str, node: ast.Call) -> _Taint:
-        out_kw = next((kw.value for kw in node.keywords if kw.arg == "out"), None)
-        if fn_name == "dict":
-            for kw_d in node.keywords:
-                if kw_d.arg and kw_d.arg.strip().casefold() in _SAFE_ADJ_UNIT_FIELDS:
-                    self.mutated_unit_fields.add(kw_d.arg.strip().casefold())
-        if not node.args:
-            if fn_name == "dict" and node.keywords:
-                kvals = [self.eval_expr(kw.value) for kw in node.keywords]
-                return "data" if all(v in _USABLE_TAINT for v in kvals) else "none"
-            return "none"
-        if fn_name in ("map", "filter") and len(node.args) >= 2:
-            cb = node.args[0]
-            iter_root = _root_name(node.args[1])
-            if isinstance(cb, ast.Lambda) or (
-                isinstance(cb, ast.Name) and (cb.id in self.helper_fns or cb.id in self.lambda_fns)
-            ):
-                cb_t = self._inspect_callback(cb, receiver_root=iter_root, forbid_mutation=True)
-            elif (
-                isinstance(cb, ast.Name)
-                and cb.id in _SANDBOX_SAFE_MAP_BUILTINS
-                and cb.id not in self.assigned
-            ):
-                cb_t = "data"
-            else:
-                self.rejected = True
-                return "none"
-            iter_taints = [self.eval_expr(a) for a in node.args[1:]]
-            if fn_name == "filter":
-                return "data" if all(t in _USABLE_TAINT for t in iter_taints) else "none"
-            return (
-                "data" if cb_t in _USABLE_TAINT and all(t in _USABLE_TAINT for t in iter_taints) else "none"
-            )
-        arg_taints = [self.eval_expr(a) for a in node.args]
-
-        def _finish(res: _Taint) -> _Taint:
-            if out_kw is not None and res not in _USABLE_TAINT:
-                for rn in self._collect_all_roots(out_kw):
-                    self._untaint_with_aliases(rn)
-            return res
-
-        if fn_name == "enumerate":
-            if arg_taints[0] not in _USABLE_TAINT:
-                return _finish("none")
-            start_arg = (
-                node.args[1]
-                if len(node.args) >= 2
-                else next((kw.value for kw in node.keywords if kw.arg == "start"), None)
-            )
-            if start_arg is not None:
-                sn = _num_literal(start_arg)
-                if sn is None or sn != int(sn) or not (0 <= int(sn) <= 10):
-                    return _finish("none")
-            return _finish("data")
-        if fn_name == "round":
-            return _finish(arg_taints[0] if arg_taints[0] in _USABLE_TAINT else "none")
-        if fn_name == "format":
-            if arg_taints[0] not in _USABLE_TAINT:
-                return _finish("none")
-            if len(node.args) >= 2:
-                spec_a = node.args[1]
-                if not (
-                    isinstance(spec_a, ast.Constant)
-                    and isinstance(spec_a.value, str)
-                    and (not spec_a.value or _SAFE_FSTR_SPEC_RE.fullmatch(spec_a.value))
-                ):
-                    return _finish("none")
-            return _finish("data")
-        if fn_name == "sum":
-            if arg_taints[0] not in _USABLE_TAINT:
-                return _finish("none")
-            if len(node.args) >= 2 and _num_literal(node.args[1]) != 0 and arg_taints[1] not in _USABLE_TAINT:
-                return _finish("none")
-            start_kw = next((kw.value for kw in node.keywords if kw.arg == "start"), None)
-            if (
-                start_kw is not None
-                and _num_literal(start_kw) != 0
-                and self.eval_expr(start_kw) not in _USABLE_TAINT
-            ):
-                return _finish("none")
-            return _finish("data")
-        if fn_name in ("nlargest", "nsmallest") and len(node.args) >= 2:
-            kn = _num_literal(node.args[0])
-            if kn is None and isinstance(node.args[0], ast.Name) and node.args[0].id in self.small_int_vars:
-                kn = Decimal(self.small_int_vars[node.args[0].id])
-            key_kw = next((kw.value for kw in node.keywords if kw.arg == "key"), None)
-            if key_kw is not None and not self._validate_sort_key_cb(
-                key_kw, receiver_root=_root_name(node.args[1])
-            ):
-                self.rejected = True
-                return _finish("none")
-            if (
-                arg_taints[1] in _USABLE_TAINT
-                and kn is not None
-                and kn == int(kn)
-                and 0 <= int(kn) <= 1_000_000
-            ):
-                return _finish("data")
-            return _finish("none")
+    def _eval_named_function_args(self, fn_name: str, node: ast.Call, arg_taints, _finish) -> _Taint:
         if fn_name == "groupby" and len(node.args) >= 1:
             key_arg = (
                 node.args[1]
@@ -238,6 +140,107 @@ class CallArguments:
                 continue
             return _finish("none")
         return _finish("data")
+
+    def _eval_func_args(self, fn_name: str, node: ast.Call) -> _Taint:
+        out_kw = next((kw.value for kw in node.keywords if kw.arg == "out"), None)
+        if fn_name == "dict":
+            for kw_d in node.keywords:
+                if kw_d.arg and kw_d.arg.strip().casefold() in _SAFE_ADJ_UNIT_FIELDS:
+                    self.mutated_unit_fields.add(kw_d.arg.strip().casefold())
+        if not node.args:
+            if fn_name == "dict" and node.keywords:
+                kvals = [self.eval_expr(kw.value) for kw in node.keywords]
+                return "data" if all(v in _USABLE_TAINT for v in kvals) else "none"
+            return "none"
+        if fn_name in ("map", "filter") and len(node.args) >= 2:
+            cb = node.args[0]
+            iter_root = _root_name(node.args[1])
+            if isinstance(cb, ast.Lambda) or (
+                isinstance(cb, ast.Name) and (cb.id in self.helper_fns or cb.id in self.lambda_fns)
+            ):
+                cb_t = self._inspect_callback(cb, receiver_root=iter_root, forbid_mutation=True)
+            elif (
+                isinstance(cb, ast.Name)
+                and cb.id in _SANDBOX_SAFE_MAP_BUILTINS
+                and cb.id not in self.assigned
+            ):
+                cb_t = "data"
+            else:
+                self.rejected = True
+                return "none"
+            iter_taints = [self.eval_expr(a) for a in node.args[1:]]
+            if fn_name == "filter":
+                return "data" if all(t in _USABLE_TAINT for t in iter_taints) else "none"
+            return (
+                "data" if cb_t in _USABLE_TAINT and all(t in _USABLE_TAINT for t in iter_taints) else "none"
+            )
+        arg_taints = [self.eval_expr(a) for a in node.args]
+
+        def _finish(res: _Taint) -> _Taint:
+            if out_kw is not None and res not in _USABLE_TAINT:
+                for rn in self._collect_all_roots(out_kw):
+                    self._untaint_with_aliases(rn)
+            return res
+
+        if fn_name == "enumerate":
+            if arg_taints[0] not in _USABLE_TAINT:
+                return _finish("none")
+            start_arg = (
+                node.args[1]
+                if len(node.args) >= 2
+                else next((kw.value for kw in node.keywords if kw.arg == "start"), None)
+            )
+            if start_arg is not None:
+                sn = _num_literal(start_arg)
+                if sn is None or sn != int(sn) or not (0 <= int(sn) <= 10):
+                    return _finish("none")
+            return _finish("data")
+        if fn_name == "round":
+            return _finish(arg_taints[0] if arg_taints[0] in _USABLE_TAINT else "none")
+        if fn_name == "format":
+            if arg_taints[0] not in _USABLE_TAINT:
+                return _finish("none")
+            if len(node.args) >= 2:
+                spec_a = node.args[1]
+                if not (
+                    isinstance(spec_a, ast.Constant)
+                    and isinstance(spec_a.value, str)
+                    and (not spec_a.value or _SAFE_FSTR_SPEC_RE.fullmatch(spec_a.value))
+                ):
+                    return _finish("none")
+            return _finish("data")
+        if fn_name == "sum":
+            if arg_taints[0] not in _USABLE_TAINT:
+                return _finish("none")
+            if len(node.args) >= 2 and _num_literal(node.args[1]) != 0 and arg_taints[1] not in _USABLE_TAINT:
+                return _finish("none")
+            start_kw = next((kw.value for kw in node.keywords if kw.arg == "start"), None)
+            if (
+                start_kw is not None
+                and _num_literal(start_kw) != 0
+                and self.eval_expr(start_kw) not in _USABLE_TAINT
+            ):
+                return _finish("none")
+            return _finish("data")
+        if fn_name in ("nlargest", "nsmallest") and len(node.args) >= 2:
+            kn = _num_literal(node.args[0])
+            if kn is None and isinstance(node.args[0], ast.Name) and node.args[0].id in self.small_int_vars:
+                kn = Decimal(self.small_int_vars[node.args[0].id])
+            key_kw = next((kw.value for kw in node.keywords if kw.arg == "key"), None)
+            if key_kw is not None and not self._validate_sort_key_cb(
+                key_kw, receiver_root=_root_name(node.args[1])
+            ):
+                self.rejected = True
+                return _finish("none")
+            if (
+                arg_taints[1] in _USABLE_TAINT
+                and kn is not None
+                and kn == int(kn)
+                and 0 <= int(kn) <= 1_000_000
+            ):
+                return _finish("data")
+            return _finish("none")
+        return self._eval_named_function_args(fn_name, node, arg_taints, _finish)
 
     def _check_output_arg(self, node: ast.AST) -> bool:
         """Validate one argument printed/written to output; sets ``has_tainted_output`` when tainted."""

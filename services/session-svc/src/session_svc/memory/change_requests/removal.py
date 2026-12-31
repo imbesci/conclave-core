@@ -14,55 +14,9 @@ from session_svc.spaces.membership.acting_for import act_as
 from session_svc.spaces.membership.untrusted_reads import task_has_untrusted_reads
 
 
-def create_agent_removal_request(
-    conn,
-    *,
-    task: dict[str, Any],
-    space: dict[str, Any],
-    memory_id: str,
-    rationale: str,
+def _request_removal(
+    conn, task: dict[str, Any], memory_id: str, rationale: str, requester, mem
 ) -> dict[str, Any]:
-    """Locked Decision #3:
-    - Removing a `candidate` memory executes directly (audited, no approval nag).
-    - Removing an `active` memory creates a non-blocking Inbox `memory_change_request` (max 3/run,
-      flagged with `untrusted_source` if the run read untrusted external data); the memory stays active until approved.
-    """
-    requester = task["requested_by"]
-    if not is_feature_enabled(conn, "memory", requester, space_id=space["space_id"]):
-        raise HTTPException(403, "Autonomous memory is disabled by feature flag policy.")
-    mem = conn.execute("select * from memory where memory_id = %s", (memory_id,)).fetchone()
-    if not mem or mem["status"] in ("removed", "expired", "superseded"):
-        raise HTTPException(404, "unknown memory")
-    if not can_viewer_read_memory(conn, dict(mem), requester, space=space):
-        raise HTTPException(404, "unknown memory")
-
-    if mem["status"] == "candidate" and mem.get("owner_id") == requester:
-        act_as(conn, requester)
-        conn.execute(
-            "update memory set status = 'removed', updated_at = now(), updated_by = %s where memory_id = %s",
-            (requester, memory_id),
-        )
-        conn.execute("delete from memory_embedding where memory_id = %s", (memory_id,))
-        return {"removed_directly": True, "memory_id": memory_id, "status": "removed"}
-
-    if mem["status"] != "active":
-        raise HTTPException(409, f"memory is already {mem['status']}")
-
-    cnt_row = conn.execute(
-        """
-        select count(*)::int as n
-        from memory_change_request r
-        join task t on t.task_id = r.source_task_id
-        where t.root_task_id = %s and r.request_kind = 'remove_active'
-        """,
-        (task["root_task_id"],),
-    ).fetchone()
-    if cnt_row and int(cnt_row["n"]) >= MAX_AGENT_REMOVALS_PER_RUN:
-        raise HTTPException(
-            429,
-            f"At most {MAX_AGENT_REMOVALS_PER_RUN} memory removal requests may be proposed per run.",
-        )
-
     existing = conn.execute(
         """
         select * from memory_change_request
@@ -170,3 +124,55 @@ def create_agent_removal_request(
     req_dict = dict(row)
     notify_memory_change_stage(conn, req_dict, reminder=False)
     return {"removed_directly": False, "request": req_dict}
+
+
+def create_agent_removal_request(
+    conn,
+    *,
+    task: dict[str, Any],
+    space: dict[str, Any],
+    memory_id: str,
+    rationale: str,
+) -> dict[str, Any]:
+    """Locked Decision #3:
+    - Removing a `candidate` memory executes directly (audited, no approval nag).
+    - Removing an `active` memory creates a non-blocking Inbox `memory_change_request` (max 3/run,
+      flagged with `untrusted_source` if the run read untrusted external data); the memory stays active until approved.
+    """
+    requester = task["requested_by"]
+    if not is_feature_enabled(conn, "memory", requester, space_id=space["space_id"]):
+        raise HTTPException(403, "Autonomous memory is disabled by feature flag policy.")
+    mem = conn.execute("select * from memory where memory_id = %s", (memory_id,)).fetchone()
+    if not mem or mem["status"] in ("removed", "expired", "superseded"):
+        raise HTTPException(404, "unknown memory")
+    if not can_viewer_read_memory(conn, dict(mem), requester, space=space):
+        raise HTTPException(404, "unknown memory")
+
+    if mem["status"] == "candidate" and mem.get("owner_id") == requester:
+        act_as(conn, requester)
+        conn.execute(
+            "update memory set status = 'removed', updated_at = now(), updated_by = %s where memory_id = %s",
+            (requester, memory_id),
+        )
+        conn.execute("delete from memory_embedding where memory_id = %s", (memory_id,))
+        return {"removed_directly": True, "memory_id": memory_id, "status": "removed"}
+
+    if mem["status"] != "active":
+        raise HTTPException(409, f"memory is already {mem['status']}")
+
+    cnt_row = conn.execute(
+        """
+        select count(*)::int as n
+        from memory_change_request r
+        join task t on t.task_id = r.source_task_id
+        where t.root_task_id = %s and r.request_kind = 'remove_active'
+        """,
+        (task["root_task_id"],),
+    ).fetchone()
+    if cnt_row and int(cnt_row["n"]) >= MAX_AGENT_REMOVALS_PER_RUN:
+        raise HTTPException(
+            429,
+            f"At most {MAX_AGENT_REMOVALS_PER_RUN} memory removal requests may be proposed per run.",
+        )
+
+    return _request_removal(conn, task, memory_id, rationale, requester, mem)

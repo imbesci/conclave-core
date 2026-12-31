@@ -10,6 +10,102 @@ from session_svc.claims.code_check.syntax import _is_open_write
 from session_svc.claims.evidence.figures import Figure, figures_in, matching_figures
 
 
+def _refuse_attribute(allowed_flush_std_ids: set[int], allowed_direct_opt_func_ids: set[int], node):
+    if isinstance(node, ast.Attribute):
+        if (
+            node.attr in _SANDBOX_FORBIDDEN_ATTRS
+            and id(node) not in allowed_flush_std_ids
+            and id(node) not in allowed_direct_opt_func_ids
+        ) or (node.attr.startswith("__") and node.attr.endswith("__")):
+            return False
+        if isinstance(getattr(node, "ctx", None), (ast.Store, ast.Del)) and node.attr in _SANDBOX_LOADERS:
+            return False
+    elif isinstance(node, (ast.Import, ast.ImportFrom)):
+        mod = getattr(node, "module", None) or ""
+        blocked_mods = (
+            "unittest",
+            "types",
+            "importlib",
+            "builtins",
+            "pprint",
+            "logging",
+            "subprocess",
+            "rich",
+            "click",
+            "typer",
+            "ctypes",
+            "shutil",
+            "timeit",
+            "code",
+            "runpy",
+            "pdb",
+            "bdb",
+            "doctest",
+            "inspect",
+            "gc",
+            "traceback",
+            "faulthandler",
+            "webbrowser",
+            "http",
+            "urllib",
+            "socket",
+            "ftplib",
+            "smtplib",
+            "telnetlib",
+            "ssl",
+            "multiprocessing",
+            "threading",
+            "concurrent",
+            "asyncio",
+            "signal",
+            "marshal",
+            "pty",
+            "tty",
+            "termios",
+            "curses",
+            "readline",
+            "rlcompleter",
+            "codeop",
+            "compileall",
+            "py_compile",
+        )
+        if any(mod == bm or mod.startswith(f"{bm}.") for bm in blocked_mods):
+            return False
+        for alias in node.names:
+            aname = alias.name
+            if (
+                aname
+                in (
+                    "*",
+                    "unittest",
+                    "mock",
+                    "SimpleNamespace",
+                    "modules",
+                    "builtins",
+                    "pprint",
+                    "pformat",
+                    "stdout",
+                    "stderr",
+                    "logging",
+                    "subprocess",
+                    "rich",
+                    "click",
+                    "typer",
+                    "ctypes",
+                    "shutil",
+                    "input",
+                )
+                or aname.startswith("unittest.")
+                or (
+                    mod in ("os", "posix", "sys", "io", "_io")
+                    and aname in ("write", "writev", "pwrite", "fdopen", "system", "popen", "execv", "spawnv")
+                )
+            ):
+                return False
+    elif isinstance(node, (ast.Global, ast.Nonlocal, ast.ClassDef, ast.AsyncFunctionDef)):
+        return False
+
+
 def _sandbox_code_provenance_ok(code: str, part: Figure | None, *, deadline: float | None = None) -> bool:
     """True only when sandbox code shows a clean data-flow path from loaded data to every printed figure."""
     if not code or not code.strip():
@@ -79,100 +175,10 @@ def _sandbox_code_provenance_ok(code: str, part: Figure | None, *, deadline: flo
             )
             if is_out_call and id(node) not in direct_stmt_calls:
                 return False
-        elif isinstance(node, ast.Attribute):
-            if (
-                node.attr in _SANDBOX_FORBIDDEN_ATTRS
-                and id(node) not in allowed_flush_std_ids
-                and id(node) not in allowed_direct_opt_func_ids
-            ) or (node.attr.startswith("__") and node.attr.endswith("__")):
-                return False
-            if isinstance(getattr(node, "ctx", None), (ast.Store, ast.Del)) and node.attr in _SANDBOX_LOADERS:
-                return False
-        elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            mod = getattr(node, "module", None) or ""
-            blocked_mods = (
-                "unittest",
-                "types",
-                "importlib",
-                "builtins",
-                "pprint",
-                "logging",
-                "subprocess",
-                "rich",
-                "click",
-                "typer",
-                "ctypes",
-                "shutil",
-                "timeit",
-                "code",
-                "runpy",
-                "pdb",
-                "bdb",
-                "doctest",
-                "inspect",
-                "gc",
-                "traceback",
-                "faulthandler",
-                "webbrowser",
-                "http",
-                "urllib",
-                "socket",
-                "ftplib",
-                "smtplib",
-                "telnetlib",
-                "ssl",
-                "multiprocessing",
-                "threading",
-                "concurrent",
-                "asyncio",
-                "signal",
-                "marshal",
-                "pty",
-                "tty",
-                "termios",
-                "curses",
-                "readline",
-                "rlcompleter",
-                "codeop",
-                "compileall",
-                "py_compile",
-            )
-            if any(mod == bm or mod.startswith(f"{bm}.") for bm in blocked_mods):
-                return False
-            for alias in node.names:
-                aname = alias.name
-                if (
-                    aname
-                    in (
-                        "*",
-                        "unittest",
-                        "mock",
-                        "SimpleNamespace",
-                        "modules",
-                        "builtins",
-                        "pprint",
-                        "pformat",
-                        "stdout",
-                        "stderr",
-                        "logging",
-                        "subprocess",
-                        "rich",
-                        "click",
-                        "typer",
-                        "ctypes",
-                        "shutil",
-                        "input",
-                    )
-                    or aname.startswith("unittest.")
-                    or (
-                        mod in ("os", "posix", "sys", "io", "_io")
-                        and aname
-                        in ("write", "writev", "pwrite", "fdopen", "system", "popen", "execv", "spawnv")
-                    )
-                ):
-                    return False
-        elif isinstance(node, (ast.Global, ast.Nonlocal, ast.ClassDef, ast.AsyncFunctionDef)):
-            return False
+        else:
+            decided = _refuse_attribute(allowed_flush_std_ids, allowed_direct_opt_func_ids, node)
+            if decided is not None:
+                return decided
     flow = _SandboxFlow()
     flow.budget = [0, deadline]
     try:

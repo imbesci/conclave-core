@@ -87,6 +87,23 @@ def _covers(
     return missing, others
 
 
+def _scale_inputs(inputs, scaled_vals: dict[str, Decimal], scaled_inputs: dict[str, Figure]) -> None:
+    for k, v in inputs.items():
+        if v.kind == "percent":
+            sv = v.value / Decimal(100)
+            scaled_vals[k] = sv
+            scaled_inputs[k] = replace(v, value=sv, kind="amount", has_unit=False, step=v.step / Decimal(100))
+        elif v.kind == "bps":
+            sv = v.value / Decimal(10_000)
+            scaled_vals[k] = sv
+            scaled_inputs[k] = replace(
+                v, value=sv, kind="amount", has_unit=False, step=v.step / Decimal(10_000)
+            )
+        else:
+            scaled_vals[k] = v.value
+            scaled_inputs[k] = v
+
+
 def recheck(claim: Claim, proposed: dict[str, Any], locate) -> Finding:
     """Turn an agent's answer about one claim into a verdict, trusting only what can be confirmed.
 
@@ -144,22 +161,7 @@ def recheck(claim: Claim, proposed: dict[str, Any], locate) -> Finding:
             raw_vals: dict[str, Decimal] = {k: v.value for k, v in inputs.items()}
             scaled_vals: dict[str, Decimal] = {}
             scaled_inputs: dict[str, Figure] = {}
-            for k, v in inputs.items():
-                if v.kind == "percent":
-                    sv = v.value / Decimal(100)
-                    scaled_vals[k] = sv
-                    scaled_inputs[k] = replace(
-                        v, value=sv, kind="amount", has_unit=False, step=v.step / Decimal(100)
-                    )
-                elif v.kind == "bps":
-                    sv = v.value / Decimal(10_000)
-                    scaled_vals[k] = sv
-                    scaled_inputs[k] = replace(
-                        v, value=sv, kind="amount", has_unit=False, step=v.step / Decimal(10_000)
-                    )
-                else:
-                    scaled_vals[k] = v.value
-                    scaled_inputs[k] = v
+            _scale_inputs(inputs, scaled_vals, scaled_inputs)
             try:
                 etree = ast.parse(expr.strip(), mode="eval").body
                 pct_exp, dim_valid, has_pct, has_explicit_scale = _analyze_pct_dimensions(etree, inputs)

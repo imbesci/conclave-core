@@ -13,41 +13,7 @@ from session_svc.calculators.library.text_cleaning import document_digest
 from session_svc.calculators.model import normalising
 
 
-def apply_calculator_promotion_in_tx(
-    conn,
-    req_row: dict[str, Any],
-    *,
-    actor: str = "system",
-) -> dict[str, Any]:
-    """Atomically and idempotently publish an approved promotion snapshot into `calculator_def`."""
-    cur = conn.execute(
-        "select * from calculator_promotion_request where request_id = %s for update",
-        (req_row["request_id"],),
-    ).fetchone()
-    if not cur:
-        raise ValueError("unknown promotion request")
-    if cur["status"] == "applied":
-        return dict(cur)
-    if cur["status"] != "approved":
-        raise ValueError(f"cannot apply promotion request in status {cur['status']!r}; must be 'approved'")
-    stages = list(cur.get("stages") or [])
-    if (
-        not stages
-        or int(cur.get("current_stage") or 0) != len(stages)
-        or any(s.get("status") != "approved" for s in stages)
-    ):
-        raise ValueError("cannot apply promotion request: not all approval stages are approved")
-
-    if cur.get("document_snapshot") is None:
-        raise ValueError("promotion snapshot is missing or redacted")
-    doc = deepcopy(cur["document_snapshot"])
-    model = normalising.load(doc)
-    _raw, sha = document_digest(doc)
-    if sha != cur["document_sha256"]:
-        raise ValueError("promotion snapshot integrity check failed (SHA-256 mismatch)")
-    hl = words.headline(model)
-    test_cases = list(cur.get("test_cases_snapshot") or [])
-
+def _check_promotion_target(conn, actor: str, cur):
     conn.execute("select set_config('conclave.actor', %s, true)", (actor,))
 
     target: dict[str, Any] | None = None
@@ -121,15 +87,12 @@ def apply_calculator_promotion_in_tx(
         if not sp_row:
             raise ValueError("target space no longer exists")
         space_epoch = int(sp_row["current_epoch"])
+    return target, figures, space_epoch
 
-    try:
-        if cur["request_kind"] == "enable_discovery":
-            if target is None:
-                raise ValueError("target calculator for enable_discovery not found")
-            applied_calc_id = target["calc_id"]
-            applied_version = int(target["active_version"])
-            conn.execute(
-                """
+
+def _update_figures(conn, actor: str, cur, figures, applied_calc_id) -> None:
+    conn.execute(
+        """
                 update calculator_def
                 set agent_discoverable = %s,
                     required_for = %s,
@@ -138,45 +101,49 @@ def apply_calculator_promotion_in_tx(
                     updated_at = now()
                 where calc_id = %s
                 """,
-                (
-                    bool(cur["desired_agent_discoverable"]),
-                    list(figures),
-                    cur.get("when_to_use") or "",
-                    cur.get("when_to_use") or "",
-                    actor,
-                    applied_calc_id,
-                ),
-            )
-        elif target is not None:
-            applied_calc_id = target["calc_id"]
-            top = conn.execute(
-                "select coalesce(max(version), 0) as v from calculator_def_version where calc_id = %s",
-                (applied_calc_id,),
-            ).fetchone()
-            applied_version = int(top["v"] or 0) + 1
-            conn.execute(
-                """
+        (
+            bool(cur["desired_agent_discoverable"]),
+            list(figures),
+            cur.get("when_to_use") or "",
+            cur.get("when_to_use") or "",
+            actor,
+            applied_calc_id,
+        ),
+    )
+
+
+def _add_version_to_target(
+    conn, actor: str, cur, doc, sha, hl, test_cases, target: dict[str, Any] | None, figures, space_epoch
+):
+    applied_calc_id = target["calc_id"]
+    top = conn.execute(
+        "select coalesce(max(version), 0) as v from calculator_def_version where calc_id = %s",
+        (applied_calc_id,),
+    ).fetchone()
+    applied_version = int(top["v"] or 0) + 1
+    conn.execute(
+        """
                 insert into calculator_def_version (
                   calc_version_id, calc_id, version, document, document_sha256,
                   test_cases, headline, change_note, approved_request_id, created_by
                 )
                 values (%s, %s, %s, %s::jsonb, %s, %s::jsonb, %s::jsonb, %s, %s, %s)
                 """,
-                (
-                    new_id("clv"),
-                    applied_calc_id,
-                    applied_version,
-                    json.dumps(doc),
-                    sha,
-                    json.dumps(test_cases),
-                    json.dumps(hl),
-                    cur.get("rationale") or f"Approved promotion {cur['request_id']}",
-                    cur["request_id"],
-                    cur["requested_by"],
-                ),
-            )
-            conn.execute(
-                """
+        (
+            new_id("clv"),
+            applied_calc_id,
+            applied_version,
+            json.dumps(doc),
+            sha,
+            json.dumps(test_cases),
+            json.dumps(hl),
+            cur.get("rationale") or f"Approved promotion {cur['request_id']}",
+            cur["request_id"],
+            cur["requested_by"],
+        ),
+    )
+    conn.execute(
+        """
                 update calculator_def
                 set title = %s,
                     description = %s,
@@ -191,25 +158,26 @@ def apply_calculator_promotion_in_tx(
                     updated_at = now()
                 where calc_id = %s
                 """,
-                (
-                    cur["title"],
-                    cur.get("description") or "",
-                    cur.get("when_to_use") or "",
-                    cur.get("category") or "Custom",
-                    list(cur.get("tags") or []),
-                    bool(cur["desired_agent_discoverable"]),
-                    list(figures),
-                    applied_version,
-                    space_epoch,
-                    actor,
-                    applied_calc_id,
-                ),
-            )
-        else:
-            applied_calc_id = new_id("clc")
-            applied_version = 1
-            conn.execute(
-                """
+        (
+            cur["title"],
+            cur.get("description") or "",
+            cur.get("when_to_use") or "",
+            cur.get("category") or "Custom",
+            list(cur.get("tags") or []),
+            bool(cur["desired_agent_discoverable"]),
+            list(figures),
+            applied_version,
+            space_epoch,
+            actor,
+            applied_calc_id,
+        ),
+    )
+    return applied_calc_id, applied_version
+
+
+def _record_applied_promotion(conn, actor: str, cur, figures, space_epoch, applied_calc_id) -> None:
+    conn.execute(
+        """
                 insert into calculator_def (
                   calc_id, slug, scope, space_id, group_id, division_id, created_epoch,
                   title, description, when_to_use, category, tags,
@@ -218,26 +186,80 @@ def apply_calculator_promotion_in_tx(
                 )
                 values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'active', 1, %s, false, %s, %s)
                 """,
-                (
-                    applied_calc_id,
-                    cur["target_slug"],
-                    cur["target_scope"],
-                    cur.get("target_space_id"),
-                    cur.get("target_group_id"),
-                    cur.get("target_division_id"),
-                    space_epoch,
-                    cur["title"],
-                    cur.get("description") or "",
-                    cur.get("when_to_use") or "",
-                    cur.get("category") or "Custom",
-                    list(cur.get("tags") or []),
-                    bool(cur["desired_agent_discoverable"]),
-                    list(figures),
-                    cur["source_calc_id"],
-                    cur["requested_by"],
-                    actor,
-                ),
+        (
+            applied_calc_id,
+            cur["target_slug"],
+            cur["target_scope"],
+            cur.get("target_space_id"),
+            cur.get("target_group_id"),
+            cur.get("target_division_id"),
+            space_epoch,
+            cur["title"],
+            cur.get("description") or "",
+            cur.get("when_to_use") or "",
+            cur.get("category") or "Custom",
+            list(cur.get("tags") or []),
+            bool(cur["desired_agent_discoverable"]),
+            list(figures),
+            cur["source_calc_id"],
+            cur["requested_by"],
+            actor,
+        ),
+    )
+
+
+def apply_calculator_promotion_in_tx(
+    conn,
+    req_row: dict[str, Any],
+    *,
+    actor: str = "system",
+) -> dict[str, Any]:
+    """Atomically and idempotently publish an approved promotion snapshot into `calculator_def`."""
+    cur = conn.execute(
+        "select * from calculator_promotion_request where request_id = %s for update",
+        (req_row["request_id"],),
+    ).fetchone()
+    if not cur:
+        raise ValueError("unknown promotion request")
+    if cur["status"] == "applied":
+        return dict(cur)
+    if cur["status"] != "approved":
+        raise ValueError(f"cannot apply promotion request in status {cur['status']!r}; must be 'approved'")
+    stages = list(cur.get("stages") or [])
+    if (
+        not stages
+        or int(cur.get("current_stage") or 0) != len(stages)
+        or any(s.get("status") != "approved" for s in stages)
+    ):
+        raise ValueError("cannot apply promotion request: not all approval stages are approved")
+
+    if cur.get("document_snapshot") is None:
+        raise ValueError("promotion snapshot is missing or redacted")
+    doc = deepcopy(cur["document_snapshot"])
+    model = normalising.load(doc)
+    _raw, sha = document_digest(doc)
+    if sha != cur["document_sha256"]:
+        raise ValueError("promotion snapshot integrity check failed (SHA-256 mismatch)")
+    hl = words.headline(model)
+    test_cases = list(cur.get("test_cases_snapshot") or [])
+
+    target, figures, space_epoch = _check_promotion_target(conn, actor, cur)
+
+    try:
+        if cur["request_kind"] == "enable_discovery":
+            if target is None:
+                raise ValueError("target calculator for enable_discovery not found")
+            applied_calc_id = target["calc_id"]
+            applied_version = int(target["active_version"])
+            _update_figures(conn, actor, cur, figures, applied_calc_id)
+        elif target is not None:
+            applied_calc_id, applied_version = _add_version_to_target(
+                conn, actor, cur, doc, sha, hl, test_cases, target, figures, space_epoch
             )
+        else:
+            applied_calc_id = new_id("clc")
+            applied_version = 1
+            _record_applied_promotion(conn, actor, cur, figures, space_epoch, applied_calc_id)
             conn.execute(
                 """
                 insert into calculator_def_version (

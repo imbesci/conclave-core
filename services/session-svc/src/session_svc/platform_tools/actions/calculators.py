@@ -81,6 +81,51 @@ def _calc_promo_card(conn, ask: Ask, plan: dict) -> Proposal:
     )
 
 
+def _check_group_target(conn, person, v_divs, target_scope, target_group_id, target_division_id) -> None:
+    if target_scope == "group":
+        if not target_group_id:
+            raise HTTPException(400, "target_group_id is required when target_scope='group'")
+        if not conn.execute("select 1 from acg_group where group_id = %s", (target_group_id,)).fetchone():
+            raise HTTPException(404, "unknown group")
+        if target_group_id not in groups_of(conn, person) and not can(conn, person, "calculators.manage"):
+            raise HTTPException(403, "you must belong to the target group to promote a calculator to it")
+    elif target_scope == "division":
+        if not target_division_id:
+            raise HTTPException(400, "target_division_id is required when target_scope='division'")
+        if not conn.execute(
+            "select 1 from division where division_id = %s", (target_division_id,)
+        ).fetchone():
+            raise HTTPException(404, "unknown division")
+        if target_division_id not in v_divs:
+            raise HTTPException(403, "you do not have access to the target division")
+
+
+def _check_room_target(
+    conn, person, src, target_scope, target_group_id, target_space_row, promo_texts
+) -> None:
+    if target_scope == "space" and target_space_row is not None:
+        classify_and_check_room_content(
+            conn,
+            space=target_space_row,
+            actor=person,
+            texts=promo_texts,
+            existing_label_ids=src.get("label_ids") or [],
+            epoch=int(target_space_row["current_epoch"]),
+            enforce_actor=True,
+            enforce_epoch=True,
+            enforce_epoch_on_existing=True,
+        )
+    elif target_scope == "group" and target_group_id:
+        dlp_lids = classify_text_to_label_ids(conn, promo_texts)
+        if dlp_lids:
+            if not label_set_readable(dlp_lids, viewer_permitted(conn, person)):
+                raise HTTPException(403, "This content is restricted and cannot be promoted here.")
+            if not (match_group_dlp_patterns(conn, promo_texts) <= {target_group_id}):
+                raise HTTPException(403, "This content is restricted and cannot be promoted to this group.")
+    else:
+        check_text_dlp_global(conn, texts=promo_texts, actor=person)
+
+
 def _calc_promo_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
     person = ask.who.principal_id
     a = ask.args
@@ -134,22 +179,8 @@ def _calc_promo_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, An
         if sp.get("archived_at") is not None:
             raise HTTPException(409, "target space is archived")
         target_space_row = dict(sp)
-    elif target_scope == "group":
-        if not target_group_id:
-            raise HTTPException(400, "target_group_id is required when target_scope='group'")
-        if not conn.execute("select 1 from acg_group where group_id = %s", (target_group_id,)).fetchone():
-            raise HTTPException(404, "unknown group")
-        if target_group_id not in groups_of(conn, person) and not can(conn, person, "calculators.manage"):
-            raise HTTPException(403, "you must belong to the target group to promote a calculator to it")
-    elif target_scope == "division":
-        if not target_division_id:
-            raise HTTPException(400, "target_division_id is required when target_scope='division'")
-        if not conn.execute(
-            "select 1 from division where division_id = %s", (target_division_id,)
-        ).fetchone():
-            raise HTTPException(404, "unknown division")
-        if target_division_id not in v_divs:
-            raise HTTPException(403, "you do not have access to the target division")
+    else:
+        _check_group_target(conn, person, v_divs, target_scope, target_group_id, target_division_id)
 
     existing_target = conn.execute(
         """select * from calculator_def
@@ -196,27 +227,7 @@ def _calc_promo_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, An
         rationale,
         *tags,
     ]
-    if target_scope == "space" and target_space_row is not None:
-        classify_and_check_room_content(
-            conn,
-            space=target_space_row,
-            actor=person,
-            texts=promo_texts,
-            existing_label_ids=src.get("label_ids") or [],
-            epoch=int(target_space_row["current_epoch"]),
-            enforce_actor=True,
-            enforce_epoch=True,
-            enforce_epoch_on_existing=True,
-        )
-    elif target_scope == "group" and target_group_id:
-        dlp_lids = classify_text_to_label_ids(conn, promo_texts)
-        if dlp_lids:
-            if not label_set_readable(dlp_lids, viewer_permitted(conn, person)):
-                raise HTTPException(403, "This content is restricted and cannot be promoted here.")
-            if not (match_group_dlp_patterns(conn, promo_texts) <= {target_group_id}):
-                raise HTTPException(403, "This content is restricted and cannot be promoted to this group.")
-    else:
-        check_text_dlp_global(conn, texts=promo_texts, actor=person)
+    _check_room_target(conn, person, src, target_scope, target_group_id, target_space_row, promo_texts)
 
     _raw, sha = text_cleaning.document_digest(doc)
     policy = promotion_stages.resolve_approval_policy(conn, target_scope, target_division_id)

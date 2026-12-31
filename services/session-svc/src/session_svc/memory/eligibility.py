@@ -16,69 +16,21 @@ from session_svc.memory.sharing_barriers import (
 )
 
 
-def eligible_memories_for_context(
+def _add_session_and_room_memories(
     conn,
-    *,
-    space: dict[str, Any],
     acting_user: str,
     epoch_num: int,
-    permitted_label_ids: set[int],
-    thread_root_id: str | None = None,
-    include_exclusions_for_viewer: str | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Single deterministic eligibility query shared by runtime recall AND the pre-flight inspector.
-
-    Returns ``(eligible_memories, owner_exclusions)``.
-    - Strictly enforces Scope x Room x IFC Labels x Epoch x Barriers x Teams-bridge rules.
-    - Writes ZERO ``read_log`` rows (callers log reads only for memories actually surfaced to a task).
-    - ``owner_exclusions`` ONLY reports memories owned/created by ``include_exclusions_for_viewer``
-      (never leaks existence or counts of other members' personal or restricted memories).
-    """
-    sp_id = space["space_id"]
-    sp_kind = space["kind"]
-    user_permitted = set(viewer_permitted(conn, acting_user))
-    eff_permitted = set(permitted_label_ids) & user_permitted
-    has_bridge = _is_bridged_space(conn, sp_id)
-    agent_min_epoch = _room_file_min_epoch(conn, space)
-    personal_min_epoch = (
-        _personal_min_non_revoked_epoch(conn, sp_id, epoch_num) if sp_kind == "personal" else agent_min_epoch
-    )
-    now = datetime.now(UTC)
-
-    allowed_divs: set[str] = set()
-    if sp_kind == "personal":
-        allowed_divs = member_divisions(conn, acting_user)
-    elif sp_kind == "division":
-        if space.get("division_id"):
-            allowed_divs = {str(space["division_id"])}
-    else:
-        if not has_bridge:
-            allowed_divs = _private_room_allowed_divisions(conn, sp_id, acting_user)
-
-    eligible: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
-    exclusions: list[dict[str, Any]] = []
-
-    def _add_exclusion(row: dict[str, Any], reason: str) -> None:
-        if not include_exclusions_for_viewer:
-            return
-        if (
-            row.get("owner_id") != include_exclusions_for_viewer
-            and row.get("created_by") != include_exclusions_for_viewer
-        ):
-            return
-        exclusions.append(
-            {
-                "memory_id": row["memory_id"],
-                "scope": row["scope"],
-                "title": row["title"] or row["body"][:80],
-                "kind": row["kind"],
-                "authority": row["authority"],
-                "status": row["status"],
-                "reason": reason,
-            }
-        )
-
+    thread_root_id: str | None,
+    sp_id,
+    sp_kind,
+    eff_permitted,
+    agent_min_epoch,
+    personal_min_epoch,
+    now,
+    eligible: list[dict[str, Any]],
+    seen_ids: set[str],
+    _add_exclusion,
+) -> None:
     sess_rows = conn.execute(
         """
         select m.*, coalesce(p.display_name, m.created_by) as created_by_name,
@@ -160,6 +112,18 @@ def eligible_memories_for_context(
         eligible.append(rd)
         seen_ids.add(rd["memory_id"])
 
+
+def _add_personal_and_shared_memories(
+    conn,
+    acting_user: str,
+    sp_kind,
+    eff_permitted,
+    has_bridge,
+    now,
+    eligible: list[dict[str, Any]],
+    seen_ids: set[str],
+    _add_exclusion,
+) -> None:
     pers_rows = conn.execute(
         """
         select m.*, coalesce(p.display_name, m.created_by) as created_by_name,
@@ -246,6 +210,90 @@ def eligible_memories_for_context(
         rd["effective_scope"] = "shared"
         eligible.append(rd)
         seen_ids.add(rd["memory_id"])
+
+
+def eligible_memories_for_context(
+    conn,
+    *,
+    space: dict[str, Any],
+    acting_user: str,
+    epoch_num: int,
+    permitted_label_ids: set[int],
+    thread_root_id: str | None = None,
+    include_exclusions_for_viewer: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Single deterministic eligibility query shared by runtime recall AND the pre-flight inspector.
+
+    Returns ``(eligible_memories, owner_exclusions)``.
+    - Strictly enforces Scope x Room x IFC Labels x Epoch x Barriers x Teams-bridge rules.
+    - Writes ZERO ``read_log`` rows (callers log reads only for memories actually surfaced to a task).
+    - ``owner_exclusions`` ONLY reports memories owned/created by ``include_exclusions_for_viewer``
+      (never leaks existence or counts of other members' personal or restricted memories).
+    """
+    sp_id = space["space_id"]
+    sp_kind = space["kind"]
+    user_permitted = set(viewer_permitted(conn, acting_user))
+    eff_permitted = set(permitted_label_ids) & user_permitted
+    has_bridge = _is_bridged_space(conn, sp_id)
+    agent_min_epoch = _room_file_min_epoch(conn, space)
+    personal_min_epoch = (
+        _personal_min_non_revoked_epoch(conn, sp_id, epoch_num) if sp_kind == "personal" else agent_min_epoch
+    )
+    now = datetime.now(UTC)
+
+    allowed_divs: set[str] = set()
+    if sp_kind == "personal":
+        allowed_divs = member_divisions(conn, acting_user)
+    elif sp_kind == "division":
+        if space.get("division_id"):
+            allowed_divs = {str(space["division_id"])}
+    else:
+        if not has_bridge:
+            allowed_divs = _private_room_allowed_divisions(conn, sp_id, acting_user)
+
+    eligible: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    exclusions: list[dict[str, Any]] = []
+
+    def _add_exclusion(row: dict[str, Any], reason: str) -> None:
+        if not include_exclusions_for_viewer:
+            return
+        if (
+            row.get("owner_id") != include_exclusions_for_viewer
+            and row.get("created_by") != include_exclusions_for_viewer
+        ):
+            return
+        exclusions.append(
+            {
+                "memory_id": row["memory_id"],
+                "scope": row["scope"],
+                "title": row["title"] or row["body"][:80],
+                "kind": row["kind"],
+                "authority": row["authority"],
+                "status": row["status"],
+                "reason": reason,
+            }
+        )
+
+    _add_session_and_room_memories(
+        conn,
+        acting_user,
+        epoch_num,
+        thread_root_id,
+        sp_id,
+        sp_kind,
+        eff_permitted,
+        agent_min_epoch,
+        personal_min_epoch,
+        now,
+        eligible,
+        seen_ids,
+        _add_exclusion,
+    )
+
+    _add_personal_and_shared_memories(
+        conn, acting_user, sp_kind, eff_permitted, has_bridge, now, eligible, seen_ids, _add_exclusion
+    )
 
     if allowed_divs:
         div_rows = conn.execute(

@@ -149,6 +149,130 @@ def _public_people(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
     return out
 
 
+def _explain_hidden_people(
+    root,
+    unique_aids,
+    min_art_epoch: int | None,
+    decision,
+    attachment_notice,
+    others,
+    thread_epoch,
+    cannot_read_thread,
+    cannot_read_files,
+    thread_prejoin,
+    file_prejoin,
+    thread_agent_label_blocked,
+    file_agent_label_blocked,
+):
+    thread_epoch_hidden = [
+        m for m in others if thread_prejoin and thread_epoch is not None and m["joined_epoch"] > thread_epoch
+    ]
+    file_epoch_hidden = [
+        m for m in others if file_prejoin and min_art_epoch is not None and m["joined_epoch"] > min_art_epoch
+    ]
+    thread_label_hidden = [m for m in others if m["principal_id"] in cannot_read_thread]
+    file_label_hidden = [m for m in others if m["principal_id"] in cannot_read_files]
+
+    thread_hidden = _public_people([*thread_epoch_hidden, *thread_label_hidden])
+    file_hidden = _public_people([*file_epoch_hidden, *file_label_hidden])
+    hidden_from = _public_people([*thread_hidden, *file_hidden])
+
+    file_noun_is = "the file is" if len(unique_aids) == 1 else "an attached file is"
+    file_noun = "the file" if len(unique_aids) == 1 else "an attached file"
+
+    has_label_restriction = bool(
+        thread_label_hidden or file_label_hidden or thread_agent_label_blocked or file_agent_label_blocked
+    )
+
+    if decision["to"] == "agent":
+        t_blocked = thread_prejoin or thread_agent_label_blocked
+        f_blocked = file_prejoin or file_agent_label_blocked
+        if not has_label_restriction:
+            if thread_hidden and file_hidden:
+                if [p["principal_id"] for p in thread_hidden] == [p["principal_id"] for p in file_hidden]:
+                    who_str = _format_people_names([p["display_name"] for p in hidden_from])
+                    attachment_notice = (
+                        f"The agent can't read the start of this thread or open {file_noun}, "
+                        f"because they're from before {who_str} joined. Include what it needs in your question."
+                    )
+                else:
+                    t_who = _format_people_names([p["display_name"] for p in thread_hidden])
+                    f_who = _format_people_names([p["display_name"] for p in file_hidden])
+                    attachment_notice = (
+                        f"The agent can't read the start of this thread, because it's from before {t_who} joined, "
+                        f"and can't open {file_noun}, because it's from before {f_who} joined. "
+                        "Include what it needs in your question."
+                    )
+            elif thread_hidden:
+                who_str = _format_people_names([p["display_name"] for p in thread_hidden])
+                attachment_notice = (
+                    f"The agent can't read the start of this thread, because it's from before {who_str} joined. "
+                    "Include what it needs in your question."
+                )
+            elif file_hidden:
+                who_str = _format_people_names([p["display_name"] for p in file_hidden])
+                attachment_notice = (
+                    f"The agent can't open this here, because {file_noun_is} from before {who_str} joined."
+                )
+            elif thread_prejoin:
+                attachment_notice = (
+                    "The agent can't read the start of this thread, because room membership changed after it started. "
+                    "Include what it needs in your question."
+                )
+        elif t_blocked and f_blocked:
+            attachment_notice = (
+                f"The agent can't read the start of this thread or open {file_noun}, "
+                "because not everyone in this room has access to them. Include what it needs in your question."
+            )
+        elif t_blocked:
+            attachment_notice = (
+                "The agent can't read the start of this thread, because not everyone in this room has access "
+                "to what it's based on. Include what it needs in your question."
+            )
+        elif f_blocked:
+            attachment_notice = (
+                f"The agent can't open {file_noun} here, because not everyone in this room has access to it."
+            )
+    else:
+        if not has_label_restriction:
+            if thread_hidden and file_hidden:
+                if [p["principal_id"] for p in thread_hidden] == [p["principal_id"] for p in file_hidden]:
+                    who_str = _format_people_names([p["display_name"] for p in hidden_from])
+                    attachment_notice = f"{who_str} won't see this reply, because this thread and {file_noun} are from before they joined."
+                elif min_art_epoch is not None and thread_epoch is not None and min_art_epoch < thread_epoch:
+                    who_str = _format_people_names([p["display_name"] for p in file_hidden])
+                    attachment_notice = (
+                        f"{who_str} won't see this reply, because {file_noun_is} from before they joined."
+                    )
+                else:
+                    who_str = _format_people_names([p["display_name"] for p in thread_hidden])
+                    attachment_notice = (
+                        f"{who_str} won't see this reply, because this thread started before they joined."
+                    )
+            elif thread_hidden:
+                who_str = _format_people_names([p["display_name"] for p in thread_hidden])
+                attachment_notice = (
+                    f"{who_str} won't see this reply, because this thread started before they joined."
+                )
+            elif file_hidden:
+                who_str = _format_people_names([p["display_name"] for p in file_hidden])
+                attachment_notice = (
+                    f"{who_str} won't see this message, because {file_noun_is} from before they joined."
+                )
+        elif hidden_from:
+            who_str = _format_people_names([p["display_name"] for p in hidden_from])
+            reply_word = "reply" if root is not None else "message"
+            if thread_hidden and file_hidden:
+                attachment_notice = f"{who_str} won't see this {reply_word}, because they don't have access to this thread or {file_noun}."
+            elif thread_hidden:
+                attachment_notice = f"{who_str} won't see this {reply_word}, because they don't have access to what this thread is based on."
+            elif file_hidden:
+                attachment_notice = (
+                    f"{who_str} won't see this {reply_word}, because they don't have access to {file_noun}."
+                )
+    return hidden_from, attachment_notice
+
+
 def build_threads_router(db: Database) -> APIRouter:
     router = APIRouter()
 
@@ -209,113 +333,21 @@ def build_threads_router(db: Database) -> APIRouter:
                     file_labels, cur_permitted
                 )
 
-                thread_epoch_hidden = [
-                    m
-                    for m in others
-                    if thread_prejoin and thread_epoch is not None and m["joined_epoch"] > thread_epoch
-                ]
-                file_epoch_hidden = [
-                    m
-                    for m in others
-                    if file_prejoin and min_art_epoch is not None and m["joined_epoch"] > min_art_epoch
-                ]
-                thread_label_hidden = [m for m in others if m["principal_id"] in cannot_read_thread]
-                file_label_hidden = [m for m in others if m["principal_id"] in cannot_read_files]
-
-                thread_hidden = _public_people([*thread_epoch_hidden, *thread_label_hidden])
-                file_hidden = _public_people([*file_epoch_hidden, *file_label_hidden])
-                hidden_from = _public_people([*thread_hidden, *file_hidden])
-
-                file_noun_is = "the file is" if len(unique_aids) == 1 else "an attached file is"
-                file_noun = "the file" if len(unique_aids) == 1 else "an attached file"
-
-                has_label_restriction = bool(
-                    thread_label_hidden
-                    or file_label_hidden
-                    or thread_agent_label_blocked
-                    or file_agent_label_blocked
+                hidden_from, attachment_notice = _explain_hidden_people(
+                    root,
+                    unique_aids,
+                    min_art_epoch,
+                    decision,
+                    attachment_notice,
+                    others,
+                    thread_epoch,
+                    cannot_read_thread,
+                    cannot_read_files,
+                    thread_prejoin,
+                    file_prejoin,
+                    thread_agent_label_blocked,
+                    file_agent_label_blocked,
                 )
-
-                if decision["to"] == "agent":
-                    t_blocked = thread_prejoin or thread_agent_label_blocked
-                    f_blocked = file_prejoin or file_agent_label_blocked
-                    if not has_label_restriction:
-                        if thread_hidden and file_hidden:
-                            if [p["principal_id"] for p in thread_hidden] == [
-                                p["principal_id"] for p in file_hidden
-                            ]:
-                                who_str = _format_people_names([p["display_name"] for p in hidden_from])
-                                attachment_notice = (
-                                    f"The agent can't read the start of this thread or open {file_noun}, "
-                                    f"because they're from before {who_str} joined. Include what it needs in your question."
-                                )
-                            else:
-                                t_who = _format_people_names([p["display_name"] for p in thread_hidden])
-                                f_who = _format_people_names([p["display_name"] for p in file_hidden])
-                                attachment_notice = (
-                                    f"The agent can't read the start of this thread, because it's from before {t_who} joined, "
-                                    f"and can't open {file_noun}, because it's from before {f_who} joined. "
-                                    "Include what it needs in your question."
-                                )
-                        elif thread_hidden:
-                            who_str = _format_people_names([p["display_name"] for p in thread_hidden])
-                            attachment_notice = (
-                                f"The agent can't read the start of this thread, because it's from before {who_str} joined. "
-                                "Include what it needs in your question."
-                            )
-                        elif file_hidden:
-                            who_str = _format_people_names([p["display_name"] for p in file_hidden])
-                            attachment_notice = f"The agent can't open this here, because {file_noun_is} from before {who_str} joined."
-                        elif thread_prejoin:
-                            attachment_notice = (
-                                "The agent can't read the start of this thread, because room membership changed after it started. "
-                                "Include what it needs in your question."
-                            )
-                    elif t_blocked and f_blocked:
-                        attachment_notice = (
-                            f"The agent can't read the start of this thread or open {file_noun}, "
-                            "because not everyone in this room has access to them. Include what it needs in your question."
-                        )
-                    elif t_blocked:
-                        attachment_notice = (
-                            "The agent can't read the start of this thread, because not everyone in this room has access "
-                            "to what it's based on. Include what it needs in your question."
-                        )
-                    elif f_blocked:
-                        attachment_notice = f"The agent can't open {file_noun} here, because not everyone in this room has access to it."
-                else:
-                    if not has_label_restriction:
-                        if thread_hidden and file_hidden:
-                            if [p["principal_id"] for p in thread_hidden] == [
-                                p["principal_id"] for p in file_hidden
-                            ]:
-                                who_str = _format_people_names([p["display_name"] for p in hidden_from])
-                                attachment_notice = f"{who_str} won't see this reply, because this thread and {file_noun} are from before they joined."
-                            elif (
-                                min_art_epoch is not None
-                                and thread_epoch is not None
-                                and min_art_epoch < thread_epoch
-                            ):
-                                who_str = _format_people_names([p["display_name"] for p in file_hidden])
-                                attachment_notice = f"{who_str} won't see this reply, because {file_noun_is} from before they joined."
-                            else:
-                                who_str = _format_people_names([p["display_name"] for p in thread_hidden])
-                                attachment_notice = f"{who_str} won't see this reply, because this thread started before they joined."
-                        elif thread_hidden:
-                            who_str = _format_people_names([p["display_name"] for p in thread_hidden])
-                            attachment_notice = f"{who_str} won't see this reply, because this thread started before they joined."
-                        elif file_hidden:
-                            who_str = _format_people_names([p["display_name"] for p in file_hidden])
-                            attachment_notice = f"{who_str} won't see this message, because {file_noun_is} from before they joined."
-                    elif hidden_from:
-                        who_str = _format_people_names([p["display_name"] for p in hidden_from])
-                        reply_word = "reply" if root is not None else "message"
-                        if thread_hidden and file_hidden:
-                            attachment_notice = f"{who_str} won't see this {reply_word}, because they don't have access to this thread or {file_noun}."
-                        elif thread_hidden:
-                            attachment_notice = f"{who_str} won't see this {reply_word}, because they don't have access to what this thread is based on."
-                        elif file_hidden:
-                            attachment_notice = f"{who_str} won't see this {reply_word}, because they don't have access to {file_noun}."
 
             return {
                 **decision,

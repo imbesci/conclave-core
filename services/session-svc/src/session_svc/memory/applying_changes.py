@@ -23,6 +23,143 @@ def _cancel_on_apply_drift(conn, request_id: str, reason: str) -> dict[str, Any]
     return _redact_snapshot(conn, request_id)
 
 
+def _room_labels(conn, cur, sp, merged_existing_labels):
+    pub_labels = classify_and_check_room_content(
+        conn,
+        space=sp,
+        actor=None,
+        texts=[
+            cur["snapshot_title"],
+            cur["snapshot_body"],
+            *list(cur.get("snapshot_keywords") or []),
+        ],
+        existing_label_ids=merged_existing_labels,
+        epoch=int(sp["current_epoch"]),
+        enforce_actor=False,
+        enforce_epoch=True,
+        enforce_epoch_on_existing=True,
+        include_space_admission=True,
+    )
+    return pub_labels
+
+
+def _publish_to_room(
+    conn,
+    request_id: str,
+    actor: str,
+    cur,
+    applied_mid: str | None,
+    snap_untrusted,
+    sp,
+    sp_id,
+    src_untrusted,
+    pub_labels,
+) -> None:
+    inserted = conn.execute(
+        """
+            insert into memory (
+              memory_id, space_id, epoch, label_ids, title, body, created_by, pinned, untrusted,
+              scope, owner_id, division_id, kind, authority, status, subject_key, keywords,
+              version, origin, updated_by
+            )
+            values (%s, %s, %s, %s, %s, %s, %s, true, %s, 'space', null, null, %s, %s, 'active', %s, %s, 1, 'published', %s)
+            returning *
+            """,
+        (
+            applied_mid,
+            sp_id,
+            int(sp["current_epoch"]),
+            pub_labels,
+            cur["snapshot_title"],
+            cur["snapshot_body"],
+            cur["requested_by"],
+            bool(snap_untrusted or src_untrusted),
+            cur["target_kind"],
+            cur["target_authority"],
+            cur["snapshot_subject_key"],
+            list(cur.get("snapshot_keywords") or []),
+            actor,
+        ),
+    ).fetchone()
+    _record_version(conn, dict(inserted), edited_by=actor, change_note=f"Published to room ({request_id})")
+    _copy_source_evidence(conn, cur.get("source_memory_id"), applied_mid)
+    add_memory_evidence(
+        conn,
+        memory_id=applied_mid,
+        kind="publish",
+        space_id=sp_id,
+        speaker_id=cur["requested_by"],
+        quote=f"Published via {request_id}",
+        label_ids=pub_labels,
+    )
+    hub.publish_space_event(
+        sp_id,
+        "memory",
+        epoch=int(sp["current_epoch"]),
+        vis_epoch=int(sp["current_epoch"]),
+        vis_labels=pub_labels,
+        conn=conn,
+    )
+
+
+def _division_dlp_labels(conn, cur, div_id):
+    dlp = classify_and_check_room_content(
+        conn,
+        space={
+            "space_id": f"div_check_{div_id}",
+            "kind": "division",
+            "division_id": div_id,
+            "admission": [],
+        },
+        actor=None,
+        texts=[cur["snapshot_title"], cur["snapshot_body"], *list(cur.get("snapshot_keywords") or [])],
+        existing_label_ids=[],
+        epoch=0,
+        enforce_actor=False,
+        enforce_epoch=False,
+        enforce_epoch_on_existing=False,
+        include_space_admission=False,
+    )
+    return dlp
+
+
+def _publish_to_division(conn, request_id: str, actor: str, cur, applied_mid: str | None, div_id) -> None:
+    inserted = conn.execute(
+        """
+            insert into memory (
+              memory_id, space_id, epoch, label_ids, title, body, created_by, pinned, untrusted,
+              scope, owner_id, division_id, kind, authority, status, subject_key, keywords,
+              version, origin, updated_by
+            )
+            values (%s, null, null, '{}', %s, %s, %s, false, false, 'division', null, %s, %s, %s, 'active', %s, %s, 1, 'published', %s)
+            returning *
+            """,
+        (
+            applied_mid,
+            cur["snapshot_title"],
+            cur["snapshot_body"],
+            cur["requested_by"],
+            div_id,
+            cur["target_kind"],
+            cur["target_authority"],
+            cur["snapshot_subject_key"],
+            list(cur.get("snapshot_keywords") or []),
+            actor,
+        ),
+    ).fetchone()
+    _record_version(
+        conn, dict(inserted), edited_by=actor, change_note=f"Published to division ({request_id})"
+    )
+    _copy_source_evidence(conn, cur.get("source_memory_id"), applied_mid)
+    add_memory_evidence(
+        conn,
+        memory_id=applied_mid,
+        kind="publish",
+        speaker_id=cur["requested_by"],
+        quote=f"Published to division {div_id} via {request_id}",
+    )
+
+
 def apply_memory_change_in_tx(conn, request_id: str, *, actor: str = "system") -> dict[str, Any]:
     row = conn.execute(
         "select * from memory_change_request where request_id = %s for update",
@@ -139,74 +276,15 @@ def apply_memory_change_in_tx(conn, request_id: str, *, actor: str = "system") -
             )
         merged_existing_labels = sorted(set(snap_labels) | set(src_labels))
         try:
-            pub_labels = classify_and_check_room_content(
-                conn,
-                space=sp,
-                actor=None,
-                texts=[
-                    cur["snapshot_title"],
-                    cur["snapshot_body"],
-                    *list(cur.get("snapshot_keywords") or []),
-                ],
-                existing_label_ids=merged_existing_labels,
-                epoch=int(sp["current_epoch"]),
-                enforce_actor=False,
-                enforce_epoch=True,
-                enforce_epoch_on_existing=True,
-                include_space_admission=True,
-            )
+            pub_labels = _room_labels(conn, cur, sp, merged_existing_labels)
         except HTTPException:
             return _cancel_on_apply_drift(conn, request_id, "memory labels exceed target room scope on apply")
         ep = epoch_info(conn, sp_id, int(sp["current_epoch"]))
         if not ep or not label_set_readable(pub_labels, set(ep["permitted_label_ids"])):
             return _cancel_on_apply_drift(conn, request_id, "memory labels exceed target room scope on apply")
         applied_mid = new_id("mem")
-        inserted = conn.execute(
-            """
-            insert into memory (
-              memory_id, space_id, epoch, label_ids, title, body, created_by, pinned, untrusted,
-              scope, owner_id, division_id, kind, authority, status, subject_key, keywords,
-              version, origin, updated_by
-            )
-            values (%s, %s, %s, %s, %s, %s, %s, true, %s, 'space', null, null, %s, %s, 'active', %s, %s, 1, 'published', %s)
-            returning *
-            """,
-            (
-                applied_mid,
-                sp_id,
-                int(sp["current_epoch"]),
-                pub_labels,
-                cur["snapshot_title"],
-                cur["snapshot_body"],
-                cur["requested_by"],
-                bool(snap_untrusted or src_untrusted),
-                cur["target_kind"],
-                cur["target_authority"],
-                cur["snapshot_subject_key"],
-                list(cur.get("snapshot_keywords") or []),
-                actor,
-            ),
-        ).fetchone()
-        _record_version(
-            conn, dict(inserted), edited_by=actor, change_note=f"Published to room ({request_id})"
-        )
-        _copy_source_evidence(conn, cur.get("source_memory_id"), applied_mid)
-        add_memory_evidence(
-            conn,
-            memory_id=applied_mid,
-            kind="publish",
-            space_id=sp_id,
-            speaker_id=cur["requested_by"],
-            quote=f"Published via {request_id}",
-            label_ids=pub_labels,
-        )
-        hub.publish_space_event(
-            sp_id,
-            "memory",
-            epoch=int(sp["current_epoch"]),
-            vis_epoch=int(sp["current_epoch"]),
-            vis_labels=pub_labels,
-            conn=conn,
+        _publish_to_room(
+            conn, request_id, actor, cur, applied_mid, snap_untrusted, sp, sp_id, src_untrusted, pub_labels
         )
 
     elif kind == "publish_division":
@@ -235,60 +313,11 @@ def apply_memory_change_in_tx(conn, request_id: str, *, actor: str = "system") -
                 request_id,
                 "source memory is now labelled or untrusted and cannot be published to a division",
             )
-        dlp = classify_and_check_room_content(
-            conn,
-            space={
-                "space_id": f"div_check_{div_id}",
-                "kind": "division",
-                "division_id": div_id,
-                "admission": [],
-            },
-            actor=None,
-            texts=[cur["snapshot_title"], cur["snapshot_body"], *list(cur.get("snapshot_keywords") or [])],
-            existing_label_ids=[],
-            epoch=0,
-            enforce_actor=False,
-            enforce_epoch=False,
-            enforce_epoch_on_existing=False,
-            include_space_admission=False,
-        )
+        dlp = _division_dlp_labels(conn, cur, div_id)
         if dlp:
             return _cancel_on_apply_drift(conn, request_id, "DLP detected restricted content on apply")
         applied_mid = new_id("mem")
-        inserted = conn.execute(
-            """
-            insert into memory (
-              memory_id, space_id, epoch, label_ids, title, body, created_by, pinned, untrusted,
-              scope, owner_id, division_id, kind, authority, status, subject_key, keywords,
-              version, origin, updated_by
-            )
-            values (%s, null, null, '{}', %s, %s, %s, false, false, 'division', null, %s, %s, %s, 'active', %s, %s, 1, 'published', %s)
-            returning *
-            """,
-            (
-                applied_mid,
-                cur["snapshot_title"],
-                cur["snapshot_body"],
-                cur["requested_by"],
-                div_id,
-                cur["target_kind"],
-                cur["target_authority"],
-                cur["snapshot_subject_key"],
-                list(cur.get("snapshot_keywords") or []),
-                actor,
-            ),
-        ).fetchone()
-        _record_version(
-            conn, dict(inserted), edited_by=actor, change_note=f"Published to division ({request_id})"
-        )
-        _copy_source_evidence(conn, cur.get("source_memory_id"), applied_mid)
-        add_memory_evidence(
-            conn,
-            memory_id=applied_mid,
-            kind="publish",
-            speaker_id=cur["requested_by"],
-            quote=f"Published to division {div_id} via {request_id}",
-        )
+        _publish_to_division(conn, request_id, actor, cur, applied_mid, div_id)
 
     updated = conn.execute(
         """

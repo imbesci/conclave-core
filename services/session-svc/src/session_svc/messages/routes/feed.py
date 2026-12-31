@@ -23,6 +23,97 @@ from session_svc.messages.threads import add_thread_summaries, require_thread
 from session_svc.spaces.membership.lookups import _space
 
 
+def _save_message(
+    space_id: str, body: MessageIn, conn, space, message_id, msg_epoch, msg_body, label_ids_sorted
+) -> None:
+    conn.execute(
+        """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id, thread_root_id)
+                   values (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+        (
+            message_id,
+            space_id,
+            msg_epoch,
+            body.author,
+            body.kind,
+            json.dumps(msg_body),
+            label_ids_sorted,
+            body.task_id,
+            body.thread_root_id,
+        ),
+    )
+    if body.kind == "task" and body.task_id:
+        t_row = conn.execute(
+            "select task_id, root_task_id from task where task_id = %s and space_id = %s",
+            (body.task_id, space_id),
+        ).fetchone()
+        include_priv_adm = space["kind"] == "private" and bool(space.get("admission"))
+        seed_lids = set(label_ids_sorted) | (
+            set(space_admission_labels(conn, space)) if include_priv_adm else set()
+        )
+        if t_row and seed_lids:
+            already = {
+                int(r["label_id"])
+                for r in conn.execute(
+                    "select distinct label_id from read_log where root_task_id = %s",
+                    (t_row["root_task_id"],),
+                ).fetchall()
+            }
+            missing_seed = sorted(seed_lids - already)
+            if missing_seed:
+                from session_svc.files.room_files import log_reads
+
+                log_reads(conn, t_row, "prompt", [(message_id, missing_seed, {})])
+    if body.thread_root_id and body.kind in ("chat", "task"):
+        conn.execute(
+            """insert into thread_read (principal_id, space_id, thread_root_id, last_read_at)
+                       values (%s, %s, %s, now())
+                       on conflict (principal_id, space_id, thread_root_id) do update
+                         set last_read_at = greatest(thread_read.last_read_at, now())""",
+            (body.author, space_id, body.thread_root_id),
+        )
+    if (
+        space["kind"] == "personal"
+        and space_id != f"personal_{space['created_by']}"
+        and not space.get("title_customized")
+        and body.kind in ("chat", "task")
+    ):
+        raw_txt = str(msg_body.get("text") or msg_body.get("prompt") or "").strip()
+        first_line = raw_txt.splitlines()[0].strip() if raw_txt else ""
+        cleaned_title = re.sub(
+            r"^(?:@[a-z0-9_-]+\s+|/[a-z0-9_-]+\s+)+", "", first_line, flags=re.IGNORECASE
+        ).strip()
+        if cleaned_title:
+            auto_title = cleaned_title[:56].rstrip(" .,;:-")
+            if len(cleaned_title) > 56:
+                auto_title += "…"
+            updated_title = conn.execute(
+                """update space
+                           set name = %s,
+                               title_customized = true,
+                               title_source = case
+                                 when title_source in ('default', 'pending', 'user') then 'fallback'
+                                 else title_source
+                               end
+                           where space_id = %s and not title_customized
+                           returning current_epoch""",
+                (auto_title, space_id),
+            ).fetchone()
+            if updated_title:
+                hub.publish_space_event(
+                    space_id, "renamed", epoch=int(updated_title["current_epoch"]), conn=conn
+                )
+    hub.publish_space_event(
+        space_id,
+        "message",
+        epoch=msg_epoch,
+        task_id=body.task_id,
+        thread_root_id=body.thread_root_id,
+        vis_epoch=msg_epoch,
+        vis_labels=label_ids_sorted,
+        conn=conn,
+    )
+
+
 def add_feed_routes(router: APIRouter, db: Database) -> None:
     @router.post("/v1/spaces/{space_id}/messages")
     def post_message(space_id: str, body: MessageIn, _=AppCaller) -> dict:
@@ -98,92 +189,7 @@ def add_feed_routes(router: APIRouter, db: Database) -> None:
             msg_epoch, label_ids_sorted, _rid = effective_thread_visibility(
                 conn, space, epoch=msg_epoch, label_ids=msg_labels, thread_root_id=body.thread_root_id
             )
-            conn.execute(
-                """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id, thread_root_id)
-                   values (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                (
-                    message_id,
-                    space_id,
-                    msg_epoch,
-                    body.author,
-                    body.kind,
-                    json.dumps(msg_body),
-                    label_ids_sorted,
-                    body.task_id,
-                    body.thread_root_id,
-                ),
-            )
-            if body.kind == "task" and body.task_id:
-                t_row = conn.execute(
-                    "select task_id, root_task_id from task where task_id = %s and space_id = %s",
-                    (body.task_id, space_id),
-                ).fetchone()
-                include_priv_adm = space["kind"] == "private" and bool(space.get("admission"))
-                seed_lids = set(label_ids_sorted) | (
-                    set(space_admission_labels(conn, space)) if include_priv_adm else set()
-                )
-                if t_row and seed_lids:
-                    already = {
-                        int(r["label_id"])
-                        for r in conn.execute(
-                            "select distinct label_id from read_log where root_task_id = %s",
-                            (t_row["root_task_id"],),
-                        ).fetchall()
-                    }
-                    missing_seed = sorted(seed_lids - already)
-                    if missing_seed:
-                        from session_svc.files.room_files import log_reads
-
-                        log_reads(conn, t_row, "prompt", [(message_id, missing_seed, {})])
-            if body.thread_root_id and body.kind in ("chat", "task"):
-                conn.execute(
-                    """insert into thread_read (principal_id, space_id, thread_root_id, last_read_at)
-                       values (%s, %s, %s, now())
-                       on conflict (principal_id, space_id, thread_root_id) do update
-                         set last_read_at = greatest(thread_read.last_read_at, now())""",
-                    (body.author, space_id, body.thread_root_id),
-                )
-            if (
-                space["kind"] == "personal"
-                and space_id != f"personal_{space['created_by']}"
-                and not space.get("title_customized")
-                and body.kind in ("chat", "task")
-            ):
-                raw_txt = str(msg_body.get("text") or msg_body.get("prompt") or "").strip()
-                first_line = raw_txt.splitlines()[0].strip() if raw_txt else ""
-                cleaned_title = re.sub(
-                    r"^(?:@[a-z0-9_-]+\s+|/[a-z0-9_-]+\s+)+", "", first_line, flags=re.IGNORECASE
-                ).strip()
-                if cleaned_title:
-                    auto_title = cleaned_title[:56].rstrip(" .,;:-")
-                    if len(cleaned_title) > 56:
-                        auto_title += "…"
-                    updated_title = conn.execute(
-                        """update space
-                           set name = %s,
-                               title_customized = true,
-                               title_source = case
-                                 when title_source in ('default', 'pending', 'user') then 'fallback'
-                                 else title_source
-                               end
-                           where space_id = %s and not title_customized
-                           returning current_epoch""",
-                        (auto_title, space_id),
-                    ).fetchone()
-                    if updated_title:
-                        hub.publish_space_event(
-                            space_id, "renamed", epoch=int(updated_title["current_epoch"]), conn=conn
-                        )
-            hub.publish_space_event(
-                space_id,
-                "message",
-                epoch=msg_epoch,
-                task_id=body.task_id,
-                thread_root_id=body.thread_root_id,
-                vis_epoch=msg_epoch,
-                vis_labels=label_ids_sorted,
-                conn=conn,
-            )
+            _save_message(space_id, body, conn, space, message_id, msg_epoch, msg_body, label_ids_sorted)
         return {"message_id": message_id, "epoch": msg_epoch, "label_ids": label_ids_sorted}
 
     @router.get("/v1/spaces/{space_id}/messages")

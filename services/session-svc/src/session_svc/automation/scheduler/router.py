@@ -64,6 +64,100 @@ def _strip_run_join_fields(r: dict) -> dict:
     return r
 
 
+def _refuse_or_repeat(body: PlaybookTriggerIn, conn):
+    from session_svc.features.evaluation import is_firm_feature_enabled
+
+    if not is_firm_feature_enabled(conn, "playbooks"):
+        return {"skipped": True, "reason": "Scheduled playbooks feature is disabled"}
+    if body.idempotency_key:
+        lock_key = int.from_bytes(
+            hashlib.sha256(f"pbr_idem:{body.idempotency_key}".encode()).digest()[:8],
+            "big",
+            signed=True,
+        )
+        conn.execute("select pg_advisory_xact_lock(%s)", (lock_key,))
+        existing = conn.execute(
+            "select * from playbook_run where idempotency_key = %s",
+            (body.idempotency_key,),
+        ).fetchone()
+        if existing:
+            t_row = conn.execute("select * from task where task_id = %s", (existing["task_id"],)).fetchone()
+            pb_row = conn.execute(
+                "select * from playbook where playbook_id = %s", (existing["playbook_id"],)
+            ).fetchone()
+            msg_row = conn.execute(
+                "select body->>'prompt' as prompt from message where task_id = %s and kind = 'task' order by created_at limit 1",
+                (existing["task_id"],),
+            ).fetchone()
+            return {
+                "skipped": False,
+                "run_id": existing["run_id"],
+                "playbook_id": existing["playbook_id"],
+                "task_id": existing["task_id"],
+                "space_id": existing["space_id"],
+                "epoch": t_row["epoch"] if t_row else (existing.get("epoch") or 1),
+                "prompt": (msg_row["prompt"] if msg_row else None)
+                or (_build_playbook_prompt(pb_row, body.input) if pb_row else ""),
+                "role": (pb_row.get("role") if pb_row else None) or "lead",
+                "allowed_tools": list(pb_row.get("allowed_tools") or []) if pb_row else [],
+            }
+
+
+def _refuse_wrong_room(conn, pb, target_space_id, space):
+    if space["kind"] != "division":
+        return {"skipped": True, "reason": "scheduled playbooks may only run in division spaces"}
+    if pb.get("division_id") and space.get("division_id") != pb["division_id"]:
+        return {"skipped": True, "reason": "playbook division does not match space division"}
+    if not pb.get("division_id") and space.get("division_id") is not None:
+        return {
+            "skipped": True,
+            "reason": "firmwide scheduled playbooks cannot target a division-owned space",
+        }
+    pc = latest_platform_config(conn)
+    cap = int(pc["max_concurrent_tasks_per_room"])
+    if space.get("division_id"):
+        div = conn.execute(
+            "select max_concurrent_tasks_per_room from division where division_id = %s",
+            (space["division_id"],),
+        ).fetchone()
+        if div:
+            cap = min(cap, int(div["max_concurrent_tasks_per_room"]))
+    active_n = conn.execute(
+        "select count(*)::int as n from task where space_id = %s and parent_task_id is null and status = 'running'",
+        (target_space_id,),
+    ).fetchone()["n"]
+    if active_n >= cap:
+        return {
+            "skipped": True,
+            "busy": True,
+            "reason": f"room concurrency limit ({cap}) reached",
+        }
+
+
+def _record_run(body: PlaybookTriggerIn, conn, pb, target_space_id, triggered_by, task, run_id) -> None:
+    conn.execute(
+        """
+                insert into playbook_run (
+                  run_id, playbook_id, playbook_slug, division_id, space_id, task_id,
+                  trigger_kind, triggered_by, epoch, idempotency_key
+                )
+                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+        (
+            run_id,
+            pb["playbook_id"],
+            pb["slug"],
+            pb.get("division_id"),
+            target_space_id,
+            task["task_id"],
+            body.trigger_kind,
+            triggered_by,
+            task["epoch"],
+            body.idempotency_key,
+        ),
+    )
+
+
 def build_scheduler_router(db: Database, create_task_fn, post_task_message_fn) -> APIRouter:
     router = APIRouter()
 
@@ -77,44 +171,9 @@ def build_scheduler_router(db: Database, create_task_fn, post_task_message_fn) -
         * Idempotent when `idempotency_key` is supplied so Temporal activity retries never spawn duplicate tasks.
         """
         with db.tx() as conn:
-            from session_svc.features.evaluation import is_firm_feature_enabled
-
-            if not is_firm_feature_enabled(conn, "playbooks"):
-                return {"skipped": True, "reason": "Scheduled playbooks feature is disabled"}
-            if body.idempotency_key:
-                lock_key = int.from_bytes(
-                    hashlib.sha256(f"pbr_idem:{body.idempotency_key}".encode()).digest()[:8],
-                    "big",
-                    signed=True,
-                )
-                conn.execute("select pg_advisory_xact_lock(%s)", (lock_key,))
-                existing = conn.execute(
-                    "select * from playbook_run where idempotency_key = %s",
-                    (body.idempotency_key,),
-                ).fetchone()
-                if existing:
-                    t_row = conn.execute(
-                        "select * from task where task_id = %s", (existing["task_id"],)
-                    ).fetchone()
-                    pb_row = conn.execute(
-                        "select * from playbook where playbook_id = %s", (existing["playbook_id"],)
-                    ).fetchone()
-                    msg_row = conn.execute(
-                        "select body->>'prompt' as prompt from message where task_id = %s and kind = 'task' order by created_at limit 1",
-                        (existing["task_id"],),
-                    ).fetchone()
-                    return {
-                        "skipped": False,
-                        "run_id": existing["run_id"],
-                        "playbook_id": existing["playbook_id"],
-                        "task_id": existing["task_id"],
-                        "space_id": existing["space_id"],
-                        "epoch": t_row["epoch"] if t_row else (existing.get("epoch") or 1),
-                        "prompt": (msg_row["prompt"] if msg_row else None)
-                        or (_build_playbook_prompt(pb_row, body.input) if pb_row else ""),
-                        "role": (pb_row.get("role") if pb_row else None) or "lead",
-                        "allowed_tools": list(pb_row.get("allowed_tools") or []) if pb_row else [],
-                    }
+            decided = _refuse_or_repeat(body, conn)
+            if decided is not None:
+                return decided
 
             pb = conn.execute("select * from playbook where playbook_id = %s", (playbook_id,)).fetchone()
             if not pb:
@@ -145,34 +204,9 @@ def build_scheduler_router(db: Database, create_task_fn, post_task_message_fn) -
                 raise HTTPException(404, "unknown space")
 
             if body.trigger_kind == "scheduled":
-                if space["kind"] != "division":
-                    return {"skipped": True, "reason": "scheduled playbooks may only run in division spaces"}
-                if pb.get("division_id") and space.get("division_id") != pb["division_id"]:
-                    return {"skipped": True, "reason": "playbook division does not match space division"}
-                if not pb.get("division_id") and space.get("division_id") is not None:
-                    return {
-                        "skipped": True,
-                        "reason": "firmwide scheduled playbooks cannot target a division-owned space",
-                    }
-                pc = latest_platform_config(conn)
-                cap = int(pc["max_concurrent_tasks_per_room"])
-                if space.get("division_id"):
-                    div = conn.execute(
-                        "select max_concurrent_tasks_per_room from division where division_id = %s",
-                        (space["division_id"],),
-                    ).fetchone()
-                    if div:
-                        cap = min(cap, int(div["max_concurrent_tasks_per_room"]))
-                active_n = conn.execute(
-                    "select count(*)::int as n from task where space_id = %s and parent_task_id is null and status = 'running'",
-                    (target_space_id,),
-                ).fetchone()["n"]
-                if active_n >= cap:
-                    return {
-                        "skipped": True,
-                        "busy": True,
-                        "reason": f"room concurrency limit ({cap}) reached",
-                    }
+                decided = _refuse_wrong_room(conn, pb, target_space_id, space)
+                if decided is not None:
+                    return decided
                 requester = ensure_scheduler_principal(
                     conn, target_space_id, space.get("division_id"), space.get("barriers")
                 )
@@ -217,27 +251,7 @@ def build_scheduler_router(db: Database, create_task_fn, post_task_message_fn) -
                 allow_service_requester=(body.trigger_kind == "scheduled"),
             )
             run_id = new_id("pbr")
-            conn.execute(
-                """
-                insert into playbook_run (
-                  run_id, playbook_id, playbook_slug, division_id, space_id, task_id,
-                  trigger_kind, triggered_by, epoch, idempotency_key
-                )
-                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                (
-                    run_id,
-                    pb["playbook_id"],
-                    pb["slug"],
-                    pb.get("division_id"),
-                    target_space_id,
-                    task["task_id"],
-                    body.trigger_kind,
-                    triggered_by,
-                    task["epoch"],
-                    body.idempotency_key,
-                ),
-            )
+            _record_run(body, conn, pb, target_space_id, triggered_by, task, run_id)
             post_task_message_fn(
                 conn,
                 space_id=target_space_id,

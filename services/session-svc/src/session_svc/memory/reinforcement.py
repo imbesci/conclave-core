@@ -36,6 +36,82 @@ from session_svc.spaces.membership.task_context import _context_label_set
 from session_svc.spaces.membership.untrusted_reads import task_has_untrusted_reads
 
 
+def _load_similar_candidates(conn, task: dict[str, Any], space: dict[str, Any], scope: str, requester):
+    if scope == "session":
+        body_pool = conn.execute(
+            """
+                select * from memory
+                where scope = 'session' and space_id = %s and owner_id = %s
+                  and status = 'active'
+                  and coalesce(thread_root_id, '') = coalesce(%s, '')
+                order by updated_at desc limit 50 for update
+                """,
+            (space["space_id"], requester, task.get("thread_root_id")),
+        ).fetchall()
+    else:
+        body_pool = conn.execute(
+            """
+                select * from memory
+                where scope = 'personal' and owner_id = %s and status = 'active'
+                order by updated_at desc limit 200 for update
+                """,
+            (requester,),
+        ).fetchall()
+    return body_pool
+
+
+def _load_prior_on_subject(conn, task: dict[str, Any], space: dict[str, Any], scope: str, requester, subj):
+    if scope == "session":
+        prior = conn.execute(
+            """
+                    select * from memory
+                    where scope = 'session' and space_id = %s and owner_id = %s
+                      and subject_key = %s and status = 'active'
+                      and coalesce(thread_root_id, '') = coalesce(%s, '')
+                    order by updated_at desc limit 1 for update
+                    """,
+            (space["space_id"], requester, subj, task.get("thread_root_id")),
+        ).fetchone()
+    else:
+        prior = conn.execute(
+            """
+                    select * from memory
+                    where scope = 'personal' and owner_id = %s
+                      and subject_key = %s and status = 'active'
+                    order by updated_at desc limit 1 for update
+                    """,
+            (requester, subj),
+        ).fetchone()
+    return prior
+
+
+def _notify_memory_saved(
+    conn, scope: str, requester, clean_title, labels, superseded_id: str | None, memory_id
+) -> None:
+    is_personal = scope == "personal"
+    notif_title = (
+        "Personal memory updated"
+        if (is_personal and superseded_id)
+        else "Personal memory saved"
+        if is_personal
+        else "Session memory updated"
+    )
+    notify(
+        conn,
+        [requester],
+        kind="memory_saved",
+        title=notif_title,
+        safe_title=notif_title,
+        body=f'Saved "{clean_title}". Open Memories to review or undo.',
+        severity="info",
+        space_id=None,
+        label_ids=labels,
+        source={"kind": "memory", "id": memory_id},
+        dedupe_key=f"mem_saved:{memory_id}",
+        link=f"/memories/{memory_id}",
+    )
+
+
 def create_or_reinforce_autonomous_memory(
     conn,
     *,
@@ -321,26 +397,7 @@ def create_or_reinforce_autonomous_memory(
         deferred_supersedes_id: str | None = None
 
         norm_new_body = _norm_quote(clean_body)
-        if scope == "session":
-            body_pool = conn.execute(
-                """
-                select * from memory
-                where scope = 'session' and space_id = %s and owner_id = %s
-                  and status = 'active'
-                  and coalesce(thread_root_id, '') = coalesce(%s, '')
-                order by updated_at desc limit 50 for update
-                """,
-                (space["space_id"], requester, task.get("thread_root_id")),
-            ).fetchall()
-        else:
-            body_pool = conn.execute(
-                """
-                select * from memory
-                where scope = 'personal' and owner_id = %s and status = 'active'
-                order by updated_at desc limit 200 for update
-                """,
-                (requester,),
-            ).fetchall()
+        body_pool = _load_similar_candidates(conn, task, space, scope, requester)
 
         for existing_same in body_pool:
             if _norm_quote(existing_same["body"]) != norm_new_body:
@@ -405,27 +462,7 @@ def create_or_reinforce_autonomous_memory(
                 }
 
         if subj:
-            if scope == "session":
-                prior = conn.execute(
-                    """
-                    select * from memory
-                    where scope = 'session' and space_id = %s and owner_id = %s
-                      and subject_key = %s and status = 'active'
-                      and coalesce(thread_root_id, '') = coalesce(%s, '')
-                    order by updated_at desc limit 1 for update
-                    """,
-                    (space["space_id"], requester, subj, task.get("thread_root_id")),
-                ).fetchone()
-            else:
-                prior = conn.execute(
-                    """
-                    select * from memory
-                    where scope = 'personal' and owner_id = %s
-                      and subject_key = %s and status = 'active'
-                    order by updated_at desc limit 1 for update
-                    """,
-                    (requester, subj),
-                ).fetchone()
+            prior = _load_prior_on_subject(conn, task, space, scope, requester, subj)
             if prior and prior["memory_id"] in deferred_retire_ids:
                 prior = None
             if prior:
@@ -593,28 +630,7 @@ def create_or_reinforce_autonomous_memory(
         and origin in ("agent", "extractor")
         and (scope == "personal" or superseded_id is not None)
     ):
-        is_personal = scope == "personal"
-        notif_title = (
-            "Personal memory updated"
-            if (is_personal and superseded_id)
-            else "Personal memory saved"
-            if is_personal
-            else "Session memory updated"
-        )
-        notify(
-            conn,
-            [requester],
-            kind="memory_saved",
-            title=notif_title,
-            safe_title=notif_title,
-            body=f'Saved "{clean_title}". Open Memories to review or undo.',
-            severity="info",
-            space_id=None,
-            label_ids=labels,
-            source={"kind": "memory", "id": memory_id},
-            dedupe_key=f"mem_saved:{memory_id}",
-            link=f"/memories/{memory_id}",
-        )
+        _notify_memory_saved(conn, scope, requester, clean_title, labels, superseded_id, memory_id)
     return {
         **mem,
         "action": "superseded" if superseded_id else "created",

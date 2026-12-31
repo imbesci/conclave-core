@@ -14,6 +14,107 @@ from session_svc.live.drafts import AUTH_EVICT_CHANNEL
 from session_svc.live.hub.live_hub import hub
 
 
+def _answer_from_graph_row(body: EntraGroupLookupIn, ext_oid, soft_ttl, hard_ttl, conn, pid, last_iat):
+    row = conn.execute(
+        """
+                select external_oid, principal_id, raw_groups, fetched_at, expires_at, source, negative,
+                       extract(epoch from (now() - fetched_at)) as age_seconds,
+                       extract(epoch from (expires_at - now())) as ttl_remaining,
+                       (refresh_claimed_until > now()) as lease_active
+                  from entra_group_cache
+                 where external_oid = %s
+                """,
+        (ext_oid,),
+    ).fetchone()
+
+    if row is not None and row.get("source") == "graph":
+        age = float(row["age_seconds"] or 0.0)
+        ttl_rem = float(row["ttl_remaining"] or 0.0)
+        expired = ttl_rem <= 0.0 or age >= float(hard_ttl)
+        if not expired:
+            effective_rem = min(ttl_rem, max(0.0, float(hard_ttl) - age))
+            if row["negative"]:
+                return {
+                    "status": "negative",
+                    "raw_groups": list(row["raw_groups"] or []),
+                    "principal_id": row["principal_id"] or pid,
+                    "last_entra_iat": last_iat,
+                    "source": row["source"],
+                    "ttl_remaining": effective_rem,
+                    "should_refresh": False,
+                    "lease_active": False,
+                    "lease_token": "",
+                }
+            if age < float(soft_ttl):
+                return {
+                    "status": "fresh",
+                    "raw_groups": list(row["raw_groups"] or []),
+                    "principal_id": row["principal_id"] or pid,
+                    "last_entra_iat": last_iat,
+                    "source": row["source"],
+                    "age_seconds": age,
+                    "ttl_remaining": effective_rem,
+                    "should_refresh": False,
+                    "lease_active": False,
+                    "lease_token": "",
+                }
+            new_tok = secrets.token_hex(12)
+            claimed = (
+                conn.execute(
+                    """
+                            update entra_group_cache
+                               set refresh_claimed_until = now() + make_interval(secs => %s),
+                                   lease_token = %s,
+                                   updated_at = now()
+                             where external_oid = %s and refresh_claimed_until <= now()
+                             returning external_oid
+                            """,
+                    (body.lease_seconds, new_tok, ext_oid),
+                ).fetchone()
+                is not None
+            )
+            return {
+                "status": "stale_ok",
+                "raw_groups": list(row["raw_groups"] or []),
+                "principal_id": row["principal_id"] or pid,
+                "last_entra_iat": last_iat,
+                "source": row["source"],
+                "age_seconds": age,
+                "ttl_remaining": effective_rem,
+                "should_refresh": claimed,
+                "lease_active": not claimed,
+                "lease_token": new_tok if claimed else "",
+            }
+
+        sync_lease = min(body.lease_seconds, 15)
+        new_tok = secrets.token_hex(12)
+        claimed = (
+            conn.execute(
+                """
+                        update entra_group_cache
+                           set refresh_claimed_until = now() + make_interval(secs => %s),
+                               lease_token = %s,
+                               updated_at = now()
+                         where external_oid = %s and refresh_claimed_until <= now()
+                         returning external_oid
+                        """,
+                (sync_lease, new_tok, ext_oid),
+            ).fetchone()
+            is not None
+        )
+        return {
+            "status": "expired",
+            "raw_groups": [],
+            "principal_id": row["principal_id"] or pid,
+            "last_entra_iat": last_iat,
+            "source": row["source"],
+            "ttl_remaining": 0.0,
+            "should_refresh": claimed,
+            "lease_active": not claimed,
+            "lease_token": new_tok if claimed else "",
+        }
+
+
 def add_entra_group_cache_routes(router: APIRouter, db: Database) -> None:
     @router.post("/v1/auth/entra-groups/lookup")
     def entra_group_lookup(body: EntraGroupLookupIn, _=EdgeOrCoreCaller) -> dict:
@@ -43,104 +144,9 @@ def add_entra_group_cache_routes(router: APIRouter, db: Database) -> None:
             pid = p["principal_id"] if p else None
             last_iat = int(p.get("last_entra_iat") or 0) if p else 0
 
-            row = conn.execute(
-                """
-                select external_oid, principal_id, raw_groups, fetched_at, expires_at, source, negative,
-                       extract(epoch from (now() - fetched_at)) as age_seconds,
-                       extract(epoch from (expires_at - now())) as ttl_remaining,
-                       (refresh_claimed_until > now()) as lease_active
-                  from entra_group_cache
-                 where external_oid = %s
-                """,
-                (ext_oid,),
-            ).fetchone()
-
-            if row is not None and row.get("source") == "graph":
-                age = float(row["age_seconds"] or 0.0)
-                ttl_rem = float(row["ttl_remaining"] or 0.0)
-                expired = ttl_rem <= 0.0 or age >= float(hard_ttl)
-                if not expired:
-                    effective_rem = min(ttl_rem, max(0.0, float(hard_ttl) - age))
-                    if row["negative"]:
-                        return {
-                            "status": "negative",
-                            "raw_groups": list(row["raw_groups"] or []),
-                            "principal_id": row["principal_id"] or pid,
-                            "last_entra_iat": last_iat,
-                            "source": row["source"],
-                            "ttl_remaining": effective_rem,
-                            "should_refresh": False,
-                            "lease_active": False,
-                            "lease_token": "",
-                        }
-                    if age < float(soft_ttl):
-                        return {
-                            "status": "fresh",
-                            "raw_groups": list(row["raw_groups"] or []),
-                            "principal_id": row["principal_id"] or pid,
-                            "last_entra_iat": last_iat,
-                            "source": row["source"],
-                            "age_seconds": age,
-                            "ttl_remaining": effective_rem,
-                            "should_refresh": False,
-                            "lease_active": False,
-                            "lease_token": "",
-                        }
-                    new_tok = secrets.token_hex(12)
-                    claimed = (
-                        conn.execute(
-                            """
-                            update entra_group_cache
-                               set refresh_claimed_until = now() + make_interval(secs => %s),
-                                   lease_token = %s,
-                                   updated_at = now()
-                             where external_oid = %s and refresh_claimed_until <= now()
-                             returning external_oid
-                            """,
-                            (body.lease_seconds, new_tok, ext_oid),
-                        ).fetchone()
-                        is not None
-                    )
-                    return {
-                        "status": "stale_ok",
-                        "raw_groups": list(row["raw_groups"] or []),
-                        "principal_id": row["principal_id"] or pid,
-                        "last_entra_iat": last_iat,
-                        "source": row["source"],
-                        "age_seconds": age,
-                        "ttl_remaining": effective_rem,
-                        "should_refresh": claimed,
-                        "lease_active": not claimed,
-                        "lease_token": new_tok if claimed else "",
-                    }
-
-                sync_lease = min(body.lease_seconds, 15)
-                new_tok = secrets.token_hex(12)
-                claimed = (
-                    conn.execute(
-                        """
-                        update entra_group_cache
-                           set refresh_claimed_until = now() + make_interval(secs => %s),
-                               lease_token = %s,
-                               updated_at = now()
-                         where external_oid = %s and refresh_claimed_until <= now()
-                         returning external_oid
-                        """,
-                        (sync_lease, new_tok, ext_oid),
-                    ).fetchone()
-                    is not None
-                )
-                return {
-                    "status": "expired",
-                    "raw_groups": [],
-                    "principal_id": row["principal_id"] or pid,
-                    "last_entra_iat": last_iat,
-                    "source": row["source"],
-                    "ttl_remaining": 0.0,
-                    "should_refresh": claimed,
-                    "lease_active": not claimed,
-                    "lease_token": new_tok if claimed else "",
-                }
+            decided = _answer_from_graph_row(body, ext_oid, soft_ttl, hard_ttl, conn, pid, last_iat)
+            if decided is not None:
+                return decided
 
             sync_lease = min(body.lease_seconds, 15)
             new_tok = secrets.token_hex(12)

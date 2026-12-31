@@ -21,6 +21,144 @@ from session_svc.teams.bridge.publishing import publish_approval_to_bridges
 from session_svc.teams.bridge.schemas import BridgeCallbackIn, _runs_relay, sign_bridge_payload
 
 
+def _decide_approval_from_channel(
+    provider: Literal["teams"], decide_approval_in_tx, conn, binding, signed, principal_id, space_id, space
+):
+    from session_svc.notifications.event_notices.settling import load_approval
+    from session_svc.teams.chat.visibility import outside_block, outside_block_reason
+
+    approval_id = str(signed.get("approval_id") or "").strip()
+    allow = signed.get("allow")
+    if not approval_id or not isinstance(allow, bool):
+        raise HTTPException(400, "approval_id and boolean allow are required")
+    apr_row = load_approval(conn, approval_id)
+    if not apr_row or apr_row["space_id"] != space_id:
+        raise HTTPException(404, "unknown approval for this bridged space")
+
+    blocked = outside_block_reason(conn, provider, apr_row, in_channel=True)
+    if blocked is not None:
+        raise HTTPException(blocked[0], blocked[1])
+
+    stages = apr_row.get("stages") or [{"role": "requester", "status": "pending"}]
+    cur_idx = int(apr_row.get("current_stage") or 0)
+    holder = binding["secret_issued_to"]
+    if not holder:
+        raise HTTPException(403, "replace this channel's secret once before using callbacks from it")
+    involved = holder == apr_row["approver"] or any(st.get("decided_by") == holder for st in stages)
+    if principal_id != holder and (involved or not _runs_relay(conn, space, holder)):
+        raise HTTPException(
+            403,
+            "bridge secret held by an involved or non-platform principal cannot submit another user's approval stage",
+        )
+
+    prev_status = apr_row["status"]
+    prev_stage = cur_idx
+    decided = decide_approval_in_tx(conn, approval_id, principal_id, allow)
+    if decided["status"] != prev_status or int(decided.get("current_stage") or 0) != prev_stage:
+        publish_approval_to_bridges(
+            conn,
+            space=space,
+            epoch=apr_row["epoch"],
+            approval=decided,
+            is_update=True,
+        )
+    decided_loaded = {**apr_row, **decided}
+    updated_card = build_approval_card(
+        binding,
+        space,
+        decided,
+        names=approval_names(conn, decided),
+        link=public_url(f"/inbox/{approval_id}"),
+        buttons=not outside_block(conn, provider, decided_loaded, in_channel=True),
+    )
+    res = {
+        "ok": True,
+        "action": "approval_decide",
+        "principal_id": principal_id,
+        "space_id": space_id,
+        "approval": _sanitize_approval_for_bridge(decided),
+        "wake_agents": decided["status"] != "pending",
+        "card": updated_card,
+    }
+    return res
+
+
+def _post_message_from_channel(
+    provider: Literal["teams"], conn, binding, signed, action, principal_id, space_id, space
+):
+    mem = conn.execute(
+        "select 1 from space_member where space_id = %s and principal_id = %s",
+        (space_id, principal_id),
+    ).fetchone()
+    if not mem:
+        raise HTTPException(403, "mapped Conclave principal is not a member of this space")
+    holder = binding["secret_issued_to"]
+    if not holder:
+        raise HTTPException(403, "replace this channel's secret once before using callbacks from it")
+    if principal_id != holder and not _runs_relay(conn, space, holder):
+        raise HTTPException(403, "this bridge can only speak for the person who holds its secret")
+    text = str(signed.get("text") or signed.get("prompt") or "").strip()
+    if not text or len(text) > 4000:
+        raise HTTPException(400, "text must be 1..4000 characters")
+    from session_svc.governance.content_guard.checking import classify_and_check_room_content
+
+    bridge_labels = classify_and_check_room_content(
+        conn,
+        space=space,
+        actor=principal_id,
+        texts=[text],
+        epoch=int(space["current_epoch"]),
+        enforce_actor=True,
+        enforce_epoch=True,
+        include_space_admission=True,
+    )
+    if action == "message":
+        msg_id = new_id("msg")
+        conn.execute(
+            """insert into message (message_id, space_id, epoch, author, kind, body, label_ids)
+                           values (%s, %s, %s, %s, 'chat', %s, %s)""",
+            (
+                msg_id,
+                space_id,
+                space["current_epoch"],
+                principal_id,
+                json.dumps(
+                    {
+                        "text": text,
+                        "via_bridge": provider,
+                        "channel": binding["external_channel_name"],
+                    }
+                ),
+                bridge_labels,
+            ),
+        )
+        hub.publish_space_event(
+            space_id,
+            "message",
+            epoch=int(space["current_epoch"]),
+            vis_labels=bridge_labels or None,
+            conn=conn,
+        )
+        res = {
+            "ok": True,
+            "action": "message",
+            "principal_id": principal_id,
+            "space_id": space_id,
+            "message_id": msg_id,
+            "epoch": space["current_epoch"],
+        }
+    else:
+        res = {
+            "ok": True,
+            "action": "ask",
+            "principal_id": principal_id,
+            "space_id": space_id,
+            "prompt": text,
+            "epoch": space["current_epoch"],
+        }
+    return res
+
+
 def add_callbacks_routes(router: APIRouter, db: Database, decide_approval_in_tx) -> None:
     @router.post("/v1/bridges/{provider}/callback")
     def handle_bridge_callback(
@@ -102,139 +240,13 @@ def add_callbacks_routes(router: APIRouter, db: Database, decide_approval_in_tx)
                 raise HTTPException(404, "unknown space")
 
             if action == "approval_decide":
-                from session_svc.notifications.event_notices.settling import load_approval
-                from session_svc.teams.chat.visibility import outside_block, outside_block_reason
-
-                approval_id = str(signed.get("approval_id") or "").strip()
-                allow = signed.get("allow")
-                if not approval_id or not isinstance(allow, bool):
-                    raise HTTPException(400, "approval_id and boolean allow are required")
-                apr_row = load_approval(conn, approval_id)
-                if not apr_row or apr_row["space_id"] != space_id:
-                    raise HTTPException(404, "unknown approval for this bridged space")
-
-                blocked = outside_block_reason(conn, provider, apr_row, in_channel=True)
-                if blocked is not None:
-                    raise HTTPException(blocked[0], blocked[1])
-
-                stages = apr_row.get("stages") or [{"role": "requester", "status": "pending"}]
-                cur_idx = int(apr_row.get("current_stage") or 0)
-                holder = binding["secret_issued_to"]
-                if not holder:
-                    raise HTTPException(
-                        403, "replace this channel's secret once before using callbacks from it"
-                    )
-                involved = holder == apr_row["approver"] or any(
-                    st.get("decided_by") == holder for st in stages
+                res = _decide_approval_from_channel(
+                    provider, decide_approval_in_tx, conn, binding, signed, principal_id, space_id, space
                 )
-                if principal_id != holder and (involved or not _runs_relay(conn, space, holder)):
-                    raise HTTPException(
-                        403,
-                        "bridge secret held by an involved or non-platform principal cannot submit another user's approval stage",
-                    )
-
-                prev_status = apr_row["status"]
-                prev_stage = cur_idx
-                decided = decide_approval_in_tx(conn, approval_id, principal_id, allow)
-                if decided["status"] != prev_status or int(decided.get("current_stage") or 0) != prev_stage:
-                    publish_approval_to_bridges(
-                        conn,
-                        space=space,
-                        epoch=apr_row["epoch"],
-                        approval=decided,
-                        is_update=True,
-                    )
-                decided_loaded = {**apr_row, **decided}
-                updated_card = build_approval_card(
-                    binding,
-                    space,
-                    decided,
-                    names=approval_names(conn, decided),
-                    link=public_url(f"/inbox/{approval_id}"),
-                    buttons=not outside_block(conn, provider, decided_loaded, in_channel=True),
-                )
-                res = {
-                    "ok": True,
-                    "action": "approval_decide",
-                    "principal_id": principal_id,
-                    "space_id": space_id,
-                    "approval": _sanitize_approval_for_bridge(decided),
-                    "wake_agents": decided["status"] != "pending",
-                    "card": updated_card,
-                }
             else:
-                mem = conn.execute(
-                    "select 1 from space_member where space_id = %s and principal_id = %s",
-                    (space_id, principal_id),
-                ).fetchone()
-                if not mem:
-                    raise HTTPException(403, "mapped Conclave principal is not a member of this space")
-                holder = binding["secret_issued_to"]
-                if not holder:
-                    raise HTTPException(
-                        403, "replace this channel's secret once before using callbacks from it"
-                    )
-                if principal_id != holder and not _runs_relay(conn, space, holder):
-                    raise HTTPException(403, "this bridge can only speak for the person who holds its secret")
-                text = str(signed.get("text") or signed.get("prompt") or "").strip()
-                if not text or len(text) > 4000:
-                    raise HTTPException(400, "text must be 1..4000 characters")
-                from session_svc.governance.content_guard.checking import classify_and_check_room_content
-
-                bridge_labels = classify_and_check_room_content(
-                    conn,
-                    space=space,
-                    actor=principal_id,
-                    texts=[text],
-                    epoch=int(space["current_epoch"]),
-                    enforce_actor=True,
-                    enforce_epoch=True,
-                    include_space_admission=True,
+                res = _post_message_from_channel(
+                    provider, conn, binding, signed, action, principal_id, space_id, space
                 )
-                if action == "message":
-                    msg_id = new_id("msg")
-                    conn.execute(
-                        """insert into message (message_id, space_id, epoch, author, kind, body, label_ids)
-                           values (%s, %s, %s, %s, 'chat', %s, %s)""",
-                        (
-                            msg_id,
-                            space_id,
-                            space["current_epoch"],
-                            principal_id,
-                            json.dumps(
-                                {
-                                    "text": text,
-                                    "via_bridge": provider,
-                                    "channel": binding["external_channel_name"],
-                                }
-                            ),
-                            bridge_labels,
-                        ),
-                    )
-                    hub.publish_space_event(
-                        space_id,
-                        "message",
-                        epoch=int(space["current_epoch"]),
-                        vis_labels=bridge_labels or None,
-                        conn=conn,
-                    )
-                    res = {
-                        "ok": True,
-                        "action": "message",
-                        "principal_id": principal_id,
-                        "space_id": space_id,
-                        "message_id": msg_id,
-                        "epoch": space["current_epoch"],
-                    }
-                else:
-                    res = {
-                        "ok": True,
-                        "action": "ask",
-                        "principal_id": principal_id,
-                        "space_id": space_id,
-                        "prompt": text,
-                        "epoch": space["current_epoch"],
-                    }
 
         return res
 

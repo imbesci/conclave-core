@@ -27,6 +27,196 @@ from session_svc.config.secrets.store import drop_secret, load_secret
 from session_svc.config.tool_policy import _NEVER_REPLAY_SAFE
 
 
+def _check_connector_access(body: ConnectorIn, conn, sid, clean_url, eff_auth_type, prev):
+    if body.label_groups is not None:
+        clean_label_groups = sorted({g.strip() for g in body.label_groups if g and g.strip()})
+    else:
+        clean_label_groups = list(prev.get("label_groups") or []) if prev else []
+    if body.is_public_data is not None:
+        eff_is_public = bool(body.is_public_data)
+    else:
+        eff_is_public = bool(prev.get("is_public_data")) if prev else False
+    if body.read_only_tools is not None:
+        clean_ro_tools: list[str] = []
+        for raw_rt in body.read_only_tools:
+            rt = raw_rt.strip()
+            if not rt:
+                continue
+            if "*" in rt or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,120}", rt):
+                raise HTTPException(400, f"invalid read_only_tools entry {raw_rt!r} (no wildcards)")
+            leaf = rt.split(".", 1)[-1] if rt.startswith(f"{sid}.") else rt
+            if "." in leaf:
+                raise HTTPException(400, f"read_only_tools entry {raw_rt!r} must belong to {sid!r}")
+            if leaf not in clean_ro_tools:
+                clean_ro_tools.append(leaf)
+    else:
+        clean_ro_tools = list(prev.get("read_only_tools") or []) if prev else []
+
+    if clean_label_groups and eff_is_public:
+        raise HTTPException(400, "connector cannot set both label_groups and is_public_data=true")
+    if (
+        sid not in _BUILTIN_MCP_SERVERS
+        and eff_auth_type != "user_oauth"
+        and not clean_label_groups
+        and not eff_is_public
+    ):
+        raise HTTPException(
+            400,
+            "custom non-OAuth connectors must set either label_groups or is_public_data=true",
+        )
+    if eff_auth_type == "user_oauth" and body.allow_shared_room_reads:
+        if body.access_mode != "read_only":
+            raise HTTPException(
+                400,
+                "user_oauth connectors with allow_shared_room_reads must use access_mode='read_only'",
+            )
+        if not clean_ro_tools:
+            raise HTTPException(
+                400,
+                "user_oauth connectors with allow_shared_room_reads require an explicit read_only_tools allowlist",
+            )
+    if clean_label_groups:
+        known_g = {
+            r["group_id"]
+            for r in conn.execute(
+                "select group_id from acg_group where group_id = any(%s)", (clean_label_groups,)
+            ).fetchall()
+        }
+        missing_g = sorted(set(clean_label_groups) - known_g)
+        if missing_g:
+            raise HTTPException(400, "unknown group in label_groups")
+    if prev:
+        origin_changed = bool(prev.get("url")) and connector_url_origin(prev["url"]) != connector_url_origin(
+            clean_url
+        )
+        auth_left_bearer = prev.get("auth_type") == "bearer_secret" and eff_auth_type != "bearer_secret"
+        auth_left_user_oauth = prev.get("auth_type") == "user_oauth" and eff_auth_type != "user_oauth"
+        if origin_changed or auth_left_bearer:
+            deleted = drop_secret(conn, "connector", connector_id=sid)
+            if deleted:
+                conn.execute(
+                    """
+                            insert into audit_event (stream, record_id, op, record)
+                            values ('connector_secret', %s, 'revoke_on_repoint', %s)
+                            """,
+                    (
+                        sid,
+                        json.dumps(
+                            {
+                                "server_id": sid,
+                                "actor": body.actor,
+                                "reason": "origin_changed" if origin_changed else "auth_type_changed",
+                            }
+                        ),
+                    ),
+                )
+        if origin_changed or auth_left_user_oauth:
+            deleted_users = drop_secret(conn, "connector_user", connector_id=sid)
+            if deleted_users:
+                conn.execute(
+                    """
+                            insert into audit_event (stream, record_id, op, record)
+                            values ('connector_user_secret', %s, 'revoke_on_repoint', %s)
+                            """,
+                    (
+                        sid,
+                        json.dumps(
+                            {
+                                "server_id": sid,
+                                "actor": body.actor,
+                                "revoked_count": len(deleted_users),
+                                "reason": "origin_changed" if origin_changed else "auth_type_changed",
+                            }
+                        ),
+                    ),
+                )
+    return clean_label_groups, eff_is_public, clean_ro_tools
+
+
+def _save_connector(
+    body: ConnectorIn,
+    conn,
+    sid,
+    clean_url,
+    eff_auth_type,
+    clean_replay: list[str],
+    clean_label_groups,
+    eff_is_public,
+    clean_ro_tools: list[str],
+):
+    clean_oauth: dict[str, Any] = {}
+    for k in ("provider_name", "scopes", "docs_url", "authorize_url"):
+        if k in (body.oauth_config or {}):
+            v = body.oauth_config[k]
+            if isinstance(v, str):
+                clean_oauth[k] = v.strip()[:400]
+            elif isinstance(v, list) and k == "scopes":
+                clean_oauth[k] = [str(x).strip()[:80] for x in v[:20] if str(x).strip()]
+    conn.execute(
+        """
+                insert into connector_config (
+                  server_id, display_name, url, description, instructions, access_mode, auth_type,
+                  oauth_config, allow_shared_room_reads, label_groups, is_public_data, read_only_tools,
+                  enabled, rollout_scope, allowed_divisions, allowed_spaces, replay_safe_tools,
+                  timeout_seconds, catalog_version, updated_by
+                )
+                values (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, %s)
+                on conflict (server_id) do update
+                  set display_name = excluded.display_name,
+                      url = excluded.url,
+                      description = excluded.description,
+                      instructions = excluded.instructions,
+                      access_mode = excluded.access_mode,
+                      auth_type = excluded.auth_type,
+                      oauth_config = excluded.oauth_config,
+                      allow_shared_room_reads = excluded.allow_shared_room_reads,
+                      label_groups = excluded.label_groups,
+                      is_public_data = excluded.is_public_data,
+                      read_only_tools = excluded.read_only_tools,
+                      enabled = excluded.enabled,
+                      rollout_scope = excluded.rollout_scope,
+                      allowed_divisions = excluded.allowed_divisions,
+                      allowed_spaces = excluded.allowed_spaces,
+                      replay_safe_tools = excluded.replay_safe_tools,
+                      timeout_seconds = excluded.timeout_seconds,
+                      catalog_version = connector_config.catalog_version + 1,
+                      updated_by = excluded.updated_by,
+                      updated_at = now()
+                """,
+        (
+            sid,
+            body.display_name.strip() or sid,
+            clean_url,
+            body.description.strip(),
+            body.instructions.strip(),
+            body.access_mode,
+            eff_auth_type,
+            json.dumps(clean_oauth),
+            bool(body.allow_shared_room_reads),
+            clean_label_groups,
+            eff_is_public,
+            clean_ro_tools,
+            body.enabled,
+            body.rollout_scope,
+            body.allowed_divisions,
+            body.allowed_spaces,
+            clean_replay,
+            body.timeout_seconds,
+            body.actor,
+        ),
+    )
+    row = conn.execute(
+        """
+                select c.*, (s.secret_id is not null) as has_secret, coalesce(s.key_hint, '') as secret_hint
+                from connector_config c
+                left join encrypted_secret s on s.scope_kind = 'connector' and s.connector_id = c.server_id
+                where c.server_id = %s
+                """,
+        (sid,),
+    ).fetchone()
+    return row
+
+
 def add_connectors_routes(router: APIRouter, db: Database) -> None:
     @router.get("/v1/connectors")
     def list_connectors(_=ServiceCaller) -> list[dict]:
@@ -76,180 +266,20 @@ def add_connectors_routes(router: APIRouter, db: Database) -> None:
 
                 if not is_feature_enabled(conn, "custom_connectors", body.actor):
                     raise HTTPException(403, "Custom MCP connectors are disabled by feature flag policy.")
-            if body.label_groups is not None:
-                clean_label_groups = sorted({g.strip() for g in body.label_groups if g and g.strip()})
-            else:
-                clean_label_groups = list(prev.get("label_groups") or []) if prev else []
-            if body.is_public_data is not None:
-                eff_is_public = bool(body.is_public_data)
-            else:
-                eff_is_public = bool(prev.get("is_public_data")) if prev else False
-            if body.read_only_tools is not None:
-                clean_ro_tools: list[str] = []
-                for raw_rt in body.read_only_tools:
-                    rt = raw_rt.strip()
-                    if not rt:
-                        continue
-                    if "*" in rt or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,120}", rt):
-                        raise HTTPException(400, f"invalid read_only_tools entry {raw_rt!r} (no wildcards)")
-                    leaf = rt.split(".", 1)[-1] if rt.startswith(f"{sid}.") else rt
-                    if "." in leaf:
-                        raise HTTPException(400, f"read_only_tools entry {raw_rt!r} must belong to {sid!r}")
-                    if leaf not in clean_ro_tools:
-                        clean_ro_tools.append(leaf)
-            else:
-                clean_ro_tools = list(prev.get("read_only_tools") or []) if prev else []
-
-            if clean_label_groups and eff_is_public:
-                raise HTTPException(400, "connector cannot set both label_groups and is_public_data=true")
-            if (
-                sid not in _BUILTIN_MCP_SERVERS
-                and eff_auth_type != "user_oauth"
-                and not clean_label_groups
-                and not eff_is_public
-            ):
-                raise HTTPException(
-                    400,
-                    "custom non-OAuth connectors must set either label_groups or is_public_data=true",
-                )
-            if eff_auth_type == "user_oauth" and body.allow_shared_room_reads:
-                if body.access_mode != "read_only":
-                    raise HTTPException(
-                        400,
-                        "user_oauth connectors with allow_shared_room_reads must use access_mode='read_only'",
-                    )
-                if not clean_ro_tools:
-                    raise HTTPException(
-                        400,
-                        "user_oauth connectors with allow_shared_room_reads require an explicit read_only_tools allowlist",
-                    )
-            if clean_label_groups:
-                known_g = {
-                    r["group_id"]
-                    for r in conn.execute(
-                        "select group_id from acg_group where group_id = any(%s)", (clean_label_groups,)
-                    ).fetchall()
-                }
-                missing_g = sorted(set(clean_label_groups) - known_g)
-                if missing_g:
-                    raise HTTPException(400, "unknown group in label_groups")
-            if prev:
-                origin_changed = bool(prev.get("url")) and connector_url_origin(
-                    prev["url"]
-                ) != connector_url_origin(clean_url)
-                auth_left_bearer = (
-                    prev.get("auth_type") == "bearer_secret" and eff_auth_type != "bearer_secret"
-                )
-                auth_left_user_oauth = prev.get("auth_type") == "user_oauth" and eff_auth_type != "user_oauth"
-                if origin_changed or auth_left_bearer:
-                    deleted = drop_secret(conn, "connector", connector_id=sid)
-                    if deleted:
-                        conn.execute(
-                            """
-                            insert into audit_event (stream, record_id, op, record)
-                            values ('connector_secret', %s, 'revoke_on_repoint', %s)
-                            """,
-                            (
-                                sid,
-                                json.dumps(
-                                    {
-                                        "server_id": sid,
-                                        "actor": body.actor,
-                                        "reason": "origin_changed" if origin_changed else "auth_type_changed",
-                                    }
-                                ),
-                            ),
-                        )
-                if origin_changed or auth_left_user_oauth:
-                    deleted_users = drop_secret(conn, "connector_user", connector_id=sid)
-                    if deleted_users:
-                        conn.execute(
-                            """
-                            insert into audit_event (stream, record_id, op, record)
-                            values ('connector_user_secret', %s, 'revoke_on_repoint', %s)
-                            """,
-                            (
-                                sid,
-                                json.dumps(
-                                    {
-                                        "server_id": sid,
-                                        "actor": body.actor,
-                                        "revoked_count": len(deleted_users),
-                                        "reason": "origin_changed" if origin_changed else "auth_type_changed",
-                                    }
-                                ),
-                            ),
-                        )
-            clean_oauth: dict[str, Any] = {}
-            for k in ("provider_name", "scopes", "docs_url", "authorize_url"):
-                if k in (body.oauth_config or {}):
-                    v = body.oauth_config[k]
-                    if isinstance(v, str):
-                        clean_oauth[k] = v.strip()[:400]
-                    elif isinstance(v, list) and k == "scopes":
-                        clean_oauth[k] = [str(x).strip()[:80] for x in v[:20] if str(x).strip()]
-            conn.execute(
-                """
-                insert into connector_config (
-                  server_id, display_name, url, description, instructions, access_mode, auth_type,
-                  oauth_config, allow_shared_room_reads, label_groups, is_public_data, read_only_tools,
-                  enabled, rollout_scope, allowed_divisions, allowed_spaces, replay_safe_tools,
-                  timeout_seconds, catalog_version, updated_by
-                )
-                values (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, %s)
-                on conflict (server_id) do update
-                  set display_name = excluded.display_name,
-                      url = excluded.url,
-                      description = excluded.description,
-                      instructions = excluded.instructions,
-                      access_mode = excluded.access_mode,
-                      auth_type = excluded.auth_type,
-                      oauth_config = excluded.oauth_config,
-                      allow_shared_room_reads = excluded.allow_shared_room_reads,
-                      label_groups = excluded.label_groups,
-                      is_public_data = excluded.is_public_data,
-                      read_only_tools = excluded.read_only_tools,
-                      enabled = excluded.enabled,
-                      rollout_scope = excluded.rollout_scope,
-                      allowed_divisions = excluded.allowed_divisions,
-                      allowed_spaces = excluded.allowed_spaces,
-                      replay_safe_tools = excluded.replay_safe_tools,
-                      timeout_seconds = excluded.timeout_seconds,
-                      catalog_version = connector_config.catalog_version + 1,
-                      updated_by = excluded.updated_by,
-                      updated_at = now()
-                """,
-                (
-                    sid,
-                    body.display_name.strip() or sid,
-                    clean_url,
-                    body.description.strip(),
-                    body.instructions.strip(),
-                    body.access_mode,
-                    eff_auth_type,
-                    json.dumps(clean_oauth),
-                    bool(body.allow_shared_room_reads),
-                    clean_label_groups,
-                    eff_is_public,
-                    clean_ro_tools,
-                    body.enabled,
-                    body.rollout_scope,
-                    body.allowed_divisions,
-                    body.allowed_spaces,
-                    clean_replay,
-                    body.timeout_seconds,
-                    body.actor,
-                ),
+            clean_label_groups, eff_is_public, clean_ro_tools = _check_connector_access(
+                body, conn, sid, clean_url, eff_auth_type, prev
             )
-            row = conn.execute(
-                """
-                select c.*, (s.secret_id is not null) as has_secret, coalesce(s.key_hint, '') as secret_hint
-                from connector_config c
-                left join encrypted_secret s on s.scope_kind = 'connector' and s.connector_id = c.server_id
-                where c.server_id = %s
-                """,
-                (sid,),
-            ).fetchone()
+            row = _save_connector(
+                body,
+                conn,
+                sid,
+                clean_url,
+                eff_auth_type,
+                clean_replay,
+                clean_label_groups,
+                eff_is_public,
+                clean_ro_tools,
+            )
         return row
 
     @router.delete("/v1/connectors/{server_id}")

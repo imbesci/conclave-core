@@ -23,6 +23,108 @@ from session_svc.calculators.scenarios.storage import SCENARIO_KIND
 from session_svc.files.room_files import log_reads
 
 
+def _check_input_sources(
+    body: AgentScenarioRunIn, model, inp_set, check_inputs: list[dict[str, Any]]
+) -> None:
+    for inp_name, raw_src in body.sources.items():
+        if inp_name not in model.inputs:
+            raise HTTPException(
+                422,
+                {
+                    "message": f"unknown input `{inp_name}` in sources",
+                    "problems": [f"sources.{inp_name}: unknown input"],
+                },
+            )
+        inp_copy = deepcopy(model.inputs[inp_name])
+        if inp_name in inp_set:
+            try:
+                inp_copy["default"] = model.read_values_freely({inp_name: inp_set[inp_name]})[0][inp_name]
+            except formats.ScenarioProblems as exc:
+                raise HTTPException(
+                    422,
+                    {
+                        "message": str(exc),
+                        "problems": [f"inputs.{inp_name}: {p}" for p in exc.problems],
+                    },
+                ) from exc
+        inp_copy["source"] = deepcopy(raw_src)
+        check_inputs.append(inp_copy)
+
+
+def _run_batch(
+    body: AgentScenarioRunIn, doc: dict[str, Any], model, batch_results: list[dict[str, Any]], keep
+) -> None:
+    for item in body.batch:
+        merged_in = {**body.inputs, **item.inputs}
+        try:
+            checked, warnings = model.read_values_freely(merged_in)
+        except formats.ScenarioProblems as exc:
+            raise HTTPException(
+                422,
+                {
+                    "message": f"{item.label}: {exc}",
+                    "problems": [f"{item.label}: {p}" for p in exc.problems],
+                },
+            ) from exc
+        run = model.run(checked)
+        entry: dict[str, Any] = {
+            "label": item.label,
+            **keep(checked, run, warnings, item.label),
+            "inputs_used": {**model.starting(), **checked},
+            "results": _serialize_results(model, run),
+        }
+        if body.include_working:
+            entry["working"] = [
+                {
+                    "name": f["name"],
+                    "label": f["label"],
+                    "plain": words.plain(words.in_words(model.trees[f["name"]]), model),
+                    "value": run.values[f["name"]]
+                    if not isinstance(run.values[f["name"]], formats.Failure)
+                    else None,
+                }
+                for f in doc["formulas"]
+            ]
+        batch_results.append(entry)
+
+
+def _finish_run_answer(
+    body: AgentScenarioRunIn, doc: dict[str, Any], model, run, resp: dict[str, Any]
+) -> dict[str, Any]:
+    if model.periods:
+        resp["period_labels"] = (doc.get("periods") or {}).get("labels") or []
+        resp["period_rows"] = [
+            {
+                "name": f["name"],
+                "label": f["label"],
+                "values": [
+                    formats.format_value(v, f["format"], f.get("unit", ""), f.get("decimals"))
+                    for v in run.values[f["name"]]
+                ],
+            }
+            for f in doc["formulas"]
+            if f.get("per_period")
+        ]
+    if body.include_working:
+        resp["working"] = [
+            {
+                "name": f["name"],
+                "label": f["label"],
+                "formula": f["formula"],
+                "plain": words.plain(words.in_words(model.trees[f["name"]]), model),
+                "text": (
+                    formats.format_value(
+                        run.values[f["name"]], f["format"], f.get("unit", ""), f.get("decimals")
+                    )
+                    if not f.get("per_period")
+                    else ""
+                ),
+            }
+            for f in doc["formulas"]
+        ]
+    return resp
+
+
 def add_agent_runs_routes(router: APIRouter, db: Database) -> None:
     @router.post("/v1/tasks/{task_id}/scenarios/run")
     def agent_run_scenario(task_id: str, body: AgentScenarioRunIn, _=AgentsOrCoreCaller) -> dict[str, Any]:
@@ -113,31 +215,7 @@ def add_agent_runs_routes(router: APIRouter, db: Database) -> None:
                     input_sets_to_verify = [{**body.inputs, **item.inputs} for item in body.batch]
                 for inp_set in input_sets_to_verify:
                     check_inputs: list[dict[str, Any]] = []
-                    for inp_name, raw_src in body.sources.items():
-                        if inp_name not in model.inputs:
-                            raise HTTPException(
-                                422,
-                                {
-                                    "message": f"unknown input `{inp_name}` in sources",
-                                    "problems": [f"sources.{inp_name}: unknown input"],
-                                },
-                            )
-                        inp_copy = deepcopy(model.inputs[inp_name])
-                        if inp_name in inp_set:
-                            try:
-                                inp_copy["default"] = model.read_values_freely({inp_name: inp_set[inp_name]})[
-                                    0
-                                ][inp_name]
-                            except formats.ScenarioProblems as exc:
-                                raise HTTPException(
-                                    422,
-                                    {
-                                        "message": str(exc),
-                                        "problems": [f"inputs.{inp_name}: {p}" for p in exc.problems],
-                                    },
-                                ) from exc
-                        inp_copy["source"] = deepcopy(raw_src)
-                        check_inputs.append(inp_copy)
+                    _check_input_sources(body, model, inp_set, check_inputs)
                     src_labels, src_problems, _src_warnings = _check_and_enrich_agent_sources(
                         conn, task, space, permitted, {"inputs": check_inputs, "tables": []}
                     )
@@ -188,38 +266,7 @@ def add_agent_runs_routes(router: APIRouter, db: Database) -> None:
                         400, f"batch supports at most {text_cleaning.MAX_BATCH_RUNS} evaluations per call"
                     )
                 batch_results: list[dict[str, Any]] = []
-                for item in body.batch:
-                    merged_in = {**body.inputs, **item.inputs}
-                    try:
-                        checked, warnings = model.read_values_freely(merged_in)
-                    except formats.ScenarioProblems as exc:
-                        raise HTTPException(
-                            422,
-                            {
-                                "message": f"{item.label}: {exc}",
-                                "problems": [f"{item.label}: {p}" for p in exc.problems],
-                            },
-                        ) from exc
-                    run = model.run(checked)
-                    entry: dict[str, Any] = {
-                        "label": item.label,
-                        **keep(checked, run, warnings, item.label),
-                        "inputs_used": {**model.starting(), **checked},
-                        "results": _serialize_results(model, run),
-                    }
-                    if body.include_working:
-                        entry["working"] = [
-                            {
-                                "name": f["name"],
-                                "label": f["label"],
-                                "plain": words.plain(words.in_words(model.trees[f["name"]]), model),
-                                "value": run.values[f["name"]]
-                                if not isinstance(run.values[f["name"]], formats.Failure)
-                                else None,
-                            }
-                            for f in doc["formulas"]
-                        ]
-                    batch_results.append(entry)
+                _run_batch(body, doc, model, batch_results, keep)
 
                 log_reads(
                     conn,
@@ -299,35 +346,4 @@ def add_agent_runs_routes(router: APIRouter, db: Database) -> None:
                 "cite": CITE_RUN,
                 "label_ids": sorted(extra_labels),
             }
-            if model.periods:
-                resp["period_labels"] = (doc.get("periods") or {}).get("labels") or []
-                resp["period_rows"] = [
-                    {
-                        "name": f["name"],
-                        "label": f["label"],
-                        "values": [
-                            formats.format_value(v, f["format"], f.get("unit", ""), f.get("decimals"))
-                            for v in run.values[f["name"]]
-                        ],
-                    }
-                    for f in doc["formulas"]
-                    if f.get("per_period")
-                ]
-            if body.include_working:
-                resp["working"] = [
-                    {
-                        "name": f["name"],
-                        "label": f["label"],
-                        "formula": f["formula"],
-                        "plain": words.plain(words.in_words(model.trees[f["name"]]), model),
-                        "text": (
-                            formats.format_value(
-                                run.values[f["name"]], f["format"], f.get("unit", ""), f.get("decimals")
-                            )
-                            if not f.get("per_period")
-                            else ""
-                        ),
-                    }
-                    for f in doc["formulas"]
-                ]
-            return resp
+            return _finish_run_answer(body, doc, model, run, resp)

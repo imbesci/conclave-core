@@ -12,6 +12,121 @@ from session_svc.governance.content_guard.normalizing import NEUTRAL_RESTRICTED_
 from session_svc.spaces.epochs import epoch_info
 
 
+def _find_same_content(conn, text_hash, peek):
+    cand_rows = conn.execute(
+        """select artifact_id from artifact
+           where artifact_id = %s
+              or (space_id = %s and %s::text is not null and series_id = %s)
+              or (%s::text is not null and content_sha256 <> '' and content_sha256 = %s)
+              or (%s::text is not null and text_sha256 is not null and text_sha256 = %s)
+              or (%s::text is not null and uri <> '' and uri = %s)""",
+        (
+            peek["artifact_id"],
+            peek["space_id"],
+            peek.get("series_id"),
+            peek.get("series_id"),
+            peek.get("content_sha256"),
+            peek.get("content_sha256"),
+            text_hash or peek.get("text_sha256"),
+            text_hash or peek.get("text_sha256"),
+            peek.get("uri"),
+            peek.get("uri"),
+        ),
+    ).fetchall()
+    return cand_rows
+
+
+def _propagate_labels(
+    conn,
+    compute_text_hash: bool,
+    locked_by_id,
+    locked_art,
+    existing,
+    text_only,
+    meta_only,
+    content_only,
+    updated,
+    ep_permitted,
+    added_to_self,
+    _propagate_to_artifacts,
+) -> tuple[list[int], bool, bool]:
+    my_aid = locked_art["artifact_id"]
+    my_sp = locked_art["space_id"]
+    my_series = locked_art.get("series_id")
+    my_sha = locked_art.get("content_sha256") or ""
+    my_uri = locked_art.get("uri") or ""
+    same_file_ids = [
+        aid
+        for aid, r in locked_by_id.items()
+        if aid == my_aid
+        or (r["space_id"] == my_sp and my_series is not None and r.get("series_id") == my_series)
+        or (my_sha and (r.get("content_sha256") or "") == my_sha)
+        or (my_uri and (r.get("uri") or "") == my_uri)
+    ]
+    all_related_ids = sorted(locked_by_id)
+
+    propagated_labels: set[int] = set()
+    inherited_only = sorted(set(added_to_self) - set(content_only))
+    if inherited_only:
+        _propagate_to_artifacts([my_aid], inherited_only)
+        propagated_labels.update(inherited_only)
+
+    if text_only:
+        if compute_text_hash:
+            text_targets = [
+                aid
+                for aid in all_related_ids
+                if aid == my_aid
+                and (set(text_only) - set(existing))
+                or (
+                    aid != my_aid
+                    and not (set(text_only) <= {int(x) for x in (locked_by_id[aid].get("label_ids") or [])})
+                )
+            ]
+        else:
+            text_targets = all_related_ids if (set(text_only) - set(existing)) else []
+        if text_targets:
+            _propagate_to_artifacts(text_targets, text_only)
+            propagated_labels.update(text_only)
+
+    if meta_only:
+        meta_targets = [
+            aid
+            for aid in same_file_ids
+            if aid == my_aid
+            and (set(meta_only) - set(existing))
+            or (
+                aid != my_aid
+                and not (set(meta_only) <= {int(x) for x in (locked_by_id[aid].get("label_ids") or [])})
+            )
+        ]
+        if meta_targets:
+            _propagate_to_artifacts(meta_targets, meta_only)
+            propagated_labels.update(meta_only)
+
+    if not propagated_labels and not added_to_self:
+        return updated, False, ep_permitted
+
+    conn.execute(
+        """insert into audit_event (stream, record_id, op, record)
+           values ('content_guard', %s, 'reclassify', %s)""",
+        (
+            locked_art["artifact_id"],
+            json.dumps(
+                {
+                    "artifact_id": locked_art["artifact_id"],
+                    "space_id": locked_art["space_id"],
+                    "epoch": int(locked_art["epoch"]),
+                    "added_label_ids": sorted(propagated_labels | set(added_to_self)),
+                    "label_ids": updated,
+                    "epoch_permitted": ep_permitted,
+                }
+            ),
+        ),
+    )
+    return updated, bool(added_to_self or propagated_labels), ep_permitted
+
+
 def reclassify_artifact_content(
     conn,
     art: dict,
@@ -36,26 +151,7 @@ def reclassify_artifact_content(
     ).fetchone()
     if not peek:
         return sorted(art.get("label_ids") or []), False, False
-    cand_rows = conn.execute(
-        """select artifact_id from artifact
-           where artifact_id = %s
-              or (space_id = %s and %s::text is not null and series_id = %s)
-              or (%s::text is not null and content_sha256 <> '' and content_sha256 = %s)
-              or (%s::text is not null and text_sha256 is not null and text_sha256 = %s)
-              or (%s::text is not null and uri <> '' and uri = %s)""",
-        (
-            peek["artifact_id"],
-            peek["space_id"],
-            peek.get("series_id"),
-            peek.get("series_id"),
-            peek.get("content_sha256"),
-            peek.get("content_sha256"),
-            text_hash or peek.get("text_sha256"),
-            text_hash or peek.get("text_sha256"),
-            peek.get("uri"),
-            peek.get("uri"),
-        ),
-    ).fetchall()
+    cand_rows = _find_same_content(conn, text_hash, peek)
     cand_ids = sorted({r["artifact_id"] for r in cand_rows} | {peek["artifact_id"]})
     locked_rows = conn.execute(
         "select * from artifact where artifact_id = any(%s) order by artifact_id for update",
@@ -243,78 +339,17 @@ def reclassify_artifact_content(
                     )
         return True
 
-    my_aid = locked_art["artifact_id"]
-    my_sp = locked_art["space_id"]
-    my_series = locked_art.get("series_id")
-    my_sha = locked_art.get("content_sha256") or ""
-    my_uri = locked_art.get("uri") or ""
-    same_file_ids = [
-        aid
-        for aid, r in locked_by_id.items()
-        if aid == my_aid
-        or (r["space_id"] == my_sp and my_series is not None and r.get("series_id") == my_series)
-        or (my_sha and (r.get("content_sha256") or "") == my_sha)
-        or (my_uri and (r.get("uri") or "") == my_uri)
-    ]
-    all_related_ids = sorted(locked_by_id)
-
-    propagated_labels: set[int] = set()
-    inherited_only = sorted(set(added_to_self) - set(content_only))
-    if inherited_only:
-        _propagate_to_artifacts([my_aid], inherited_only)
-        propagated_labels.update(inherited_only)
-
-    if text_only:
-        if compute_text_hash:
-            text_targets = [
-                aid
-                for aid in all_related_ids
-                if aid == my_aid
-                and (set(text_only) - set(existing))
-                or (
-                    aid != my_aid
-                    and not (set(text_only) <= {int(x) for x in (locked_by_id[aid].get("label_ids") or [])})
-                )
-            ]
-        else:
-            text_targets = all_related_ids if (set(text_only) - set(existing)) else []
-        if text_targets:
-            _propagate_to_artifacts(text_targets, text_only)
-            propagated_labels.update(text_only)
-
-    if meta_only:
-        meta_targets = [
-            aid
-            for aid in same_file_ids
-            if aid == my_aid
-            and (set(meta_only) - set(existing))
-            or (
-                aid != my_aid
-                and not (set(meta_only) <= {int(x) for x in (locked_by_id[aid].get("label_ids") or [])})
-            )
-        ]
-        if meta_targets:
-            _propagate_to_artifacts(meta_targets, meta_only)
-            propagated_labels.update(meta_only)
-
-    if not propagated_labels and not added_to_self:
-        return updated, False, ep_permitted
-
-    conn.execute(
-        """insert into audit_event (stream, record_id, op, record)
-           values ('content_guard', %s, 'reclassify', %s)""",
-        (
-            locked_art["artifact_id"],
-            json.dumps(
-                {
-                    "artifact_id": locked_art["artifact_id"],
-                    "space_id": locked_art["space_id"],
-                    "epoch": int(locked_art["epoch"]),
-                    "added_label_ids": sorted(propagated_labels | set(added_to_self)),
-                    "label_ids": updated,
-                    "epoch_permitted": ep_permitted,
-                }
-            ),
-        ),
+    return _propagate_labels(
+        conn,
+        compute_text_hash,
+        locked_by_id,
+        locked_art,
+        existing,
+        text_only,
+        meta_only,
+        content_only,
+        updated,
+        ep_permitted,
+        added_to_self,
+        _propagate_to_artifacts,
     )
-    return updated, bool(added_to_self or propagated_labels), ep_permitted

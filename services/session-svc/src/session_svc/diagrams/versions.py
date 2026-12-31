@@ -69,6 +69,49 @@ def _conflict_409_opaque() -> HTTPException:
     )
 
 
+def _update_live_drawing(
+    conn,
+    space: dict[str, Any],
+    epoch: int,
+    doc: dict[str, Any],
+    label_ids: list[int],
+    artifact_id,
+    series_id,
+    version,
+):
+    els_json = json.dumps(doc.get("elements") or [], ensure_ascii=False, separators=(",", ":"))
+    live_row = conn.execute(
+        """
+        insert into diagram_live_state (
+            series_id, space_id, base_artifact_id, base_version,
+            vis_epoch, vis_labels, seq, elements, dirty, dirty_by, updated_at
+        ) values (%s, %s, %s, %s, %s, %s, 1, %s::jsonb, false, '', now())
+        on conflict (series_id) do update set
+            base_artifact_id = excluded.base_artifact_id,
+            base_version = excluded.base_version,
+            vis_epoch = excluded.vis_epoch,
+            vis_labels = excluded.vis_labels,
+            seq = diagram_live_state.seq + 1,
+            elements = excluded.elements,
+            dirty = false,
+            dirty_by = '',
+            updated_at = now()
+        returning seq
+        """,
+        (
+            series_id,
+            space["space_id"],
+            artifact_id,
+            version,
+            epoch,
+            label_ids,
+            els_json,
+        ),
+    ).fetchone()
+    new_seq = int(live_row["seq"]) if live_row else 1
+    return new_seq
+
+
 def _insert_diagram_version(
     conn,
     *,
@@ -141,36 +184,7 @@ def _insert_diagram_version(
         chunks_text=describing.describe_plain_text(doc),
     )
 
-    els_json = json.dumps(doc.get("elements") or [], ensure_ascii=False, separators=(",", ":"))
-    live_row = conn.execute(
-        """
-        insert into diagram_live_state (
-            series_id, space_id, base_artifact_id, base_version,
-            vis_epoch, vis_labels, seq, elements, dirty, dirty_by, updated_at
-        ) values (%s, %s, %s, %s, %s, %s, 1, %s::jsonb, false, '', now())
-        on conflict (series_id) do update set
-            base_artifact_id = excluded.base_artifact_id,
-            base_version = excluded.base_version,
-            vis_epoch = excluded.vis_epoch,
-            vis_labels = excluded.vis_labels,
-            seq = diagram_live_state.seq + 1,
-            elements = excluded.elements,
-            dirty = false,
-            dirty_by = '',
-            updated_at = now()
-        returning seq
-        """,
-        (
-            series_id,
-            space["space_id"],
-            artifact_id,
-            version,
-            epoch,
-            label_ids,
-            els_json,
-        ),
-    ).fetchone()
-    new_seq = int(live_row["seq"]) if live_row else 1
+    new_seq = _update_live_drawing(conn, space, epoch, doc, label_ids, artifact_id, series_id, version)
 
     if post_message:
         msg_id = new_id("msg")

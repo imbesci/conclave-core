@@ -14,20 +14,16 @@ from session_svc.features.validation import can_decide_feature_stage
 from session_svc.governance.compliance.wall_crossings import expire_wall_crossings
 
 
-def add_inbox_routes(router: APIRouter, db: Database) -> None:
-    @router.get("/v1/inbox")
-    def inbox(principal_id: str, _=EdgeOrCoreCaller) -> dict:
-        """Cross-space inbox: pending approvals (including multi-stage & peer 4-eyes), open questions, alerts, and mentions."""
-        with db.tx() as conn:
-            from session_svc.access.viewer_access.rooms import require_active_principal
+def _load_waiting_items(principal_id: str, conn):
+    from session_svc.access.viewer_access.rooms import require_active_principal
 
-            person = require_active_principal(conn, principal_id)
-            expire_wall_crossings(conn, principal_id=principal_id)
-            expire_pending_approvals(conn)
-            mine = viewer_permitted(conn, principal_id)
-            div_admin_scopes = sorted(permission_scopes(conn, principal_id, "approvals.division"))
-            pending = conn.execute(
-                """
+    person = require_active_principal(conn, principal_id)
+    expire_wall_crossings(conn, principal_id=principal_id)
+    expire_pending_approvals(conn)
+    mine = viewer_permitted(conn, principal_id)
+    div_admin_scopes = sorted(permission_scopes(conn, principal_id, "approvals.division"))
+    pending = conn.execute(
+        """
                 select a.approval_id, a.task_id, a.approver, a.tool, a.summary, a.status, a.stages, a.current_stage,
                        a.expires_at, a.decision_reason, a.created_at, t.space_id, s.kind as space_kind,
                        -- Somebody who decides from outside the room isn't told which room it is.
@@ -54,21 +50,21 @@ def add_inbox_routes(router: APIRouter, db: Database) -> None:
                 order by (a.approver = %(me)s) desc, a.created_at desc
                 limit 200
                 """,
-                {
-                    "me": principal_id,
-                    "compliance": can(conn, principal_id, "approvals.compliance"),
-                    "divisions": div_admin_scopes,
-                },
-            ).fetchall()
-            approvals = [a for a in pending if can_decide_approval_stage(conn, a, principal_id)[0]][:20]
-            readable_lids = sorted(mine)
-            from session_svc.questions.reading import open_questions_for
+        {
+            "me": principal_id,
+            "compliance": can(conn, principal_id, "approvals.compliance"),
+            "divisions": div_admin_scopes,
+        },
+    ).fetchall()
+    approvals = [a for a in pending if can_decide_approval_stage(conn, a, principal_id)[0]][:20]
+    readable_lids = sorted(mine)
+    from session_svc.questions.reading import open_questions_for
 
-            questions = open_questions_for(conn, principal_id, set(mine))
-            finished: list[dict] = []
-            mention_pattern = _mention_regex(principal_id, person.get("display_name"))
-            mention_rows = conn.execute(
-                """
+    questions = open_questions_for(conn, principal_id, set(mine))
+    finished: list[dict] = []
+    mention_pattern = _mention_regex(principal_id, person.get("display_name"))
+    mention_rows = conn.execute(
+        """
                 select m.message_id, m.space_id, s.name as space_name, s.kind as space_kind,
                        m.author, p.display_name as author_name, m.body, m.label_ids, m.created_at
                 from message m
@@ -88,27 +84,31 @@ def add_inbox_routes(router: APIRouter, db: Database) -> None:
                   ))
                 order by m.created_at desc limit 10
                 """,
-                (principal_id, principal_id, mention_pattern, readable_lids, readable_lids),
-            ).fetchall()
-            mentions = [
-                {
-                    "message_id": r["message_id"],
-                    "space_id": r["space_id"],
-                    "space_name": r["space_name"],
-                    "space_kind": r["space_kind"],
-                    "author": r["author"],
-                    "author_name": r["author_name"] or r["author"],
-                    "text": (r["body"].get("text") or "")[:200],
-                    "created_at": r["created_at"],
-                }
-                for r in mention_rows
-            ]
-            from session_svc.features.evaluation import evaluate_features
+        (principal_id, principal_id, mention_pattern, readable_lids, readable_lids),
+    ).fetchall()
+    mentions = [
+        {
+            "message_id": r["message_id"],
+            "space_id": r["space_id"],
+            "space_name": r["space_name"],
+            "space_kind": r["space_kind"],
+            "author": r["author"],
+            "author_name": r["author_name"] or r["author"],
+            "text": (r["body"].get("text") or "")[:200],
+            "created_at": r["created_at"],
+        }
+        for r in mention_rows
+    ]
+    return approvals, readable_lids, questions, finished, mentions
 
-            eff_features = evaluate_features(conn, principal_id)
-            alert_rows = (
-                conn.execute(
-                    """
+
+def _load_alerts_and_requests(principal_id: str, conn, readable_lids):
+    from session_svc.features.evaluation import evaluate_features
+
+    eff_features = evaluate_features(conn, principal_id)
+    alert_rows = (
+        conn.execute(
+            """
                     select r.run_id, r.previous_run_id, r.playbook_id, r.playbook_slug, p.name as playbook_name,
                            r.space_id, s.name as space_name, r.task_id, r.trigger_kind,
                            r.delivered_message_id, r.diff_summary, r.completed_at,
@@ -126,31 +126,31 @@ def add_inbox_routes(router: APIRouter, db: Database) -> None:
                     order by r.completed_at desc
                     limit 10
                     """,
-                    (principal_id, readable_lids),
-                ).fetchall()
-                if eff_features.get("playbooks", True)
-                else []
-            )
-            alerts = [
-                {
-                    "run_id": r["run_id"],
-                    "previous_run_id": r["previous_run_id"],
-                    "playbook_id": r["playbook_id"],
-                    "playbook_slug": r["playbook_slug"],
-                    "playbook_name": r["playbook_name"],
-                    "space_id": r["space_id"],
-                    "space_name": r["space_name"],
-                    "task_id": r["task_id"],
-                    "trigger_kind": r["trigger_kind"],
-                    "message_id": r["delivered_message_id"],
-                    "diff": r["diff_summary"],
-                    "text": (r["text"] or "")[:220],
-                    "completed_at": r["completed_at"],
-                }
-                for r in alert_rows
-            ]
-            pending_freq_rows = conn.execute(
-                """
+            (principal_id, readable_lids),
+        ).fetchall()
+        if eff_features.get("playbooks", True)
+        else []
+    )
+    alerts = [
+        {
+            "run_id": r["run_id"],
+            "previous_run_id": r["previous_run_id"],
+            "playbook_id": r["playbook_id"],
+            "playbook_slug": r["playbook_slug"],
+            "playbook_name": r["playbook_name"],
+            "space_id": r["space_id"],
+            "space_name": r["space_name"],
+            "task_id": r["task_id"],
+            "trigger_kind": r["trigger_kind"],
+            "message_id": r["delivered_message_id"],
+            "diff": r["diff_summary"],
+            "text": (r["text"] or "")[:220],
+            "completed_at": r["completed_at"],
+        }
+        for r in alert_rows
+    ]
+    pending_freq_rows = conn.execute(
+        """
                 select r.*, p.display_name as requested_by_name
                 from feature_change_request r
                 left join principal p on p.principal_id = r.requested_by
@@ -158,28 +158,28 @@ def add_inbox_routes(router: APIRouter, db: Database) -> None:
                 order by r.created_at desc
                 limit 100
                 """
-            ).fetchall()
-            feature_requests = []
-            if pending_freq_rows:
-                ff_map = {f["feature_key"]: f for f in conn.execute("select * from feature_flag").fetchall()}
-                for fr in pending_freq_rows:
-                    flag = ff_map.get(fr["feature_key"])
-                    if flag and can_decide_feature_stage(conn, fr, flag, principal_id)[0]:
-                        feature_requests.append(
-                            {
-                                **fr,
-                                "feature_name": flag["display_name"],
-                                "feature_category": flag["category"],
-                                "can_decide": True,
-                            }
-                        )
-            from session_svc.calculators.library.promotion_stages import can_decide_promotion_stage
-            from session_svc.calculators.library.serializing.scope_labels import _scope_label
+    ).fetchall()
+    feature_requests = []
+    if pending_freq_rows:
+        ff_map = {f["feature_key"]: f for f in conn.execute("select * from feature_flag").fetchall()}
+        for fr in pending_freq_rows:
+            flag = ff_map.get(fr["feature_key"])
+            if flag and can_decide_feature_stage(conn, fr, flag, principal_id)[0]:
+                feature_requests.append(
+                    {
+                        **fr,
+                        "feature_name": flag["display_name"],
+                        "feature_category": flag["category"],
+                        "can_decide": True,
+                    }
+                )
+    from session_svc.calculators.library.promotion_stages import can_decide_promotion_stage
+    from session_svc.calculators.library.serializing.scope_labels import _scope_label
 
-            calculator_promotions = []
-            if eff_features.get("calculators", True):
-                pending_cpr_rows = conn.execute(
-                    """
+    calculator_promotions = []
+    if eff_features.get("calculators", True):
+        pending_cpr_rows = conn.execute(
+            """
                     select r.request_id, r.request_kind, r.source_calc_id, r.source_version,
                            r.target_scope, r.target_space_id, r.target_group_id, r.target_division_id,
                            r.target_slug, r.target_calc_id, r.desired_agent_discoverable,
@@ -197,35 +197,33 @@ def add_inbox_routes(router: APIRouter, db: Database) -> None:
                     order by r.created_at desc
                     limit 100
                     """
-                ).fetchall()
-                for cr in pending_cpr_rows:
-                    crd = dict(cr)
-                    if can_decide_promotion_stage(conn, crd, principal_id)[0]:
-                        calculator_promotions.append(
-                            {
-                                **crd,
-                                "target_scope_label": _scope_label(conn, crd),
-                                "can_decide": True,
-                            }
-                        )
-            from session_svc.pages.versions import pending_for as page_shares_for
+        ).fetchall()
+        for cr in pending_cpr_rows:
+            crd = dict(cr)
+            if can_decide_promotion_stage(conn, crd, principal_id)[0]:
+                calculator_promotions.append(
+                    {
+                        **crd,
+                        "target_scope_label": _scope_label(conn, crd),
+                        "can_decide": True,
+                    }
+                )
+    return eff_features, alerts, feature_requests, calculator_promotions
 
-            page_shares = page_shares_for(conn, principal_id)
-            from session_svc.widgets.sharing.shares import pending_for as widget_shares_for
 
-            widget_shares = widget_shares_for(conn, principal_id)
-            from session_svc.memory.change_stages import can_decide_memory_change_stage
-            from session_svc.memory.memory_rules import REPETITION_GRADUATION_SESSIONS
-            from session_svc.memory.sharing_barriers import share_barriers_compatible
+def _load_memory_requests(principal_id: str, conn, eff_features):
+    from session_svc.memory.change_stages import can_decide_memory_change_stage
+    from session_svc.memory.memory_rules import REPETITION_GRADUATION_SESSIONS
+    from session_svc.memory.sharing_barriers import share_barriers_compatible
 
-            memory_change_requests = []
-            memory_shares_pending = []
-            memory_graduation_ready = []
-            if eff_features.get("memory", True):
-                mem_managed_scopes = permission_scopes(conn, principal_id, "memory.manage")
-                has_global_mem_manage = "*" in mem_managed_scopes
-                pending_mcr_rows = conn.execute(
-                    """
+    memory_change_requests = []
+    memory_shares_pending = []
+    memory_graduation_ready = []
+    if eff_features.get("memory", True):
+        mem_managed_scopes = permission_scopes(conn, principal_id, "memory.manage")
+        has_global_mem_manage = "*" in mem_managed_scopes
+        pending_mcr_rows = conn.execute(
+            """
                     select r.*, coalesce(p.display_name, r.requested_by) as requested_by_name,
                            d.display_name as target_division_name, s.name as target_space_name
                     from memory_change_request r
@@ -244,18 +242,18 @@ def add_inbox_routes(router: APIRouter, db: Database) -> None:
                     order by r.created_at desc
                     limit 100
                     """,
-                    (principal_id, principal_id, has_global_mem_manage, sorted(mem_managed_scopes)),
-                ).fetchall()
-                for mr in pending_mcr_rows:
-                    mrd = dict(mr)
-                    if can_decide_memory_change_stage(conn, mrd, principal_id)[0]:
-                        memory_change_requests.append({**mrd, "can_decide": True})
+            (principal_id, principal_id, has_global_mem_manage, sorted(mem_managed_scopes)),
+        ).fetchall()
+        for mr in pending_mcr_rows:
+            mrd = dict(mr)
+            if can_decide_memory_change_stage(conn, mrd, principal_id)[0]:
+                memory_change_requests.append({**mrd, "can_decide": True})
 
-                mine_for_shares = set(viewer_permitted(conn, principal_id))
-                memory_shares_pending = [
-                    {k: v for k, v in dict(r).items() if k != "label_ids"}
-                    for r in conn.execute(
-                        """
+        mine_for_shares = set(viewer_permitted(conn, principal_id))
+        memory_shares_pending = [
+            {k: v for k, v in dict(r).items() if k != "label_ids"}
+            for r in conn.execute(
+                """
                         select sh.*, m.title, m.body, m.kind, m.authority, m.version, m.body_sha256, m.label_ids,
                                coalesce(p.display_name, sh.owner_id) as owner_name,
                                (sh.status = 'accepted' and sh.accepted_version is not null and m.version > sh.accepted_version) as needs_reacceptance
@@ -273,16 +271,16 @@ def add_inbox_routes(router: APIRouter, db: Database) -> None:
                         order by sh.updated_at desc
                         limit 20
                         """,
-                        (principal_id,),
-                    ).fetchall()
-                    if label_set_readable(r["label_ids"] or [], mine_for_shares)
-                    and share_barriers_compatible(conn, r["owner_id"], principal_id)
-                ]
+                (principal_id,),
+            ).fetchall()
+            if label_set_readable(r["label_ids"] or [], mine_for_shares)
+            and share_barriers_compatible(conn, r["owner_id"], principal_id)
+        ]
 
-                memory_graduation_ready = [
-                    dict(r)
-                    for r in conn.execute(
-                        """
+        memory_graduation_ready = [
+            dict(r)
+            for r in conn.execute(
+                """
                         select m.memory_id, m.title, m.body, m.kind, m.subject_key, m.untrusted, m.updated_at,
                                count(distinct e.space_id)::int as distinct_sessions
                         from memory m
@@ -293,9 +291,32 @@ def add_inbox_routes(router: APIRouter, db: Database) -> None:
                         order by m.updated_at desc
                         limit 15
                         """,
-                        (principal_id, REPETITION_GRADUATION_SESSIONS),
-                    ).fetchall()
-                ]
+                (principal_id, REPETITION_GRADUATION_SESSIONS),
+            ).fetchall()
+        ]
+    return memory_change_requests, memory_shares_pending, memory_graduation_ready
+
+
+def add_inbox_routes(router: APIRouter, db: Database) -> None:
+    @router.get("/v1/inbox")
+    def inbox(principal_id: str, _=EdgeOrCoreCaller) -> dict:
+        """Cross-space inbox: pending approvals (including multi-stage & peer 4-eyes), open questions, alerts, and mentions."""
+        with db.tx() as conn:
+            approvals, readable_lids, questions, finished, mentions = _load_waiting_items(principal_id, conn)
+
+            eff_features, alerts, feature_requests, calculator_promotions = _load_alerts_and_requests(
+                principal_id, conn, readable_lids
+            )
+            from session_svc.pages.versions import pending_for as page_shares_for
+
+            page_shares = page_shares_for(conn, principal_id)
+            from session_svc.widgets.sharing.shares import pending_for as widget_shares_for
+
+            widget_shares = widget_shares_for(conn, principal_id)
+
+            memory_change_requests, memory_shares_pending, memory_graduation_ready = _load_memory_requests(
+                principal_id, conn, eff_features
+            )
         return {
             "approvals": approvals,
             "questions": questions,

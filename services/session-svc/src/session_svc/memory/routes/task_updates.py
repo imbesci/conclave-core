@@ -37,6 +37,215 @@ from session_svc.spaces.membership.task_context import _context_label_set
 from session_svc.spaces.membership.untrusted_reads import task_has_untrusted_reads
 
 
+def _load_memory_to_update(memory_id: str, body: AgentUpdateIn, conn, task, space, info):
+    requester = task["requested_by"]
+    if str(requester).startswith("svc:"):
+        raise HTTPException(403, "service tasks cannot modify personal or session memories")
+    if body.source_message_id:
+        valid_msg = conn.execute(
+            "select 1 from message where message_id = %s and space_id = %s",
+            (body.source_message_id, space["space_id"]),
+        ).fetchone()
+        if not valid_msg:
+            raise HTTPException(400, "unknown source_message_id for this space")
+
+    row = conn.execute("select * from memory where memory_id = %s for update", (memory_id,)).fetchone()
+    if not row or row["scope"] not in ("session", "personal") or row.get("owner_id") != requester:
+        raise HTTPException(404, "unknown or non-editable memory")
+    if row["status"] not in ("active", "candidate"):
+        raise HTTPException(409, f"cannot update memory in status {row['status']}")
+
+    permitted = set(info["permitted_label_ids"]) if info else set()
+    if row["status"] == "active":
+        eligible, _ = eligible_memories_for_context(
+            conn,
+            space=space,
+            acting_user=requester,
+            epoch_num=int(task["epoch"]),
+            permitted_label_ids=permitted,
+            thread_root_id=task.get("thread_root_id"),
+        )
+        if not any(m["memory_id"] == memory_id for m in eligible):
+            raise HTTPException(404, "memory is not eligible in this task context")
+    else:
+        if not label_set_readable(
+            row.get("label_ids") or [], permitted & set(viewer_permitted(conn, requester))
+        ):
+            raise HTTPException(404, "memory is not eligible in this task context")
+    return requester, row
+
+
+def _verify_quote(body: AgentUpdateIn, conn, task, space, requester):
+    q_min = (
+        _personal_min_non_revoked_epoch(conn, space["space_id"], int(task["epoch"]))
+        if space["kind"] == "personal"
+        else _room_file_min_epoch(conn, space)
+    )
+    verified_msg = (
+        verify_requester_quote(
+            conn,
+            space_id=space["space_id"],
+            requester_id=requester,
+            quote=body.quote,
+            root_task_id=task["root_task_id"],
+            source_message_id=body.source_message_id,
+            min_epoch=q_min,
+            max_epoch=int(task["epoch"]),
+        )
+        if body.quote.strip()
+        else None
+    )
+    task_untrusted = task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=True)
+    teammate_exposed = _task_has_shared_or_teammate_exposure(conn, task, space, requester)
+    agent_tainted = task_untrusted or teammate_exposed
+    matched_verbatim = clean_memory_body(verified_msg["matched_quote"]) if verified_msg else ""
+    return verified_msg, agent_tainted, matched_verbatim
+
+
+def _refuse_unverified_change(
+    body: AgentUpdateIn, row, clean_body, verified_msg, agent_tainted, matched_verbatim
+) -> None:
+    matched_clauses = (verified_msg.get("matched_clauses") or []) if verified_msg else []
+    if (
+        is_memory_removal_command(body.quote)
+        or is_memory_removal_command(matched_verbatim)
+        or is_memory_removal_command(clean_body)
+        or any(is_memory_removal_command(c) for c in matched_clauses)
+    ):
+        raise HTTPException(
+            400,
+            "Memory removal requests must use memory__request_removal (approval-gated) instead of updating an active memory.",
+        )
+    if (
+        agent_tainted
+        or verified_msg is None
+        or not matched_verbatim
+        or verified_msg["created_at"] <= row["created_at"]
+    ):
+        raise HTTPException(
+            403,
+            "Updating an active memory requires a newer verbatim quote from the requester in a clean run. To retire an active memory, use memory__request_removal.",
+        )
+
+
+def _replace_directive_memory(
+    task_id: str,
+    memory_id: str,
+    body: AgentUpdateIn,
+    conn,
+    task,
+    space,
+    requester,
+    row,
+    new_kws,
+    verified_msg,
+    matched_verbatim,
+) -> dict[str, Any]:
+    final_body = matched_verbatim
+    final_title = clean_memory_title(matched_verbatim)[:90] or "Saved memory"
+    new_labels = classify_and_check_room_content(
+        conn,
+        space=space,
+        actor=requester,
+        texts=[final_title, final_body, *new_kws],
+        existing_label_ids=sorted(set(row.get("label_ids") or []) | set(verified_msg.get("label_ids") or [])),
+        epoch=int(task["epoch"]),
+        enforce_actor=True,
+        enforce_epoch=True,
+        enforce_epoch_on_existing=False,
+        include_space_admission=(row["scope"] == "session"),
+    )
+    act_as(conn, requester)
+    conn.execute(
+        "update memory set status = 'superseded', updated_at = now(), updated_by = %s where memory_id = %s",
+        (requester, memory_id),
+    )
+    conn.execute("delete from memory_embedding where memory_id = %s", (memory_id,))
+    new_mid = new_id("mem")
+    inserted = conn.execute(
+        """
+                    insert into memory (
+                      memory_id, space_id, epoch, task_id, source_message_id, label_ids,
+                      title, body, created_by, pinned, untrusted, truncated,
+                      scope, owner_id, division_id, thread_root_id, kind, authority, status,
+                      subject_key, keywords, version, supersedes_id, shared_room_opt_in,
+                      origin, updated_by
+                    )
+                    values (
+                      %s, %s, %s, %s, %s, %s,
+                      %s, %s, %s, false, %s, false,
+                      %s, %s, null, %s, %s, %s, 'active',
+                      %s, %s, %s, %s, %s,
+                      'agent', %s
+                    )
+                    returning *
+                    """,
+        (
+            new_mid,
+            row["space_id"],
+            int(task["epoch"]) if row["scope"] == "session" else None,
+            task["task_id"],
+            verified_msg["message_id"],
+            new_labels,
+            final_title,
+            final_body,
+            requester,
+            bool(row.get("untrusted", False)),
+            row["scope"],
+            requester,
+            row.get("thread_root_id"),
+            row["kind"],
+            row["authority"],
+            row.get("subject_key") or "",
+            new_kws,
+            int(row.get("version") or 1) + 1,
+            memory_id,
+            bool(row.get("shared_room_opt_in", False))
+            and not new_labels
+            and not bool(row.get("untrusted", False)),
+            requester,
+        ),
+    ).fetchone()
+    um = dict(inserted)
+    _record_version(conn, um, edited_by=requester, change_note=body.rationale or f"Superseded {memory_id}")
+    add_memory_evidence(
+        conn,
+        memory_id=new_mid,
+        kind="supersede",
+        space_id=space["space_id"],
+        message_id=verified_msg["message_id"],
+        task_id=task["task_id"],
+        speaker_id=requester,
+        quote=matched_verbatim,
+        label_ids=new_labels,
+    )
+    notif_title = "Personal memory updated" if um["scope"] == "personal" else "Session memory updated"
+    notify(
+        conn,
+        [requester],
+        kind="memory_saved",
+        title=notif_title,
+        safe_title=notif_title,
+        body=f'Updated "{final_title}". Open Memories to review or click Undo.',
+        severity="info",
+        space_id=None,
+        label_ids=new_labels,
+        source={"kind": "memory", "id": new_mid},
+        dedupe_key=f"mem_upd:{new_mid}",
+        link=f"/memories/{new_mid}",
+    )
+    out = {
+        "memory_id": um["memory_id"],
+        "superseded_memory_id": memory_id,
+        "version": um["version"],
+        "authority": um["authority"],
+        "status": um["status"],
+        "quote_verified": True,
+    }
+    _finish_tool_call(conn, task_id, body.call_id, out)
+    return out
+
+
 def add_task_updates_routes(router: APIRouter, db: Database) -> None:
     @router.post("/v1/tasks/{task_id}/memories/{memory_id}/update")
     def task_memory_update(
@@ -61,42 +270,7 @@ def add_task_updates_routes(router: APIRouter, db: Database) -> None:
             if not claimed:
                 return cached or {}
 
-            requester = task["requested_by"]
-            if str(requester).startswith("svc:"):
-                raise HTTPException(403, "service tasks cannot modify personal or session memories")
-            if body.source_message_id:
-                valid_msg = conn.execute(
-                    "select 1 from message where message_id = %s and space_id = %s",
-                    (body.source_message_id, space["space_id"]),
-                ).fetchone()
-                if not valid_msg:
-                    raise HTTPException(400, "unknown source_message_id for this space")
-
-            row = conn.execute(
-                "select * from memory where memory_id = %s for update", (memory_id,)
-            ).fetchone()
-            if not row or row["scope"] not in ("session", "personal") or row.get("owner_id") != requester:
-                raise HTTPException(404, "unknown or non-editable memory")
-            if row["status"] not in ("active", "candidate"):
-                raise HTTPException(409, f"cannot update memory in status {row['status']}")
-
-            permitted = set(info["permitted_label_ids"]) if info else set()
-            if row["status"] == "active":
-                eligible, _ = eligible_memories_for_context(
-                    conn,
-                    space=space,
-                    acting_user=requester,
-                    epoch_num=int(task["epoch"]),
-                    permitted_label_ids=permitted,
-                    thread_root_id=task.get("thread_root_id"),
-                )
-                if not any(m["memory_id"] == memory_id for m in eligible):
-                    raise HTTPException(404, "memory is not eligible in this task context")
-            else:
-                if not label_set_readable(
-                    row.get("label_ids") or [], permitted & set(viewer_permitted(conn, requester))
-                ):
-                    raise HTTPException(404, "memory is not eligible in this task context")
+            requester, row = _load_memory_to_update(memory_id, body, conn, task, space, info)
 
             clean_title = clean_memory_title(body.title) if body.title is not None else row["title"]
             clean_body = clean_memory_body(body.body)
@@ -109,161 +283,25 @@ def add_task_updates_routes(router: APIRouter, db: Database) -> None:
             )
             assert_no_secrets(clean_title, clean_body, body.quote, *new_kws)
 
-            q_min = (
-                _personal_min_non_revoked_epoch(conn, space["space_id"], int(task["epoch"]))
-                if space["kind"] == "personal"
-                else _room_file_min_epoch(conn, space)
-            )
-            verified_msg = (
-                verify_requester_quote(
-                    conn,
-                    space_id=space["space_id"],
-                    requester_id=requester,
-                    quote=body.quote,
-                    root_task_id=task["root_task_id"],
-                    source_message_id=body.source_message_id,
-                    min_epoch=q_min,
-                    max_epoch=int(task["epoch"]),
-                )
-                if body.quote.strip()
-                else None
-            )
-            task_untrusted = task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=True)
-            teammate_exposed = _task_has_shared_or_teammate_exposure(conn, task, space, requester)
-            agent_tainted = task_untrusted or teammate_exposed
-            matched_verbatim = clean_memory_body(verified_msg["matched_quote"]) if verified_msg else ""
+            verified_msg, agent_tainted, matched_verbatim = _verify_quote(body, conn, task, space, requester)
 
             if row["status"] == "active":
-                matched_clauses = (verified_msg.get("matched_clauses") or []) if verified_msg else []
-                if (
-                    is_memory_removal_command(body.quote)
-                    or is_memory_removal_command(matched_verbatim)
-                    or is_memory_removal_command(clean_body)
-                    or any(is_memory_removal_command(c) for c in matched_clauses)
-                ):
-                    raise HTTPException(
-                        400,
-                        "Memory removal requests must use memory__request_removal (approval-gated) instead of updating an active memory.",
-                    )
-                if (
-                    agent_tainted
-                    or verified_msg is None
-                    or not matched_verbatim
-                    or verified_msg["created_at"] <= row["created_at"]
-                ):
-                    raise HTTPException(
-                        403,
-                        "Updating an active memory requires a newer verbatim quote from the requester in a clean run. To retire an active memory, use memory__request_removal.",
-                    )
-                final_body = matched_verbatim
-                final_title = clean_memory_title(matched_verbatim)[:90] or "Saved memory"
-                new_labels = classify_and_check_room_content(
+                _refuse_unverified_change(
+                    body, row, clean_body, verified_msg, agent_tainted, matched_verbatim
+                )
+                return _replace_directive_memory(
+                    task_id,
+                    memory_id,
+                    body,
                     conn,
-                    space=space,
-                    actor=requester,
-                    texts=[final_title, final_body, *new_kws],
-                    existing_label_ids=sorted(
-                        set(row.get("label_ids") or []) | set(verified_msg.get("label_ids") or [])
-                    ),
-                    epoch=int(task["epoch"]),
-                    enforce_actor=True,
-                    enforce_epoch=True,
-                    enforce_epoch_on_existing=False,
-                    include_space_admission=(row["scope"] == "session"),
+                    task,
+                    space,
+                    requester,
+                    row,
+                    new_kws,
+                    verified_msg,
+                    matched_verbatim,
                 )
-                act_as(conn, requester)
-                conn.execute(
-                    "update memory set status = 'superseded', updated_at = now(), updated_by = %s where memory_id = %s",
-                    (requester, memory_id),
-                )
-                conn.execute("delete from memory_embedding where memory_id = %s", (memory_id,))
-                new_mid = new_id("mem")
-                inserted = conn.execute(
-                    """
-                    insert into memory (
-                      memory_id, space_id, epoch, task_id, source_message_id, label_ids,
-                      title, body, created_by, pinned, untrusted, truncated,
-                      scope, owner_id, division_id, thread_root_id, kind, authority, status,
-                      subject_key, keywords, version, supersedes_id, shared_room_opt_in,
-                      origin, updated_by
-                    )
-                    values (
-                      %s, %s, %s, %s, %s, %s,
-                      %s, %s, %s, false, %s, false,
-                      %s, %s, null, %s, %s, %s, 'active',
-                      %s, %s, %s, %s, %s,
-                      'agent', %s
-                    )
-                    returning *
-                    """,
-                    (
-                        new_mid,
-                        row["space_id"],
-                        int(task["epoch"]) if row["scope"] == "session" else None,
-                        task["task_id"],
-                        verified_msg["message_id"],
-                        new_labels,
-                        final_title,
-                        final_body,
-                        requester,
-                        bool(row.get("untrusted", False)),
-                        row["scope"],
-                        requester,
-                        row.get("thread_root_id"),
-                        row["kind"],
-                        row["authority"],
-                        row.get("subject_key") or "",
-                        new_kws,
-                        int(row.get("version") or 1) + 1,
-                        memory_id,
-                        bool(row.get("shared_room_opt_in", False))
-                        and not new_labels
-                        and not bool(row.get("untrusted", False)),
-                        requester,
-                    ),
-                ).fetchone()
-                um = dict(inserted)
-                _record_version(
-                    conn, um, edited_by=requester, change_note=body.rationale or f"Superseded {memory_id}"
-                )
-                add_memory_evidence(
-                    conn,
-                    memory_id=new_mid,
-                    kind="supersede",
-                    space_id=space["space_id"],
-                    message_id=verified_msg["message_id"],
-                    task_id=task["task_id"],
-                    speaker_id=requester,
-                    quote=matched_verbatim,
-                    label_ids=new_labels,
-                )
-                notif_title = (
-                    "Personal memory updated" if um["scope"] == "personal" else "Session memory updated"
-                )
-                notify(
-                    conn,
-                    [requester],
-                    kind="memory_saved",
-                    title=notif_title,
-                    safe_title=notif_title,
-                    body=f'Updated "{final_title}". Open Memories to review or click Undo.',
-                    severity="info",
-                    space_id=None,
-                    label_ids=new_labels,
-                    source={"kind": "memory", "id": new_mid},
-                    dedupe_key=f"mem_upd:{new_mid}",
-                    link=f"/memories/{new_mid}",
-                )
-                out = {
-                    "memory_id": um["memory_id"],
-                    "superseded_memory_id": memory_id,
-                    "version": um["version"],
-                    "authority": um["authority"],
-                    "status": um["status"],
-                    "quote_verified": True,
-                }
-                _finish_tool_call(conn, task_id, body.call_id, out)
-                return out
 
             body_is_verbatim = bool(
                 verified_msg is not None

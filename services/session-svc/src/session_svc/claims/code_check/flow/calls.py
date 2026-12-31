@@ -57,25 +57,7 @@ from session_svc.claims.code_check.syntax import (
 
 
 class Calls:
-    def _eval_call(self, node: ast.Call, *, allow_top_print: bool = False) -> _Taint:
-        self._last_call_is_void = False
-        self._last_call_is_nonfinal_ok = False
-        self._last_helper_has_non_none_ret = False
-        if not isinstance(node.func, (ast.Name, ast.Attribute)):
-            self.rejected = True
-            return "none"
-        fn_name = (
-            node.func.id
-            if isinstance(node.func, ast.Name)
-            else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
-        )
-        is_path_open = (
-            isinstance(node.func, ast.Attribute) and fn_name == "open" and self._is_path_expr(node.func.value)
-        )
-        if fn_name in _SANDBOX_FORBIDDEN or _is_open_write(node, path_open=is_path_open):
-            self.rejected = True
-            return "none"
-
+    def _check_print_call(self, node: ast.Call, allow_top_print: bool, fn_name):
         if (
             fn_name == "flush"
             and not node.args
@@ -108,6 +90,7 @@ class Calls:
             self._last_call_is_void = True
             return "none"
 
+    def _check_setup_call(self, node: ast.Call, fn_name):
         is_warnings_cfg = (
             isinstance(node.func, ast.Name)
             and self.imported_from_mod.get(fn_name)
@@ -204,6 +187,7 @@ class Calls:
                 self._last_call_is_nonfinal_ok = True
             return "none"
 
+    def _check_export_call(self, node: ast.Call, fn_name):
         export_target = (
             node.args[0]
             if node.args
@@ -289,11 +273,7 @@ class Calls:
                     self._untaint_with_aliases(tr)
             return "none"
 
-        if isinstance(node.func, ast.Name) and fn_name in self.helper_fns:
-            return self._eval_helper_call(self.helper_fns[fn_name], node, allow_top_print=allow_top_print)
-        if isinstance(node.func, ast.Name) and fn_name in self.lambda_fns:
-            lam = self.lambda_fns[fn_name]
-            return self._eval_lambda_call(lam, node)
+    def _check_forbidden_call(self, node: ast.Call, fn_name):
         if isinstance(node.func, ast.Name):
             if fn_name in self.imported_from_mod:
                 src_mod, orig_nm = self.imported_from_mod[fn_name]
@@ -355,6 +335,7 @@ class Calls:
                     self.rejected = True
                     return "none"
 
+    def _check_loader_call(self, node: ast.Call, fn_name):
         all_call_args = [*node.args, *(kw.value for kw in node.keywords)]
         has_stringio_arg = any(self._is_stringio_expr(a) for a in all_call_args)
 
@@ -465,104 +446,564 @@ class Calls:
             if fn_name in ("read_text", "read_bytes", "open") and self._is_path_expr(node.func.value):
                 return "none" if self.has_exported_file else "data"
 
+    def _eval_format_call(self, node: ast.Call) -> _Taint:
+        vals = [self.eval_expr(a) for a in node.args] + [self.eval_expr(kw.value) for kw in node.keywords]
+        if not (isinstance(node.func.value, ast.Constant) and isinstance(node.func.value.value, str)):
+            return "none"
+        fmt_str = node.func.value.value
+        if len(fmt_str) > 8_192:
+            return "none"
+        masked = fmt_str.replace("{{", "\x00").replace("}}", "\x01")
+        if "{" not in masked:
+            return "none"
+        fields = list(_FMT_SPEC_BRACE_RE.finditer(masked))
+        if not fields:
+            return "none"
+        cur_f = 0
+        for idx_f, mf in enumerate(fields):
+            seg = masked[cur_f : mf.start()].replace("\x00", "{").replace("\x01", "}")
+            if "{" in seg or "}" in seg:
+                return "none"
+            if idx_f > 0 and seg in ("", ".", ","):
+                return "none"
+            if _fmt_str_has_bad_digits(seg, adj_left=idx_f > 0, adj_right=True):
+                return "none"
+            inner = mf.group(0)[1:-1]
+            if ":" in inner:
+                spec_s = inner.split(":", 1)[1]
+                if spec_s and not _SAFE_FSTR_SPEC_RE.fullmatch(spec_s):
+                    return "none"
+            cur_f = mf.end()
+        tail_f = masked[cur_f:].replace("\x00", "{").replace("\x01", "}")
+        if "{" in tail_f or "}" in tail_f or _fmt_str_has_bad_digits(tail_f, adj_left=True, adj_right=False):
+            return "none"
+        return "data" if vals and all(v in _USABLE_TAINT for v in vals) else "none"
+
+    def _eval_join_call(self, node: ast.Call) -> _Taint:
+        vals = [self.eval_expr(a) for a in node.args] + [self.eval_expr(kw.value) for kw in node.keywords]
+        if not (isinstance(node.func.value, ast.Constant) and isinstance(node.func.value.value, str)):
+            return "none"
+        sep_s = node.func.value.value
+        if sep_s == "" or "." in sep_s or re.search(r"\d", sep_s):
+            return "none"
+        if sep_s == "," and any(
+            isinstance(sub_n, (ast.JoinedStr, ast.List, ast.Tuple))
+            and any(
+                self._is_str_expr(e)
+                for e in (sub_n.elts if isinstance(sub_n, (ast.List, ast.Tuple)) else [sub_n])
+            )
+            for a in node.args
+            for sub_n in ast.walk(a)
+        ):
+            return "none"
+        return "data" if vals and all(v in _USABLE_TAINT for v in vals) else "none"
+
+    def _eval_container_change(self, node: ast.Call, fn_name, obj_t, root_var) -> _Taint:
+        if (
+            fn_name == "insert"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and node.args[1].value.strip().casefold() in _SAFE_ADJ_UNIT_FIELDS
+        ):
+            self.mutated_unit_fields.add(node.args[1].value.strip().casefold())
+        if fn_name in ("update", "setdefault"):
+            for a_u in node.args:
+                self._record_dict_unit_keys(a_u)
+            for kw_u in node.keywords:
+                if kw_u.arg and kw_u.arg.strip().casefold() in _SAFE_ADJ_UNIT_FIELDS:
+                    self.mutated_unit_fields.add(kw_u.arg.strip().casefold())
+        vals = [self.eval_expr(a) for a in node.args] + [self.eval_expr(kw.value) for kw in node.keywords]
+        if (
+            vals
+            and all(v in _USABLE_TAINT for v in vals)
+            and (root_var in self.empty_containers or obj_t in _USABLE_TAINT)
+        ):
+            self.taint[root_var] = "data"
+            self.empty_containers.discard(root_var)
+            for a_node in (*node.args, *(kw.value for kw in node.keywords)):
+                self.container_owners.setdefault(root_var, set()).update(self._collect_all_roots(a_node))
+        else:
+            self._untaint_with_aliases(root_var)
+        if fn_name != "setdefault":
+            self._last_call_is_void = True
+        return self.taint.get(root_var, "none") if fn_name == "setdefault" else "none"
+
+    def _check_database_call(self, node: ast.Call, fn_name, obj_t):
+        is_sql_mod = isinstance(node.func.value, ast.Name) and self.imported_modules.get(
+            node.func.value.id, ""
+        ) in ("duckdb", "sqlite3")
+        is_mod_duckdb = (
+            isinstance(node.func.value, ast.Name)
+            and self.imported_modules.get(node.func.value.id, "") == "duckdb"
+        )
+        is_inmem_duck = self._is_inmem_duckdb_expr(node.func.value)
+        is_duck_con_call = (
+            is_mod_duckdb or is_inmem_duck or not self._is_safe_sqlite_conn_expr(node.func.value)
+        )
+        if fn_name in ("execute", "executemany") or (
+            fn_name in ("sql", "query")
+            and (
+                is_sql_mod
+                or is_inmem_duck
+                or (obj_t in _USABLE_TAINT and self._is_duckdb_connect_call(node.func.value))
+                or (obj_t in _USABLE_TAINT and fn_name == "sql")
+            )
+        ):
+            q_node = (
+                node.args[0]
+                if node.args
+                else next((kw.value for kw in node.keywords if kw.arg in ("sql", "query")), None)
+            )
+            sql_ok, sql_txt, has_proj_ph = (
+                _is_safe_sql_literal(
+                    q_node,
+                    flow=self,
+                    is_duckdb=is_duck_con_call,
+                    is_mod_duckdb=(is_mod_duckdb or is_inmem_duck),
+                )
+                if q_node is not None
+                else (False, "", False)
+            )
+            if not sql_ok:
+                self.has_exported_file = True
+                self.rejected = True
+                return "none"
+            if _SQL_UNIT_ALIAS_RE.search(sql_txt):
+                self.mutated_unit_fields.add("*")
+            for extra_a in (
+                *node.args[1:],
+                *(kw.value for kw in node.keywords if kw.arg not in ("sql", "query")),
+            ):
+                if has_proj_ph:
+                    if self._ast_has_forged_literal(extra_a):
+                        return "none"
+                elif not self._is_safe_sql_filter_params(extra_a):
+                    return "none"
+            if obj_t in _USABLE_TAINT or is_sql_mod:
+                self._last_call_is_nonfinal_ok = True
+                return "data" if not self.has_exported_file else "none"
+            return "none"
+        if obj_t == "expr":
+            if fn_name in _SANDBOX_SAFE_READ_METHODS or fn_name in _SANDBOX_FILTER_PREDICATE_METHODS:
+                is_pred = fn_name in _SANDBOX_FILTER_PREDICATE_METHODS or fn_name in (
+                    "is_in",
+                    "is_between",
+                )
+                for a in node.args:
+                    at_e = self.eval_expr(a)
+                    if at_e in ("expr", *_USABLE_TAINT):
+                        continue
+                    if (
+                        is_pred
+                        and isinstance(a, (ast.List, ast.Tuple, ast.Set))
+                        and all(
+                            isinstance(e, ast.Constant)
+                            and (e.value is None or isinstance(e.value, (bool, str, int, float)))
+                            for e in a.elts
+                        )
+                    ):
+                        continue
+                    if (
+                        is_pred
+                        and isinstance(a, ast.Constant)
+                        and (a.value is None or isinstance(a.value, (bool, str, int, float)))
+                    ):
+                        continue
+                    if isinstance(a, ast.Constant) and (a.value is None or isinstance(a.value, (bool, str))):
+                        if isinstance(a.value, str) and _str_is_forged_label(a.value):
+                            return "none"
+                        continue
+                    en = _num_literal(a)
+                    if en is not None and (
+                        en == 0 or (fn_name == "round" and en == int(en) and 0 <= int(en) <= 6)
+                    ):
+                        continue
+                    return "none"
+                return "expr"
+            return "none"
+
+    def _eval_simple_method(self, node: ast.Call, allow_top_print: bool, fn_name, root_var):
+        if fn_name == "reverse" or (
+            fn_name == "sort"
+            and not node.args
+            and not any(
+                kw.arg in ("by", "descending", "nulls_last", "maintain_order") for kw in node.keywords
+            )
+        ):
+            if fn_name == "sort":
+                key_kw = next((kw.value for kw in node.keywords if kw.arg == "key"), None)
+                if key_kw is not None and not self._validate_sort_key_cb(key_kw, receiver_root=root_var):
+                    self.rejected = True
+                    return "none"
+            self._last_call_is_void = True
+            return "none"
+        if fn_name in _SANDBOX_FILTER_PREDICATE_METHODS:
+            for a in (*node.args, *(kw.value for kw in node.keywords)):
+                if isinstance(a, ast.Lambda) or (
+                    isinstance(a, ast.Name) and (a.id in self.helper_fns or a.id in self.lambda_fns)
+                ):
+                    self._inspect_callback(a, receiver_root=root_var)
+                    return "none"
+                self.eval_expr(a)
+            return "data"
+        if fn_name == "info":
+            buf_kw = next(
+                (kw.value for kw in node.keywords if kw.arg == "buf"),
+                node.args[1] if len(node.args) >= 2 else None,
+            )
+            if buf_kw is not None and not (isinstance(buf_kw, ast.Constant) and buf_kw.value is None):
+                self.rejected = True
+                return "none"
+            if not allow_top_print:
+                self.rejected = True
+                return "none"
+            self.has_tainted_output = True
+            self._last_call_is_void = True
+            return "none"
+        if fn_name in ("commit", "rollback", "close", "seek"):
+            if fn_name in ("commit", "rollback") and (node.args or node.keywords):
+                self.rejected = True
+                return "none"
+            self._last_call_is_void = True
+            return "none"
+        if fn_name in (
+            "assign",
+            "agg",
+            "aggregate",
+            "rename",
+            "to_frame",
+            "reset_index",
+            "set_axis",
+            "add_prefix",
+            "add_suffix",
+        ):
+            for a_u in node.args:
+                self._record_unit_fields_in_ast(a_u)
+            for kw_a in node.keywords:
+                if kw_a.arg and kw_a.arg.strip().casefold() in _SAFE_ADJ_UNIT_FIELDS:
+                    self.mutated_unit_fields.add(kw_a.arg.strip().casefold())
+                self._record_unit_fields_in_ast(kw_a.value)
+        if fn_name in ("get", "pop"):
+            default_node = (
+                node.args[1]
+                if len(node.args) >= 2
+                else next((kw.value for kw in node.keywords if kw.arg == "default"), None)
+            )
+            if default_node is not None:
+                if isinstance(default_node, ast.Constant) and default_node.value is None:
+                    return "data"
+                if _num_literal(default_node) == 0:
+                    return "data"
+                return "data" if self.eval_expr(default_node) in _USABLE_TAINT else "none"
+            return "data"
+
+    def _check_fill_arguments(self, node: ast.Call, fn_name, val_args, root_var, res_t: _Taint) -> _Taint:
+        if fn_name in ("reindex", "shift"):
+            fv = next((kw.value for kw in node.keywords if kw.arg == "fill_value"), None)
+            if (
+                fv is None
+                or self.eval_expr(fv) in _USABLE_TAINT
+                or _num_literal(fv) == 0
+                or (isinstance(fv, ast.Constant) and fv.value is None)
+            ):
+                res_t = "data"
+        elif (
+            fn_name
+            in (
+                "agg",
+                "aggregate",
+                "apply",
+                "applymap",
+                "map",
+                "map_elements",
+                "transform",
+                "pipe",
+                "combine",
+                "combine_first",
+            )
+            and val_args
+        ):
+            is_agg_fn = fn_name in ("agg", "aggregate")
+            ok_all = True
+            for a in val_args:
+                if isinstance(a, ast.Lambda) or (
+                    isinstance(a, ast.Name) and (a.id in self.lambda_fns or a.id in self.helper_fns)
+                ):
+                    if self._inspect_callback(a, receiver_root=root_var) not in _USABLE_TAINT:
+                        ok_all = False
+                        break
+                elif (
+                    is_agg_fn
+                    and (
+                        (
+                            isinstance(a, ast.Constant)
+                            and isinstance(a.value, str)
+                            and bool(re.fullmatch(r"[A-Za-z_]+", a.value))
+                        )
+                        or (
+                            isinstance(a, (ast.List, ast.Tuple))
+                            and all(
+                                isinstance(e, ast.Constant)
+                                and isinstance(e.value, str)
+                                and bool(re.fullmatch(r"[A-Za-z_]+", e.value))
+                                for e in a.elts
+                            )
+                        )
+                        or (
+                            isinstance(a, ast.Dict)
+                            and all(
+                                (
+                                    isinstance(v, ast.Constant)
+                                    and isinstance(v.value, str)
+                                    and bool(re.fullmatch(r"[A-Za-z_]+", v.value))
+                                )
+                                or (
+                                    isinstance(v, (ast.List, ast.Tuple))
+                                    and all(
+                                        isinstance(e, ast.Constant)
+                                        and isinstance(e.value, str)
+                                        and bool(re.fullmatch(r"[A-Za-z_]+", e.value))
+                                        for e in v.elts
+                                    )
+                                )
+                                for v in a.values
+                                if v is not None
+                            )
+                        )
+                        or (
+                            isinstance(a, ast.Tuple)
+                            and len(a.elts) == 2
+                            and all(
+                                isinstance(e, ast.Constant)
+                                and isinstance(e.value, str)
+                                and not _str_is_forged_label(e.value)
+                                for e in a.elts
+                            )
+                        )
+                    )
+                ) or (
+                    fn_name == "transform"
+                    and isinstance(a, ast.Constant)
+                    and isinstance(a.value, str)
+                    and bool(re.fullmatch(r"[A-Za-z_]+", a.value))
+                ):
+                    continue
+                elif self.eval_expr(a) not in ("expr", *_USABLE_TAINT):
+                    ok_all = False
+                    break
+            res_t = "data" if ok_all else "none"
+        elif val_args and all(self.eval_expr(a) in _USABLE_TAINT for a in val_args):
+            res_t = "data"
+        return res_t
+
+    def _check_keyword_arguments(self, node: ast.Call, fn_name, root_var):
+        for kw in node.keywords:
+            if kw.arg in ("initial", "fill_value", "default"):
+                if (
+                    self.eval_expr(kw.value) not in _USABLE_TAINT
+                    and _num_literal(kw.value) != 0
+                    and not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
+                ):
+                    return "none"
+                continue
+            if kw.arg == "float_format" and fn_name in ("to_string", "to_markdown"):
+                if not self._is_safe_float_format_expr(kw.value):
+                    return "none"
+                continue
+            if kw.arg == "floatfmt" and fn_name == "to_markdown":
+                if (
+                    isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                    and (not kw.value.value or _SAFE_FSTR_SPEC_RE.fullmatch(kw.value.value))
+                ):
+                    continue
+                if isinstance(kw.value, (ast.List, ast.Tuple)) and all(
+                    isinstance(e, ast.Constant)
+                    and isinstance(e.value, str)
+                    and (not e.value or _SAFE_FSTR_SPEC_RE.fullmatch(e.value))
+                    for e in kw.value.elts
+                ):
+                    continue
+                return "none"
+            if kw.arg in (
+                "header",
+                "columns",
+                "names",
+                "index",
+                "labels",
+                "mapper",
+                "by",
+                "suffixes",
+                "id_vars",
+                "value_vars",
+                "var_name",
+                "value_name",
+            ):
+                if self._ast_has_forged_literal(kw.value, allow_ident_str=True):
+                    return "none"
+                continue
+            if kw.arg in ("na_rep", "sep", "delimiter", "tablefmt"):
+                if self._ast_has_forged_literal(kw.value, allow_ident_str=False):
+                    return "none"
+                continue
+            if kw.arg in (
+                "row",
+                "column",
+                "min_row",
+                "max_row",
+                "min_col",
+                "max_col",
+            ) and fn_name in ("cell", "iter_rows", "iter_cols"):
+                cn = _num_literal(kw.value)
+                if (
+                    (isinstance(kw.value, ast.Constant) and kw.value.value is None)
+                    or (cn is not None and cn == int(cn) and 1 <= int(cn) <= 1_000_000)
+                    or self._is_index_expr(kw.value)
+                    or self.eval_expr(kw.value) in _USABLE_TAINT
+                ):
+                    continue
+                return "none"
+            if isinstance(kw.value, ast.Lambda) or (
+                isinstance(kw.value, ast.Name)
+                and (kw.value.id in self.helper_fns or kw.value.id in self.lambda_fns)
+            ):
+                cb_t = self._inspect_callback(kw.value, receiver_root=root_var)
+                if (
+                    fn_name in ("groupby", "group_by")
+                    and kw.arg == "by"
+                    and (cb_t in _USABLE_TAINT or _is_pure_non_numeric_bucket_cb(kw.value))
+                ):
+                    continue
+                return "none"
+            if kw.arg not in _SANDBOX_SAFE_KWARGS:
+                kt = self.eval_expr(kw.value)
+                if (
+                    kt not in _USABLE_TAINT
+                    and not (
+                        isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, (bool, type(None)))
+                    )
+                    and not (
+                        isinstance(kw.value, ast.Constant)
+                        and isinstance(kw.value.value, str)
+                        and not _str_is_forged_label(kw.value.value)
+                    )
+                ):
+                    num = _num_literal(kw.value)
+                    if num != 0:
+                        return "none"
+
+    def _eval_untainted_method(self, node: ast.Call, fn_name, root_var) -> _Taint:
+        if fn_name == "get" and root_var is not None and root_var in self.empty_containers:
+            default_node = (
+                node.args[1]
+                if len(node.args) >= 2
+                else next((kw.value for kw in node.keywords if kw.arg == "default"), None)
+            )
+            if default_node is not None and _num_literal(default_node) == 0:
+                return "zero"
+        if (
+            fn_name == "col"
+            and isinstance(node.func.value, ast.Name)
+            and self.imported_modules.get(node.func.value.id) == "polars"
+            and node.args
+            and all(
+                isinstance(a, ast.Constant) and isinstance(a.value, str) and not _str_is_forged_label(a.value)
+                for a in node.args
+            )
+            and not node.keywords
+        ):
+            return "expr"
+        if fn_name == "add" and root_var is not None and root_var not in self.imported:
+            val_args = [*node.args, *(kw.value for kw in node.keywords)]
+            if (
+                val_args
+                and all(self.eval_expr(a) in _USABLE_TAINT for a in val_args)
+                and root_var in self.empty_containers
+            ):
+                self.taint[root_var] = "data"
+                self.empty_containers.discard(root_var)
+            else:
+                self._untaint_with_aliases(root_var)
+            return "none"
+        if fn_name == "info":
+            self.rejected = True
+            return "none"
+        if fn_name in ("close", "seek", "sort", "reverse", "clear"):
+            if fn_name == "sort":
+                key_kw = next((kw.value for kw in node.keywords if kw.arg == "key"), None)
+                if key_kw is not None and not self._validate_sort_key_cb(key_kw, receiver_root=root_var):
+                    self.rejected = True
+                    return "none"
+            self._last_call_is_void = True
+            return "none"
+        if root_var is not None and root_var in self.imported:
+            return self._eval_func_args(fn_name, node)
+        if (
+            fn_name not in _SANDBOX_SAFE_UNT_METHODS
+            and fn_name not in _SANDBOX_SAFE_READ_METHODS
+            and fn_name not in _SANDBOX_MUTATING_METHODS
+            and fn_name not in _SANDBOX_SAFE_INPLACE_METHODS
+        ):
+            self.rejected = True
+        return "none"
+
+    def _eval_call(self, node: ast.Call, *, allow_top_print: bool = False) -> _Taint:
+        self._last_call_is_void = False
+        self._last_call_is_nonfinal_ok = False
+        self._last_helper_has_non_none_ret = False
+        if not isinstance(node.func, (ast.Name, ast.Attribute)):
+            self.rejected = True
+            return "none"
+        fn_name = (
+            node.func.id
+            if isinstance(node.func, ast.Name)
+            else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+        )
+        is_path_open = (
+            isinstance(node.func, ast.Attribute) and fn_name == "open" and self._is_path_expr(node.func.value)
+        )
+        if fn_name in _SANDBOX_FORBIDDEN or _is_open_write(node, path_open=is_path_open):
+            self.rejected = True
+            return "none"
+
+        decided = self._check_print_call(node, allow_top_print, fn_name)
+        if decided is not None:
+            return decided
+
+        decided = self._check_setup_call(node, fn_name)
+        if decided is not None:
+            return decided
+
+        decided = self._check_export_call(node, fn_name)
+        if decided is not None:
+            return decided
+
+        if isinstance(node.func, ast.Name) and fn_name in self.helper_fns:
+            return self._eval_helper_call(self.helper_fns[fn_name], node, allow_top_print=allow_top_print)
+        if isinstance(node.func, ast.Name) and fn_name in self.lambda_fns:
+            lam = self.lambda_fns[fn_name]
+            return self._eval_lambda_call(lam, node)
+        decided = self._check_forbidden_call(node, fn_name)
+        if decided is not None:
+            return decided
+
+        decided = self._check_loader_call(node, fn_name)
+        if decided is not None:
+            return decided
+
         if isinstance(node.func, ast.Attribute):
             obj_t = self.eval_expr(node.func.value)
             root_var = _root_name(node.func.value)
             if fn_name == "format":
-                vals = [self.eval_expr(a) for a in node.args] + [
-                    self.eval_expr(kw.value) for kw in node.keywords
-                ]
-                if not (isinstance(node.func.value, ast.Constant) and isinstance(node.func.value.value, str)):
-                    return "none"
-                fmt_str = node.func.value.value
-                if len(fmt_str) > 8_192:
-                    return "none"
-                masked = fmt_str.replace("{{", "\x00").replace("}}", "\x01")
-                if "{" not in masked:
-                    return "none"
-                fields = list(_FMT_SPEC_BRACE_RE.finditer(masked))
-                if not fields:
-                    return "none"
-                cur_f = 0
-                for idx_f, mf in enumerate(fields):
-                    seg = masked[cur_f : mf.start()].replace("\x00", "{").replace("\x01", "}")
-                    if "{" in seg or "}" in seg:
-                        return "none"
-                    if idx_f > 0 and seg in ("", ".", ","):
-                        return "none"
-                    if _fmt_str_has_bad_digits(seg, adj_left=idx_f > 0, adj_right=True):
-                        return "none"
-                    inner = mf.group(0)[1:-1]
-                    if ":" in inner:
-                        spec_s = inner.split(":", 1)[1]
-                        if spec_s and not _SAFE_FSTR_SPEC_RE.fullmatch(spec_s):
-                            return "none"
-                    cur_f = mf.end()
-                tail_f = masked[cur_f:].replace("\x00", "{").replace("\x01", "}")
-                if (
-                    "{" in tail_f
-                    or "}" in tail_f
-                    or _fmt_str_has_bad_digits(tail_f, adj_left=True, adj_right=False)
-                ):
-                    return "none"
-                return "data" if vals and all(v in _USABLE_TAINT for v in vals) else "none"
+                return self._eval_format_call(node)
             if fn_name == "join" and obj_t not in _USABLE_TAINT:
-                vals = [self.eval_expr(a) for a in node.args] + [
-                    self.eval_expr(kw.value) for kw in node.keywords
-                ]
-                if not (isinstance(node.func.value, ast.Constant) and isinstance(node.func.value.value, str)):
-                    return "none"
-                sep_s = node.func.value.value
-                if sep_s == "" or "." in sep_s or re.search(r"\d", sep_s):
-                    return "none"
-                if sep_s == "," and any(
-                    isinstance(sub_n, (ast.JoinedStr, ast.List, ast.Tuple))
-                    and any(
-                        self._is_str_expr(e)
-                        for e in (sub_n.elts if isinstance(sub_n, (ast.List, ast.Tuple)) else [sub_n])
-                    )
-                    for a in node.args
-                    for sub_n in ast.walk(a)
-                ):
-                    return "none"
-                return "data" if vals and all(v in _USABLE_TAINT for v in vals) else "none"
+                return self._eval_join_call(node)
             if (
                 fn_name in ("append", "appendleft", "extend", "extendleft", "insert", "update", "setdefault")
                 and root_var is not None
             ):
-                if (
-                    fn_name == "insert"
-                    and len(node.args) >= 2
-                    and isinstance(node.args[1], ast.Constant)
-                    and isinstance(node.args[1].value, str)
-                    and node.args[1].value.strip().casefold() in _SAFE_ADJ_UNIT_FIELDS
-                ):
-                    self.mutated_unit_fields.add(node.args[1].value.strip().casefold())
-                if fn_name in ("update", "setdefault"):
-                    for a_u in node.args:
-                        self._record_dict_unit_keys(a_u)
-                    for kw_u in node.keywords:
-                        if kw_u.arg and kw_u.arg.strip().casefold() in _SAFE_ADJ_UNIT_FIELDS:
-                            self.mutated_unit_fields.add(kw_u.arg.strip().casefold())
-                vals = [self.eval_expr(a) for a in node.args] + [
-                    self.eval_expr(kw.value) for kw in node.keywords
-                ]
-                if (
-                    vals
-                    and all(v in _USABLE_TAINT for v in vals)
-                    and (root_var in self.empty_containers or obj_t in _USABLE_TAINT)
-                ):
-                    self.taint[root_var] = "data"
-                    self.empty_containers.discard(root_var)
-                    for a_node in (*node.args, *(kw.value for kw in node.keywords)):
-                        self.container_owners.setdefault(root_var, set()).update(
-                            self._collect_all_roots(a_node)
-                        )
-                else:
-                    self._untaint_with_aliases(root_var)
-                if fn_name != "setdefault":
-                    self._last_call_is_void = True
-                return self.taint.get(root_var, "none") if fn_name == "setdefault" else "none"
+                return self._eval_container_change(node, fn_name, obj_t, root_var)
             if fn_name in ("fill", "put", "isetitem") and root_var is not None:
                 val_args = [*node.args, *(kw.value for kw in node.keywords)]
                 if not val_args or any(self.eval_expr(a) not in _USABLE_TAINT for a in val_args):
@@ -576,176 +1017,13 @@ class Calls:
                 if val_kw is not None and self.eval_expr(val_kw) not in _USABLE_TAINT:
                     self._untaint_with_aliases(root_var)
                     return "none"
-            is_sql_mod = isinstance(node.func.value, ast.Name) and self.imported_modules.get(
-                node.func.value.id, ""
-            ) in ("duckdb", "sqlite3")
-            is_mod_duckdb = (
-                isinstance(node.func.value, ast.Name)
-                and self.imported_modules.get(node.func.value.id, "") == "duckdb"
-            )
-            is_inmem_duck = self._is_inmem_duckdb_expr(node.func.value)
-            is_duck_con_call = (
-                is_mod_duckdb or is_inmem_duck or not self._is_safe_sqlite_conn_expr(node.func.value)
-            )
-            if fn_name in ("execute", "executemany") or (
-                fn_name in ("sql", "query")
-                and (
-                    is_sql_mod
-                    or is_inmem_duck
-                    or (obj_t in _USABLE_TAINT and self._is_duckdb_connect_call(node.func.value))
-                    or (obj_t in _USABLE_TAINT and fn_name == "sql")
-                )
-            ):
-                q_node = (
-                    node.args[0]
-                    if node.args
-                    else next((kw.value for kw in node.keywords if kw.arg in ("sql", "query")), None)
-                )
-                sql_ok, sql_txt, has_proj_ph = (
-                    _is_safe_sql_literal(
-                        q_node,
-                        flow=self,
-                        is_duckdb=is_duck_con_call,
-                        is_mod_duckdb=(is_mod_duckdb or is_inmem_duck),
-                    )
-                    if q_node is not None
-                    else (False, "", False)
-                )
-                if not sql_ok:
-                    self.has_exported_file = True
-                    self.rejected = True
-                    return "none"
-                if _SQL_UNIT_ALIAS_RE.search(sql_txt):
-                    self.mutated_unit_fields.add("*")
-                for extra_a in (
-                    *node.args[1:],
-                    *(kw.value for kw in node.keywords if kw.arg not in ("sql", "query")),
-                ):
-                    if has_proj_ph:
-                        if self._ast_has_forged_literal(extra_a):
-                            return "none"
-                    elif not self._is_safe_sql_filter_params(extra_a):
-                        return "none"
-                if obj_t in _USABLE_TAINT or is_sql_mod:
-                    self._last_call_is_nonfinal_ok = True
-                    return "data" if not self.has_exported_file else "none"
-                return "none"
-            if obj_t == "expr":
-                if fn_name in _SANDBOX_SAFE_READ_METHODS or fn_name in _SANDBOX_FILTER_PREDICATE_METHODS:
-                    is_pred = fn_name in _SANDBOX_FILTER_PREDICATE_METHODS or fn_name in (
-                        "is_in",
-                        "is_between",
-                    )
-                    for a in node.args:
-                        at_e = self.eval_expr(a)
-                        if at_e in ("expr", *_USABLE_TAINT):
-                            continue
-                        if (
-                            is_pred
-                            and isinstance(a, (ast.List, ast.Tuple, ast.Set))
-                            and all(
-                                isinstance(e, ast.Constant)
-                                and (e.value is None or isinstance(e.value, (bool, str, int, float)))
-                                for e in a.elts
-                            )
-                        ):
-                            continue
-                        if (
-                            is_pred
-                            and isinstance(a, ast.Constant)
-                            and (a.value is None or isinstance(a.value, (bool, str, int, float)))
-                        ):
-                            continue
-                        if isinstance(a, ast.Constant) and (
-                            a.value is None or isinstance(a.value, (bool, str))
-                        ):
-                            if isinstance(a.value, str) and _str_is_forged_label(a.value):
-                                return "none"
-                            continue
-                        en = _num_literal(a)
-                        if en is not None and (
-                            en == 0 or (fn_name == "round" and en == int(en) and 0 <= int(en) <= 6)
-                        ):
-                            continue
-                        return "none"
-                    return "expr"
-                return "none"
+            decided = self._check_database_call(node, fn_name, obj_t)
+            if decided is not None:
+                return decided
             if obj_t in _USABLE_TAINT:
-                if fn_name == "reverse" or (
-                    fn_name == "sort"
-                    and not node.args
-                    and not any(
-                        kw.arg in ("by", "descending", "nulls_last", "maintain_order") for kw in node.keywords
-                    )
-                ):
-                    if fn_name == "sort":
-                        key_kw = next((kw.value for kw in node.keywords if kw.arg == "key"), None)
-                        if key_kw is not None and not self._validate_sort_key_cb(
-                            key_kw, receiver_root=root_var
-                        ):
-                            self.rejected = True
-                            return "none"
-                    self._last_call_is_void = True
-                    return "none"
-                if fn_name in _SANDBOX_FILTER_PREDICATE_METHODS:
-                    for a in (*node.args, *(kw.value for kw in node.keywords)):
-                        if isinstance(a, ast.Lambda) or (
-                            isinstance(a, ast.Name) and (a.id in self.helper_fns or a.id in self.lambda_fns)
-                        ):
-                            self._inspect_callback(a, receiver_root=root_var)
-                            return "none"
-                        self.eval_expr(a)
-                    return "data"
-                if fn_name == "info":
-                    buf_kw = next(
-                        (kw.value for kw in node.keywords if kw.arg == "buf"),
-                        node.args[1] if len(node.args) >= 2 else None,
-                    )
-                    if buf_kw is not None and not (isinstance(buf_kw, ast.Constant) and buf_kw.value is None):
-                        self.rejected = True
-                        return "none"
-                    if not allow_top_print:
-                        self.rejected = True
-                        return "none"
-                    self.has_tainted_output = True
-                    self._last_call_is_void = True
-                    return "none"
-                if fn_name in ("commit", "rollback", "close", "seek"):
-                    if fn_name in ("commit", "rollback") and (node.args or node.keywords):
-                        self.rejected = True
-                        return "none"
-                    self._last_call_is_void = True
-                    return "none"
-                if fn_name in (
-                    "assign",
-                    "agg",
-                    "aggregate",
-                    "rename",
-                    "to_frame",
-                    "reset_index",
-                    "set_axis",
-                    "add_prefix",
-                    "add_suffix",
-                ):
-                    for a_u in node.args:
-                        self._record_unit_fields_in_ast(a_u)
-                    for kw_a in node.keywords:
-                        if kw_a.arg and kw_a.arg.strip().casefold() in _SAFE_ADJ_UNIT_FIELDS:
-                            self.mutated_unit_fields.add(kw_a.arg.strip().casefold())
-                        self._record_unit_fields_in_ast(kw_a.value)
-                if fn_name in ("get", "pop"):
-                    default_node = (
-                        node.args[1]
-                        if len(node.args) >= 2
-                        else next((kw.value for kw in node.keywords if kw.arg == "default"), None)
-                    )
-                    if default_node is not None:
-                        if isinstance(default_node, ast.Constant) and default_node.value is None:
-                            return "data"
-                        if _num_literal(default_node) == 0:
-                            return "data"
-                        return "data" if self.eval_expr(default_node) in _USABLE_TAINT else "none"
-                    return "data"
+                decided = self._eval_simple_method(node, allow_top_print, fn_name, root_var)
+                if decided is not None:
+                    return decided
                 inplace_kw = next((kw.value for kw in node.keywords if kw.arg == "inplace"), None)
                 is_inplace = inplace_kw is not None and not (
                     isinstance(inplace_kw, ast.Constant) and inplace_kw.value is False
@@ -786,103 +1064,8 @@ class Calls:
                             ):
                                 ok_m = False
                         res_t = "data" if ok_m else "none"
-                    elif fn_name in ("reindex", "shift"):
-                        fv = next((kw.value for kw in node.keywords if kw.arg == "fill_value"), None)
-                        if (
-                            fv is None
-                            or self.eval_expr(fv) in _USABLE_TAINT
-                            or _num_literal(fv) == 0
-                            or (isinstance(fv, ast.Constant) and fv.value is None)
-                        ):
-                            res_t = "data"
-                    elif (
-                        fn_name
-                        in (
-                            "agg",
-                            "aggregate",
-                            "apply",
-                            "applymap",
-                            "map",
-                            "map_elements",
-                            "transform",
-                            "pipe",
-                            "combine",
-                            "combine_first",
-                        )
-                        and val_args
-                    ):
-                        is_agg_fn = fn_name in ("agg", "aggregate")
-                        ok_all = True
-                        for a in val_args:
-                            if isinstance(a, ast.Lambda) or (
-                                isinstance(a, ast.Name)
-                                and (a.id in self.lambda_fns or a.id in self.helper_fns)
-                            ):
-                                if self._inspect_callback(a, receiver_root=root_var) not in _USABLE_TAINT:
-                                    ok_all = False
-                                    break
-                            elif (
-                                is_agg_fn
-                                and (
-                                    (
-                                        isinstance(a, ast.Constant)
-                                        and isinstance(a.value, str)
-                                        and bool(re.fullmatch(r"[A-Za-z_]+", a.value))
-                                    )
-                                    or (
-                                        isinstance(a, (ast.List, ast.Tuple))
-                                        and all(
-                                            isinstance(e, ast.Constant)
-                                            and isinstance(e.value, str)
-                                            and bool(re.fullmatch(r"[A-Za-z_]+", e.value))
-                                            for e in a.elts
-                                        )
-                                    )
-                                    or (
-                                        isinstance(a, ast.Dict)
-                                        and all(
-                                            (
-                                                isinstance(v, ast.Constant)
-                                                and isinstance(v.value, str)
-                                                and bool(re.fullmatch(r"[A-Za-z_]+", v.value))
-                                            )
-                                            or (
-                                                isinstance(v, (ast.List, ast.Tuple))
-                                                and all(
-                                                    isinstance(e, ast.Constant)
-                                                    and isinstance(e.value, str)
-                                                    and bool(re.fullmatch(r"[A-Za-z_]+", e.value))
-                                                    for e in v.elts
-                                                )
-                                            )
-                                            for v in a.values
-                                            if v is not None
-                                        )
-                                    )
-                                    or (
-                                        isinstance(a, ast.Tuple)
-                                        and len(a.elts) == 2
-                                        and all(
-                                            isinstance(e, ast.Constant)
-                                            and isinstance(e.value, str)
-                                            and not _str_is_forged_label(e.value)
-                                            for e in a.elts
-                                        )
-                                    )
-                                )
-                            ) or (
-                                fn_name == "transform"
-                                and isinstance(a, ast.Constant)
-                                and isinstance(a.value, str)
-                                and bool(re.fullmatch(r"[A-Za-z_]+", a.value))
-                            ):
-                                continue
-                            elif self.eval_expr(a) not in ("expr", *_USABLE_TAINT):
-                                ok_all = False
-                                break
-                        res_t = "data" if ok_all else "none"
-                    elif val_args and all(self.eval_expr(a) in _USABLE_TAINT for a in val_args):
-                        res_t = "data"
+                    else:
+                        res_t = self._check_fill_arguments(node, fn_name, val_args, root_var, res_t)
                     if is_inplace and root_var is not None:
                         if res_t not in _USABLE_TAINT:
                             self._untaint_with_aliases(root_var)
@@ -891,101 +1074,9 @@ class Calls:
                     return res_t
                 if fn_name in _SANDBOX_SAFE_READ_METHODS:
                     is_selector = fn_name in _SANDBOX_COL_SELECTOR_METHODS
-                    for kw in node.keywords:
-                        if kw.arg in ("initial", "fill_value", "default"):
-                            if (
-                                self.eval_expr(kw.value) not in _USABLE_TAINT
-                                and _num_literal(kw.value) != 0
-                                and not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
-                            ):
-                                return "none"
-                            continue
-                        if kw.arg == "float_format" and fn_name in ("to_string", "to_markdown"):
-                            if not self._is_safe_float_format_expr(kw.value):
-                                return "none"
-                            continue
-                        if kw.arg == "floatfmt" and fn_name == "to_markdown":
-                            if (
-                                isinstance(kw.value, ast.Constant)
-                                and isinstance(kw.value.value, str)
-                                and (not kw.value.value or _SAFE_FSTR_SPEC_RE.fullmatch(kw.value.value))
-                            ):
-                                continue
-                            if isinstance(kw.value, (ast.List, ast.Tuple)) and all(
-                                isinstance(e, ast.Constant)
-                                and isinstance(e.value, str)
-                                and (not e.value or _SAFE_FSTR_SPEC_RE.fullmatch(e.value))
-                                for e in kw.value.elts
-                            ):
-                                continue
-                            return "none"
-                        if kw.arg in (
-                            "header",
-                            "columns",
-                            "names",
-                            "index",
-                            "labels",
-                            "mapper",
-                            "by",
-                            "suffixes",
-                            "id_vars",
-                            "value_vars",
-                            "var_name",
-                            "value_name",
-                        ):
-                            if self._ast_has_forged_literal(kw.value, allow_ident_str=True):
-                                return "none"
-                            continue
-                        if kw.arg in ("na_rep", "sep", "delimiter", "tablefmt"):
-                            if self._ast_has_forged_literal(kw.value, allow_ident_str=False):
-                                return "none"
-                            continue
-                        if kw.arg in (
-                            "row",
-                            "column",
-                            "min_row",
-                            "max_row",
-                            "min_col",
-                            "max_col",
-                        ) and fn_name in ("cell", "iter_rows", "iter_cols"):
-                            cn = _num_literal(kw.value)
-                            if (
-                                (isinstance(kw.value, ast.Constant) and kw.value.value is None)
-                                or (cn is not None and cn == int(cn) and 1 <= int(cn) <= 1_000_000)
-                                or self._is_index_expr(kw.value)
-                                or self.eval_expr(kw.value) in _USABLE_TAINT
-                            ):
-                                continue
-                            return "none"
-                        if isinstance(kw.value, ast.Lambda) or (
-                            isinstance(kw.value, ast.Name)
-                            and (kw.value.id in self.helper_fns or kw.value.id in self.lambda_fns)
-                        ):
-                            cb_t = self._inspect_callback(kw.value, receiver_root=root_var)
-                            if (
-                                fn_name in ("groupby", "group_by")
-                                and kw.arg == "by"
-                                and (cb_t in _USABLE_TAINT or _is_pure_non_numeric_bucket_cb(kw.value))
-                            ):
-                                continue
-                            return "none"
-                        if kw.arg not in _SANDBOX_SAFE_KWARGS:
-                            kt = self.eval_expr(kw.value)
-                            if (
-                                kt not in _USABLE_TAINT
-                                and not (
-                                    isinstance(kw.value, ast.Constant)
-                                    and isinstance(kw.value.value, (bool, type(None)))
-                                )
-                                and not (
-                                    isinstance(kw.value, ast.Constant)
-                                    and isinstance(kw.value.value, str)
-                                    and not _str_is_forged_label(kw.value.value)
-                                )
-                            ):
-                                num = _num_literal(kw.value)
-                                if num != 0:
-                                    return "none"
+                    decided = self._check_keyword_arguments(node, fn_name, root_var)
+                    if decided is not None:
+                        return decided
                     for a in node.args:
                         if isinstance(a, ast.Lambda) or (
                             isinstance(a, ast.Name) and (a.id in self.helper_fns or a.id in self.lambda_fns)
@@ -1113,61 +1204,7 @@ class Calls:
                 if root_var is not None:
                     self._untaint_with_aliases(root_var)
                 return "none"
-            if fn_name == "get" and root_var is not None and root_var in self.empty_containers:
-                default_node = (
-                    node.args[1]
-                    if len(node.args) >= 2
-                    else next((kw.value for kw in node.keywords if kw.arg == "default"), None)
-                )
-                if default_node is not None and _num_literal(default_node) == 0:
-                    return "zero"
-            if (
-                fn_name == "col"
-                and isinstance(node.func.value, ast.Name)
-                and self.imported_modules.get(node.func.value.id) == "polars"
-                and node.args
-                and all(
-                    isinstance(a, ast.Constant)
-                    and isinstance(a.value, str)
-                    and not _str_is_forged_label(a.value)
-                    for a in node.args
-                )
-                and not node.keywords
-            ):
-                return "expr"
-            if fn_name == "add" and root_var is not None and root_var not in self.imported:
-                val_args = [*node.args, *(kw.value for kw in node.keywords)]
-                if (
-                    val_args
-                    and all(self.eval_expr(a) in _USABLE_TAINT for a in val_args)
-                    and root_var in self.empty_containers
-                ):
-                    self.taint[root_var] = "data"
-                    self.empty_containers.discard(root_var)
-                else:
-                    self._untaint_with_aliases(root_var)
-                return "none"
-            if fn_name == "info":
-                self.rejected = True
-                return "none"
-            if fn_name in ("close", "seek", "sort", "reverse", "clear"):
-                if fn_name == "sort":
-                    key_kw = next((kw.value for kw in node.keywords if kw.arg == "key"), None)
-                    if key_kw is not None and not self._validate_sort_key_cb(key_kw, receiver_root=root_var):
-                        self.rejected = True
-                        return "none"
-                self._last_call_is_void = True
-                return "none"
-            if root_var is not None and root_var in self.imported:
-                return self._eval_func_args(fn_name, node)
-            if (
-                fn_name not in _SANDBOX_SAFE_UNT_METHODS
-                and fn_name not in _SANDBOX_SAFE_READ_METHODS
-                and fn_name not in _SANDBOX_MUTATING_METHODS
-                and fn_name not in _SANDBOX_SAFE_INPLACE_METHODS
-            ):
-                self.rejected = True
-            return "none"
+            return self._eval_untainted_method(node, fn_name, root_var)
 
         if fn_name in self.helper_fns:
             return self._eval_helper_call(self.helper_fns[fn_name], node, allow_top_print=allow_top_print)

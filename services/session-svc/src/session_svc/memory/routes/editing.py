@@ -31,6 +31,164 @@ from session_svc.spaces.membership.acting_for import act_as
 from session_svc.spaces.membership.lookups import _space
 
 
+def _load_editable_memory(memory_id: str, body: UserMemoryPatchIn, conn):
+    person = require_active_principal(conn, body.actor)
+    _require_memory_enabled(conn, body.actor)
+    expire_wall_crossings(conn, principal_id=body.actor)
+    row = conn.execute("select * from memory where memory_id = %s for update", (memory_id,)).fetchone()
+    can_div_mgr = bool(
+        row
+        and row["scope"] == "division"
+        and can(conn, body.actor, "memory.manage", division_id=row.get("division_id"))
+        and _division_barrier_ok(conn, body.actor, str(row.get("division_id") or ""), person)
+    )
+    if not row or not (can_viewer_read_memory(conn, dict(row), body.actor) or can_div_mgr):
+        raise HTTPException(404, "unknown memory")
+    mem = dict(row)
+    if not _can_edit_memory(conn, mem, body.actor):
+        raise HTTPException(403, "not authorized to edit this memory")
+    return mem
+
+
+def _check_new_content(
+    memory_id: str,
+    body: UserMemoryPatchIn,
+    conn,
+    mem,
+    new_title,
+    new_body,
+    new_authority,
+    new_subj,
+    new_kws,
+    new_status,
+    content_changed,
+):
+    if (
+        mem["scope"] == "division"
+        and new_authority == "directive"
+        and (mem["authority"] != "directive" or content_changed)
+    ):
+        raise HTTPException(
+            409,
+            "Division directives cannot be created or rewritten unilaterally. Submit an updated division publication request for peer approval.",
+        )
+
+    if mem["scope"] == "space" and mem.get("space_id"):
+        sp = _space(conn, mem["space_id"], for_update=False)
+        if sp["kind"] != "personal":
+            peer_cnt = conn.execute(
+                """select count(*)::int as n from space_member sm
+                           join principal p on p.principal_id = sm.principal_id
+                           where sm.space_id = %s and p.active and not p.is_service and sm.principal_id <> %s""",
+                (sp["space_id"], body.actor),
+            ).fetchone()["n"]
+            if peer_cnt > 0:
+                if new_authority == "directive" and mem["authority"] != "directive":
+                    raise HTTPException(
+                        409,
+                        "Upgrading a shared-room note to a team-wide directive requires a second member's confirmation via /publish.",
+                    )
+                if mem["authority"] == "directive" and content_changed:
+                    new_authority = "data"
+
+    if new_status == "active" and new_subj and mem["scope"] in ("personal", "session"):
+        if mem["scope"] == "personal":
+            dup = conn.execute(
+                "select 1 from memory where scope = 'personal' and owner_id = %s and subject_key = %s and status = 'active' and memory_id <> %s",
+                (mem["owner_id"], new_subj, memory_id),
+            ).fetchone()
+        else:
+            dup = conn.execute(
+                """select 1 from memory where scope = 'session' and owner_id = %s and space_id = %s
+                           and coalesce(thread_root_id, '') = coalesce(%s, '') and subject_key = %s
+                           and status = 'active' and memory_id <> %s""",
+                (mem["owner_id"], mem["space_id"], mem.get("thread_root_id"), new_subj, memory_id),
+            ).fetchone()
+        if dup:
+            raise HTTPException(409, "Another active memory already uses this subject_key.")
+
+    new_labels = list(mem.get("label_ids") or [])
+    if mem["scope"] == "division":
+        dlp = classify_and_check_room_content(
+            conn,
+            space={
+                "space_id": f"div_check_{mem['division_id']}",
+                "kind": "division",
+                "division_id": mem["division_id"],
+                "admission": [],
+            },
+            actor=body.actor,
+            texts=[new_title, new_body, *new_kws],
+            existing_label_ids=[],
+            epoch=0,
+            enforce_actor=True,
+            enforce_epoch=False,
+            enforce_epoch_on_existing=False,
+            include_space_admission=False,
+        )
+        if dlp:
+            raise HTTPException(
+                403, "DLP classified restricted content; division memories must stay unlabelled."
+            )
+        new_labels = []
+    elif mem.get("space_id"):
+        sp = _space(conn, mem["space_id"], for_update=False)
+        new_labels = classify_and_check_room_content(
+            conn,
+            space=sp,
+            actor=body.actor,
+            texts=[new_title, new_body, *new_kws],
+            existing_label_ids=new_labels,
+            epoch=int(mem.get("epoch") or sp["current_epoch"]),
+            enforce_actor=True,
+            enforce_epoch=True,
+            enforce_epoch_on_existing=False,
+            include_space_admission=True,
+        )
+    else:
+        new_labels = classify_and_check_room_content(
+            conn,
+            space={"space_id": f"personal_{body.actor}", "kind": "personal", "admission": []},
+            actor=body.actor,
+            texts=[new_title, new_body, *new_kws],
+            existing_label_ids=new_labels,
+            epoch=0,
+            enforce_actor=True,
+            enforce_epoch=False,
+            enforce_epoch_on_existing=False,
+            include_space_admission=False,
+        )
+    return new_authority, new_labels
+
+
+def _finish_memory_edit(
+    memory_id: str, body: UserMemoryPatchIn, conn, new_status, new_labels, updated
+) -> dict[str, Any]:
+    um = dict(updated)
+    if new_status not in ("active", "candidate"):
+        conn.execute("delete from memory_embedding where memory_id = %s", (memory_id,))
+    _record_version(conn, um, edited_by=body.actor, change_note=body.change_note or "Edited")
+    add_memory_evidence(
+        conn,
+        memory_id=memory_id,
+        kind="edit",
+        space_id=um.get("space_id"),
+        speaker_id=body.actor,
+        quote=body.change_note or "User edited memory",
+        label_ids=new_labels,
+    )
+    if um["scope"] == "space" and um.get("space_id"):
+        hub.publish_space_event(
+            um["space_id"],
+            "memory",
+            epoch=int(um.get("epoch") or 1),
+            vis_epoch=int(um.get("epoch") or 1),
+            vis_labels=new_labels,
+            conn=conn,
+        )
+    return _enrich_memory_row(conn, um, body.actor)
+
+
 def add_editing_routes(router: APIRouter, db: Database) -> None:
     @router.get("/v1/memories/{memory_id}")
     def get_memory_detail(memory_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict[str, Any]:
@@ -136,23 +294,7 @@ def add_editing_routes(router: APIRouter, db: Database) -> None:
     def patch_user_memory(memory_id: str, body: UserMemoryPatchIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
         """Update a memory in place (with versioning, DLP, secret checks, and 4-eyes / SoD directive guards)."""
         with db.tx() as conn:
-            person = require_active_principal(conn, body.actor)
-            _require_memory_enabled(conn, body.actor)
-            expire_wall_crossings(conn, principal_id=body.actor)
-            row = conn.execute(
-                "select * from memory where memory_id = %s for update", (memory_id,)
-            ).fetchone()
-            can_div_mgr = bool(
-                row
-                and row["scope"] == "division"
-                and can(conn, body.actor, "memory.manage", division_id=row.get("division_id"))
-                and _division_barrier_ok(conn, body.actor, str(row.get("division_id") or ""), person)
-            )
-            if not row or not (can_viewer_read_memory(conn, dict(row), body.actor) or can_div_mgr):
-                raise HTTPException(404, "unknown memory")
-            mem = dict(row)
-            if not _can_edit_memory(conn, mem, body.actor):
-                raise HTTPException(403, "not authorized to edit this memory")
+            mem = _load_editable_memory(memory_id, body, conn)
 
             new_title = clean_memory_title(body.title) if body.title is not None else mem["title"]
             new_body = clean_memory_body(body.body) if body.body is not None else mem["body"]
@@ -192,101 +334,19 @@ def add_editing_routes(router: APIRouter, db: Database) -> None:
             )
             body_changed = (body.body is not None) and (new_body != mem["body"])
 
-            if (
-                mem["scope"] == "division"
-                and new_authority == "directive"
-                and (mem["authority"] != "directive" or content_changed)
-            ):
-                raise HTTPException(
-                    409,
-                    "Division directives cannot be created or rewritten unilaterally. Submit an updated division publication request for peer approval.",
-                )
-
-            if mem["scope"] == "space" and mem.get("space_id"):
-                sp = _space(conn, mem["space_id"], for_update=False)
-                if sp["kind"] != "personal":
-                    peer_cnt = conn.execute(
-                        """select count(*)::int as n from space_member sm
-                           join principal p on p.principal_id = sm.principal_id
-                           where sm.space_id = %s and p.active and not p.is_service and sm.principal_id <> %s""",
-                        (sp["space_id"], body.actor),
-                    ).fetchone()["n"]
-                    if peer_cnt > 0:
-                        if new_authority == "directive" and mem["authority"] != "directive":
-                            raise HTTPException(
-                                409,
-                                "Upgrading a shared-room note to a team-wide directive requires a second member's confirmation via /publish.",
-                            )
-                        if mem["authority"] == "directive" and content_changed:
-                            new_authority = "data"
-
-            if new_status == "active" and new_subj and mem["scope"] in ("personal", "session"):
-                if mem["scope"] == "personal":
-                    dup = conn.execute(
-                        "select 1 from memory where scope = 'personal' and owner_id = %s and subject_key = %s and status = 'active' and memory_id <> %s",
-                        (mem["owner_id"], new_subj, memory_id),
-                    ).fetchone()
-                else:
-                    dup = conn.execute(
-                        """select 1 from memory where scope = 'session' and owner_id = %s and space_id = %s
-                           and coalesce(thread_root_id, '') = coalesce(%s, '') and subject_key = %s
-                           and status = 'active' and memory_id <> %s""",
-                        (mem["owner_id"], mem["space_id"], mem.get("thread_root_id"), new_subj, memory_id),
-                    ).fetchone()
-                if dup:
-                    raise HTTPException(409, "Another active memory already uses this subject_key.")
-
-            new_labels = list(mem.get("label_ids") or [])
-            if mem["scope"] == "division":
-                dlp = classify_and_check_room_content(
-                    conn,
-                    space={
-                        "space_id": f"div_check_{mem['division_id']}",
-                        "kind": "division",
-                        "division_id": mem["division_id"],
-                        "admission": [],
-                    },
-                    actor=body.actor,
-                    texts=[new_title, new_body, *new_kws],
-                    existing_label_ids=[],
-                    epoch=0,
-                    enforce_actor=True,
-                    enforce_epoch=False,
-                    enforce_epoch_on_existing=False,
-                    include_space_admission=False,
-                )
-                if dlp:
-                    raise HTTPException(
-                        403, "DLP classified restricted content; division memories must stay unlabelled."
-                    )
-                new_labels = []
-            elif mem.get("space_id"):
-                sp = _space(conn, mem["space_id"], for_update=False)
-                new_labels = classify_and_check_room_content(
-                    conn,
-                    space=sp,
-                    actor=body.actor,
-                    texts=[new_title, new_body, *new_kws],
-                    existing_label_ids=new_labels,
-                    epoch=int(mem.get("epoch") or sp["current_epoch"]),
-                    enforce_actor=True,
-                    enforce_epoch=True,
-                    enforce_epoch_on_existing=False,
-                    include_space_admission=True,
-                )
-            else:
-                new_labels = classify_and_check_room_content(
-                    conn,
-                    space={"space_id": f"personal_{body.actor}", "kind": "personal", "admission": []},
-                    actor=body.actor,
-                    texts=[new_title, new_body, *new_kws],
-                    existing_label_ids=new_labels,
-                    epoch=0,
-                    enforce_actor=True,
-                    enforce_epoch=False,
-                    enforce_epoch_on_existing=False,
-                    include_space_admission=False,
-                )
+            new_authority, new_labels = _check_new_content(
+                memory_id,
+                body,
+                conn,
+                mem,
+                new_title,
+                new_body,
+                new_authority,
+                new_subj,
+                new_kws,
+                new_status,
+                content_changed,
+            )
 
             new_untrusted = (
                 False
@@ -341,26 +401,4 @@ def add_editing_routes(router: APIRouter, db: Database) -> None:
                     memory_id,
                 ),
             ).fetchone()
-            um = dict(updated)
-            if new_status not in ("active", "candidate"):
-                conn.execute("delete from memory_embedding where memory_id = %s", (memory_id,))
-            _record_version(conn, um, edited_by=body.actor, change_note=body.change_note or "Edited")
-            add_memory_evidence(
-                conn,
-                memory_id=memory_id,
-                kind="edit",
-                space_id=um.get("space_id"),
-                speaker_id=body.actor,
-                quote=body.change_note or "User edited memory",
-                label_ids=new_labels,
-            )
-            if um["scope"] == "space" and um.get("space_id"):
-                hub.publish_space_event(
-                    um["space_id"],
-                    "memory",
-                    epoch=int(um.get("epoch") or 1),
-                    vis_epoch=int(um.get("epoch") or 1),
-                    vis_labels=new_labels,
-                    conn=conn,
-                )
-            return _enrich_memory_row(conn, um, body.actor)
+            return _finish_memory_edit(memory_id, body, conn, new_status, new_labels, updated)

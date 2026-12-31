@@ -23,6 +23,70 @@ from session_svc.claims.periods.comparing import (
 )
 
 
+def _match_identity(
+    op: str,
+    target: Figure,
+    target_subj: _ClaimSubject,
+    f1: Figure,
+    subj1: _ClaimSubject,
+    meta1: _HitMeta,
+    f2: Figure,
+    subj2: _ClaimSubject,
+    meta2: _HitMeta,
+    identities: Sequence[CalculatorIdentity],
+):
+    for ident in identities:
+        if ident.op != op:
+            continue
+        ident_keep = frozenset().union(*ident.target_tokens, *ident.lhs_tokens, *ident.rhs_tokens)
+        st = _exact_clause_tokens(
+            target_subj, target, extra_figs=(f1, f2), use_own=True, keep_tokens=ident_keep
+        )
+        if st not in ident.target_tokens:
+            continue
+        sa = _exact_clause_tokens(subj1, f1, keep_tokens=ident_keep)
+        sb = _exact_clause_tokens(subj2, f2, keep_tokens=ident_keep)
+        direct = sa in ident.lhs_tokens and sb in ident.rhs_tokens
+        swapped = op in ("+", "*") and sa in ident.rhs_tokens and sb in ident.lhs_tokens
+        if not (direct or swapped):
+            continue
+        f_lhs, f_rhs = (f1, f2) if direct else (f2, f1)
+        if ident.guard == "rhs_gt_0" and f_rhs.value <= 0:
+            continue
+        if ident.guard == "rhs_ne_0" and f_rhs.value == 0:
+            continue
+        allow1 = frozenset().union(*(ident.lhs_tokens if direct else ident.rhs_tokens))
+        allow2 = frozenset().union(*(ident.rhs_tokens if direct else ident.lhs_tokens))
+        if not (
+            _figure_matches_calc_kind(f_lhs, ident.lhs_kind)
+            and _figure_matches_calc_kind(f_rhs, ident.rhs_kind)
+            and _figure_matches_calc_kind(target, ident.output_kind)
+        ):
+            continue
+        if op in ("+", "-"):
+            if f1.kind != f2.kind or target.kind != f1.kind:
+                continue
+            if (f1.currency or "") != (f2.currency or "") or (target.currency or "") != (f1.currency or ""):
+                continue
+            if op == "+" and f1.kind != "amount":
+                continue
+        elif op == "/":
+            if f1.kind == "amount" and f2.kind == "amount" and (f1.currency or "") != (f2.currency or ""):
+                continue
+        elif op == "*":
+            if f1.currency and f2.currency and f1.currency != f2.currency:
+                continue
+            expected_cur = f1.currency or f2.currency
+            if expected_cur and target.currency and target.currency != expected_cur:
+                continue
+        if not _same_period_or_undated(
+            subj1, meta1, subj2, meta2, target_subj, require_annual_if_dated=ident.require_annual
+        ):
+            continue
+        if _source_hits_compatible(meta1, meta2, same_metric=False, claim_allow1=allow1, claim_allow2=allow2):
+            return True, ident
+
+
 def _strategy_a_metric_compatible(
     op: str,
     target: Figure,
@@ -62,60 +126,9 @@ def _strategy_a_metric_compatible(
     has_change_word = has_dir_word or bool(t_words & {"change", "changed", "delta", "diff", "difference"})
 
     if identities and not has_dir_word:
-        for ident in identities:
-            if ident.op != op:
-                continue
-            ident_keep = frozenset().union(*ident.target_tokens, *ident.lhs_tokens, *ident.rhs_tokens)
-            st = _exact_clause_tokens(
-                target_subj, target, extra_figs=(f1, f2), use_own=True, keep_tokens=ident_keep
-            )
-            if st not in ident.target_tokens:
-                continue
-            sa = _exact_clause_tokens(subj1, f1, keep_tokens=ident_keep)
-            sb = _exact_clause_tokens(subj2, f2, keep_tokens=ident_keep)
-            direct = sa in ident.lhs_tokens and sb in ident.rhs_tokens
-            swapped = op in ("+", "*") and sa in ident.rhs_tokens and sb in ident.lhs_tokens
-            if not (direct or swapped):
-                continue
-            f_lhs, f_rhs = (f1, f2) if direct else (f2, f1)
-            if ident.guard == "rhs_gt_0" and f_rhs.value <= 0:
-                continue
-            if ident.guard == "rhs_ne_0" and f_rhs.value == 0:
-                continue
-            allow1 = frozenset().union(*(ident.lhs_tokens if direct else ident.rhs_tokens))
-            allow2 = frozenset().union(*(ident.rhs_tokens if direct else ident.lhs_tokens))
-            if not (
-                _figure_matches_calc_kind(f_lhs, ident.lhs_kind)
-                and _figure_matches_calc_kind(f_rhs, ident.rhs_kind)
-                and _figure_matches_calc_kind(target, ident.output_kind)
-            ):
-                continue
-            if op in ("+", "-"):
-                if f1.kind != f2.kind or target.kind != f1.kind:
-                    continue
-                if (f1.currency or "") != (f2.currency or "") or (target.currency or "") != (
-                    f1.currency or ""
-                ):
-                    continue
-                if op == "+" and f1.kind != "amount":
-                    continue
-            elif op == "/":
-                if f1.kind == "amount" and f2.kind == "amount" and (f1.currency or "") != (f2.currency or ""):
-                    continue
-            elif op == "*":
-                if f1.currency and f2.currency and f1.currency != f2.currency:
-                    continue
-                expected_cur = f1.currency or f2.currency
-                if expected_cur and target.currency and target.currency != expected_cur:
-                    continue
-            if not _same_period_or_undated(
-                subj1, meta1, subj2, meta2, target_subj, require_annual_if_dated=ident.require_annual
-            ):
-                continue
-            if _source_hits_compatible(
-                meta1, meta2, same_metric=False, claim_allow1=allow1, claim_allow2=allow2
-            ):
-                return True, ident
+        decided = _match_identity(op, target, target_subj, f1, subj1, meta1, f2, subj2, meta2, identities)
+        if decided is not None:
+            return decided
 
     if op == "-":
         if target.kind != f1.kind or (target.currency or "") != (f1.currency or ""):

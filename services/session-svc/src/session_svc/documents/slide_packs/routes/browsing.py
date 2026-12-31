@@ -29,6 +29,127 @@ from session_svc.features.evaluation import is_feature_enabled
 from session_svc.files.uploads.room_files import _room_file_min_epoch
 
 
+def _slide_packs_answer(
+    viewer: str,
+    scope: str | None,
+    q: str | None,
+    conn,
+    target_space: dict[str, Any] | None,
+    v_groups,
+    v_space_mems,
+    manage_scopes,
+    can_manage_global,
+    target_allowed_divs: set[str] | None,
+    target_allowed_groups: set[str] | None,
+    target_min_ep: int | None,
+    rows,
+) -> dict[str, Any]:
+    v_permitted = viewer_permitted(conn, viewer)
+    filtered: list[dict[str, Any]] = []
+    epoch_restricted_ids: set[str] = set()
+    priv_min_ep_cache: dict[str, int] = {}
+    if target_space is not None and target_space["kind"] == "private" and target_min_ep is not None:
+        priv_min_ep_cache[target_space["space_id"]] = target_min_ep
+    needle = (q or "").strip().casefold()
+    for r in rows:
+        rd = dict(r)
+        if rd["scope"] == "space":
+            info = v_space_mems.get(rd["space_id"])
+            if not info:
+                continue
+            sp_kind, joined_ep = info
+            if sp_kind == "private" and int(rd.get("created_epoch") or 0) < joined_ep:
+                continue
+            if sp_kind == "private":
+                sid_k = str(rd["space_id"])
+                if sid_k not in priv_min_ep_cache:
+                    sp_row = conn.execute(
+                        "select space_id, kind, current_epoch from space where space_id = %s",
+                        (sid_k,),
+                    ).fetchone()
+                    priv_min_ep_cache[sid_k] = _room_file_min_epoch(conn, dict(sp_row)) if sp_row else 0
+                if int(rd.get("created_epoch") or 0) < priv_min_ep_cache[sid_k]:
+                    epoch_restricted_ids.add(rd["pack_id"])
+        if rd.get("label_ids") and not label_set_readable(rd["label_ids"], v_permitted):
+            continue
+        if scope and scope != "all" and rd["scope"] != scope:
+            continue
+        if target_space is not None:
+            if rd["scope"] == "space" and rd["space_id"] != target_space["space_id"]:
+                continue
+            if (
+                rd["scope"] == "division"
+                and target_allowed_divs is not None
+                and rd["division_id"] not in target_allowed_divs
+            ):
+                continue
+            if (
+                rd["scope"] == "group"
+                and target_allowed_groups is not None
+                and rd["group_id"] not in target_allowed_groups
+            ):
+                continue
+        if needle:
+            hay = f"{rd['name']} {rd['slug']} {rd['description']} {rd['when_to_use']} {' '.join(rd['tags'] or [])}".casefold()
+            if needle not in hay:
+                continue
+        filtered.append(rd)
+
+    maps = _batch_scope_labels(conn, filtered)
+    eff_candidates = [p for p in filtered if p["pack_id"] not in epoch_restricted_ids]
+    eff_def = _effective_default_pack_id(eff_candidates) if target_space is not None else None
+    items = [
+        _serialize_pack(
+            conn,
+            rd,
+            maps=maps,
+            viewer=viewer,
+            include_catalog=False,
+            effective_default_id=eff_def,
+            epoch_restricted=(rd["pack_id"] in epoch_restricted_ids),
+        )
+        for rd in filtered
+    ]
+
+    if can_manage_global:
+        raw_divs = conn.execute(
+            "select division_id, display_name as name, group_ids from division order by display_name"
+        ).fetchall()
+        raw_grps = conn.execute(
+            "select group_id, display_name from acg_group order by display_name"
+        ).fetchall()
+    else:
+        managed_divs = sorted(d for d in manage_scopes if d != "*")
+        raw_divs = (
+            conn.execute(
+                "select division_id, display_name as name, group_ids from division where division_id = any(%s::text[]) order by display_name",
+                (managed_divs,),
+            ).fetchall()
+            if managed_divs
+            else []
+        )
+        raw_grps = []
+
+    divisions: list[dict[str, Any]] = []
+    for d in raw_divs:
+        gids = sorted({str(g) for g in (d.get("group_ids") or []) if g})
+        if not gids or (set(gids) & v_groups):
+            divisions.append({"division_id": d["division_id"], "name": d["name"]})
+
+    groups = [
+        {"group_id": g["group_id"], "display_name": g["display_name"]}
+        for g in raw_grps
+        if g["group_id"] in v_groups
+    ]
+
+    return {
+        "slide_packs": items,
+        "can_manage_global": can_manage_global,
+        "manageable_divisions": divisions,
+        "manageable_groups": groups,
+    }
+
+
 def add_browsing_routes(router: APIRouter, db: Database) -> None:
     @router.get("/v1/slide-packs/authorize")
     def authorize_slide_pack_write(
@@ -201,112 +322,21 @@ def add_browsing_routes(router: APIRouter, db: Database) -> None:
                 },
             ).fetchall()
 
-            v_permitted = viewer_permitted(conn, viewer)
-            filtered: list[dict[str, Any]] = []
-            epoch_restricted_ids: set[str] = set()
-            priv_min_ep_cache: dict[str, int] = {}
-            if target_space is not None and target_space["kind"] == "private" and target_min_ep is not None:
-                priv_min_ep_cache[target_space["space_id"]] = target_min_ep
-            needle = (q or "").strip().casefold()
-            for r in rows:
-                rd = dict(r)
-                if rd["scope"] == "space":
-                    info = v_space_mems.get(rd["space_id"])
-                    if not info:
-                        continue
-                    sp_kind, joined_ep = info
-                    if sp_kind == "private" and int(rd.get("created_epoch") or 0) < joined_ep:
-                        continue
-                    if sp_kind == "private":
-                        sid_k = str(rd["space_id"])
-                        if sid_k not in priv_min_ep_cache:
-                            sp_row = conn.execute(
-                                "select space_id, kind, current_epoch from space where space_id = %s",
-                                (sid_k,),
-                            ).fetchone()
-                            priv_min_ep_cache[sid_k] = (
-                                _room_file_min_epoch(conn, dict(sp_row)) if sp_row else 0
-                            )
-                        if int(rd.get("created_epoch") or 0) < priv_min_ep_cache[sid_k]:
-                            epoch_restricted_ids.add(rd["pack_id"])
-                if rd.get("label_ids") and not label_set_readable(rd["label_ids"], v_permitted):
-                    continue
-                if scope and scope != "all" and rd["scope"] != scope:
-                    continue
-                if target_space is not None:
-                    if rd["scope"] == "space" and rd["space_id"] != target_space["space_id"]:
-                        continue
-                    if (
-                        rd["scope"] == "division"
-                        and target_allowed_divs is not None
-                        and rd["division_id"] not in target_allowed_divs
-                    ):
-                        continue
-                    if (
-                        rd["scope"] == "group"
-                        and target_allowed_groups is not None
-                        and rd["group_id"] not in target_allowed_groups
-                    ):
-                        continue
-                if needle:
-                    hay = f"{rd['name']} {rd['slug']} {rd['description']} {rd['when_to_use']} {' '.join(rd['tags'] or [])}".casefold()
-                    if needle not in hay:
-                        continue
-                filtered.append(rd)
-
-            maps = _batch_scope_labels(conn, filtered)
-            eff_candidates = [p for p in filtered if p["pack_id"] not in epoch_restricted_ids]
-            eff_def = _effective_default_pack_id(eff_candidates) if target_space is not None else None
-            items = [
-                _serialize_pack(
-                    conn,
-                    rd,
-                    maps=maps,
-                    viewer=viewer,
-                    include_catalog=False,
-                    effective_default_id=eff_def,
-                    epoch_restricted=(rd["pack_id"] in epoch_restricted_ids),
-                )
-                for rd in filtered
-            ]
-
-            if can_manage_global:
-                raw_divs = conn.execute(
-                    "select division_id, display_name as name, group_ids from division order by display_name"
-                ).fetchall()
-                raw_grps = conn.execute(
-                    "select group_id, display_name from acg_group order by display_name"
-                ).fetchall()
-            else:
-                managed_divs = sorted(d for d in manage_scopes if d != "*")
-                raw_divs = (
-                    conn.execute(
-                        "select division_id, display_name as name, group_ids from division where division_id = any(%s::text[]) order by display_name",
-                        (managed_divs,),
-                    ).fetchall()
-                    if managed_divs
-                    else []
-                )
-                raw_grps = []
-
-            divisions: list[dict[str, Any]] = []
-            for d in raw_divs:
-                gids = sorted({str(g) for g in (d.get("group_ids") or []) if g})
-                if not gids or (set(gids) & v_groups):
-                    divisions.append({"division_id": d["division_id"], "name": d["name"]})
-
-            groups = [
-                {"group_id": g["group_id"], "display_name": g["display_name"]}
-                for g in raw_grps
-                if g["group_id"] in v_groups
-            ]
-
-            return {
-                "slide_packs": items,
-                "can_manage_global": can_manage_global,
-                "manageable_divisions": divisions,
-                "manageable_groups": groups,
-            }
+            return _slide_packs_answer(
+                viewer,
+                scope,
+                q,
+                conn,
+                target_space,
+                v_groups,
+                v_space_mems,
+                manage_scopes,
+                can_manage_global,
+                target_allowed_divs,
+                target_allowed_groups,
+                target_min_ep,
+                rows,
+            )
 
     @router.get("/v1/slide-packs/{pack_id}")
     def get_slide_pack(

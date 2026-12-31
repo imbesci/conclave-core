@@ -28,6 +28,26 @@ from session_svc.spaces.epochs import epoch_info
 from session_svc.tasks.launches.queueing import enqueue_run
 
 
+def _load_blocks(body: ApplyIn, art, mode):
+    if art["inline_content"] is not None or body.content is not None:
+        text = art["inline_content"] if art["inline_content"] is not None else body.content
+        if mode == "chart":
+            try:
+                blocks = chart_blocks(text)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        else:
+            if mode == "json":
+                try:
+                    json.loads(text)
+                except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+                    raise HTTPException(400, "This JSON file is damaged and can't be edited here.") from exc
+            blocks = text_blocks(text, paragraphs=mode in ("markdown", "text"))
+    else:
+        blocks = [b.model_dump() for b in body.blocks or []]
+    return blocks
+
+
 def add_applying_routes(router: APIRouter, db: Database, _reap_dead_reviews, _shown) -> None:
     from session_svc.documents.comments_api import build_comments_router
     from session_svc.messages.threads import build_threads_router
@@ -108,24 +128,7 @@ def add_applying_routes(router: APIRouter, db: Database, _reap_dead_reviews, _sh
                     409, "Comments are already being applied to this document. Wait for that to finish."
                 )
 
-            if art["inline_content"] is not None or body.content is not None:
-                text = art["inline_content"] if art["inline_content"] is not None else body.content
-                if mode == "chart":
-                    try:
-                        blocks = chart_blocks(text)
-                    except ValueError as exc:
-                        raise HTTPException(400, str(exc)) from exc
-                else:
-                    if mode == "json":
-                        try:
-                            json.loads(text)
-                        except (json.JSONDecodeError, ValueError, RecursionError) as exc:
-                            raise HTTPException(
-                                400, "This JSON file is damaged and can't be edited here."
-                            ) from exc
-                    blocks = text_blocks(text, paragraphs=mode in ("markdown", "text"))
-            else:
-                blocks = [b.model_dump() for b in body.blocks or []]
+            blocks = _load_blocks(body, art, mode)
             if not blocks:
                 raise HTTPException(400, "This document has no text to change.")
             size, partial = 0, body.partial

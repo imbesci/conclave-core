@@ -21,6 +21,66 @@ from session_svc.spaces.membership.rescoping import group_add_is_revocation
 log = logging.getLogger("conclave.scim")
 
 
+def _load_prior_entitlements(conn, item):
+    prior = conn.execute(
+        "select barrier, active, can_act from principal where principal_id = %s",
+        (item.principal_id,),
+    ).fetchone()
+    prior_groups = (
+        {
+            r["group_id"]
+            for r in conn.execute(
+                "select group_id from principal_group where principal_id = %s",
+                (item.principal_id,),
+            ).fetchall()
+        }
+        if prior
+        else set()
+    )
+    init_can_act = (
+        bool(prior["can_act"]) and bool(item.can_act) if prior is not None and item.active else item.can_act
+    )
+    conn.execute(
+        """insert into principal (principal_id, display_name, can_act, active)
+                               values (%s, %s, %s, %s)
+                               on conflict (principal_id) do update
+                                 set display_name = excluded.display_name,
+                                     can_act = excluded.can_act, active = excluded.active""",
+        (
+            item.principal_id,
+            item.display_name,
+            init_can_act,
+            item.active,
+        ),
+    )
+    return prior, prior_groups, init_can_act
+
+
+def _add_groups(errors: list[dict], conn, item, item_added: list[dict], to_add, added_now: list[str]) -> None:
+    for gid in to_add:
+        try:
+            with conn.transaction():
+                conn.execute(
+                    "insert into principal_group values (%s, %s) on conflict do nothing",
+                    (item.principal_id, gid),
+                )
+                conn.execute(
+                    "insert into entitlement_event (principal_id, group_id, op) values (%s, %s, 'add')",
+                    (item.principal_id, gid),
+                )
+            added_now.append(gid)
+            item_added.append({"principal_id": item.principal_id, "group_id": gid})
+        except psycopg.IntegrityError:
+            log.warning("reconcile unknown group %s for principal %s", gid, item.principal_id)
+            errors.append(
+                {
+                    "principal_id": item.principal_id,
+                    "status": 400,
+                    "detail": f"unknown group {gid!r}",
+                }
+            )
+
+
 def add_reconcile_routes(
     router: APIRouter, db: Database, ensure_personal_space: Callable, rescope_principal: Callable
 ) -> None:
@@ -47,39 +107,7 @@ def add_reconcile_routes(
                 item_rescoped: list[dict] = []
                 try:
                     with conn.transaction():
-                        prior = conn.execute(
-                            "select barrier, active, can_act from principal where principal_id = %s",
-                            (item.principal_id,),
-                        ).fetchone()
-                        prior_groups = (
-                            {
-                                r["group_id"]
-                                for r in conn.execute(
-                                    "select group_id from principal_group where principal_id = %s",
-                                    (item.principal_id,),
-                                ).fetchall()
-                            }
-                            if prior
-                            else set()
-                        )
-                        init_can_act = (
-                            bool(prior["can_act"]) and bool(item.can_act)
-                            if prior is not None and item.active
-                            else item.can_act
-                        )
-                        conn.execute(
-                            """insert into principal (principal_id, display_name, can_act, active)
-                               values (%s, %s, %s, %s)
-                               on conflict (principal_id) do update
-                                 set display_name = excluded.display_name,
-                                     can_act = excluded.can_act, active = excluded.active""",
-                            (
-                                item.principal_id,
-                                item.display_name,
-                                init_can_act,
-                                item.active,
-                            ),
-                        )
+                        prior, prior_groups, init_can_act = _load_prior_entitlements(conn, item)
                         ensure_personal_space(conn, item.principal_id)
                         if not item.active:
                             item_rescoped.extend(_deactivate_user(conn, item.principal_id))
@@ -151,30 +179,7 @@ def add_reconcile_routes(
                             if not (barrier_failed and item.is_compliance):
                                 _sync_compliance_role(conn, item.principal_id, item.is_compliance)
                             added_now: list[str] = []
-                            for gid in to_add:
-                                try:
-                                    with conn.transaction():
-                                        conn.execute(
-                                            "insert into principal_group values (%s, %s) on conflict do nothing",
-                                            (item.principal_id, gid),
-                                        )
-                                        conn.execute(
-                                            "insert into entitlement_event (principal_id, group_id, op) values (%s, %s, 'add')",
-                                            (item.principal_id, gid),
-                                        )
-                                    added_now.append(gid)
-                                    item_added.append({"principal_id": item.principal_id, "group_id": gid})
-                                except psycopg.IntegrityError:
-                                    log.warning(
-                                        "reconcile unknown group %s for principal %s", gid, item.principal_id
-                                    )
-                                    errors.append(
-                                        {
-                                            "principal_id": item.principal_id,
-                                            "status": 400,
-                                            "detail": f"unknown group {gid!r}",
-                                        }
-                                    )
+                            _add_groups(errors, conn, item, item_added, to_add, added_now)
                             add_is_rev = group_add_is_revocation(conn, added_now)
                             if to_remove or (prior is not None and barrier_changed) or add_is_rev:
                                 item_rescoped.extend(

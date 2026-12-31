@@ -25,56 +25,14 @@ from session_svc.diagrams.model.shapes import _auto_shape_size, _base_element, _
 from session_svc.diagrams.model.styling import _num, _resolve_colors, _resolve_font_family
 
 
-def compile_semantic_spec(
-    *,
-    title: str,
-    description: str = "",
-    nodes: list[dict[str, Any]] | None = None,
-    edges: list[dict[str, Any]] | None = None,
-    raw_elements: list[dict[str, Any]] | None = None,
-    layout: str = "lr",
-    app_state: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Compile high-level semantic `nodes` + `edges` (and/or raw Excalidraw elements) into a canonical diagram doc."""
-    problems: list[str] = []
-    clean_title = (title or "").strip()[:MAX_TITLE_LEN]
-    if not clean_title:
-        problems.append("title must be a non-empty string")
-    clean_desc = (description or "").strip()[:MAX_DESC_LEN]
-    clean_layout = (layout or "lr").strip().lower()
-    if clean_layout not in VALID_LAYOUTS:
-        problems.append(f"layout must be one of {sorted(VALID_LAYOUTS)}; got {layout!r}")
-
-    node_list = list(nodes or [])
-    edge_list = list(edges or [])
-    raw_list = list(raw_elements or [])
-
-    if len(node_list) > MAX_NODES_PER_OP:
-        problems.append(f"too many nodes ({len(node_list)} > {MAX_NODES_PER_OP})")
-    if len(edge_list) > MAX_EDGES_PER_OP:
-        problems.append(f"too many edges ({len(edge_list)} > {MAX_EDGES_PER_OP})")
-    if len(raw_list) > MAX_ELEMENTS:
-        problems.append(f"too many elements ({len(raw_list)} > {MAX_ELEMENTS})")
-
-    used_ids: set[str] = set()
-    elements: list[dict[str, Any]] = []
-    by_id: dict[str, dict[str, Any]] = {}
-
-    for idx, raw in enumerate(raw_list):
-        san = sanitize_raw_element(raw, idx=idx)
-        if san is None:
-            problems.append(f"elements[{idx}]: unsupported or malformed Excalidraw element")
-            continue
-        if san["id"] in used_ids:
-            existing = by_id[san["id"]]
-            if _wins_over(san, existing):
-                elements[elements.index(existing)] = san
-                by_id[san["id"]] = san
-            continue
-        used_ids.add(san["id"])
-        elements.append(san)
-        by_id[san["id"]] = san
-
+def _normalize_nodes_and_edges(
+    problems: list[str],
+    clean_layout,
+    node_list,
+    edge_list,
+    used_ids: set[str],
+    elements: list[dict[str, Any]],
+):
     norm_nodes: list[dict[str, Any]] = []
     sizes: dict[str, tuple[float, float]] = {}
     explicit_pos: set[str] = set()
@@ -167,10 +125,17 @@ def compile_semantic_spec(
         if needs_layout
         else {}
     )
+    return norm_nodes, explicit_pos, explicit_frame_boxes, norm_edges, auto_pos
 
-    ordered_nodes = [n for n in norm_nodes if n["type"] == "frame"] + [
-        n for n in norm_nodes if n["type"] != "frame"
-    ]
+
+def _place_nodes(
+    used_ids: set[str],
+    elements: list[dict[str, Any]],
+    by_id: dict[str, dict[str, Any]],
+    explicit_pos: set[str],
+    auto_pos,
+    ordered_nodes,
+) -> None:
     for n in ordered_nodes:
         nid = n["id"]
         ntype = n["type"]
@@ -281,8 +246,16 @@ def compile_semantic_spec(
                 elements.append(txt_el)
                 by_id[tid] = txt_el
 
-    _fit_frames_to_children(elements, explicit_frame_boxes)
 
+def _connect_nodes(
+    app_state: dict[str, Any] | None,
+    clean_title,
+    clean_desc,
+    used_ids: set[str],
+    elements: list[dict[str, Any]],
+    by_id: dict[str, dict[str, Any]],
+    norm_edges: list[dict[str, Any]],
+) -> dict[str, Any]:
     for e in norm_edges:
         eid = _clean_id(e.get("id"), "edge", used_ids)
         src = by_id[e["from"]]
@@ -362,6 +335,70 @@ def compile_semantic_spec(
         "elements": elements,
         "appState": sanitize_app_state(app_state),
     }
+
+
+def compile_semantic_spec(
+    *,
+    title: str,
+    description: str = "",
+    nodes: list[dict[str, Any]] | None = None,
+    edges: list[dict[str, Any]] | None = None,
+    raw_elements: list[dict[str, Any]] | None = None,
+    layout: str = "lr",
+    app_state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compile high-level semantic `nodes` + `edges` (and/or raw Excalidraw elements) into a canonical diagram doc."""
+    problems: list[str] = []
+    clean_title = (title or "").strip()[:MAX_TITLE_LEN]
+    if not clean_title:
+        problems.append("title must be a non-empty string")
+    clean_desc = (description or "").strip()[:MAX_DESC_LEN]
+    clean_layout = (layout or "lr").strip().lower()
+    if clean_layout not in VALID_LAYOUTS:
+        problems.append(f"layout must be one of {sorted(VALID_LAYOUTS)}; got {layout!r}")
+
+    node_list = list(nodes or [])
+    edge_list = list(edges or [])
+    raw_list = list(raw_elements or [])
+
+    if len(node_list) > MAX_NODES_PER_OP:
+        problems.append(f"too many nodes ({len(node_list)} > {MAX_NODES_PER_OP})")
+    if len(edge_list) > MAX_EDGES_PER_OP:
+        problems.append(f"too many edges ({len(edge_list)} > {MAX_EDGES_PER_OP})")
+    if len(raw_list) > MAX_ELEMENTS:
+        problems.append(f"too many elements ({len(raw_list)} > {MAX_ELEMENTS})")
+
+    used_ids: set[str] = set()
+    elements: list[dict[str, Any]] = []
+    by_id: dict[str, dict[str, Any]] = {}
+
+    for idx, raw in enumerate(raw_list):
+        san = sanitize_raw_element(raw, idx=idx)
+        if san is None:
+            problems.append(f"elements[{idx}]: unsupported or malformed Excalidraw element")
+            continue
+        if san["id"] in used_ids:
+            existing = by_id[san["id"]]
+            if _wins_over(san, existing):
+                elements[elements.index(existing)] = san
+                by_id[san["id"]] = san
+            continue
+        used_ids.add(san["id"])
+        elements.append(san)
+        by_id[san["id"]] = san
+
+    norm_nodes, explicit_pos, explicit_frame_boxes, norm_edges, auto_pos = _normalize_nodes_and_edges(
+        problems, clean_layout, node_list, edge_list, used_ids, elements
+    )
+
+    ordered_nodes = [n for n in norm_nodes if n["type"] == "frame"] + [
+        n for n in norm_nodes if n["type"] != "frame"
+    ]
+    _place_nodes(used_ids, elements, by_id, explicit_pos, auto_pos, ordered_nodes)
+
+    _fit_frames_to_children(elements, explicit_frame_boxes)
+
+    return _connect_nodes(app_state, clean_title, clean_desc, used_ids, elements, by_id, norm_edges)
 
 
 def sanitize_app_state(raw: Any) -> dict[str, Any]:

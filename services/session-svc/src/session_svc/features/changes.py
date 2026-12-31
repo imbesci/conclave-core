@@ -29,58 +29,19 @@ def _serialize_rule_snapshot(rule: dict[str, Any] | None) -> dict[str, Any] | No
     }
 
 
-def apply_feature_change_in_tx(conn, req_row: dict[str, Any], *, actor: str = "system") -> dict[str, Any]:
-    """Atomically apply a feature change request's ``desired_state``, snapshotting ``prior_state`` for safe revert.
-
-    Security invariants:
-    - H2/H3: Captures exact pre-change state + resulting ``applied_flag_version`` so auto-revert restores exactly what
-      existed beforehand and never clobbers a subsequent manual decision.
-    - H4: ``enable`` and ``set_rule`` NEVER clear ``kill_switched``; only an explicit ``lift_kill`` request clears it,
-      and a newer emergency kill (``killed_at > request.created_at``) blocks lifting until a fresh request is approved.
-    - M8: ``lift_kill`` ONLY clears ``kill_switched``/``kill_reason``/``killed_by``/``killed_at`` without mutating
-      ``default_enabled`` or scoped rules.
-    """
-    fkey = req_row["feature_key"]
-    action = req_row["action"]
-    desired = dict(req_row.get("desired_state") or {})
-    expires_at = req_row.get("expires_at")
-
-    flag = conn.execute("select * from feature_flag where feature_key = %s for update", (fkey,)).fetchone()
-    if not flag:
-        raise ValueError(f"unknown feature {fkey!r}")
-
-    prior_state: dict[str, Any] = {}
-    new_version = int(flag["version"])
-
-    if action == "lift_kill":
-        if (
-            flag.get("kill_switched")
-            and flag.get("killed_at")
-            and req_row.get("created_at")
-            and flag["killed_at"] > req_row["created_at"]
-        ):
-            raise ValueError("a newer emergency kill switch was activated after this request was created")
-        prior_state = {
-            "kill_switched": bool(flag["kill_switched"]),
-            "kill_reason": flag.get("kill_reason") or "",
-        }
-        res = conn.execute(
-            """
-            update feature_flag
-            set kill_switched = false,
-                kill_reason = '',
-                killed_by = null,
-                killed_at = null,
-                version = version + 1,
-                updated_by = %s,
-                updated_at = now()
-            where feature_key = %s
-            returning version
-            """,
-            (actor, fkey),
-        ).fetchone()
-        new_version = int(res["version"])
-    elif action == "enable":
+def _apply_enable_or_rule(
+    conn,
+    req_row: dict[str, Any],
+    actor: str,
+    fkey,
+    action,
+    desired,
+    expires_at,
+    flag,
+    prior_state: dict[str, Any],
+    new_version,
+):
+    if action == "enable":
         prev_global = conn.execute(
             "select * from feature_flag_rule where feature_key = %s and scope_kind = 'global' and scope_id = '*'",
             (fkey,),
@@ -176,6 +137,64 @@ def apply_feature_change_in_tx(conn, req_row: dict[str, Any], *, actor: str = "s
             (actor, fkey),
         ).fetchone()
         new_version = int(res["version"])
+    return prior_state, new_version
+
+
+def apply_feature_change_in_tx(conn, req_row: dict[str, Any], *, actor: str = "system") -> dict[str, Any]:
+    """Atomically apply a feature change request's ``desired_state``, snapshotting ``prior_state`` for safe revert.
+
+    Security invariants:
+    - H2/H3: Captures exact pre-change state + resulting ``applied_flag_version`` so auto-revert restores exactly what
+      existed beforehand and never clobbers a subsequent manual decision.
+    - H4: ``enable`` and ``set_rule`` NEVER clear ``kill_switched``; only an explicit ``lift_kill`` request clears it,
+      and a newer emergency kill (``killed_at > request.created_at``) blocks lifting until a fresh request is approved.
+    - M8: ``lift_kill`` ONLY clears ``kill_switched``/``kill_reason``/``killed_by``/``killed_at`` without mutating
+      ``default_enabled`` or scoped rules.
+    """
+    fkey = req_row["feature_key"]
+    action = req_row["action"]
+    desired = dict(req_row.get("desired_state") or {})
+    expires_at = req_row.get("expires_at")
+
+    flag = conn.execute("select * from feature_flag where feature_key = %s for update", (fkey,)).fetchone()
+    if not flag:
+        raise ValueError(f"unknown feature {fkey!r}")
+
+    prior_state: dict[str, Any] = {}
+    new_version = int(flag["version"])
+
+    if action == "lift_kill":
+        if (
+            flag.get("kill_switched")
+            and flag.get("killed_at")
+            and req_row.get("created_at")
+            and flag["killed_at"] > req_row["created_at"]
+        ):
+            raise ValueError("a newer emergency kill switch was activated after this request was created")
+        prior_state = {
+            "kill_switched": bool(flag["kill_switched"]),
+            "kill_reason": flag.get("kill_reason") or "",
+        }
+        res = conn.execute(
+            """
+            update feature_flag
+            set kill_switched = false,
+                kill_reason = '',
+                killed_by = null,
+                killed_at = null,
+                version = version + 1,
+                updated_by = %s,
+                updated_at = now()
+            where feature_key = %s
+            returning version
+            """,
+            (actor, fkey),
+        ).fetchone()
+        new_version = int(res["version"])
+    else:
+        prior_state, new_version = _apply_enable_or_rule(
+            conn, req_row, actor, fkey, action, desired, expires_at, flag, prior_state, new_version
+        )
 
     updated = conn.execute(
         """

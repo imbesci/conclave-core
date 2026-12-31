@@ -42,6 +42,101 @@ def _require_compliance_actor(conn, actor: str | None) -> None:
         raise HTTPException(403, "you need the 'see the audit log' permission")
 
 
+def _load_visible_events(cap, off, needle, conn, clauses: list[str], params: list[Any]):
+    where = f"where {' and '.join(clauses)}" if clauses else ""
+    division_spaces = {
+        r["space_id"] for r in conn.execute("select space_id from space where kind = 'division'").fetchall()
+    }
+    released_msgs = {
+        r["mid"]
+        for r in conn.execute(
+            """select source_message_id as mid from release_request where source_message_id is not null
+                       union select released_message_id as mid from release_request where released_message_id is not null"""
+        ).fetchall()
+    }
+    streams = [
+        r["stream"]
+        for r in conn.execute("select distinct stream from audit_event order by stream").fetchall()
+    ]
+    rows = conn.execute(
+        f"""select seq, stream, record_id, op, record, exported, recorded_at
+                    from audit_event {where}
+                    order by seq desc limit %s offset %s""",
+        (*params, cap, off),
+    ).fetchall()
+
+    check_ids = sorted(
+        {
+            str(r["record"].get("check_id"))
+            for r in rows
+            if r["stream"] in ("content_claim", "claim_acceptance")
+            and isinstance(r["record"], dict)
+            and r["record"].get("check_id")
+        }
+    )
+    division_check_ids = (
+        {
+            r["check_id"]
+            for r in conn.execute(
+                """select cc.check_id from content_check cc join space s using (space_id)
+                           where cc.check_id = any(%s) and s.kind = 'division'""",
+                (check_ids,),
+            ).fetchall()
+        }
+        if check_ids
+        else set()
+    )
+    task_ids = sorted(
+        {
+            str(r["record"].get("task_id"))
+            for r in rows
+            if r["stream"] in ("approval", "read_log")
+            and isinstance(r["record"], dict)
+            and r["record"].get("task_id")
+        }
+    )
+    division_task_ids = (
+        {
+            r["task_id"]
+            for r in conn.execute(
+                """select t.task_id from task t join space s using (space_id)
+                           where t.task_id = any(%s) and s.kind = 'division'""",
+                (task_ids,),
+            ).fetchall()
+        }
+        if task_ids
+        else set()
+    )
+
+    needle_cf = needle.casefold()
+    items: list[dict[str, Any]] = []
+    for r in rows:
+        sanitized = _sanitize_audit_record(
+            r["stream"],
+            r["record"],
+            division_spaces=division_spaces,
+            division_check_ids=division_check_ids,
+            division_task_ids=division_task_ids,
+            released_msg_ids=released_msgs,
+        )
+        if needle_cf:
+            haystack = (f"{r['record_id']}\n{r['stream']}\n{json.dumps(sanitized, default=str)}").casefold()
+            if needle_cf not in haystack:
+                continue
+        items.append(
+            {
+                "seq": r["seq"],
+                "stream": r["stream"],
+                "record_id": r["record_id"],
+                "op": r["op"],
+                "exported": r["exported"],
+                "recorded_at": r["recorded_at"],
+                "record": sanitized,
+            }
+        )
+    return streams, items
+
+
 def build_audit_router(db: Database) -> APIRouter:
     router = APIRouter()
 
@@ -136,100 +231,7 @@ def build_audit_router(db: Database) -> APIRouter:
                 )
                 pat = f"%{needle}%"
                 params.extend([pat, pat, pat, pat, sorted(_GLOBAL_GOVERNANCE_STREAMS), pat])
-            where = f"where {' and '.join(clauses)}" if clauses else ""
-            division_spaces = {
-                r["space_id"]
-                for r in conn.execute("select space_id from space where kind = 'division'").fetchall()
-            }
-            released_msgs = {
-                r["mid"]
-                for r in conn.execute(
-                    """select source_message_id as mid from release_request where source_message_id is not null
-                       union select released_message_id as mid from release_request where released_message_id is not null"""
-                ).fetchall()
-            }
-            streams = [
-                r["stream"]
-                for r in conn.execute("select distinct stream from audit_event order by stream").fetchall()
-            ]
-            rows = conn.execute(
-                f"""select seq, stream, record_id, op, record, exported, recorded_at
-                    from audit_event {where}
-                    order by seq desc limit %s offset %s""",
-                (*params, cap, off),
-            ).fetchall()
-
-            check_ids = sorted(
-                {
-                    str(r["record"].get("check_id"))
-                    for r in rows
-                    if r["stream"] in ("content_claim", "claim_acceptance")
-                    and isinstance(r["record"], dict)
-                    and r["record"].get("check_id")
-                }
-            )
-            division_check_ids = (
-                {
-                    r["check_id"]
-                    for r in conn.execute(
-                        """select cc.check_id from content_check cc join space s using (space_id)
-                           where cc.check_id = any(%s) and s.kind = 'division'""",
-                        (check_ids,),
-                    ).fetchall()
-                }
-                if check_ids
-                else set()
-            )
-            task_ids = sorted(
-                {
-                    str(r["record"].get("task_id"))
-                    for r in rows
-                    if r["stream"] in ("approval", "read_log")
-                    and isinstance(r["record"], dict)
-                    and r["record"].get("task_id")
-                }
-            )
-            division_task_ids = (
-                {
-                    r["task_id"]
-                    for r in conn.execute(
-                        """select t.task_id from task t join space s using (space_id)
-                           where t.task_id = any(%s) and s.kind = 'division'""",
-                        (task_ids,),
-                    ).fetchall()
-                }
-                if task_ids
-                else set()
-            )
-
-            needle_cf = needle.casefold()
-            items: list[dict[str, Any]] = []
-            for r in rows:
-                sanitized = _sanitize_audit_record(
-                    r["stream"],
-                    r["record"],
-                    division_spaces=division_spaces,
-                    division_check_ids=division_check_ids,
-                    division_task_ids=division_task_ids,
-                    released_msg_ids=released_msgs,
-                )
-                if needle_cf:
-                    haystack = (
-                        f"{r['record_id']}\n{r['stream']}\n{json.dumps(sanitized, default=str)}"
-                    ).casefold()
-                    if needle_cf not in haystack:
-                        continue
-                items.append(
-                    {
-                        "seq": r["seq"],
-                        "stream": r["stream"],
-                        "record_id": r["record_id"],
-                        "op": r["op"],
-                        "exported": r["exported"],
-                        "recorded_at": r["recorded_at"],
-                        "record": sanitized,
-                    }
-                )
+            streams, items = _load_visible_events(cap, off, needle, conn, clauses, params)
         return {"events": items, "streams": streams, "limit": cap, "offset": off}
 
     @router.get("/v1/audit/token-mints")

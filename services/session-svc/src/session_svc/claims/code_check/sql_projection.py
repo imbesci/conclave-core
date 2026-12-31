@@ -46,6 +46,26 @@ _SQL_STR_TO_INT_FUNCS = frozenset(
 _SQL_ZERO_ARG_CONST_FUNCS = frozenset({"pi", "e", "random", "rand"})
 
 
+def _mark_divided_items(proj: Sequence[tuple[str, str]], n, item_has_div: list[bool]) -> None:
+    cur_start = 0
+    cur_div = False
+    d_pre = 0
+    for idx_d, (tk_d, tv_d) in enumerate(proj):
+        if tk_d == "PUNCT" and tv_d == "(":
+            d_pre += 1
+        elif tk_d == "PUNCT" and tv_d == ")":
+            d_pre -= 1
+        elif tk_d == "PUNCT" and tv_d == "/":
+            cur_div = True
+        elif d_pre == 0 and tk_d == "PUNCT" and tv_d == ",":
+            for k_d in range(cur_start, idx_d):
+                item_has_div[k_d] = cur_div
+            cur_start = idx_d + 1
+            cur_div = False
+    for k_d in range(cur_start, n):
+        item_has_div[k_d] = cur_div
+
+
 def _validate_sql_projection_tokens(
     proj: Sequence[tuple[str, str]],
     *,
@@ -65,23 +85,7 @@ def _validate_sql_projection_tokens(
     case_states: list[str] = []
     n = len(proj)
     item_has_div: list[bool] = [False] * n
-    cur_start = 0
-    cur_div = False
-    d_pre = 0
-    for idx_d, (tk_d, tv_d) in enumerate(proj):
-        if tk_d == "PUNCT" and tv_d == "(":
-            d_pre += 1
-        elif tk_d == "PUNCT" and tv_d == ")":
-            d_pre -= 1
-        elif tk_d == "PUNCT" and tv_d == "/":
-            cur_div = True
-        elif d_pre == 0 and tk_d == "PUNCT" and tv_d == ",":
-            for k_d in range(cur_start, idx_d):
-                item_has_div[k_d] = cur_div
-            cur_start = idx_d + 1
-            cur_div = False
-    for k_d in range(cur_start, n):
-        item_has_div[k_d] = cur_div
+    _mark_divided_items(proj, n, item_has_div)
 
     for i, (tk, tv) in enumerate(proj):
         tv_low = tv.lower() if tk == "IDENT" else ""

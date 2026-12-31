@@ -24,6 +24,89 @@ from session_svc.governance.content_guard.checking import classify_and_check_roo
 from session_svc.spaces.membership.lookups import _principal
 
 
+def _apply_live_elements(
+    body: LiveDiagramOpIn, conn, space, series_id, true_latest, dname, live_state, raw_els, san
+) -> dict[str, Any]:
+    merged, changed, sync_back = merging.reconcile_elements_with_sync(
+        live_state["elements"],
+        san,
+        clamp_version_jumps=True,
+        in_place=True,
+    )
+    if not changed:
+        return {
+            "ok": True,
+            "series_id": series_id,
+            "seq": int(live_state["seq"]),
+            "accepted": 0,
+            **({"sync_elements": sync_back} if sync_back else {}),
+        }
+
+    _scan_diagram_dlp(conn, elements=merged, context="diagram edit")
+
+    live_corpus = describing.dlp_scan_corpus(raw_input=raw_els, elements=merged)
+    next_labels = classify_and_check_room_content(
+        conn,
+        space=space,
+        actor=body.principal_id,
+        texts=live_corpus,
+        existing_label_ids=(
+            set(live_state["vis_labels"] or [])
+            | set(true_latest["label_ids"] or [])
+            | set(_division_upload_labels(conn, space))
+        ),
+        epoch=int(live_state["vis_epoch"]),
+        enforce_actor=True,
+        enforce_epoch=True,
+        enforce_epoch_on_existing=False,
+        include_space_admission=False,
+    )
+
+    merged_json = json.dumps(merged, ensure_ascii=False, separators=(",", ":"))
+    if len(merged_json.encode("utf-8")) > MAX_DIAGRAM_BYTES:
+        raise HTTPException(400, f"diagram exceeds {MAX_DIAGRAM_BYTES // 1000} KB size limit")
+
+    upd = conn.execute(
+        """
+                update diagram_live_state
+                set elements = %s::jsonb,
+                    dirty = true,
+                    dirty_by = %s,
+                    vis_labels = %s,
+                    seq = seq + 1,
+                    updated_at = now()
+                where series_id = %s
+                returning seq
+                """,
+        (merged_json, dname[:120], next_labels, series_id),
+    ).fetchone()
+    new_seq = int(upd["seq"]) if upd else int(live_state["seq"]) + 1
+
+    diagram_hub.publish_op(
+        space_id=space["space_id"],
+        series_id=series_id,
+        op="elements",
+        payload={
+            "seq": new_seq,
+            "client_id": body.client_id,
+            "principal_id": body.principal_id,
+            "display_name": dname,
+            "elements": changed,
+            "dirty": True,
+        },
+        vis_epoch=int(live_state["vis_epoch"]),
+        vis_labels=next_labels,
+        conn=conn,
+    )
+    return {
+        "ok": True,
+        "series_id": series_id,
+        "seq": new_seq,
+        "accepted": len(changed),
+        **({"sync_elements": sync_back} if sync_back else {}),
+    }
+
+
 def add_live_ops_routes(router: APIRouter, db: Database) -> None:
     @router.post("/v1/diagrams/{diagram_id}/live-op")
     def diagram_live_op(diagram_id: str, body: LiveDiagramOpIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
@@ -114,81 +197,6 @@ def add_live_ops_routes(router: APIRouter, db: Database) -> None:
                 for idx, e in enumerate(raw_els)
                 if (s := sanitizing.sanitize_raw_element(e, idx=idx)) is not None
             ]
-            merged, changed, sync_back = merging.reconcile_elements_with_sync(
-                live_state["elements"],
-                san,
-                clamp_version_jumps=True,
-                in_place=True,
+            return _apply_live_elements(
+                body, conn, space, series_id, true_latest, dname, live_state, raw_els, san
             )
-            if not changed:
-                return {
-                    "ok": True,
-                    "series_id": series_id,
-                    "seq": int(live_state["seq"]),
-                    "accepted": 0,
-                    **({"sync_elements": sync_back} if sync_back else {}),
-                }
-
-            _scan_diagram_dlp(conn, elements=merged, context="diagram edit")
-
-            live_corpus = describing.dlp_scan_corpus(raw_input=raw_els, elements=merged)
-            next_labels = classify_and_check_room_content(
-                conn,
-                space=space,
-                actor=body.principal_id,
-                texts=live_corpus,
-                existing_label_ids=(
-                    set(live_state["vis_labels"] or [])
-                    | set(true_latest["label_ids"] or [])
-                    | set(_division_upload_labels(conn, space))
-                ),
-                epoch=int(live_state["vis_epoch"]),
-                enforce_actor=True,
-                enforce_epoch=True,
-                enforce_epoch_on_existing=False,
-                include_space_admission=False,
-            )
-
-            merged_json = json.dumps(merged, ensure_ascii=False, separators=(",", ":"))
-            if len(merged_json.encode("utf-8")) > MAX_DIAGRAM_BYTES:
-                raise HTTPException(400, f"diagram exceeds {MAX_DIAGRAM_BYTES // 1000} KB size limit")
-
-            upd = conn.execute(
-                """
-                update diagram_live_state
-                set elements = %s::jsonb,
-                    dirty = true,
-                    dirty_by = %s,
-                    vis_labels = %s,
-                    seq = seq + 1,
-                    updated_at = now()
-                where series_id = %s
-                returning seq
-                """,
-                (merged_json, dname[:120], next_labels, series_id),
-            ).fetchone()
-            new_seq = int(upd["seq"]) if upd else int(live_state["seq"]) + 1
-
-            diagram_hub.publish_op(
-                space_id=space["space_id"],
-                series_id=series_id,
-                op="elements",
-                payload={
-                    "seq": new_seq,
-                    "client_id": body.client_id,
-                    "principal_id": body.principal_id,
-                    "display_name": dname,
-                    "elements": changed,
-                    "dirty": True,
-                },
-                vis_epoch=int(live_state["vis_epoch"]),
-                vis_labels=next_labels,
-                conn=conn,
-            )
-            return {
-                "ok": True,
-                "series_id": series_id,
-                "seq": new_seq,
-                "accepted": len(changed),
-                **({"sync_elements": sync_back} if sync_back else {}),
-            }

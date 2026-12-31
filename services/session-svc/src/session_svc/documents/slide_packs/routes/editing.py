@@ -35,6 +35,114 @@ from session_svc.documents.slide_packs.validation import (
 from session_svc.features.evaluation import is_feature_enabled
 
 
+def _collect_changes(
+    pack_id: str, body: SlidePackPatchIn, conn, rd, updates: dict[str, Any], bump_version
+) -> None:
+    if body.slug is not None:
+        updates["slug"] = _validate_slug(body.slug)
+    if body.name is not None:
+        nm = _clean_line(body.name, 120)
+        if not nm:
+            raise HTTPException(400, "name cannot be empty")
+        updates["name"] = nm
+    if body.description is not None:
+        updates["description"] = _clean_line(body.description, 500)
+    if body.when_to_use is not None:
+        updates["when_to_use"] = _clean_line(body.when_to_use, 500)
+    if body.tags is not None:
+        updates["tags"] = list(
+            dict.fromkeys(_clean_line(t, 32).lower() for t in body.tags if _clean_line(t, 32))
+        )[:16]
+    if body.logo_position is not None:
+        updates["logo_position"] = body.logo_position
+    if body.clear_logo_width:
+        updates["logo_width_in"] = None
+    elif body.logo_width_in is not None:
+        updates["logo_width_in"] = body.logo_width_in
+    if body.brand_name is not None:
+        updates["brand_name"] = _clean_line(body.brand_name, 80)
+    if body.footer_text is not None:
+        updates["footer_text"] = _clean_line(body.footer_text, 140)
+
+    if body.template_uri is not None:
+        tpl_uri = _validate_storage_uri(body.template_uri, "template_uri", required=True)
+        tpl_sha = _validate_sha256(body.template_sha256, "template_sha256", required=True)
+        tpl_fname = _clean_line(body.template_filename, 200)
+        if not tpl_fname.lower().endswith((".pptx", ".potx")):
+            raise HTTPException(400, "template_filename must end with .pptx or .potx")
+        if not body.template_size_bytes:
+            raise HTTPException(400, "template_size_bytes is required when replacing template")
+        updates["template_uri"] = tpl_uri
+        updates["template_filename"] = tpl_fname
+        updates["template_sha256"] = tpl_sha
+        updates["template_size_bytes"] = int(body.template_size_bytes)
+        bump_version = True
+    if body.catalog is not None:
+        updates["catalog"] = json.dumps(_validate_catalog(body.catalog))
+
+    if body.clear_logo_light:
+        updates["logo_light_uri"] = None
+        updates["logo_light_filename"] = None
+        updates["logo_light_sha256"] = None
+        bump_version = True
+    elif body.logo_light_uri is not None:
+        lu = _validate_storage_uri(body.logo_light_uri, "logo_light_uri", required=True)
+        ls = _validate_sha256(body.logo_light_sha256, "logo_light_sha256", required=True)
+        updates["logo_light_uri"] = lu
+        updates["logo_light_filename"] = _clean_line(body.logo_light_filename, 200) or "logo.png"
+        updates["logo_light_sha256"] = ls
+        bump_version = True
+
+    if body.clear_logo_dark:
+        updates["logo_dark_uri"] = None
+        updates["logo_dark_filename"] = None
+        updates["logo_dark_sha256"] = None
+        bump_version = True
+    elif body.logo_dark_uri is not None:
+        du = _validate_storage_uri(body.logo_dark_uri, "logo_dark_uri", required=True)
+        ds = _validate_sha256(body.logo_dark_sha256, "logo_dark_sha256", required=True)
+        updates["logo_dark_uri"] = du
+        updates["logo_dark_filename"] = _clean_line(body.logo_dark_filename, 200) or "logo-dark.png"
+        updates["logo_dark_sha256"] = ds
+        bump_version = True
+
+    if body.fonts is not None:
+        updates["fonts"] = json.dumps(_validate_fonts(body.fonts))
+        bump_version = True
+
+    new_enabled = bool(rd["enabled"]) if body.enabled is None else bool(body.enabled)
+    new_default = bool(rd["is_default"]) if body.is_default is None else bool(body.is_default)
+    if not new_enabled:
+        new_default = False
+    updates["enabled"] = new_enabled
+    updates["is_default"] = new_default
+    if bump_version:
+        updates["version"] = int(rd.get("version") or 1) + 1
+
+    if (
+        rd["scope"] == "space"
+        and rd.get("space_id")
+        and (body.template_uri is not None or (body.is_default is True and new_enabled))
+    ):
+        sp_row = conn.execute(
+            "select kind, current_epoch from space where space_id = %s",
+            (rd["space_id"],),
+        ).fetchone()
+        if sp_row and sp_row["kind"] == "private":
+            updates["created_epoch"] = int(sp_row["current_epoch"] or 0)
+
+    conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))
+    if new_default:
+        _clear_scope_defaults(
+            conn,
+            rd["scope"],
+            division_id=rd.get("division_id"),
+            group_id=rd.get("group_id"),
+            space_id=rd.get("space_id"),
+            exclude_pack_id=pack_id,
+        )
+
+
 def add_editing_routes(router: APIRouter, db: Database) -> None:
     @router.post("/v1/slide-packs", status_code=201)
     def create_slide_pack(body: SlidePackCreateIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
@@ -205,109 +313,7 @@ def add_editing_routes(router: APIRouter, db: Database) -> None:
             updates: dict[str, Any] = {"updated_by": body.actor}
             bump_version = False
 
-            if body.slug is not None:
-                updates["slug"] = _validate_slug(body.slug)
-            if body.name is not None:
-                nm = _clean_line(body.name, 120)
-                if not nm:
-                    raise HTTPException(400, "name cannot be empty")
-                updates["name"] = nm
-            if body.description is not None:
-                updates["description"] = _clean_line(body.description, 500)
-            if body.when_to_use is not None:
-                updates["when_to_use"] = _clean_line(body.when_to_use, 500)
-            if body.tags is not None:
-                updates["tags"] = list(
-                    dict.fromkeys(_clean_line(t, 32).lower() for t in body.tags if _clean_line(t, 32))
-                )[:16]
-            if body.logo_position is not None:
-                updates["logo_position"] = body.logo_position
-            if body.clear_logo_width:
-                updates["logo_width_in"] = None
-            elif body.logo_width_in is not None:
-                updates["logo_width_in"] = body.logo_width_in
-            if body.brand_name is not None:
-                updates["brand_name"] = _clean_line(body.brand_name, 80)
-            if body.footer_text is not None:
-                updates["footer_text"] = _clean_line(body.footer_text, 140)
-
-            if body.template_uri is not None:
-                tpl_uri = _validate_storage_uri(body.template_uri, "template_uri", required=True)
-                tpl_sha = _validate_sha256(body.template_sha256, "template_sha256", required=True)
-                tpl_fname = _clean_line(body.template_filename, 200)
-                if not tpl_fname.lower().endswith((".pptx", ".potx")):
-                    raise HTTPException(400, "template_filename must end with .pptx or .potx")
-                if not body.template_size_bytes:
-                    raise HTTPException(400, "template_size_bytes is required when replacing template")
-                updates["template_uri"] = tpl_uri
-                updates["template_filename"] = tpl_fname
-                updates["template_sha256"] = tpl_sha
-                updates["template_size_bytes"] = int(body.template_size_bytes)
-                bump_version = True
-            if body.catalog is not None:
-                updates["catalog"] = json.dumps(_validate_catalog(body.catalog))
-
-            if body.clear_logo_light:
-                updates["logo_light_uri"] = None
-                updates["logo_light_filename"] = None
-                updates["logo_light_sha256"] = None
-                bump_version = True
-            elif body.logo_light_uri is not None:
-                lu = _validate_storage_uri(body.logo_light_uri, "logo_light_uri", required=True)
-                ls = _validate_sha256(body.logo_light_sha256, "logo_light_sha256", required=True)
-                updates["logo_light_uri"] = lu
-                updates["logo_light_filename"] = _clean_line(body.logo_light_filename, 200) or "logo.png"
-                updates["logo_light_sha256"] = ls
-                bump_version = True
-
-            if body.clear_logo_dark:
-                updates["logo_dark_uri"] = None
-                updates["logo_dark_filename"] = None
-                updates["logo_dark_sha256"] = None
-                bump_version = True
-            elif body.logo_dark_uri is not None:
-                du = _validate_storage_uri(body.logo_dark_uri, "logo_dark_uri", required=True)
-                ds = _validate_sha256(body.logo_dark_sha256, "logo_dark_sha256", required=True)
-                updates["logo_dark_uri"] = du
-                updates["logo_dark_filename"] = _clean_line(body.logo_dark_filename, 200) or "logo-dark.png"
-                updates["logo_dark_sha256"] = ds
-                bump_version = True
-
-            if body.fonts is not None:
-                updates["fonts"] = json.dumps(_validate_fonts(body.fonts))
-                bump_version = True
-
-            new_enabled = bool(rd["enabled"]) if body.enabled is None else bool(body.enabled)
-            new_default = bool(rd["is_default"]) if body.is_default is None else bool(body.is_default)
-            if not new_enabled:
-                new_default = False
-            updates["enabled"] = new_enabled
-            updates["is_default"] = new_default
-            if bump_version:
-                updates["version"] = int(rd.get("version") or 1) + 1
-
-            if (
-                rd["scope"] == "space"
-                and rd.get("space_id")
-                and (body.template_uri is not None or (body.is_default is True and new_enabled))
-            ):
-                sp_row = conn.execute(
-                    "select kind, current_epoch from space where space_id = %s",
-                    (rd["space_id"],),
-                ).fetchone()
-                if sp_row and sp_row["kind"] == "private":
-                    updates["created_epoch"] = int(sp_row["current_epoch"] or 0)
-
-            conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))
-            if new_default:
-                _clear_scope_defaults(
-                    conn,
-                    rd["scope"],
-                    division_id=rd.get("division_id"),
-                    group_id=rd.get("group_id"),
-                    space_id=rd.get("space_id"),
-                    exclude_pack_id=pack_id,
-                )
+            _collect_changes(pack_id, body, conn, rd, updates, bump_version)
 
             set_parts = []
             vals: list[Any] = []

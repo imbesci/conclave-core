@@ -23,6 +23,194 @@ from session_svc.memory.route_helpers import (
 from session_svc.memory.sharing_barriers import member_divisions, share_barriers_compatible
 
 
+def _collect_by_scope(
+    viewer: str,
+    space_id: str | None,
+    cap,
+    conn,
+    mine,
+    v_divs,
+    memberships,
+    allowed_statuses,
+    non_standard_status,
+    items: list[dict[str, Any]],
+    seen_ids: set[str],
+    want_scope,
+    _fetch,
+) -> None:
+    if want_scope in (None, "personal"):
+        _fetch(
+            """
+                    select m.*, coalesce(p.display_name, m.created_by) as created_by_name,
+                           coalesce(u.hit_count, 0) as hit_count, u.last_used_at
+                    from memory m
+                    left join principal p on p.principal_id = m.created_by
+                    left join memory_usage u on u.memory_id = m.memory_id
+                    where m.scope = 'personal' and m.owner_id = %s and m.status = any(%s)
+                    order by m.updated_at desc limit %s
+                    """,
+            (viewer, allowed_statuses, cap),
+        )
+
+    if want_scope in (None, "session"):
+        if space_id:
+            _fetch(
+                """
+                        select m.*, coalesce(p.display_name, m.created_by) as created_by_name,
+                               coalesce(u.hit_count, 0) as hit_count, u.last_used_at
+                        from memory m
+                        left join principal p on p.principal_id = m.created_by
+                        left join memory_usage u on u.memory_id = m.memory_id
+                        where m.scope = 'session' and m.owner_id = %s and m.space_id = %s and m.status = any(%s)
+                        order by m.updated_at desc limit %s
+                        """,
+                (viewer, space_id, allowed_statuses, cap),
+            )
+        else:
+            _fetch(
+                """
+                        select m.*, coalesce(p.display_name, m.created_by) as created_by_name,
+                               coalesce(u.hit_count, 0) as hit_count, u.last_used_at
+                        from memory m
+                        left join principal p on p.principal_id = m.created_by
+                        left join memory_usage u on u.memory_id = m.memory_id
+                        where m.scope = 'session' and m.owner_id = %s and m.status = any(%s)
+                        order by m.updated_at desc limit %s
+                        """,
+                (viewer, allowed_statuses, cap),
+            )
+
+    if want_scope in (None, "space") and memberships:
+        target_spaces = [space_id] if (space_id and space_id in memberships) else list(memberships.keys())
+        if target_spaces:
+            rows = conn.execute(
+                """
+                        select m.*, coalesce(p.display_name, m.created_by) as created_by_name,
+                               s.name as space_name,
+                               coalesce(u.hit_count, 0) as hit_count, u.last_used_at
+                        from memory m
+                        join space s on s.space_id = m.space_id
+                        join space_member sm on sm.space_id = m.space_id and sm.principal_id = %s
+                        left join principal p on p.principal_id = m.created_by
+                        left join memory_usage u on u.memory_id = m.memory_id
+                        where m.scope = 'space'
+                          and m.space_id = any(%s)
+                          and m.status = any(%s)
+                          and (s.kind <> 'private' or coalesce(m.epoch, 0) >= sm.joined_epoch)
+                        order by m.updated_at desc limit %s
+                        """,
+                (viewer, target_spaces, allowed_statuses, cap),
+            ).fetchall()
+            for r in rows:
+                rd = dict(r)
+                if rd["memory_id"] in seen_ids or not label_set_readable(rd.get("label_ids") or [], mine):
+                    continue
+                if (
+                    non_standard_status
+                    and rd["status"] not in ("active", "candidate")
+                    and not _can_edit_memory(conn, rd, viewer)
+                ):
+                    continue
+                rd["effective_scope"] = "space"
+                items.append(rd)
+                seen_ids.add(rd["memory_id"])
+
+    if want_scope in (None, "division") and v_divs:
+        _fetch(
+            """
+                    select m.*, d.display_name as division_name,
+                           coalesce(p.display_name, m.created_by) as created_by_name,
+                           coalesce(u.hit_count, 0) as hit_count, u.last_used_at
+                    from memory m
+                    left join division d on d.division_id = m.division_id
+                    left join principal p on p.principal_id = m.created_by
+                    left join memory_usage u on u.memory_id = m.memory_id
+                    where m.scope = 'division' and m.division_id = any(%s) and m.status = any(%s)
+                    order by m.updated_at desc limit %s
+                    """,
+            (sorted(v_divs), allowed_statuses, cap),
+        )
+
+
+def _collect_shared_with_viewer(
+    viewer: str, cap, conn, mine, items: list[dict[str, Any]], seen_ids: set[str]
+) -> None:
+    sh_rows = conn.execute(
+        """
+                    select m.*, sh.share_id, sh.status as share_status, sh.owner_id as share_owner_id,
+                           sh.accepted_version, sh.accepted_sha256, sh.accepted_title, sh.accepted_body,
+                           sh.accepted_authority, sh.note as share_note,
+                           coalesce(p.display_name, sh.owner_id) as share_owner_name,
+                           coalesce(p2.display_name, m.created_by) as created_by_name,
+                           coalesce(u.hit_count, 0) as hit_count, u.last_used_at
+                    from memory_share sh
+                    join memory m on m.memory_id = sh.memory_id
+                    join principal p on p.principal_id = sh.owner_id
+                    left join principal p2 on p2.principal_id = m.created_by
+                    left join memory_usage u on u.memory_id = m.memory_id
+                    where sh.recipient_id = %s
+                      and p.active
+                      and not p.is_service
+                      and sh.status in ('offered', 'accepted', 'muted')
+                      and m.status = 'active'
+                    order by sh.updated_at desc limit %s
+                    """,
+        (viewer, cap),
+    ).fetchall()
+    for r in sh_rows:
+        rd = dict(r)
+        if not label_set_readable(rd.get("label_ids") or [], mine):
+            continue
+        if not share_barriers_compatible(conn, rd["share_owner_id"], viewer):
+            continue
+        rd["effective_scope"] = "shared"
+        rd["needs_reacceptance"] = bool(
+            rd["share_status"] == "accepted"
+            and rd.get("accepted_version") is not None
+            and int(rd["version"]) > int(rd["accepted_version"])
+        )
+        if rd["memory_id"] not in seen_ids:
+            items.append(rd)
+            seen_ids.add(rd["memory_id"])
+
+
+def _governed_memories_answer(viewer: str, conn, items: list[dict[str, Any]]) -> dict[str, Any]:
+    mids = [m["memory_id"] for m in items]
+    ev_map: dict[str, int] = {}
+    sess_map: dict[str, int] = {}
+    pending_map: dict[str, str] = {}
+    if mids:
+        for r in conn.execute(
+            """select memory_id, count(*)::int as cnt, count(distinct space_id)::int as sess
+                       from memory_evidence where memory_id = any(%s) group by memory_id""",
+            (mids,),
+        ).fetchall():
+            ev_map[r["memory_id"]] = int(r["cnt"])
+            sess_map[r["memory_id"]] = int(r["sess"])
+        for r in conn.execute(
+            """select source_memory_id, request_id from memory_change_request
+                       where source_memory_id = any(%s) and status = 'pending'""",
+            (mids,),
+        ).fetchall():
+            pending_map[r["source_memory_id"]] = r["request_id"]
+
+    enriched = [
+        _enrich_memory_row(
+            conn,
+            m,
+            viewer,
+            distinct_sessions_map=sess_map,
+            evidence_count_map=ev_map,
+            pending_req_map=pending_map,
+        )
+        for m in items
+    ]
+    return {
+        "memories": enriched,
+        "autonomous_memory_enabled": is_feature_enabled(conn, "memory", viewer),
+    }
+
+
 def add_browsing_routes(router: APIRouter, db: Database) -> None:
     @router.get("/v1/memories")
     def list_governed_memories(
@@ -94,141 +282,24 @@ def add_browsing_routes(router: APIRouter, db: Database) -> None:
 
             want_scope = scope.strip().lower() if scope else None
 
-            if want_scope in (None, "personal"):
-                _fetch(
-                    """
-                    select m.*, coalesce(p.display_name, m.created_by) as created_by_name,
-                           coalesce(u.hit_count, 0) as hit_count, u.last_used_at
-                    from memory m
-                    left join principal p on p.principal_id = m.created_by
-                    left join memory_usage u on u.memory_id = m.memory_id
-                    where m.scope = 'personal' and m.owner_id = %s and m.status = any(%s)
-                    order by m.updated_at desc limit %s
-                    """,
-                    (viewer, allowed_statuses, cap),
-                )
-
-            if want_scope in (None, "session"):
-                if space_id:
-                    _fetch(
-                        """
-                        select m.*, coalesce(p.display_name, m.created_by) as created_by_name,
-                               coalesce(u.hit_count, 0) as hit_count, u.last_used_at
-                        from memory m
-                        left join principal p on p.principal_id = m.created_by
-                        left join memory_usage u on u.memory_id = m.memory_id
-                        where m.scope = 'session' and m.owner_id = %s and m.space_id = %s and m.status = any(%s)
-                        order by m.updated_at desc limit %s
-                        """,
-                        (viewer, space_id, allowed_statuses, cap),
-                    )
-                else:
-                    _fetch(
-                        """
-                        select m.*, coalesce(p.display_name, m.created_by) as created_by_name,
-                               coalesce(u.hit_count, 0) as hit_count, u.last_used_at
-                        from memory m
-                        left join principal p on p.principal_id = m.created_by
-                        left join memory_usage u on u.memory_id = m.memory_id
-                        where m.scope = 'session' and m.owner_id = %s and m.status = any(%s)
-                        order by m.updated_at desc limit %s
-                        """,
-                        (viewer, allowed_statuses, cap),
-                    )
-
-            if want_scope in (None, "space") and memberships:
-                target_spaces = (
-                    [space_id] if (space_id and space_id in memberships) else list(memberships.keys())
-                )
-                if target_spaces:
-                    rows = conn.execute(
-                        """
-                        select m.*, coalesce(p.display_name, m.created_by) as created_by_name,
-                               s.name as space_name,
-                               coalesce(u.hit_count, 0) as hit_count, u.last_used_at
-                        from memory m
-                        join space s on s.space_id = m.space_id
-                        join space_member sm on sm.space_id = m.space_id and sm.principal_id = %s
-                        left join principal p on p.principal_id = m.created_by
-                        left join memory_usage u on u.memory_id = m.memory_id
-                        where m.scope = 'space'
-                          and m.space_id = any(%s)
-                          and m.status = any(%s)
-                          and (s.kind <> 'private' or coalesce(m.epoch, 0) >= sm.joined_epoch)
-                        order by m.updated_at desc limit %s
-                        """,
-                        (viewer, target_spaces, allowed_statuses, cap),
-                    ).fetchall()
-                    for r in rows:
-                        rd = dict(r)
-                        if rd["memory_id"] in seen_ids or not label_set_readable(
-                            rd.get("label_ids") or [], mine
-                        ):
-                            continue
-                        if (
-                            non_standard_status
-                            and rd["status"] not in ("active", "candidate")
-                            and not _can_edit_memory(conn, rd, viewer)
-                        ):
-                            continue
-                        rd["effective_scope"] = "space"
-                        items.append(rd)
-                        seen_ids.add(rd["memory_id"])
-
-            if want_scope in (None, "division") and v_divs:
-                _fetch(
-                    """
-                    select m.*, d.display_name as division_name,
-                           coalesce(p.display_name, m.created_by) as created_by_name,
-                           coalesce(u.hit_count, 0) as hit_count, u.last_used_at
-                    from memory m
-                    left join division d on d.division_id = m.division_id
-                    left join principal p on p.principal_id = m.created_by
-                    left join memory_usage u on u.memory_id = m.memory_id
-                    where m.scope = 'division' and m.division_id = any(%s) and m.status = any(%s)
-                    order by m.updated_at desc limit %s
-                    """,
-                    (sorted(v_divs), allowed_statuses, cap),
-                )
+            _collect_by_scope(
+                viewer,
+                space_id,
+                cap,
+                conn,
+                mine,
+                v_divs,
+                memberships,
+                allowed_statuses,
+                non_standard_status,
+                items,
+                seen_ids,
+                want_scope,
+                _fetch,
+            )
 
             if want_scope in (None, "shared"):
-                sh_rows = conn.execute(
-                    """
-                    select m.*, sh.share_id, sh.status as share_status, sh.owner_id as share_owner_id,
-                           sh.accepted_version, sh.accepted_sha256, sh.accepted_title, sh.accepted_body,
-                           sh.accepted_authority, sh.note as share_note,
-                           coalesce(p.display_name, sh.owner_id) as share_owner_name,
-                           coalesce(p2.display_name, m.created_by) as created_by_name,
-                           coalesce(u.hit_count, 0) as hit_count, u.last_used_at
-                    from memory_share sh
-                    join memory m on m.memory_id = sh.memory_id
-                    join principal p on p.principal_id = sh.owner_id
-                    left join principal p2 on p2.principal_id = m.created_by
-                    left join memory_usage u on u.memory_id = m.memory_id
-                    where sh.recipient_id = %s
-                      and p.active
-                      and not p.is_service
-                      and sh.status in ('offered', 'accepted', 'muted')
-                      and m.status = 'active'
-                    order by sh.updated_at desc limit %s
-                    """,
-                    (viewer, cap),
-                ).fetchall()
-                for r in sh_rows:
-                    rd = dict(r)
-                    if not label_set_readable(rd.get("label_ids") or [], mine):
-                        continue
-                    if not share_barriers_compatible(conn, rd["share_owner_id"], viewer):
-                        continue
-                    rd["effective_scope"] = "shared"
-                    rd["needs_reacceptance"] = bool(
-                        rd["share_status"] == "accepted"
-                        and rd.get("accepted_version") is not None
-                        and int(rd["version"]) > int(rd["accepted_version"])
-                    )
-                    if rd["memory_id"] not in seen_ids:
-                        items.append(rd)
-                        seen_ids.add(rd["memory_id"])
+                _collect_shared_with_viewer(viewer, cap, conn, mine, items, seen_ids)
 
             if q and q.strip():
                 ranked = rank_memories_hybrid(
@@ -246,37 +317,4 @@ def add_browsing_routes(router: APIRouter, db: Database) -> None:
                 items.sort(key=lambda m: m.get("updated_at") or m.get("created_at"), reverse=True)
                 items = items[:cap]
 
-            mids = [m["memory_id"] for m in items]
-            ev_map: dict[str, int] = {}
-            sess_map: dict[str, int] = {}
-            pending_map: dict[str, str] = {}
-            if mids:
-                for r in conn.execute(
-                    """select memory_id, count(*)::int as cnt, count(distinct space_id)::int as sess
-                       from memory_evidence where memory_id = any(%s) group by memory_id""",
-                    (mids,),
-                ).fetchall():
-                    ev_map[r["memory_id"]] = int(r["cnt"])
-                    sess_map[r["memory_id"]] = int(r["sess"])
-                for r in conn.execute(
-                    """select source_memory_id, request_id from memory_change_request
-                       where source_memory_id = any(%s) and status = 'pending'""",
-                    (mids,),
-                ).fetchall():
-                    pending_map[r["source_memory_id"]] = r["request_id"]
-
-            enriched = [
-                _enrich_memory_row(
-                    conn,
-                    m,
-                    viewer,
-                    distinct_sessions_map=sess_map,
-                    evidence_count_map=ev_map,
-                    pending_req_map=pending_map,
-                )
-                for m in items
-            ]
-            return {
-                "memories": enriched,
-                "autonomous_memory_enabled": is_feature_enabled(conn, "memory", viewer),
-            }
+            return _governed_memories_answer(viewer, conn, items)

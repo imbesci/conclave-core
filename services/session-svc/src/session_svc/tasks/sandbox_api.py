@@ -163,6 +163,90 @@ def task_scope(conn, task: dict, label_ids: list[int]) -> dict[str, Any]:
     }
 
 
+def _scopes_answer(
+    conn,
+    refs,
+    sub_info: dict[str, dict[str, Any]],
+    run_status: dict[str, str],
+    conv_epochs: dict[tuple[str, int], dict[str, Any]],
+    conv_threads: set[tuple[str, str]],
+    stale_conv_running: set[tuple[str, int, str | None]],
+) -> dict:
+    reset_pairs: set[tuple[str, str]] = set()
+    for r in refs:
+        if r.kind == "conversation":
+            reset_pairs.add((r.space_id, r.thread_root_id or ""))
+        elif r.kind == "sub" and r.owner_task_id:
+            info = sub_info.get(r.owner_task_id)
+            if (
+                info is not None
+                and info["space_id"] == r.space_id
+                and info["root_purpose"] == "chat"
+                and not info["is_service"]
+            ):
+                reset_pairs.add((r.space_id, r.thread_root_id or ""))
+    reset_markers: dict[tuple[str, str], int] = {}
+    if reset_pairs:
+        r_spaces = sorted({s for s, _ in reset_pairs})
+        r_refs = sorted({ref for _, ref in reset_pairs})
+        for row in conn.execute(
+            """select space_id, ref_id, max(event_id) as m
+                       from domain_event
+                       where kind = %s and space_id = any(%s) and ref_id = any(%s)
+                       group by space_id, ref_id""",
+            (RESET_KIND, r_spaces, r_refs),
+        ).fetchall():
+            reset_markers[(row["space_id"], row["ref_id"])] = int(row["m"])
+
+    out: list[dict[str, Any]] = []
+    for r in refs:
+        kind = r.kind
+        if kind == "sub":
+            info = sub_info.get(r.owner_task_id or "")
+            alive = bool(
+                info is not None
+                and info["parent_task_id"] is not None
+                and info["space_id"] == r.space_id
+                and int(info["epoch"]) == r.epoch
+                and info["child_status"] != "cancelled"
+                and info["root_status"] == "running"
+                and info["end_reason"] != "revocation"
+            )
+            running = bool(info is not None and info["child_status"] == "running")
+            if (
+                info is not None
+                and info["space_id"] == r.space_id
+                and info["root_purpose"] == "chat"
+                and not info["is_service"]
+            ):
+                marker = reset_markers.get((r.space_id, r.thread_root_id or ""), 0)
+            else:
+                marker = 0
+        elif kind == "run":
+            owner = r.owner_task_id or r.root_task_id or ""
+            alive = run_status.get(owner) == "running"
+            running = True
+            marker = 0
+        else:
+            ep = conv_epochs.get((r.space_id, r.epoch))
+            if (
+                not ep
+                or ep["end_reason"] == "revocation"
+                or (r.thread_root_id and (r.space_id, r.thread_root_id) not in conv_threads)
+            ):
+                alive = False
+            elif ep["current"]:
+                alive = True
+            elif ep["kind"] == "personal":
+                alive = (r.space_id, r.epoch, "__any__") in stale_conv_running
+            else:
+                alive = (r.space_id, r.epoch, r.thread_root_id) in stale_conv_running
+            running = True
+            marker = reset_markers.get((r.space_id, r.thread_root_id or ""), 0)
+        out.append({"alive": alive, "running": running, "reset_marker": marker})
+    return {"scopes": out}
+
+
 def build_sandbox_router(db: Database) -> APIRouter:
     router = APIRouter()
 
@@ -253,79 +337,9 @@ def build_sandbox_router(db: Database) -> APIRouter:
                         stale_conv_running.add((row["space_id"], int(row["epoch"]), row["thread_root_id"]))
                         stale_conv_running.add((row["space_id"], int(row["epoch"]), "__any__"))
 
-            reset_pairs: set[tuple[str, str]] = set()
-            for r in refs:
-                if r.kind == "conversation":
-                    reset_pairs.add((r.space_id, r.thread_root_id or ""))
-                elif r.kind == "sub" and r.owner_task_id:
-                    info = sub_info.get(r.owner_task_id)
-                    if (
-                        info is not None
-                        and info["space_id"] == r.space_id
-                        and info["root_purpose"] == "chat"
-                        and not info["is_service"]
-                    ):
-                        reset_pairs.add((r.space_id, r.thread_root_id or ""))
-            reset_markers: dict[tuple[str, str], int] = {}
-            if reset_pairs:
-                r_spaces = sorted({s for s, _ in reset_pairs})
-                r_refs = sorted({ref for _, ref in reset_pairs})
-                for row in conn.execute(
-                    """select space_id, ref_id, max(event_id) as m
-                       from domain_event
-                       where kind = %s and space_id = any(%s) and ref_id = any(%s)
-                       group by space_id, ref_id""",
-                    (RESET_KIND, r_spaces, r_refs),
-                ).fetchall():
-                    reset_markers[(row["space_id"], row["ref_id"])] = int(row["m"])
-
-            out: list[dict[str, Any]] = []
-            for r in refs:
-                kind = r.kind
-                if kind == "sub":
-                    info = sub_info.get(r.owner_task_id or "")
-                    alive = bool(
-                        info is not None
-                        and info["parent_task_id"] is not None
-                        and info["space_id"] == r.space_id
-                        and int(info["epoch"]) == r.epoch
-                        and info["child_status"] != "cancelled"
-                        and info["root_status"] == "running"
-                        and info["end_reason"] != "revocation"
-                    )
-                    running = bool(info is not None and info["child_status"] == "running")
-                    if (
-                        info is not None
-                        and info["space_id"] == r.space_id
-                        and info["root_purpose"] == "chat"
-                        and not info["is_service"]
-                    ):
-                        marker = reset_markers.get((r.space_id, r.thread_root_id or ""), 0)
-                    else:
-                        marker = 0
-                elif kind == "run":
-                    owner = r.owner_task_id or r.root_task_id or ""
-                    alive = run_status.get(owner) == "running"
-                    running = True
-                    marker = 0
-                else:
-                    ep = conv_epochs.get((r.space_id, r.epoch))
-                    if (
-                        not ep
-                        or ep["end_reason"] == "revocation"
-                        or (r.thread_root_id and (r.space_id, r.thread_root_id) not in conv_threads)
-                    ):
-                        alive = False
-                    elif ep["current"]:
-                        alive = True
-                    elif ep["kind"] == "personal":
-                        alive = (r.space_id, r.epoch, "__any__") in stale_conv_running
-                    else:
-                        alive = (r.space_id, r.epoch, r.thread_root_id) in stale_conv_running
-                    running = True
-                    marker = reset_markers.get((r.space_id, r.thread_root_id or ""), 0)
-                out.append({"alive": alive, "running": running, "reset_marker": marker})
-            return {"scopes": out}
+            return _scopes_answer(
+                conn, refs, sub_info, run_status, conv_epochs, conv_threads, stale_conv_running
+            )
 
     @router.post("/v1/sandbox-audit")
     def record_sandbox_audit(body: SandboxAuditIn, _=_SandboxCaller) -> dict:

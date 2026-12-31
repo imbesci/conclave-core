@@ -67,61 +67,9 @@ def _recompute_bound_arrows(elements: list[dict[str, Any]], moved_ids: set[str])
                     _bump_version(t)
 
 
-def apply_patch(
-    parent_doc: dict[str, Any],
-    *,
-    title: str | None = None,
-    description: str | None = None,
-    add_nodes: list[dict[str, Any]] | None = None,
-    update_nodes: list[dict[str, Any]] | None = None,
-    remove_ids: list[str] | None = None,
-    add_edges: list[dict[str, Any]] | None = None,
-    update_edges: list[dict[str, Any]] | None = None,
-    replace_elements: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Surgically update an existing diagram while preserving untouched human-drawn elements (fixes M14)."""
-    doc = deepcopy(parent_doc)
-    if title is not None:
-        clean_title = title.strip()[:MAX_TITLE_LEN]
-        if not clean_title:
-            raise DiagramProblems(["title cannot be empty"])
-        doc["title"] = clean_title
-    if description is not None:
-        doc["description"] = description.strip()[:MAX_DESC_LEN]
-
-    if replace_elements is not None:
-        normalized, _ = normalize_document(
-            {
-                "title": doc.get("title") or "Untitled diagram",
-                "description": doc.get("description") or "",
-                "elements": replace_elements,
-                "appState": doc.get("appState"),
-            },
-            strip_deleted=True,
-        )
-        return normalized
-
-    elements: list[dict[str, Any]] = [deepcopy(e) for e in (doc.get("elements") or []) if isinstance(e, dict)]
-    by_id: dict[str, dict[str, Any]] = {e["id"]: e for e in elements if isinstance(e.get("id"), str)}
-    used_ids: set[str] = set(by_id.keys())
-    problems: list[str] = []
-
-    def _put_element(el: dict[str, Any], *, front: bool = False) -> None:
-        """Insert or replace an existing (tombstoned) element in place with bumped version (fixes M14 duplicate IDs)."""
-        eid = el["id"]
-        if eid in by_id:
-            old = by_id[eid]
-            el["version"] = max(int(el.get("version", 1)), int(old.get("version", 1)) + 1)
-            el["versionNonce"] = _stable_int(eid, f"readd-{el['version']}")
-            elements[elements.index(old)] = el
-            by_id[eid] = el
-        else:
-            if front:
-                elements.insert(0, el)
-            else:
-                elements.append(el)
-            by_id[eid] = el
-
+def _remove_elements(
+    remove_ids: list[str] | None, elements: list[dict[str, Any]], by_id: dict[str, dict[str, Any]]
+) -> None:
     if remove_ids:
         to_remove: set[str] = set()
         for rid in remove_ids:
@@ -157,130 +105,136 @@ def apply_patch(
                 for rid in to_remove:
                     _remove_binding_ref(el, rid)
 
-    moved_ids: set[str] = set()
-    touched_frames: set[str] = set()
-    for idx, upd in enumerate(update_nodes or []):
-        if not isinstance(upd, dict):
-            problems.append(f"update_nodes[{idx}]: expected an object")
-            continue
-        nid = str(upd.get("id") or "").strip()
-        target = by_id.get(nid)
-        if not target or target.get("isDeleted"):
-            problems.append(f"update_nodes[{idx}]: unknown node id {nid!r}")
-            continue
-        if target.get("type") not in VALID_NODE_TYPES:
-            problems.append(
-                f"update_nodes[{idx}]: element {nid!r} has type {target.get('type')!r} (use update_edges for arrows)"
-            )
-            continue
-        if upd.get("x") is not None:
-            target["x"] = _num(upd["x"], target["x"])
-            moved_ids.add(nid)
-        if upd.get("y") is not None:
-            target["y"] = _num(upd["y"], target["y"])
-            moved_ids.add(nid)
-        if upd.get("width") is not None:
-            target["width"] = _num(upd["width"], target["width"], lo=24.0, hi=4000.0)
-            moved_ids.add(nid)
-        if upd.get("height") is not None:
-            target["height"] = _num(upd["height"], target["height"], lo=20.0, hi=4000.0)
-            moved_ids.add(nid)
-        if any(
-            k in upd
-            for k in (
-                "color",
-                "backgroundColor",
-                "background_color",
-                "fill",
-                "strokeColor",
-                "stroke_color",
-                "stroke",
-            )
-        ):
-            bg, st = _resolve_colors(
-                upd.get("color"),
-                upd.get("backgroundColor") or upd.get("background_color") or upd.get("fill"),
-                upd.get("strokeColor") or upd.get("stroke_color") or upd.get("stroke"),
-                default_bg=str(target.get("backgroundColor") or "#ffffff"),
-                default_stroke=str(target.get("strokeColor") or "#1e293b"),
-            )
-            if target["type"] not in ("text", "frame"):
-                target["backgroundColor"] = bg
-            target["strokeColor"] = st
-        if upd.get("fillStyle") in VALID_FILL_STYLES:
-            target["fillStyle"] = upd["fillStyle"]
-        if upd.get("strokeStyle") in VALID_STROKE_STYLES:
-            target["strokeStyle"] = upd["strokeStyle"]
-        if "frameId" in upd or "frame_id" in upd:
-            fid = str(upd.get("frameId") or upd.get("frame_id") or "").strip() or None
-            if fid and (fid not in by_id or by_id[fid].get("type") != "frame" or by_id[fid].get("isDeleted")):
-                problems.append(f"update_nodes[{idx}]: unknown frameId {fid!r}")
-            else:
-                target["frameId"] = fid
-                if fid:
-                    touched_frames.add(fid)
-        elif target.get("frameId"):
-            touched_frames.add(str(target["frameId"]))
-        new_label = upd.get("label") if "label" in upd else upd.get("text")
-        if new_label is not None:
-            txt = str(new_label).strip()[:MAX_TEXT_LEN]
-            if target["type"] == "text":
-                target["text"] = txt
-                target["originalText"] = txt
-                tw, th = _estimate_text_box(txt, float(target.get("fontSize", 18.0)))
-                target["width"], target["height"] = tw, th
-            elif target["type"] == "frame":
-                target["name"] = txt or target.get("name") or nid
-            else:
-                bound_txt = None
-                for b in target.get("boundElements") or []:
-                    if isinstance(b, dict) and b.get("type") == "text":
-                        cand = by_id.get(str(b.get("id") or ""))
-                        if cand and not cand.get("isDeleted"):
-                            bound_txt = cand
-                            break
-                if bound_txt:
-                    bound_txt["text"] = txt
-                    bound_txt["originalText"] = txt
-                    tw, th = _estimate_text_box(txt, float(bound_txt.get("fontSize", 18.0)))
-                    bound_txt["width"], bound_txt["height"] = tw, th
-                    bound_txt["x"] = round(float(target["x"]) + float(target["width"]) / 2.0 - tw / 2.0, 2)
-                    bound_txt["y"] = round(float(target["y"]) + float(target["height"]) / 2.0 - th / 2.0, 2)
-                    bound_txt["strokeColor"] = str(target.get("strokeColor") or "#1e293b")
-                    _bump_version(bound_txt)
-                elif txt:
-                    tid = _clean_id(f"{nid}_label", "txt", used_ids)
-                    bound_txt = _make_bound_text(
-                        text_id=tid,
-                        container_id=nid,
-                        text=txt,
-                        cx=float(target["x"]) + float(target["width"]) / 2.0,
-                        cy=float(target["y"]) + float(target["height"]) / 2.0,
-                        stroke_color=str(target.get("strokeColor") or "#1e293b"),
-                        frame_id=target.get("frameId"),
-                    )
-                    _ensure_binding_ref(target, tid, "text")
-                    _put_element(bound_txt)
-        elif nid in moved_ids:
+
+def _update_node(
+    by_id: dict[str, dict[str, Any]],
+    used_ids: set[str],
+    problems: list[str],
+    target,
+    moved_ids: set[str],
+    touched_frames: set[str],
+    idx,
+    upd,
+    nid,
+    _put_element,
+) -> None:
+    if upd.get("x") is not None:
+        target["x"] = _num(upd["x"], target["x"])
+        moved_ids.add(nid)
+    if upd.get("y") is not None:
+        target["y"] = _num(upd["y"], target["y"])
+        moved_ids.add(nid)
+    if upd.get("width") is not None:
+        target["width"] = _num(upd["width"], target["width"], lo=24.0, hi=4000.0)
+        moved_ids.add(nid)
+    if upd.get("height") is not None:
+        target["height"] = _num(upd["height"], target["height"], lo=20.0, hi=4000.0)
+        moved_ids.add(nid)
+    if any(
+        k in upd
+        for k in (
+            "color",
+            "backgroundColor",
+            "background_color",
+            "fill",
+            "strokeColor",
+            "stroke_color",
+            "stroke",
+        )
+    ):
+        bg, st = _resolve_colors(
+            upd.get("color"),
+            upd.get("backgroundColor") or upd.get("background_color") or upd.get("fill"),
+            upd.get("strokeColor") or upd.get("stroke_color") or upd.get("stroke"),
+            default_bg=str(target.get("backgroundColor") or "#ffffff"),
+            default_stroke=str(target.get("strokeColor") or "#1e293b"),
+        )
+        if target["type"] not in ("text", "frame"):
+            target["backgroundColor"] = bg
+        target["strokeColor"] = st
+    if upd.get("fillStyle") in VALID_FILL_STYLES:
+        target["fillStyle"] = upd["fillStyle"]
+    if upd.get("strokeStyle") in VALID_STROKE_STYLES:
+        target["strokeStyle"] = upd["strokeStyle"]
+    if "frameId" in upd or "frame_id" in upd:
+        fid = str(upd.get("frameId") or upd.get("frame_id") or "").strip() or None
+        if fid and (fid not in by_id or by_id[fid].get("type") != "frame" or by_id[fid].get("isDeleted")):
+            problems.append(f"update_nodes[{idx}]: unknown frameId {fid!r}")
+        else:
+            target["frameId"] = fid
+            if fid:
+                touched_frames.add(fid)
+    elif target.get("frameId"):
+        touched_frames.add(str(target["frameId"]))
+    new_label = upd.get("label") if "label" in upd else upd.get("text")
+    if new_label is not None:
+        txt = str(new_label).strip()[:MAX_TEXT_LEN]
+        if target["type"] == "text":
+            target["text"] = txt
+            target["originalText"] = txt
+            tw, th = _estimate_text_box(txt, float(target.get("fontSize", 18.0)))
+            target["width"], target["height"] = tw, th
+        elif target["type"] == "frame":
+            target["name"] = txt or target.get("name") or nid
+        else:
+            bound_txt = None
             for b in target.get("boundElements") or []:
                 if isinstance(b, dict) and b.get("type") == "text":
                     cand = by_id.get(str(b.get("id") or ""))
                     if cand and not cand.get("isDeleted"):
-                        cand["x"] = round(
-                            float(target["x"])
-                            + float(target["width"]) / 2.0
-                            - float(cand.get("width", 40.0)) / 2.0,
-                            2,
-                        )
-                        cand["y"] = round(
-                            float(target["y"])
-                            + float(target["height"]) / 2.0
-                            - float(cand.get("height", 20.0)) / 2.0,
-                            2,
-                        )
-                        _bump_version(cand)
-        _bump_version(target)
+                        bound_txt = cand
+                        break
+            if bound_txt:
+                bound_txt["text"] = txt
+                bound_txt["originalText"] = txt
+                tw, th = _estimate_text_box(txt, float(bound_txt.get("fontSize", 18.0)))
+                bound_txt["width"], bound_txt["height"] = tw, th
+                bound_txt["x"] = round(float(target["x"]) + float(target["width"]) / 2.0 - tw / 2.0, 2)
+                bound_txt["y"] = round(float(target["y"]) + float(target["height"]) / 2.0 - th / 2.0, 2)
+                bound_txt["strokeColor"] = str(target.get("strokeColor") or "#1e293b")
+                _bump_version(bound_txt)
+            elif txt:
+                tid = _clean_id(f"{nid}_label", "txt", used_ids)
+                bound_txt = _make_bound_text(
+                    text_id=tid,
+                    container_id=nid,
+                    text=txt,
+                    cx=float(target["x"]) + float(target["width"]) / 2.0,
+                    cy=float(target["y"]) + float(target["height"]) / 2.0,
+                    stroke_color=str(target.get("strokeColor") or "#1e293b"),
+                    frame_id=target.get("frameId"),
+                )
+                _ensure_binding_ref(target, tid, "text")
+                _put_element(bound_txt)
+    elif nid in moved_ids:
+        for b in target.get("boundElements") or []:
+            if isinstance(b, dict) and b.get("type") == "text":
+                cand = by_id.get(str(b.get("id") or ""))
+                if cand and not cand.get("isDeleted"):
+                    cand["x"] = round(
+                        float(target["x"])
+                        + float(target["width"]) / 2.0
+                        - float(cand.get("width", 40.0)) / 2.0,
+                        2,
+                    )
+                    cand["y"] = round(
+                        float(target["y"])
+                        + float(target["height"]) / 2.0
+                        - float(cand.get("height", 20.0)) / 2.0,
+                        2,
+                    )
+                    _bump_version(cand)
+    _bump_version(target)
 
+
+def _normalize_added_nodes(
+    add_nodes: list[dict[str, Any]] | None,
+    elements: list[dict[str, Any]],
+    by_id: dict[str, dict[str, Any]],
+    used_ids: set[str],
+    problems: list[str],
+    touched_frames: set[str],
+) -> list[dict[str, Any]]:
     active_boxes = [
         e
         for e in elements
@@ -374,7 +328,17 @@ def apply_patch(
             problems.append(f"add_nodes[{idx}]: unknown frameId {item['frameId']!r}")
         elif item["frameId"]:
             touched_frames.add(item["frameId"])
+    return added_nodes_norm
 
+
+def _place_added_nodes(
+    elements: list[dict[str, Any]],
+    by_id: dict[str, dict[str, Any]],
+    used_ids: set[str],
+    touched_frames: set[str],
+    _put_element,
+    added_nodes_norm: list[dict[str, Any]],
+) -> None:
     for item in [x for x in added_nodes_norm if x["type"] == "frame"] + [
         x for x in added_nodes_norm if x["type"] != "frame"
     ]:
@@ -467,6 +431,14 @@ def apply_patch(
             if fid in by_id:
                 _bump_version(by_id[fid])
 
+
+def _update_edges(
+    update_edges: list[dict[str, Any]] | None,
+    by_id: dict[str, dict[str, Any]],
+    used_ids: set[str],
+    problems: list[str],
+    _put_element,
+) -> None:
     for idx, eu in enumerate(update_edges or []):
         if not isinstance(eu, dict):
             problems.append(f"update_edges[{idx}]: expected an object")
@@ -565,6 +537,14 @@ def apply_patch(
                 _put_element(txt_el)
         _bump_version(arrow)
 
+
+def _add_edges(
+    add_edges: list[dict[str, Any]] | None,
+    by_id: dict[str, dict[str, Any]],
+    used_ids: set[str],
+    problems: list[str],
+    _put_element,
+) -> None:
     for idx, e in enumerate(add_edges or []):
         if not isinstance(e, dict):
             problems.append(f"add_edges[{idx}]: expected an object")
@@ -645,6 +625,92 @@ def apply_patch(
 
     if problems:
         raise DiagramProblems(problems)
+
+
+def apply_patch(
+    parent_doc: dict[str, Any],
+    *,
+    title: str | None = None,
+    description: str | None = None,
+    add_nodes: list[dict[str, Any]] | None = None,
+    update_nodes: list[dict[str, Any]] | None = None,
+    remove_ids: list[str] | None = None,
+    add_edges: list[dict[str, Any]] | None = None,
+    update_edges: list[dict[str, Any]] | None = None,
+    replace_elements: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Surgically update an existing diagram while preserving untouched human-drawn elements (fixes M14)."""
+    doc = deepcopy(parent_doc)
+    if title is not None:
+        clean_title = title.strip()[:MAX_TITLE_LEN]
+        if not clean_title:
+            raise DiagramProblems(["title cannot be empty"])
+        doc["title"] = clean_title
+    if description is not None:
+        doc["description"] = description.strip()[:MAX_DESC_LEN]
+
+    if replace_elements is not None:
+        normalized, _ = normalize_document(
+            {
+                "title": doc.get("title") or "Untitled diagram",
+                "description": doc.get("description") or "",
+                "elements": replace_elements,
+                "appState": doc.get("appState"),
+            },
+            strip_deleted=True,
+        )
+        return normalized
+
+    elements: list[dict[str, Any]] = [deepcopy(e) for e in (doc.get("elements") or []) if isinstance(e, dict)]
+    by_id: dict[str, dict[str, Any]] = {e["id"]: e for e in elements if isinstance(e.get("id"), str)}
+    used_ids: set[str] = set(by_id.keys())
+    problems: list[str] = []
+
+    def _put_element(el: dict[str, Any], *, front: bool = False) -> None:
+        """Insert or replace an existing (tombstoned) element in place with bumped version (fixes M14 duplicate IDs)."""
+        eid = el["id"]
+        if eid in by_id:
+            old = by_id[eid]
+            el["version"] = max(int(el.get("version", 1)), int(old.get("version", 1)) + 1)
+            el["versionNonce"] = _stable_int(eid, f"readd-{el['version']}")
+            elements[elements.index(old)] = el
+            by_id[eid] = el
+        else:
+            if front:
+                elements.insert(0, el)
+            else:
+                elements.append(el)
+            by_id[eid] = el
+
+    _remove_elements(remove_ids, elements, by_id)
+
+    moved_ids: set[str] = set()
+    touched_frames: set[str] = set()
+    for idx, upd in enumerate(update_nodes or []):
+        if not isinstance(upd, dict):
+            problems.append(f"update_nodes[{idx}]: expected an object")
+            continue
+        nid = str(upd.get("id") or "").strip()
+        target = by_id.get(nid)
+        if not target or target.get("isDeleted"):
+            problems.append(f"update_nodes[{idx}]: unknown node id {nid!r}")
+            continue
+        if target.get("type") not in VALID_NODE_TYPES:
+            problems.append(
+                f"update_nodes[{idx}]: element {nid!r} has type {target.get('type')!r} (use update_edges for arrows)"
+            )
+            continue
+        _update_node(
+            by_id, used_ids, problems, target, moved_ids, touched_frames, idx, upd, nid, _put_element
+        )
+
+    added_nodes_norm = _normalize_added_nodes(add_nodes, elements, by_id, used_ids, problems, touched_frames)
+
+    _place_added_nodes(elements, by_id, used_ids, touched_frames, _put_element, added_nodes_norm)
+
+    _update_edges(update_edges, by_id, used_ids, problems, _put_element)
+
+    _add_edges(add_edges, by_id, used_ids, problems, _put_element)
 
     if moved_ids:
         _recompute_bound_arrows(elements, moved_ids)

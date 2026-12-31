@@ -23,6 +23,69 @@ from session_svc.memory.versions import _record_version, add_memory_evidence
 from session_svc.spaces.membership.acting_for import act_as
 
 
+def _check_session_target(body: UserMemoryCreateIn, conn, subj):
+    if not body.space_id:
+        raise HTTPException(400, "space_id is required for session memory")
+    sp, _min_ep, _mine = room_scope(conn, body.space_id, body.actor, not_member_status=403)
+    if sp.get("closed_by"):
+        raise HTTPException(409, "this room is closed")
+    if body.thread_root_id:
+        valid_tr = conn.execute(
+            "select 1 from message where message_id = %s and space_id = %s",
+            (body.thread_root_id, sp["space_id"]),
+        ).fetchone()
+        if not valid_tr:
+            raise HTTPException(400, "unknown thread_root_id for this space")
+    if subj:
+        dup = conn.execute(
+            """select 1 from memory
+                           where scope = 'session' and owner_id = %s and space_id = %s
+                             and coalesce(thread_root_id, '') = coalesce(%s, '')
+                             and subject_key = %s and status = 'active'""",
+            (body.actor, sp["space_id"], body.thread_root_id, subj),
+        ).fetchone()
+        if dup:
+            raise HTTPException(409, "An active session memory with this subject_key already exists.")
+    return sp
+
+
+def _check_division_target(body: UserMemoryCreateIn, conn, clean_title, clean_body, kws, authority) -> None:
+    if not body.division_id:
+        raise HTTPException(400, "division_id is required for division memory")
+    div = conn.execute("select * from division where division_id = %s", (body.division_id,)).fetchone()
+    if not div:
+        raise HTTPException(404, "unknown division")
+    if not can(conn, body.actor, "memory.manage", body.division_id):
+        raise HTTPException(
+            403,
+            "Only division memory managers can create division memories directly; submit a division publication request instead.",
+        )
+    if authority == "directive":
+        raise HTTPException(
+            409,
+            "Division directives require governed publication with separation of duties and SHA-256 attestation. Create a personal or room memory and submit a division publication request.",
+        )
+    dlp = classify_and_check_room_content(
+        conn,
+        space={
+            "space_id": f"div_check_{body.division_id}",
+            "kind": "division",
+            "division_id": body.division_id,
+            "admission": [],
+        },
+        actor=body.actor,
+        texts=[clean_title, clean_body, *kws],
+        existing_label_ids=[],
+        epoch=0,
+        enforce_actor=True,
+        enforce_epoch=False,
+        enforce_epoch_on_existing=False,
+        include_space_admission=False,
+    )
+    if dlp:
+        raise HTTPException(403, "Labelled/DLP-classified content cannot be saved as a division memory.")
+
+
 def add_creating_routes(router: APIRouter, db: Database) -> None:
     @router.post("/v1/memories", status_code=201)
     def create_user_memory(body: UserMemoryCreateIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
@@ -82,30 +145,7 @@ def add_creating_routes(router: APIRouter, db: Database) -> None:
                     shared_opt_in = True
                 pinned = False
             elif scope == "session":
-                if not body.space_id:
-                    raise HTTPException(400, "space_id is required for session memory")
-                sp, _min_ep, _mine = room_scope(conn, body.space_id, body.actor, not_member_status=403)
-                if sp.get("closed_by"):
-                    raise HTTPException(409, "this room is closed")
-                if body.thread_root_id:
-                    valid_tr = conn.execute(
-                        "select 1 from message where message_id = %s and space_id = %s",
-                        (body.thread_root_id, sp["space_id"]),
-                    ).fetchone()
-                    if not valid_tr:
-                        raise HTTPException(400, "unknown thread_root_id for this space")
-                if subj:
-                    dup = conn.execute(
-                        """select 1 from memory
-                           where scope = 'session' and owner_id = %s and space_id = %s
-                             and coalesce(thread_root_id, '') = coalesce(%s, '')
-                             and subject_key = %s and status = 'active'""",
-                        (body.actor, sp["space_id"], body.thread_root_id, subj),
-                    ).fetchone()
-                    if dup:
-                        raise HTTPException(
-                            409, "An active session memory with this subject_key already exists."
-                        )
+                sp = _check_session_target(body, conn, subj)
                 space_id = sp["space_id"]
                 epoch_num = int(sp["current_epoch"])
                 owner_id = body.actor
@@ -156,44 +196,7 @@ def add_creating_routes(router: APIRouter, db: Database) -> None:
                 )
                 pinned = True
             elif scope == "division":
-                if not body.division_id:
-                    raise HTTPException(400, "division_id is required for division memory")
-                div = conn.execute(
-                    "select * from division where division_id = %s", (body.division_id,)
-                ).fetchone()
-                if not div:
-                    raise HTTPException(404, "unknown division")
-                if not can(conn, body.actor, "memory.manage", body.division_id):
-                    raise HTTPException(
-                        403,
-                        "Only division memory managers can create division memories directly; submit a division publication request instead.",
-                    )
-                if authority == "directive":
-                    raise HTTPException(
-                        409,
-                        "Division directives require governed publication with separation of duties and SHA-256 attestation. Create a personal or room memory and submit a division publication request.",
-                    )
-                dlp = classify_and_check_room_content(
-                    conn,
-                    space={
-                        "space_id": f"div_check_{body.division_id}",
-                        "kind": "division",
-                        "division_id": body.division_id,
-                        "admission": [],
-                    },
-                    actor=body.actor,
-                    texts=[clean_title, clean_body, *kws],
-                    existing_label_ids=[],
-                    epoch=0,
-                    enforce_actor=True,
-                    enforce_epoch=False,
-                    enforce_epoch_on_existing=False,
-                    include_space_admission=False,
-                )
-                if dlp:
-                    raise HTTPException(
-                        403, "Labelled/DLP-classified content cannot be saved as a division memory."
-                    )
+                _check_division_target(body, conn, clean_title, clean_body, kws, authority)
                 division_id = body.division_id
                 pinned = False
 

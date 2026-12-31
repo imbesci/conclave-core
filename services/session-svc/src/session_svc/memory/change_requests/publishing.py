@@ -23,6 +23,172 @@ from session_svc.spaces.membership.acting_for import act_as
 from session_svc.spaces.membership.lookups import _space
 
 
+def _load_memory_to_publish(conn, actor: str, memory_id: str):
+    mem = conn.execute("select * from memory where memory_id = %s", (memory_id,)).fetchone()
+    if not mem or mem["status"] != "active":
+        raise HTTPException(404, "unknown or inactive memory")
+    if not can_viewer_read_memory(conn, dict(mem), actor):
+        raise HTTPException(404, "unknown memory")
+
+    if mem["scope"] in ("personal", "session") and mem.get("owner_id") != actor:
+        raise HTTPException(403, "only the memory owner can publish this memory")
+    if mem["scope"] == "space" and mem["created_by"] != actor:
+        sp = _space(conn, mem["space_id"], for_update=False)
+        if not (sp["kind"] == "division" and can(conn, actor, "content.moderate", sp.get("division_id"))):
+            raise HTTPException(403, "only the note author can request upgrading this room note")
+    if mem["scope"] == "division" and not can(conn, actor, "memory.manage", mem.get("division_id")):
+        raise HTTPException(403, "only division memory managers can republish division memories")
+
+    assert_no_secrets(mem["title"], mem["body"], *list(mem.get("keywords") or []))
+    mine = set(viewer_permitted(conn, actor))
+    if mem.get("label_ids") and not label_set_readable(mem["label_ids"], mine):
+        raise HTTPException(403, "actor lacks required label entitlements")
+    return mem
+
+
+def _check_room_target(
+    conn, actor: str, target_space_id: str | None, target_authority: str, mem, snap_untrusted
+):
+    if not target_space_id:
+        raise HTTPException(400, "target_space_id is required")
+    if target_authority == "directive" and snap_untrusted:
+        raise HTTPException(
+            403,
+            "Untrusted memories derived from external data cannot be published as a room directive.",
+        )
+    sp = _space(conn, target_space_id, for_update=False)
+    if sp.get("closed_by"):
+        raise HTTPException(409, "target room is closed")
+    is_member = conn.execute(
+        "select 1 from space_member where space_id = %s and principal_id = %s",
+        (target_space_id, actor),
+    ).fetchone()
+    if not is_member:
+        raise HTTPException(403, "not a member of target room")
+    labels = classify_and_check_room_content(
+        conn,
+        space=sp,
+        actor=actor,
+        texts=[mem["title"], mem["body"], *list(mem.get("keywords") or [])],
+        existing_label_ids=list(mem.get("label_ids") or []),
+        epoch=int(sp["current_epoch"]),
+        enforce_actor=True,
+        enforce_epoch=True,
+        enforce_epoch_on_existing=True,
+        include_space_admission=True,
+    )
+    ep = epoch_info(conn, target_space_id, int(sp["current_epoch"]))
+    if not ep or not label_set_readable(labels, set(ep["permitted_label_ids"])):
+        raise HTTPException(403, "memory labels exceed target room scope")
+    return sp, labels
+
+
+def _publish_to_room_directly(
+    conn,
+    actor: str,
+    memory_id: str,
+    target_space_id: str | None,
+    target_authority: str,
+    mem,
+    sp,
+    snap_untrusted,
+    labels,
+) -> dict[str, Any]:
+    act_as(conn, actor)
+    new_mid = new_id("mem")
+    inserted = conn.execute(
+        """
+                insert into memory (
+                  memory_id, space_id, epoch, label_ids, title, body, created_by, pinned, untrusted,
+                  scope, owner_id, division_id, kind, authority, status, subject_key, keywords,
+                  version, origin, updated_by
+                )
+                values (%s, %s, %s, %s, %s, %s, %s, true, %s, 'space', null, null, %s, %s, 'active', %s, %s, 1, 'published', %s)
+                returning *
+                """,
+        (
+            new_mid,
+            target_space_id,
+            int(sp["current_epoch"]),
+            labels,
+            mem["title"],
+            mem["body"],
+            actor,
+            snap_untrusted,
+            mem["kind"],
+            target_authority,
+            mem.get("subject_key") or "",
+            list(mem.get("keywords") or []),
+            actor,
+        ),
+    ).fetchone()
+    _record_version(conn, dict(inserted), edited_by=actor, change_note=f"Published from {memory_id}")
+    _copy_source_evidence(conn, memory_id, new_mid)
+    add_memory_evidence(
+        conn,
+        memory_id=new_mid,
+        kind="publish",
+        space_id=target_space_id,
+        speaker_id=actor,
+        quote=f"Published from {memory_id}",
+        label_ids=labels,
+    )
+    hub.publish_space_event(
+        target_space_id,
+        "memory",
+        epoch=int(sp["current_epoch"]),
+        vis_epoch=int(sp["current_epoch"]),
+        vis_labels=labels,
+        conn=conn,
+    )
+    return {"applied_directly": True, "memory": dict(inserted)}
+
+
+def _check_division_target(conn, actor: str, target_division_id: str | None, mem, snap_untrusted):
+    if not target_division_id:
+        raise HTTPException(400, "target_division_id is required")
+    div = conn.execute("select * from division where division_id = %s", (target_division_id,)).fetchone()
+    if not div:
+        raise HTTPException(404, "unknown division")
+    if target_division_id not in member_divisions(conn, actor) and not can(
+        conn, actor, "memory.manage", target_division_id
+    ):
+        raise HTTPException(403, "you do not belong to the target division")
+    if mem.get("label_ids"):
+        raise HTTPException(
+            403,
+            "Labelled or restricted memories cannot be published to a division. Create an unlabelled version first.",
+        )
+    if snap_untrusted:
+        raise HTTPException(
+            403,
+            "Untrusted memories derived from external data cannot be published to a division.",
+        )
+    dlp_labels = classify_and_check_room_content(
+        conn,
+        space={
+            "space_id": f"div_check_{target_division_id}",
+            "kind": "division",
+            "division_id": target_division_id,
+            "admission": [],
+        },
+        actor=actor,
+        texts=[mem["title"], mem["body"], *list(mem.get("keywords") or [])],
+        existing_label_ids=[],
+        epoch=0,
+        enforce_actor=True,
+        enforce_epoch=False,
+        enforce_epoch_on_existing=False,
+        include_space_admission=False,
+    )
+    if dlp_labels:
+        raise HTTPException(
+            403,
+            "DLP classified restricted content in this memory; labelled memories cannot be published to a division.",
+        )
+    return div
+
+
 def create_publish_or_upgrade_request(
     conn,
     *,
@@ -44,25 +210,7 @@ def create_publish_or_upgrade_request(
     if target_authority not in VALID_AUTHORITIES:
         raise HTTPException(400, f"invalid target_authority: {target_authority!r}")
 
-    mem = conn.execute("select * from memory where memory_id = %s", (memory_id,)).fetchone()
-    if not mem or mem["status"] != "active":
-        raise HTTPException(404, "unknown or inactive memory")
-    if not can_viewer_read_memory(conn, dict(mem), actor):
-        raise HTTPException(404, "unknown memory")
-
-    if mem["scope"] in ("personal", "session") and mem.get("owner_id") != actor:
-        raise HTTPException(403, "only the memory owner can publish this memory")
-    if mem["scope"] == "space" and mem["created_by"] != actor:
-        sp = _space(conn, mem["space_id"], for_update=False)
-        if not (sp["kind"] == "division" and can(conn, actor, "content.moderate", sp.get("division_id"))):
-            raise HTTPException(403, "only the note author can request upgrading this room note")
-    if mem["scope"] == "division" and not can(conn, actor, "memory.manage", mem.get("division_id")):
-        raise HTTPException(403, "only division memory managers can republish division memories")
-
-    assert_no_secrets(mem["title"], mem["body"], *list(mem.get("keywords") or []))
-    mine = set(viewer_permitted(conn, actor))
-    if mem.get("label_ids") and not label_set_readable(mem["label_ids"], mine):
-        raise HTTPException(403, "actor lacks required label entitlements")
+    mem = _load_memory_to_publish(conn, actor, memory_id)
 
     t_scope: str | None = None
     t_space: str | None = None
@@ -108,37 +256,7 @@ def create_publish_or_upgrade_request(
         allow_self = False
 
     elif request_kind == "publish_space":
-        if not target_space_id:
-            raise HTTPException(400, "target_space_id is required")
-        if target_authority == "directive" and snap_untrusted:
-            raise HTTPException(
-                403,
-                "Untrusted memories derived from external data cannot be published as a room directive.",
-            )
-        sp = _space(conn, target_space_id, for_update=False)
-        if sp.get("closed_by"):
-            raise HTTPException(409, "target room is closed")
-        is_member = conn.execute(
-            "select 1 from space_member where space_id = %s and principal_id = %s",
-            (target_space_id, actor),
-        ).fetchone()
-        if not is_member:
-            raise HTTPException(403, "not a member of target room")
-        labels = classify_and_check_room_content(
-            conn,
-            space=sp,
-            actor=actor,
-            texts=[mem["title"], mem["body"], *list(mem.get("keywords") or [])],
-            existing_label_ids=list(mem.get("label_ids") or []),
-            epoch=int(sp["current_epoch"]),
-            enforce_actor=True,
-            enforce_epoch=True,
-            enforce_epoch_on_existing=True,
-            include_space_admission=True,
-        )
-        ep = epoch_info(conn, target_space_id, int(sp["current_epoch"]))
-        if not ep or not label_set_readable(labels, set(ep["permitted_label_ids"])):
-            raise HTTPException(403, "memory labels exceed target room scope")
+        sp, labels = _check_room_target(conn, actor, target_space_id, target_authority, mem, snap_untrusted)
         snap_labels = list(labels)
         snap_epoch = int(sp["current_epoch"])
         t_scope = "space"
@@ -153,97 +271,12 @@ def create_publish_or_upgrade_request(
             stages = [{"stage": 0, "kind": "room_peer", "label": "Second room member", "status": "pending"}]
             allow_self = False
         elif peer_cnt == 0 or target_authority == "data":
-            act_as(conn, actor)
-            new_mid = new_id("mem")
-            inserted = conn.execute(
-                """
-                insert into memory (
-                  memory_id, space_id, epoch, label_ids, title, body, created_by, pinned, untrusted,
-                  scope, owner_id, division_id, kind, authority, status, subject_key, keywords,
-                  version, origin, updated_by
-                )
-                values (%s, %s, %s, %s, %s, %s, %s, true, %s, 'space', null, null, %s, %s, 'active', %s, %s, 1, 'published', %s)
-                returning *
-                """,
-                (
-                    new_mid,
-                    target_space_id,
-                    int(sp["current_epoch"]),
-                    labels,
-                    mem["title"],
-                    mem["body"],
-                    actor,
-                    snap_untrusted,
-                    mem["kind"],
-                    target_authority,
-                    mem.get("subject_key") or "",
-                    list(mem.get("keywords") or []),
-                    actor,
-                ),
-            ).fetchone()
-            _record_version(conn, dict(inserted), edited_by=actor, change_note=f"Published from {memory_id}")
-            _copy_source_evidence(conn, memory_id, new_mid)
-            add_memory_evidence(
-                conn,
-                memory_id=new_mid,
-                kind="publish",
-                space_id=target_space_id,
-                speaker_id=actor,
-                quote=f"Published from {memory_id}",
-                label_ids=labels,
+            return _publish_to_room_directly(
+                conn, actor, memory_id, target_space_id, target_authority, mem, sp, snap_untrusted, labels
             )
-            hub.publish_space_event(
-                target_space_id,
-                "memory",
-                epoch=int(sp["current_epoch"]),
-                vis_epoch=int(sp["current_epoch"]),
-                vis_labels=labels,
-                conn=conn,
-            )
-            return {"applied_directly": True, "memory": dict(inserted)}
 
     elif request_kind == "publish_division":
-        if not target_division_id:
-            raise HTTPException(400, "target_division_id is required")
-        div = conn.execute("select * from division where division_id = %s", (target_division_id,)).fetchone()
-        if not div:
-            raise HTTPException(404, "unknown division")
-        if target_division_id not in member_divisions(conn, actor) and not can(
-            conn, actor, "memory.manage", target_division_id
-        ):
-            raise HTTPException(403, "you do not belong to the target division")
-        if mem.get("label_ids"):
-            raise HTTPException(
-                403,
-                "Labelled or restricted memories cannot be published to a division. Create an unlabelled version first.",
-            )
-        if snap_untrusted:
-            raise HTTPException(
-                403,
-                "Untrusted memories derived from external data cannot be published to a division.",
-            )
-        dlp_labels = classify_and_check_room_content(
-            conn,
-            space={
-                "space_id": f"div_check_{target_division_id}",
-                "kind": "division",
-                "division_id": target_division_id,
-                "admission": [],
-            },
-            actor=actor,
-            texts=[mem["title"], mem["body"], *list(mem.get("keywords") or [])],
-            existing_label_ids=[],
-            epoch=0,
-            enforce_actor=True,
-            enforce_epoch=False,
-            enforce_epoch_on_existing=False,
-            include_space_admission=False,
-        )
-        if dlp_labels:
-            raise HTTPException(
-                403,
-                "DLP classified restricted content in this memory; labelled memories cannot be published to a division.",
-            )
+        div = _check_division_target(conn, actor, target_division_id, mem, snap_untrusted)
         snap_labels = []
         snap_epoch = None
         t_scope = "division"

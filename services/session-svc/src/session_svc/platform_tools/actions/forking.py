@@ -64,34 +64,7 @@ def _fork_card(conn, ask: Ask, plan: dict) -> Proposal:
     )
 
 
-def _fork_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
-    person = ask.who.principal_id
-    space_id, up_to_id = plan["space_id"], plan["up_to_message_id"]
-    source, min_epoch, mine = room_scope(conn, space_id, person)
-    target = conn.execute(
-        "select * from message where message_id = %s and space_id = %s and thread_root_id is null",
-        (up_to_id, space_id),
-    ).fetchone()
-    if not message_visible_in_scope(conn, source, min_epoch, mine, target):
-        raise HTTPException(404, "unknown message")
-    tbody = target["body"] if isinstance(target.get("body"), dict) else {}
-    if tbody.get("released") or tbody.get("no_reshare"):
-        raise HTTPException(403, "Compliance-released items marked no-reshare cannot be forked.")
-    div_labels = _division_upload_labels(conn, source)
-    if div_labels and not label_set_readable(div_labels, mine):
-        raise HTTPException(403, "insufficient entitlements to fork this space")
-    custom_name = (ask.args.name or "").strip()[:120]
-    clean_name = custom_name or f"Diverged · {source['name']}"[:120]
-    new_space_id = new_id("ps")
-    conn.execute(
-        """insert into space (space_id, kind, name, created_by, title_customized, title_source)
-           values (%s, 'personal', %s, %s, %s, %s)""",
-        (new_space_id, clean_name, person, bool(custom_name), "user" if custom_name else "default"),
-    )
-    new_space = _space(conn, new_space_id, for_update=True)
-    _admit(conn, new_space, person)
-    conn.execute("insert into space_member values (%s, %s, 1)", (new_space_id, person))
-    info = start_new_epoch(conn, new_space, None)
+def _copy_room_content(conn, person, space_id, min_epoch, target, div_labels, new_space_id, info):
     new_permitted = set(info["permitted_label_ids"])
     src_vmodes = room_modes(conn, space_id)
     if src_vmodes["mode"] != "off":
@@ -199,6 +172,40 @@ def _fork_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
             ),
         )
         copied_msgs += 1
+    return old_art_to_new, copied_msgs
+
+
+def _fork_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
+    person = ask.who.principal_id
+    space_id, up_to_id = plan["space_id"], plan["up_to_message_id"]
+    source, min_epoch, mine = room_scope(conn, space_id, person)
+    target = conn.execute(
+        "select * from message where message_id = %s and space_id = %s and thread_root_id is null",
+        (up_to_id, space_id),
+    ).fetchone()
+    if not message_visible_in_scope(conn, source, min_epoch, mine, target):
+        raise HTTPException(404, "unknown message")
+    tbody = target["body"] if isinstance(target.get("body"), dict) else {}
+    if tbody.get("released") or tbody.get("no_reshare"):
+        raise HTTPException(403, "Compliance-released items marked no-reshare cannot be forked.")
+    div_labels = _division_upload_labels(conn, source)
+    if div_labels and not label_set_readable(div_labels, mine):
+        raise HTTPException(403, "insufficient entitlements to fork this space")
+    custom_name = (ask.args.name or "").strip()[:120]
+    clean_name = custom_name or f"Diverged · {source['name']}"[:120]
+    new_space_id = new_id("ps")
+    conn.execute(
+        """insert into space (space_id, kind, name, created_by, title_customized, title_source)
+           values (%s, 'personal', %s, %s, %s, %s)""",
+        (new_space_id, clean_name, person, bool(custom_name), "user" if custom_name else "default"),
+    )
+    new_space = _space(conn, new_space_id, for_update=True)
+    _admit(conn, new_space, person)
+    conn.execute("insert into space_member values (%s, %s, 1)", (new_space_id, person))
+    info = start_new_epoch(conn, new_space, None)
+    old_art_to_new, copied_msgs = _copy_room_content(
+        conn, person, space_id, min_epoch, target, div_labels, new_space_id, info
+    )
     _event(
         conn,
         new_space_id,

@@ -17,6 +17,96 @@ from session_svc.spaces.room_closing import closing_state
 from session_svc.spaces.schemas import SpaceUpdateIn
 
 
+def _load_visible_spaces(principal_id: str, include_archived: bool, conn):
+    person = require_active_principal(conn, principal_id)
+    expire_wall_crossings(conn, principal_id=principal_id)
+    readable = sorted(viewer_permitted(conn, principal_id))
+    mine_rows = conn.execute(
+        """
+                select s.space_id, s.kind, s.name, s.current_epoch, s.division_id, s.archived_at, s.closed_by is not null as closed, s.created_at,
+                       true as member,
+                       (select count(*)::int from task t
+                        where t.space_id = s.space_id and t.status = 'running' and t.parent_task_id is null and t.purpose = 'chat'
+                          and (s.kind <> 'private' or t.epoch >= m.joined_epoch)
+                          and (t.thread_root_id is null or exists (
+                            select 1 from message r
+                            where r.message_id = t.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
+                              and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
+                              and r.label_ids <@ %(labels)s::int[]
+                          ))) as active_tasks,
+                       (select count(*)::int from approval a join task t using (task_id)
+                        where t.space_id = s.space_id and a.status = 'pending' and t.status = 'running'
+                          and (s.kind <> 'private' or t.epoch >= m.joined_epoch)
+                          and (t.thread_root_id is null or exists (
+                            select 1 from message r
+                            where r.message_id = t.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
+                              and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
+                              and r.label_ids <@ %(labels)s::int[]
+                          ))) as pending_approvals,
+                       (select count(*)::int from agent_question q
+                        where q.space_id = s.space_id and q.status = 'pending'
+                          and (s.kind <> 'private' or q.epoch >= m.joined_epoch)
+                          and (q.thread_root_id is null or exists (
+                            select 1 from message r
+                            where r.message_id = q.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
+                              and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
+                              and r.label_ids <@ %(labels)s::int[]
+                          ))) as open_questions,
+                       greatest(
+                         s.created_at,
+                         coalesce(msg_stats.last_msg_at, s.created_at),
+                         coalesce((select max(t.created_at) from task t
+                                   where t.space_id = s.space_id and t.purpose <> 'widget'
+                                     and (s.kind <> 'private' or t.epoch >= m.joined_epoch)
+                                     and (t.thread_root_id is null or exists (
+                                       select 1 from message r
+                                       where r.message_id = t.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
+                                         and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
+                                         and r.label_ids <@ %(labels)s::int[]
+                                     ))), s.created_at)
+                       ) as last_activity_at,
+                       msg_stats.last_agent_at
+                from space s
+                join space_member m using (space_id)
+                left join lateral (
+                  select max(msg.created_at) as last_msg_at,
+                         max(msg.created_at) filter (where msg.kind = 'agent') as last_agent_at
+                  from message msg
+                  where msg.space_id = s.space_id
+                    and (s.kind <> 'private' or msg.epoch >= m.joined_epoch)
+                    and msg.label_ids <@ %(labels)s::int[]
+                    and (msg.thread_root_id is null or exists (
+                      select 1 from message r
+                      where r.message_id = msg.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
+                        and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
+                        and r.label_ids <@ %(labels)s::int[]
+                    ))
+                ) msg_stats on true
+                where m.principal_id = %(pid)s and (%(include_archived)s or s.archived_at is null)
+                order by s.kind, last_activity_at desc, s.name
+                """,
+        {"pid": principal_id, "include_archived": include_archived, "labels": readable},
+    ).fetchall()
+    mine = []
+    for r in mine_rows:
+        item = dict(r)
+        active = int(item.get("active_tasks") or 0)
+        pending = int(item.get("pending_approvals") or 0) + int(item["open_questions"])
+        item["activity_state"] = "needs_input" if pending > 0 else ("working" if active > 0 else "idle")
+        mine.append(item)
+    groups = groups_of(conn, principal_id)
+    candidates = conn.execute(
+        """
+                select * from space s where kind = 'division' and archived_at is null
+                and not exists (select 1 from space_member m where m.space_id = s.space_id and m.principal_id = %s)
+                order by s.name
+                """,
+        (principal_id,),
+    ).fetchall()
+    qualifying = [r for r in candidates if meets_admission(groups, r["admission"])]
+    return person, mine, qualifying
+
+
 def add_reading_routes(router: APIRouter, db: Database) -> None:
     @router.patch("/v1/spaces/{space_id}")
     def update_space(space_id: str, body: SpaceUpdateIn, _=EdgeOrCoreCaller) -> dict:
@@ -99,94 +189,7 @@ def add_reading_routes(router: APIRouter, db: Database) -> None:
     def list_spaces(principal_id: str, include_archived: bool = False, _=EdgeOrCoreCaller) -> list[dict]:
         """The directory: spaces you're in (with live working/idle activity status), plus joinable division spaces."""
         with db.tx() as conn:
-            person = require_active_principal(conn, principal_id)
-            expire_wall_crossings(conn, principal_id=principal_id)
-            readable = sorted(viewer_permitted(conn, principal_id))
-            mine_rows = conn.execute(
-                """
-                select s.space_id, s.kind, s.name, s.current_epoch, s.division_id, s.archived_at, s.closed_by is not null as closed, s.created_at,
-                       true as member,
-                       (select count(*)::int from task t
-                        where t.space_id = s.space_id and t.status = 'running' and t.parent_task_id is null and t.purpose = 'chat'
-                          and (s.kind <> 'private' or t.epoch >= m.joined_epoch)
-                          and (t.thread_root_id is null or exists (
-                            select 1 from message r
-                            where r.message_id = t.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
-                              and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
-                              and r.label_ids <@ %(labels)s::int[]
-                          ))) as active_tasks,
-                       (select count(*)::int from approval a join task t using (task_id)
-                        where t.space_id = s.space_id and a.status = 'pending' and t.status = 'running'
-                          and (s.kind <> 'private' or t.epoch >= m.joined_epoch)
-                          and (t.thread_root_id is null or exists (
-                            select 1 from message r
-                            where r.message_id = t.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
-                              and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
-                              and r.label_ids <@ %(labels)s::int[]
-                          ))) as pending_approvals,
-                       (select count(*)::int from agent_question q
-                        where q.space_id = s.space_id and q.status = 'pending'
-                          and (s.kind <> 'private' or q.epoch >= m.joined_epoch)
-                          and (q.thread_root_id is null or exists (
-                            select 1 from message r
-                            where r.message_id = q.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
-                              and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
-                              and r.label_ids <@ %(labels)s::int[]
-                          ))) as open_questions,
-                       greatest(
-                         s.created_at,
-                         coalesce(msg_stats.last_msg_at, s.created_at),
-                         coalesce((select max(t.created_at) from task t
-                                   where t.space_id = s.space_id and t.purpose <> 'widget'
-                                     and (s.kind <> 'private' or t.epoch >= m.joined_epoch)
-                                     and (t.thread_root_id is null or exists (
-                                       select 1 from message r
-                                       where r.message_id = t.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
-                                         and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
-                                         and r.label_ids <@ %(labels)s::int[]
-                                     ))), s.created_at)
-                       ) as last_activity_at,
-                       msg_stats.last_agent_at
-                from space s
-                join space_member m using (space_id)
-                left join lateral (
-                  select max(msg.created_at) as last_msg_at,
-                         max(msg.created_at) filter (where msg.kind = 'agent') as last_agent_at
-                  from message msg
-                  where msg.space_id = s.space_id
-                    and (s.kind <> 'private' or msg.epoch >= m.joined_epoch)
-                    and msg.label_ids <@ %(labels)s::int[]
-                    and (msg.thread_root_id is null or exists (
-                      select 1 from message r
-                      where r.message_id = msg.thread_root_id and r.space_id = s.space_id and r.thread_root_id is null
-                        and (s.kind <> 'private' or r.epoch >= m.joined_epoch)
-                        and r.label_ids <@ %(labels)s::int[]
-                    ))
-                ) msg_stats on true
-                where m.principal_id = %(pid)s and (%(include_archived)s or s.archived_at is null)
-                order by s.kind, last_activity_at desc, s.name
-                """,
-                {"pid": principal_id, "include_archived": include_archived, "labels": readable},
-            ).fetchall()
-            mine = []
-            for r in mine_rows:
-                item = dict(r)
-                active = int(item.get("active_tasks") or 0)
-                pending = int(item.get("pending_approvals") or 0) + int(item["open_questions"])
-                item["activity_state"] = (
-                    "needs_input" if pending > 0 else ("working" if active > 0 else "idle")
-                )
-                mine.append(item)
-            groups = groups_of(conn, principal_id)
-            candidates = conn.execute(
-                """
-                select * from space s where kind = 'division' and archived_at is null
-                and not exists (select 1 from space_member m where m.space_id = s.space_id and m.principal_id = %s)
-                order by s.name
-                """,
-                (principal_id,),
-            ).fetchall()
-            qualifying = [r for r in candidates if meets_admission(groups, r["admission"])]
+            person, mine, qualifying = _load_visible_spaces(principal_id, include_archived, conn)
             joinable = []
             if qualifying:
                 from conclave_policy import barriers_of

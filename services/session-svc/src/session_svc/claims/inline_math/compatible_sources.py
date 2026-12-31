@@ -20,32 +20,13 @@ from session_svc.claims.scope.passages import (
 from session_svc.claims.scope.prose import _prose_clauses_compatible, _prose_hits_adjacent_same_scope
 
 
-def _source_hits_compatible(
+def _refuse_different_sources(
     meta1: _HitMeta,
     meta2: _HitMeta,
-    *,
     same_metric: bool,
-    claim_allow1: frozenset[str] = frozenset(),
-    claim_allow2: frozenset[str] = frozenset(),
-) -> bool:
-    """H-1 + H-2 + M-1 + M-2 + M-3 + M4 + M5 (fail-closed, zero domain allowlists, O(1)):
-    - Same document across different sheets/pages/passages -> REJECT.
-    - Distinct explicitly-cited documents -> titles, sheets, captions, non-empty passage entities, dates,
-      ancestor headings, AND generic non-hit narrative framing tokens MUST match unconditionally (M-2).
-    - Mixed prose + table, unindexed table rows (`table_idx < 0` / `row_idx < 0`), or distinct tables -> REJECT (H-1).
-    - Same table -> same row for same-metric (except transposed unique-date rows), no repeated row labels for
-      cross-metric, zero non-data rows between hits, matching sub-headers/section banners above hits, and ALL
-      non-value cells matching verbatim including digits and dates (H-2).
-    - Prose -> adjacent sentences/lines, matching full-clause scope tokens, AND no follow-on qualifier sentence
-      in the same paragraph singling out only one hit (M-1, M-3)."""
-    if (
-        meta1.doc
-        and meta2.doc
-        and meta1.doc == meta2.doc
-        and (meta1.source_idx != meta2.source_idx or meta1.sheet_or_loc != meta2.sheet_or_loc)
-    ):
-        return False
-
+    claim_allow1: frozenset[str],
+    claim_allow2: frozenset[str],
+):
     if meta1.doc and meta2.doc and meta1.doc != meta2.doc:
         if same_metric:
             t1 = _norm_scope_tokens(meta1.title) if meta1.title else frozenset()
@@ -120,6 +101,14 @@ def _source_hits_compatible(
     if _doc_has_unexplained_context(meta1, meta2, claim_allow1=claim_allow1, claim_allow2=claim_allow2):
         return False
 
+
+def _tables_or_clauses_compatible(
+    meta1: _HitMeta,
+    meta2: _HitMeta,
+    same_metric: bool,
+    claim_allow1: frozenset[str],
+    claim_allow2: frozenset[str],
+) -> bool:
     if meta1.in_table and meta2.in_table:
         if meta1.table_idx < 0 or meta2.table_idx < 0 or meta1.row_idx < 0 or meta2.row_idx < 0:
             return False
@@ -225,3 +214,36 @@ def _source_hits_compatible(
             meta2.near, erase_fig_raw=meta2.near_raw_fig
         )
     return True
+
+
+def _source_hits_compatible(
+    meta1: _HitMeta,
+    meta2: _HitMeta,
+    *,
+    same_metric: bool,
+    claim_allow1: frozenset[str] = frozenset(),
+    claim_allow2: frozenset[str] = frozenset(),
+) -> bool:
+    """H-1 + H-2 + M-1 + M-2 + M-3 + M4 + M5 (fail-closed, zero domain allowlists, O(1)):
+    - Same document across different sheets/pages/passages -> REJECT.
+    - Distinct explicitly-cited documents -> titles, sheets, captions, non-empty passage entities, dates,
+      ancestor headings, AND generic non-hit narrative framing tokens MUST match unconditionally (M-2).
+    - Mixed prose + table, unindexed table rows (`table_idx < 0` / `row_idx < 0`), or distinct tables -> REJECT (H-1).
+    - Same table -> same row for same-metric (except transposed unique-date rows), no repeated row labels for
+      cross-metric, zero non-data rows between hits, matching sub-headers/section banners above hits, and ALL
+      non-value cells matching verbatim including digits and dates (H-2).
+    - Prose -> adjacent sentences/lines, matching full-clause scope tokens, AND no follow-on qualifier sentence
+      in the same paragraph singling out only one hit (M-1, M-3)."""
+    if (
+        meta1.doc
+        and meta2.doc
+        and meta1.doc == meta2.doc
+        and (meta1.source_idx != meta2.source_idx or meta1.sheet_or_loc != meta2.sheet_or_loc)
+    ):
+        return False
+
+    decided = _refuse_different_sources(meta1, meta2, same_metric, claim_allow1, claim_allow2)
+    if decided is not None:
+        return decided
+
+    return _tables_or_clauses_compatible(meta1, meta2, same_metric, claim_allow1, claim_allow2)

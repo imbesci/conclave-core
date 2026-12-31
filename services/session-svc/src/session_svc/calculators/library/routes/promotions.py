@@ -25,6 +25,113 @@ from session_svc.notifications.event_notices.settling import settle_calculator_p
 from session_svc.notifications.notify import notify
 
 
+def _settle_decision(
+    request_id: str, body: PromotionDecisionIn, conn, row, clean_reason, stages, outcome, next_idx
+) -> dict[str, Any]:
+    conn.execute("select set_config('conclave.actor', %s, true)", (body.principal_id,))
+    decider = principal_name(conn, body.principal_id)
+
+    if outcome == "declined":
+        updated = conn.execute(
+            """
+                    update calculator_promotion_request
+                    set status = 'declined',
+                        document_snapshot = null,
+                        test_cases_snapshot = null,
+                        stages = %s::jsonb,
+                        decision_reason = %s,
+                        updated_at = now()
+                    where request_id = %s
+                    returning *
+                    """,
+            (json.dumps(stages), clean_reason, request_id),
+        ).fetchone()
+        settle_calculator_promotion(
+            conn, request_id, f"Declined by {decider}", notify_users=(body.principal_id,)
+        )
+        if row["requested_by"] != body.principal_id:
+            notify(
+                conn,
+                [row["requested_by"]],
+                kind="approval.decided",
+                severity="info",
+                title=f"Calculator promotion declined: {row['title']}",
+                body=clean_reason or f"{body.principal_id} declined the request.",
+                link="/scenarios",
+                dedupe_key=f"calc_promo_dec:{request_id}:declined",
+                source={"calculator_promotion_id": request_id},
+            )
+        return {
+            "applied": False,
+            "request": _enrich_promotion(
+                conn, dict(updated), viewer=body.principal_id, include_preview=False
+            ),
+        }
+
+    if outcome == "next_stage":
+        updated = conn.execute(
+            """
+                    update calculator_promotion_request
+                    set stages = %s::jsonb, current_stage = %s,
+                        decision_reason = coalesce(%s, decision_reason), updated_at = now()
+                    where request_id = %s
+                    returning *
+                    """,
+            (json.dumps(stages), next_idx, clean_reason, request_id),
+        ).fetchone()
+        settle_calculator_promotion(
+            conn,
+            request_id,
+            f"{decider} approved this step",
+            up_to_stage=next_idx,
+            notify_users=(body.principal_id,),
+        )
+        promotion_stages.notify_promotion_stage_in_tx(conn, dict(updated), reminder=False)
+        return {
+            "applied": False,
+            "request": _enrich_promotion(
+                conn, dict(updated), viewer=body.principal_id, include_preview=False
+            ),
+        }
+
+    updated = conn.execute(
+        """
+                update calculator_promotion_request
+                set status = 'approved', stages = %s::jsonb, current_stage = %s,
+                    decision_reason = coalesce(%s, decision_reason), updated_at = now()
+                where request_id = %s
+                returning *
+                """,
+        (json.dumps(stages), len(stages), clean_reason, request_id),
+    ).fetchone()
+    try:
+        applied = promotion_apply.apply_calculator_promotion_in_tx(
+            conn, dict(updated), actor=body.principal_id
+        )
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    settle_calculator_promotion(conn, request_id, f"Approved by {decider}", notify_users=(body.principal_id,))
+    if row["requested_by"] != body.principal_id:
+        notify(
+            conn,
+            [row["requested_by"]],
+            kind="approval.decided",
+            severity="info",
+            title=f"Calculator published: {row['title']}",
+            body=f"Approved by {body.principal_id} and live at {applied['target_scope']} scope (v{applied['applied_version']}).",
+            link="/scenarios",
+            dedupe_key=f"calc_promo_dec:{request_id}:applied",
+            source={
+                "calculator_promotion_id": request_id,
+                "applied_calc_id": applied["applied_calc_id"],
+            },
+        )
+    return {
+        "applied": True,
+        "request": _enrich_promotion(conn, applied, viewer=body.principal_id, include_preview=False),
+    }
+
+
 def add_promotions_routes(router: APIRouter, db: Database) -> None:
     @router.get("/v1/calculator-promotions/pending-count")
     def pending_promotion_count(viewer: str, _=EdgeOrCoreCaller) -> dict[str, int]:
@@ -172,110 +279,7 @@ def add_promotions_routes(router: APIRouter, db: Database) -> None:
                 reason=clean_reason,
             )
 
-            conn.execute("select set_config('conclave.actor', %s, true)", (body.principal_id,))
-            decider = principal_name(conn, body.principal_id)
-
-            if outcome == "declined":
-                updated = conn.execute(
-                    """
-                    update calculator_promotion_request
-                    set status = 'declined',
-                        document_snapshot = null,
-                        test_cases_snapshot = null,
-                        stages = %s::jsonb,
-                        decision_reason = %s,
-                        updated_at = now()
-                    where request_id = %s
-                    returning *
-                    """,
-                    (json.dumps(stages), clean_reason, request_id),
-                ).fetchone()
-                settle_calculator_promotion(
-                    conn, request_id, f"Declined by {decider}", notify_users=(body.principal_id,)
-                )
-                if row["requested_by"] != body.principal_id:
-                    notify(
-                        conn,
-                        [row["requested_by"]],
-                        kind="approval.decided",
-                        severity="info",
-                        title=f"Calculator promotion declined: {row['title']}",
-                        body=clean_reason or f"{body.principal_id} declined the request.",
-                        link="/scenarios",
-                        dedupe_key=f"calc_promo_dec:{request_id}:declined",
-                        source={"calculator_promotion_id": request_id},
-                    )
-                return {
-                    "applied": False,
-                    "request": _enrich_promotion(
-                        conn, dict(updated), viewer=body.principal_id, include_preview=False
-                    ),
-                }
-
-            if outcome == "next_stage":
-                updated = conn.execute(
-                    """
-                    update calculator_promotion_request
-                    set stages = %s::jsonb, current_stage = %s,
-                        decision_reason = coalesce(%s, decision_reason), updated_at = now()
-                    where request_id = %s
-                    returning *
-                    """,
-                    (json.dumps(stages), next_idx, clean_reason, request_id),
-                ).fetchone()
-                settle_calculator_promotion(
-                    conn,
-                    request_id,
-                    f"{decider} approved this step",
-                    up_to_stage=next_idx,
-                    notify_users=(body.principal_id,),
-                )
-                promotion_stages.notify_promotion_stage_in_tx(conn, dict(updated), reminder=False)
-                return {
-                    "applied": False,
-                    "request": _enrich_promotion(
-                        conn, dict(updated), viewer=body.principal_id, include_preview=False
-                    ),
-                }
-
-            updated = conn.execute(
-                """
-                update calculator_promotion_request
-                set status = 'approved', stages = %s::jsonb, current_stage = %s,
-                    decision_reason = coalesce(%s, decision_reason), updated_at = now()
-                where request_id = %s
-                returning *
-                """,
-                (json.dumps(stages), len(stages), clean_reason, request_id),
-            ).fetchone()
-            try:
-                applied = promotion_apply.apply_calculator_promotion_in_tx(
-                    conn, dict(updated), actor=body.principal_id
-                )
-            except ValueError as exc:
-                raise HTTPException(409, str(exc)) from exc
-            settle_calculator_promotion(
-                conn, request_id, f"Approved by {decider}", notify_users=(body.principal_id,)
-            )
-            if row["requested_by"] != body.principal_id:
-                notify(
-                    conn,
-                    [row["requested_by"]],
-                    kind="approval.decided",
-                    severity="info",
-                    title=f"Calculator published: {row['title']}",
-                    body=f"Approved by {body.principal_id} and live at {applied['target_scope']} scope (v{applied['applied_version']}).",
-                    link="/scenarios",
-                    dedupe_key=f"calc_promo_dec:{request_id}:applied",
-                    source={
-                        "calculator_promotion_id": request_id,
-                        "applied_calc_id": applied["applied_calc_id"],
-                    },
-                )
-            return {
-                "applied": True,
-                "request": _enrich_promotion(conn, applied, viewer=body.principal_id, include_preview=False),
-            }
+            return _settle_decision(request_id, body, conn, row, clean_reason, stages, outcome, next_idx)
 
     @router.post("/v1/calculator-promotions/{request_id}/cancel")
     def cancel_promotion(request_id: str, body: PromotionCancelIn, _=EdgeOrCoreCaller) -> dict[str, Any]:

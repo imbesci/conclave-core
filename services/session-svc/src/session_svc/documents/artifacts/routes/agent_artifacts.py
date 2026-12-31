@@ -29,6 +29,122 @@ from session_svc.live.hub.live_hub import hub
 from session_svc.spaces.epochs import epoch_info
 
 
+def _save_task_artifact(
+    task_id: str,
+    body: TaskArtifactCreateIn,
+    conn,
+    task,
+    space,
+    min_ep,
+    permitted,
+    content,
+    sha,
+    lids,
+    series_id: str | None,
+    version,
+    parent_id: str | None,
+    parent: dict | None,
+) -> dict:
+    from session_svc.access.viewer_access.threads import effective_thread_visibility
+
+    art_epoch = int(task["epoch"])
+    if parent is not None:
+        if parent["kind"] in ("diagram", "scenario"):
+            raise HTTPException(
+                400,
+                f"cannot create a {body.render_mode} artifact version in a {parent['kind']} series",
+            )
+        if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > task["epoch"]):
+            raise HTTPException(404, "unknown parent artifact")
+        if not label_set_readable(parent["label_ids"], permitted):
+            raise HTTPException(404, "unknown parent artifact")
+        series_id = parent["series_id"]
+        if body.parent_artifact_id:
+            refuse_if_newer(conn, task, space, parent, min_ep, permitted)
+        conn.execute("select artifact_id from artifact where series_id = %s for update", (series_id,))
+        locked = conn.execute(
+            "select max(version) as mv from artifact where series_id = %s",
+            (series_id,),
+        ).fetchone()
+        version = int(locked["mv"] or 1) + 1
+        parent_id = parent["artifact_id"]
+        lids = sorted(set(lids) | set(parent["label_ids"] or []))
+        if space["kind"] == "private":
+            art_epoch = min(art_epoch, int(parent["epoch"]))
+    art_epoch, lids, root_id = effective_thread_visibility(
+        conn, space, epoch=art_epoch, label_ids=lids, task=task
+    )
+
+    artifact_id = new_id("art")
+    if not series_id:
+        series_id = artifact_id
+    default_name = _default_filename(body.title, body.render_mode)
+    filename = clean_name(body.name, default_name) if body.name else default_name
+    mime = infer_mime_type(body.render_mode, filename)
+    uri = f"inline://{space['space_id']}/e{art_epoch}/{artifact_id}"
+    size_bytes = len(content.encode("utf-8"))
+    meta = {
+        "raw_sha256": sha,
+        "description": body.description.strip(),
+        **({"summary": body.summary.strip()} if body.summary.strip() else {}),
+        "interactive": True,
+        "author_role": task["agent_role"],
+    }
+    conn.execute("select set_config('conclave.actor', %s, true)", (task["requested_by"],))
+    conn.execute(
+        """
+                insert into artifact (
+                    artifact_id, space_id, epoch, task_id, label_ids, uri, kind, name, size_bytes,
+                    series_id, version, parent_artifact_id, title, mime_type, content_sha256,
+                    render_mode, inline_content, meta
+                )
+                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+        (
+            artifact_id,
+            space["space_id"],
+            art_epoch,
+            task_id,
+            lids,
+            uri,
+            body.render_mode,
+            filename,
+            size_bytes,
+            series_id,
+            version,
+            parent_id,
+            body.title.strip(),
+            mime,
+            sha,
+            body.render_mode,
+            content,
+            json.dumps(meta),
+        ),
+    )
+    hub.publish_space_event(
+        space["space_id"],
+        "artifact",
+        epoch=art_epoch,
+        thread_root_id=root_id,
+        vis_epoch=art_epoch,
+        vis_labels=lids,
+        conn=conn,
+    )
+    return {
+        "artifact_id": artifact_id,
+        "series_id": series_id,
+        "version": version,
+        "parent_artifact_id": parent_id,
+        "title": body.title.strip(),
+        "name": filename,
+        "render_mode": body.render_mode,
+        "mime_type": mime,
+        "size_bytes": size_bytes,
+        "content_sha256": sha,
+        "label_ids": lids,
+    }
+
+
 def add_agent_artifacts_routes(router: APIRouter, db) -> None:
     @router.get("/v1/tasks/{task_id}/artifacts/{artifact_id}")
     def read_task_artifact(task_id: str, artifact_id: str, _=AgentsOrCoreCaller) -> dict:
@@ -173,103 +289,19 @@ def add_agent_artifacts_routes(router: APIRouter, db) -> None:
                 if not parent:
                     raise HTTPException(404, "unknown artifact series")
 
-            from session_svc.access.viewer_access.threads import effective_thread_visibility
-
-            art_epoch = int(task["epoch"])
-            if parent is not None:
-                if parent["kind"] in ("diagram", "scenario"):
-                    raise HTTPException(
-                        400,
-                        f"cannot create a {body.render_mode} artifact version in a {parent['kind']} series",
-                    )
-                if space["kind"] == "private" and (
-                    parent["epoch"] < min_ep or parent["epoch"] > task["epoch"]
-                ):
-                    raise HTTPException(404, "unknown parent artifact")
-                if not label_set_readable(parent["label_ids"], permitted):
-                    raise HTTPException(404, "unknown parent artifact")
-                series_id = parent["series_id"]
-                if body.parent_artifact_id:
-                    refuse_if_newer(conn, task, space, parent, min_ep, permitted)
-                conn.execute("select artifact_id from artifact where series_id = %s for update", (series_id,))
-                locked = conn.execute(
-                    "select max(version) as mv from artifact where series_id = %s",
-                    (series_id,),
-                ).fetchone()
-                version = int(locked["mv"] or 1) + 1
-                parent_id = parent["artifact_id"]
-                lids = sorted(set(lids) | set(parent["label_ids"] or []))
-                if space["kind"] == "private":
-                    art_epoch = min(art_epoch, int(parent["epoch"]))
-            art_epoch, lids, root_id = effective_thread_visibility(
-                conn, space, epoch=art_epoch, label_ids=lids, task=task
+            return _save_task_artifact(
+                task_id,
+                body,
+                conn,
+                task,
+                space,
+                min_ep,
+                permitted,
+                content,
+                sha,
+                lids,
+                series_id,
+                version,
+                parent_id,
+                parent,
             )
-
-            artifact_id = new_id("art")
-            if not series_id:
-                series_id = artifact_id
-            default_name = _default_filename(body.title, body.render_mode)
-            filename = clean_name(body.name, default_name) if body.name else default_name
-            mime = infer_mime_type(body.render_mode, filename)
-            uri = f"inline://{space['space_id']}/e{art_epoch}/{artifact_id}"
-            size_bytes = len(content.encode("utf-8"))
-            meta = {
-                "raw_sha256": sha,
-                "description": body.description.strip(),
-                **({"summary": body.summary.strip()} if body.summary.strip() else {}),
-                "interactive": True,
-                "author_role": task["agent_role"],
-            }
-            conn.execute("select set_config('conclave.actor', %s, true)", (task["requested_by"],))
-            conn.execute(
-                """
-                insert into artifact (
-                    artifact_id, space_id, epoch, task_id, label_ids, uri, kind, name, size_bytes,
-                    series_id, version, parent_artifact_id, title, mime_type, content_sha256,
-                    render_mode, inline_content, meta
-                )
-                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                (
-                    artifact_id,
-                    space["space_id"],
-                    art_epoch,
-                    task_id,
-                    lids,
-                    uri,
-                    body.render_mode,
-                    filename,
-                    size_bytes,
-                    series_id,
-                    version,
-                    parent_id,
-                    body.title.strip(),
-                    mime,
-                    sha,
-                    body.render_mode,
-                    content,
-                    json.dumps(meta),
-                ),
-            )
-            hub.publish_space_event(
-                space["space_id"],
-                "artifact",
-                epoch=art_epoch,
-                thread_root_id=root_id,
-                vis_epoch=art_epoch,
-                vis_labels=lids,
-                conn=conn,
-            )
-            return {
-                "artifact_id": artifact_id,
-                "series_id": series_id,
-                "version": version,
-                "parent_artifact_id": parent_id,
-                "title": body.title.strip(),
-                "name": filename,
-                "render_mode": body.render_mode,
-                "mime_type": mime,
-                "size_bytes": size_bytes,
-                "content_sha256": sha,
-                "label_ids": lids,
-            }

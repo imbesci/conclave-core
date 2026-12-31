@@ -30,6 +30,99 @@ from session_svc.governance.content_guard.checking import classify_and_check_roo
 from session_svc.spaces.membership.lookups import _principal
 
 
+def _document_to_save(body: HumanDiagramVersionIn, conn, space, parent, true_latest, live_row):
+    parent_doc = json.loads(parent["inline_content"])
+    div_lids = _division_upload_labels(conn, space)
+
+    if body.restore_version:
+        candidate = deepcopy(parent_doc)
+        doc, warnings = merging.normalize_document(
+            candidate, fallback_title=parent["title"] or "Untitled diagram", strip_deleted=True
+        )
+        save_note = body.note.strip() or f"Restored from v{parent['version']}"
+        _scan_diagram_dlp(conn, doc=doc, extra=(save_note,))
+        lid_set: set[int] = (
+            set(parent["label_ids"] or []) | set(true_latest["label_ids"] or []) | set(div_lids)
+        )
+        target_epoch = version_epoch(space, int(parent["epoch"]))
+        if space["kind"] == "private":
+            target_epoch = min(target_epoch, int(true_latest["epoch"]))
+        if live_row is not None:
+            lid_set.update(live_row["vis_labels"] or [])
+            if space["kind"] == "private":
+                target_epoch = min(target_epoch, int(live_row["vis_epoch"]))
+        lids = sorted(lid_set)
+    else:
+        candidate = deepcopy(body.document) if body.document is not None else deepcopy(parent_doc)
+        if body.elements is not None:
+            candidate["elements"] = deepcopy(body.elements)
+        if body.app_state is not None:
+            candidate["appState"] = deepcopy(body.app_state)
+        if body.title is not None and body.title.strip():
+            candidate["title"] = body.title.strip()
+        if body.description is not None:
+            candidate["description"] = body.description.strip()
+        if (
+            parent["artifact_id"] == true_latest["artifact_id"]
+            and live_row is not None
+            and bool(live_row["dirty"])
+            and int(live_row["base_version"]) == int(parent["version"])
+            and isinstance(live_row["elements"], list)
+            and isinstance(candidate.get("elements"), list)
+        ):
+            merged_for_save, _ = merging.reconcile_elements(
+                live_row["elements"],
+                candidate["elements"],
+                clamp_version_jumps=False,
+            )
+            candidate["elements"] = merged_for_save
+        try:
+            doc, warnings = merging.normalize_document(
+                candidate, fallback_title=parent["title"] or "Untitled diagram", strip_deleted=True
+            )
+        except limits.DiagramProblems as exc:
+            raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
+        save_note = body.note.strip()
+        raw_client = {
+            k: v
+            for k, v in (
+                ("document", body.document),
+                ("elements", body.elements),
+                ("title", body.title),
+                ("description", body.description),
+            )
+            if v is not None
+        }
+        _scan_diagram_dlp(conn, raw_input=raw_client, doc=doc, extra=(save_note,))
+
+        lid_set: set[int] = set(parent["label_ids"] or []) | set(div_lids)
+        target_epoch = version_epoch(space, int(parent["epoch"]))
+        if parent["artifact_id"] != true_latest["artifact_id"]:
+            lid_set.update(true_latest["label_ids"] or [])
+            if space["kind"] == "private":
+                target_epoch = min(target_epoch, int(true_latest["epoch"]))
+        if live_row is not None and (
+            bool(live_row["dirty"]) or parent["artifact_id"] != true_latest["artifact_id"]
+        ):
+            lid_set.update(live_row["vis_labels"] or [])
+            if space["kind"] == "private":
+                target_epoch = min(target_epoch, int(live_row["vis_epoch"]))
+        save_corpus = describing.dlp_scan_corpus(raw_input=raw_client, canonical_doc=doc, extra=(save_note,))
+        lids = classify_and_check_room_content(
+            conn,
+            space=space,
+            actor=body.saved_by,
+            texts=save_corpus,
+            existing_label_ids=lid_set,
+            epoch=target_epoch,
+            enforce_actor=True,
+            enforce_epoch=True,
+            enforce_epoch_on_existing=False,
+            include_space_admission=False,
+        )
+    return doc, warnings, save_note, target_epoch, lids
+
+
 def add_versions_routes(router: APIRouter, db: Database) -> None:
     @router.post("/v1/diagrams/{diagram_id}/versions", status_code=201)
     def save_human_diagram_version(
@@ -78,97 +171,9 @@ def add_versions_routes(router: APIRouter, db: Database) -> None:
                 raise _conflict_409_for_visible(true_latest)
 
             actor = _principal(conn, body.saved_by)
-            parent_doc = json.loads(parent["inline_content"])
-            div_lids = _division_upload_labels(conn, space)
-
-            if body.restore_version:
-                candidate = deepcopy(parent_doc)
-                doc, warnings = merging.normalize_document(
-                    candidate, fallback_title=parent["title"] or "Untitled diagram", strip_deleted=True
-                )
-                save_note = body.note.strip() or f"Restored from v{parent['version']}"
-                _scan_diagram_dlp(conn, doc=doc, extra=(save_note,))
-                lid_set: set[int] = (
-                    set(parent["label_ids"] or []) | set(true_latest["label_ids"] or []) | set(div_lids)
-                )
-                target_epoch = version_epoch(space, int(parent["epoch"]))
-                if space["kind"] == "private":
-                    target_epoch = min(target_epoch, int(true_latest["epoch"]))
-                if live_row is not None:
-                    lid_set.update(live_row["vis_labels"] or [])
-                    if space["kind"] == "private":
-                        target_epoch = min(target_epoch, int(live_row["vis_epoch"]))
-                lids = sorted(lid_set)
-            else:
-                candidate = deepcopy(body.document) if body.document is not None else deepcopy(parent_doc)
-                if body.elements is not None:
-                    candidate["elements"] = deepcopy(body.elements)
-                if body.app_state is not None:
-                    candidate["appState"] = deepcopy(body.app_state)
-                if body.title is not None and body.title.strip():
-                    candidate["title"] = body.title.strip()
-                if body.description is not None:
-                    candidate["description"] = body.description.strip()
-                if (
-                    parent["artifact_id"] == true_latest["artifact_id"]
-                    and live_row is not None
-                    and bool(live_row["dirty"])
-                    and int(live_row["base_version"]) == int(parent["version"])
-                    and isinstance(live_row["elements"], list)
-                    and isinstance(candidate.get("elements"), list)
-                ):
-                    merged_for_save, _ = merging.reconcile_elements(
-                        live_row["elements"],
-                        candidate["elements"],
-                        clamp_version_jumps=False,
-                    )
-                    candidate["elements"] = merged_for_save
-                try:
-                    doc, warnings = merging.normalize_document(
-                        candidate, fallback_title=parent["title"] or "Untitled diagram", strip_deleted=True
-                    )
-                except limits.DiagramProblems as exc:
-                    raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
-                save_note = body.note.strip()
-                raw_client = {
-                    k: v
-                    for k, v in (
-                        ("document", body.document),
-                        ("elements", body.elements),
-                        ("title", body.title),
-                        ("description", body.description),
-                    )
-                    if v is not None
-                }
-                _scan_diagram_dlp(conn, raw_input=raw_client, doc=doc, extra=(save_note,))
-
-                lid_set: set[int] = set(parent["label_ids"] or []) | set(div_lids)
-                target_epoch = version_epoch(space, int(parent["epoch"]))
-                if parent["artifact_id"] != true_latest["artifact_id"]:
-                    lid_set.update(true_latest["label_ids"] or [])
-                    if space["kind"] == "private":
-                        target_epoch = min(target_epoch, int(true_latest["epoch"]))
-                if live_row is not None and (
-                    bool(live_row["dirty"]) or parent["artifact_id"] != true_latest["artifact_id"]
-                ):
-                    lid_set.update(live_row["vis_labels"] or [])
-                    if space["kind"] == "private":
-                        target_epoch = min(target_epoch, int(live_row["vis_epoch"]))
-                save_corpus = describing.dlp_scan_corpus(
-                    raw_input=raw_client, canonical_doc=doc, extra=(save_note,)
-                )
-                lids = classify_and_check_room_content(
-                    conn,
-                    space=space,
-                    actor=body.saved_by,
-                    texts=save_corpus,
-                    existing_label_ids=lid_set,
-                    epoch=target_epoch,
-                    enforce_actor=True,
-                    enforce_epoch=True,
-                    enforce_epoch_on_existing=False,
-                    include_space_admission=False,
-                )
+            doc, warnings, save_note, target_epoch, lids = _document_to_save(
+                body, conn, space, parent, true_latest, live_row
+            )
 
             if not label_set_readable(lids, mine) or (space["kind"] == "private" and target_epoch < min_ep):
                 raise HTTPException(403, "you can't save a diagram built from sources you can't read")
