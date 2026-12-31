@@ -103,20 +103,20 @@ def test_a_join_that_overlaps_a_removal_ends_with_the_smaller_scope(apps, w, mon
 
 
 def test_an_answer_and_a_revocation_in_one_room_do_not_deadlock(apps, w, monkeypatch):
-    from session_svc.tasks.creation import creating
+    from session_svc.tasks.creation import creating as creation
     from session_svc.tasks.routes import creating, delivery, lifecycle, reading, reads
 
     s, deal = apps["session"], w.group("deal")
     bob, cat = w.person("bob", deal), w.person("cat", deal)
     t = w.task(w.room(bob, cat), bob)
-    real, started = creating._task, threading.Event()
+    real, started = creation._task, threading.Event()
 
     def slow(conn, task_id, *a, **k):
         started.set()
         time.sleep(0.5)
         return real(conn, task_id, *a, **k)
 
-    monkeypatch.setattr(creating, "_task", slow)
+    monkeypatch.setattr(creation, "_task", slow)
     monkeypatch.setattr(creating, "_task", slow)
     monkeypatch.setattr(delivery, "_task", slow)
     monkeypatch.setattr(lifecycle, "_task", slow)
